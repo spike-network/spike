@@ -4305,7 +4305,8 @@ impl PolicyEngine {
                         }
                         Err(e) => {
                             debug!(group = %group.name, %member, error = %e, "fallback try failed");
-                            self.mark_dead(&group.name, &member).await;
+                            self.mark_dead_for_dial_error(&group.name, &member, &e)
+                                .await;
                             last_err = Some(e);
                         }
                     }
@@ -4338,7 +4339,8 @@ impl PolicyEngine {
                         }
                         Err(e) => {
                             debug!(group = %group.name, %member, error = %e, "url-test try failed");
-                            self.mark_dead(&group.name, &member).await;
+                            self.mark_dead_for_dial_error(&group.name, &member, &e)
+                                .await;
                             last_err = Some(e);
                         }
                     }
@@ -4367,7 +4369,8 @@ impl PolicyEngine {
                 {
                     Ok(s) => Ok(s),
                     Err(e) => {
-                        self.mark_dead(&group.name, &member).await;
+                        self.mark_dead_for_dial_error(&group.name, &member, &e)
+                            .await;
                         // Try remaining members (alive first, then others)
                         let mut rest = self.url_test_dial_order(group).await;
                         rest.retain(|m| !m.eq_ignore_ascii_case(&member));
@@ -4540,11 +4543,12 @@ impl PolicyEngine {
                         }
                         Err(error) => {
                             debug!(group = %group.name, %member, error = %error, "smart connector failed");
-                            self.record_smart_failure(
+                            self.record_smart_dial_failure(
                                 &group.name,
                                 &member,
                                 target_host,
                                 "TCP",
+                                &error,
                             ).await;
                             self.record_smart_tcp_retransmission(
                                 &group.name,
@@ -4668,11 +4672,12 @@ impl PolicyEngine {
                             return Ok(dial);
                         }
                         Err(error) => {
-                            self.record_smart_failure(
+                            self.record_smart_dial_failure(
                                 &group.name,
                                 &member,
                                 target_host,
                                 "TCP",
+                                &error,
                             ).await;
                             self.record_smart_tcp_retransmission(
                                 &group.name,
@@ -4835,6 +4840,20 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
+        }
+    }
+
+    async fn record_smart_dial_failure(
+        &self,
+        group: &str,
+        member: &str,
+        target_host: &str,
+        protocol: &str,
+        error: &anyhow::Error,
+    ) {
+        if !outbound::is_target_dial_rejection(error) {
+            self.record_smart_failure(group, member, target_host, protocol)
+                .await;
         }
     }
 
@@ -5737,6 +5756,12 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
         if route_changed {
             self.bump_policy_generation(group);
+        }
+    }
+
+    async fn mark_dead_for_dial_error(&self, group: &str, member: &str, error: &anyhow::Error) {
+        if !outbound::is_target_dial_rejection(error) {
+            self.mark_dead(group, member).await;
         }
     }
 
@@ -9037,6 +9062,38 @@ Other = select, A, B
             engine.reusable_transport_scope("Leaf", Some("Relay")),
             initial
         );
+    }
+
+    #[tokio::test]
+    async fn target_rejection_does_not_poison_group_or_smart_health() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+[Proxy Group]
+Home = fallback, A
+Adaptive = smart, A
+"#,
+        );
+        let rejection = outbound::target_dial_rejected("mock", "target unavailable")
+            .context("wrapped connector error");
+
+        engine
+            .mark_dead_for_dial_error("Home", "A", &rejection)
+            .await;
+        engine
+            .record_smart_dial_failure("Adaptive", "A", "example.com", "TCP", &rejection)
+            .await;
+        let state = engine.state.read().await;
+        assert!(!state.health.contains_key(&health_key("Home", "A")));
+        assert!(!state.health.contains_key(&health_key("Adaptive", "A")));
+        assert!(state.smart_sites.is_empty());
+        drop(state);
+
+        engine
+            .mark_dead_for_dial_error("Home", "A", &anyhow::anyhow!("proxy handshake failed"))
+            .await;
+        assert!(!engine.state.read().await.health[&health_key("Home", "A")].alive);
     }
 
     #[tokio::test]

@@ -61,6 +61,28 @@ const MAX_RESOLVED_ADDRESSES: usize = MAX_TCP_DIAL_CANDIDATES * 2;
 const MAX_INTERFACE_NAME_BYTES: usize = 63;
 const PREFERRED_FAMILY_FALLBACK_DELAY: Duration = Duration::from_secs(3);
 
+#[derive(Debug, thiserror::Error)]
+#[error("{protocol} target dial rejected: {message}")]
+struct TargetDialRejected {
+    protocol: &'static str,
+    message: String,
+}
+
+pub(crate) fn target_dial_rejected(
+    protocol: &'static str,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    TargetDialRejected {
+        protocol,
+        message: message.into(),
+    }
+    .into()
+}
+
+pub(crate) fn is_target_dial_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<TargetDialRejected>())
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum IpVersion {
     #[default]

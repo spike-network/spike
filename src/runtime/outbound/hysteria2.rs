@@ -164,7 +164,7 @@ async fn dial_hysteria2_inner(
         {
             Ok(Ok(Hy2TcpOpen::Connected(stream))) => return Ok(stream),
             Ok(Ok(Hy2TcpOpen::Rejected(message))) => {
-                bail!("hysteria2 TCP dial rejected: {message}")
+                return Err(super::target_dial_rejected("hysteria2 TCP", message));
             }
             Ok(Err(error)) => {
                 debug!(%error, "hysteria2 cached session failed; rebuilding");
@@ -193,7 +193,9 @@ async fn dial_hysteria2_inner(
 
     match open_tcp_stream(session, target_host, target_port).await {
         Ok(Hy2TcpOpen::Connected(stream)) => Ok(stream),
-        Ok(Hy2TcpOpen::Rejected(message)) => bail!("hysteria2 TCP dial rejected: {message}"),
+        Ok(Hy2TcpOpen::Rejected(message)) => {
+            Err(super::target_dial_rejected("hysteria2 TCP", message))
+        }
         Err(error) => {
             cache.remove_if(&key, &cell);
             Err(error)
