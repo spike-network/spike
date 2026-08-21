@@ -1,5 +1,6 @@
 //! `$httpClient` requests routed through the active policy engine.
 
+use super::{MAX_BINARY_BODY_BYTES, encode_body};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -244,13 +245,18 @@ async fn exchange(
         .context("$httpClient response")?;
     let status = response.status().as_u16();
     let header_map = response.headers().clone();
+    let body_limit = if request.binary_mode {
+        MAX_BINARY_BODY_BYTES
+    } else {
+        MAX_BODY
+    };
     let mut body = Vec::new();
     let mut incoming = response.into_body();
     while let Some(frame) = incoming.frame().await {
         let frame = frame.context("$httpClient body")?;
         if let Some(data) = frame.data_ref() {
-            if body.len().saturating_add(data.len()) > MAX_BODY {
-                bail!("$httpClient response exceeds {MAX_BODY} bytes");
+            if body.len().saturating_add(data.len()) > body_limit {
+                bail!("$httpClient response exceeds {body_limit} bytes");
             }
             body.extend_from_slice(data);
         }
@@ -331,14 +337,6 @@ fn encode_headers(headers: &hyper::HeaderMap, full: bool) -> Value {
     }
 }
 
-fn encode_body(body: &[u8], binary: bool) -> Value {
-    if binary {
-        Value::Array(body.iter().copied().map(Value::from).collect())
-    } else {
-        Value::String(String::from_utf8_lossy(body).into_owned())
-    }
-}
-
 fn header_value(headers: &Value, name: &str) -> Option<String> {
     match headers {
         Value::Object(map) => map.iter().find_map(|(key, value)| {
@@ -396,5 +394,17 @@ mod timeout_tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn binary_body_crosses_the_js_boundary_as_compact_base64() {
+        let body = vec![0x5a; 1024];
+        let encoded = encode_body(&body, true);
+        let base64 = encoded
+            .get("__spike_binary_base64")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(base64.len() < body.len() * 2);
+        assert_eq!(MAX_BINARY_BODY_BYTES, 4 * 1024 * 1024);
     }
 }

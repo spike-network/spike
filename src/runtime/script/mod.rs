@@ -8,6 +8,7 @@ mod store;
 use crate::profile::Profile;
 use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -17,6 +18,8 @@ use tracing::{debug, warn};
 pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_id};
 pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
 pub(crate) use store::ScriptStore;
+
+pub(super) const MAX_BINARY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HttpScriptRequestResult {
@@ -317,9 +320,11 @@ fn encode_headers(headers: &[(String, String)], full: bool) -> Value {
     }
 }
 
-fn encode_body(body: &[u8], binary: bool) -> Value {
+pub(super) fn encode_body(body: &[u8], binary: bool) -> Value {
     if binary {
-        Value::Array(body.iter().copied().map(Value::from).collect())
+        serde_json::json!({
+            "__spike_binary_base64": base64::engine::general_purpose::STANDARD.encode(body)
+        })
     } else {
         Value::String(String::from_utf8_lossy(body).into_owned())
     }

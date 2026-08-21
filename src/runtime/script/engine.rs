@@ -35,6 +35,37 @@ function __spike_bytes(value) {
   }
   return value;
 }
+function __spike_decode_base64(value) {
+  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var padding = value.endsWith('==') ? 2 : (value.endsWith('=') ? 1 : 0);
+  var out = new Uint8Array((value.length * 3 >> 2) - padding);
+  var offset = 0;
+  for (var index = 0; index < value.length; index += 4) {
+    var a = chars.indexOf(value[index]);
+    var b = chars.indexOf(value[index + 1]);
+    var c = value[index + 2] === '=' ? 0 : chars.indexOf(value[index + 2]);
+    var d = value[index + 3] === '=' ? 0 : chars.indexOf(value[index + 3]);
+    var bits = (a << 18) | (b << 12) | (c << 6) | d;
+    if (offset < out.length) out[offset++] = bits >> 16;
+    if (offset < out.length) out[offset++] = bits >> 8;
+    if (offset < out.length) out[offset++] = bits;
+  }
+  return out;
+}
+function __spike_restore_binary(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (typeof value.__spike_binary_base64 === 'string') {
+    return __spike_decode_base64(value.__spike_binary_base64);
+  }
+  if (Array.isArray(value)) {
+    for (var i = 0; i < value.length; i++) value[i] = __spike_restore_binary(value[i]);
+  } else {
+    Object.keys(value).forEach(function(key) {
+      value[key] = __spike_restore_binary(value[key]);
+    });
+  }
+  return value;
+}
 function $done(value) {
   if (__spike.done !== null) return;
   if (value && typeof value === 'object') {
@@ -60,7 +91,9 @@ function __spike_drain() {
 function __spike_invoke(id, argsJson) {
   var callback = __spike.callbacks[id];
   delete __spike.callbacks[id];
-  if (typeof callback === 'function') callback.apply(null, JSON.parse(argsJson));
+  if (typeof callback === 'function') {
+    callback.apply(null, __spike_restore_binary(JSON.parse(argsJson)));
+  }
 }
 function __spike_result() {
   return __spike.done === null ? null : JSON.stringify(__spike.done);
@@ -348,10 +381,10 @@ fn run_session(
     let capture_enabled = Arc::clone(&runtime.capture_enabled);
 
     ctx.with(|ctx| -> Result<()> {
-        inject_globals(&ctx, &script, &input)?;
         ctx.eval::<(), _>(PRELUDE)
             .catch(&ctx)
             .map_err(|error| anyhow::anyhow!("script prelude: {error}"))?;
+        inject_globals(&ctx, &script, &input)?;
         if let Err(error) = bind_host(
             &ctx,
             store,
@@ -559,11 +592,13 @@ fn inject_globals(ctx: &Ctx<'_>, script: &ScriptDefinition, input: &ScriptInput)
     }
     ctx.eval::<(), _>(
         r#"
-        if (typeof $request === 'object' && $request && Array.isArray($request.body)) {
-          $request.body = Uint8Array.from($request.body);
+        if (typeof $request === 'object' && $request && $request.body !== undefined) {
+          $request.body = __spike_restore_binary($request.body);
+          if (Array.isArray($request.body)) $request.body = Uint8Array.from($request.body);
         }
-        if (typeof $response === 'object' && $response && Array.isArray($response.body)) {
-          $response.body = Uint8Array.from($response.body);
+        if (typeof $response === 'object' && $response && $response.body !== undefined) {
+          $response.body = __spike_restore_binary($response.body);
+          if (Array.isArray($response.body)) $response.body = Uint8Array.from($response.body);
         }
         "#,
     )
