@@ -183,32 +183,45 @@ impl MitmHostMatcher {
 }
 
 impl ClientSourceList {
-    fn parse(raw: &str) -> Self {
-        let entries = raw
-            .split(',')
-            .filter_map(|token| {
-                let mut token = token.trim();
-                if token.is_empty() {
-                    return None;
-                }
-                let exclude = token.starts_with('-');
-                if exclude {
-                    token = token[1..].trim();
-                }
-                let matcher = if token == "0.0.0.0/0" || token == "::/0" || token == "*" {
-                    ClientSourceMatcher::Any
-                } else if let Some((ip, prefix)) = token.split_once('/')
-                    && let (Ok(addr), Ok(prefix)) =
-                        (ip.trim().parse::<IpAddr>(), prefix.trim().parse::<u8>())
-                {
-                    ClientSourceMatcher::Cidr { addr, prefix }
-                } else {
-                    ClientSourceMatcher::Ip(token.parse().ok()?)
-                };
-                Some(ClientSourceEntry { exclude, matcher })
-            })
-            .collect();
-        Self { entries }
+    fn parse(raw: &str) -> Result<Self> {
+        let mut entries = Vec::new();
+        for raw_token in raw.split(',') {
+            let mut token = raw_token.trim();
+            ensure!(
+                !token.is_empty(),
+                "[MITM] client-source-address contains an empty entry"
+            );
+            let exclude = token.starts_with('-');
+            if exclude {
+                token = token[1..].trim();
+                ensure!(
+                    !token.is_empty(),
+                    "[MITM] client-source-address contains an empty exclusion"
+                );
+            }
+            let matcher = if token == "0.0.0.0/0" || token == "::/0" || token == "*" {
+                ClientSourceMatcher::Any
+            } else if let Some((ip, prefix)) = token.split_once('/') {
+                let addr = ip.trim().parse::<IpAddr>().with_context(|| {
+                    format!("[MITM] invalid client-source-address CIDR `{token}`")
+                })?;
+                let prefix = prefix.trim().parse::<u8>().with_context(|| {
+                    format!("[MITM] invalid client-source-address CIDR `{token}`")
+                })?;
+                let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+                ensure!(
+                    prefix <= max_prefix,
+                    "[MITM] invalid client-source-address CIDR `{token}`"
+                );
+                ClientSourceMatcher::Cidr { addr, prefix }
+            } else {
+                ClientSourceMatcher::Ip(token.parse().with_context(|| {
+                    format!("[MITM] invalid client-source-address IP `{token}`")
+                })?)
+            };
+            entries.push(ClientSourceEntry { exclude, matcher });
+        }
+        Ok(Self { entries })
     }
 
     fn allows(&self, client: IpAddr) -> bool {
@@ -287,7 +300,7 @@ impl MitmRuntime {
             match key.to_ascii_lowercase().as_str() {
                 "hostname" => hostname = Some(MitmHostList::parse(value)),
                 "hostname-disabled" => hostname_disabled = Some(MitmHostList::parse(value)),
-                "client-source-address" => client_source = Some(ClientSourceList::parse(value)),
+                "client-source-address" => client_source = Some(ClientSourceList::parse(value)?),
                 "skip-server-cert-verify" => {
                     skip_server_cert_verify = parse_bool(value).unwrap_or(false);
                 }
@@ -563,6 +576,28 @@ mod tests {
         let explicit = MitmHostList::parse("example.com:8443");
         assert!(explicit.matches_sni("example.com", 8443));
         assert!(!explicit.matches_sni("example.com", 443));
+    }
+
+    #[test]
+    fn client_source_restrictions_reject_invalid_entries() {
+        for raw in [
+            "",
+            "203.0.113.1,invalid",
+            "203.0.113.0/33",
+            "2001:db8::/129",
+            "-",
+            "203.0.113.1,",
+        ] {
+            assert!(ClientSourceList::parse(raw).is_err(), "accepted `{raw}`");
+        }
+    }
+
+    #[test]
+    fn client_source_restrictions_keep_valid_include_and_exclude_rules() {
+        let list = ClientSourceList::parse("203.0.113.0/24,-203.0.113.7").unwrap();
+        assert!(list.allows("203.0.113.8".parse().unwrap()));
+        assert!(!list.allows("203.0.113.7".parse().unwrap()));
+        assert!(!list.allows("198.51.100.1".parse().unwrap()));
     }
 
     #[test]
