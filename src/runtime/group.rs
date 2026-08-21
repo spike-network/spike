@@ -62,6 +62,7 @@ struct DialContext {
     target_addresses: ResolvedAddresses,
     probe_resolver: Option<Arc<DnsResolver>>,
     proxy_target: Option<IpAddr>,
+    group_underlying: Option<String>,
 }
 
 impl DialContext {
@@ -70,6 +71,7 @@ impl DialContext {
             target_addresses: ResolvedAddresses::Unresolved,
             probe_resolver,
             proxy_target: None,
+            group_underlying: None,
         }
     }
 }
@@ -1443,6 +1445,7 @@ impl PolicyEngine {
                             target_addresses: detail.resolved_addresses,
                             probe_resolver: None,
                             proxy_target: None,
+                            group_underlying: None,
                         },
                     )
                     .await
@@ -1928,9 +1931,7 @@ impl PolicyEngine {
                 stage: stage.into(),
                 basis: basis.into(),
             });
-            let group_underlying = self
-                .concrete_member_with_underlying(&selected, group.underlying.as_deref())
-                .and(group.underlying.as_deref());
+            let group_underlying = underlying_override.or(group.underlying.as_deref());
             self.explain_policy_inner(
                 &selected,
                 stage,
@@ -1972,7 +1973,9 @@ impl PolicyEngine {
             }
         }
 
-        if let Some(underlying) = underlying_override.or(leaf.underlying.as_deref()) {
+        if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
+            && let Some(underlying) = underlying_override.or(leaf.underlying.as_deref())
+        {
             let underlying_start = resolution.policy_chain.len();
             let underlying_result = self.explain_policy_inner(
                 underlying,
@@ -2580,6 +2583,7 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target: None,
+                    group_underlying: None,
                 },
             )
             .await;
@@ -2607,6 +2611,7 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target,
+                    group_underlying: None,
                 },
             )
             .await;
@@ -2655,6 +2660,7 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target,
+                    group_underlying: None,
                 },
             )
             .await;
@@ -2738,9 +2744,15 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
-        dial_context: DialContext,
+        mut dial_context: DialContext,
     ) -> Result<HttpDial> {
-        if let Some((leaf_name, leaf)) = self.concrete_member_with_underlying(member, underlying) {
+        let effective_underlying = dial_context
+            .group_underlying
+            .clone()
+            .or_else(|| underlying.map(str::to_string));
+        if let Some((leaf_name, leaf)) =
+            self.concrete_member_with_underlying(member, effective_underlying.as_deref())
+        {
             return self
                 .dial_http_leaf(
                     &leaf_name,
@@ -2752,6 +2764,7 @@ impl PolicyEngine {
                 )
                 .await;
         }
+        dial_context.group_underlying = effective_underlying;
         self.dial_http_inner(member, target_host, target_port, chain, dial_context)
             .await
     }
@@ -3049,7 +3062,7 @@ impl PolicyEngine {
         target_host: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<ResolvedUdpLeaf> {
-        self.resolve_udp_leaf_inner(policy, target_host, Vec::new(), resolver)
+        self.resolve_udp_leaf_inner(policy, target_host, Vec::new(), resolver, None)
             .await
     }
 
@@ -3112,7 +3125,9 @@ impl PolicyEngine {
                     .unwrap_or(&current)
                     .to_string();
                 let mut leaf = leaf.clone();
-                if let Some(underlying) = underlying_override {
+                if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
+                    && let Some(underlying) = underlying_override
+                {
                     leaf.underlying = Some(underlying);
                 }
                 return Ok(ResolvedUdpLeaf {
@@ -3157,9 +3172,9 @@ impl PolicyEngine {
                 member: member.clone(),
                 manual,
             });
-            underlying_override = self
-                .concrete_member_with_underlying(&member, group.underlying.as_deref())
-                .and(group.underlying.clone());
+            if underlying_override.is_none() {
+                underlying_override.clone_from(&group.underlying);
+            }
             current = member;
         }
     }
@@ -3279,6 +3294,7 @@ impl PolicyEngine {
         target_host: &'a str,
         mut visited: Vec<String>,
         resolver: Option<Arc<DnsResolver>>,
+        underlying_override: Option<String>,
     ) -> UdpLeafFuture<'a> {
         Box::pin(async move {
             if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
@@ -3302,9 +3318,15 @@ impl PolicyEngine {
                 let leaf_name = canonical_policy_name(&self.table, policy)
                     .unwrap_or(policy)
                     .to_string();
+                let mut leaf = leaf.clone();
+                if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
+                    && let Some(underlying) = underlying_override
+                {
+                    leaf.underlying = Some(underlying);
+                }
                 return Ok(ResolvedUdpLeaf {
                     leaf_name,
-                    leaf: leaf.clone(),
+                    leaf,
                     smart_group: None,
                     group_choices: Vec::new(),
                 });
@@ -3378,15 +3400,17 @@ impl PolicyEngine {
                 }
             };
 
+            let underlying_override = underlying_override.or_else(|| group.underlying.clone());
             let mut resolved = self
-                .resolve_udp_leaf_inner(&member, target_host, visited, resolver)
+                .resolve_udp_leaf_inner(
+                    &member,
+                    target_host,
+                    visited,
+                    resolver,
+                    underlying_override,
+                )
                 .await
                 .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
-            if let Some((_, leaf)) =
-                self.concrete_member_with_underlying(&member, group.underlying.as_deref())
-            {
-                resolved.leaf = leaf;
-            }
             resolved.group_choices.insert(
                 0,
                 UdpGroupChoice {
@@ -3984,9 +4008,15 @@ impl PolicyEngine {
         target_host: &str,
         target_port: u16,
         mut chain: Vec<String>,
-        dial_context: DialContext,
+        mut dial_context: DialContext,
     ) -> Result<AnyStream> {
-        if let Some((leaf_name, leaf)) = self.concrete_member_with_underlying(member, underlying) {
+        let effective_underlying = dial_context
+            .group_underlying
+            .clone()
+            .or_else(|| underlying.map(str::to_string));
+        if let Some((leaf_name, leaf)) =
+            self.concrete_member_with_underlying(member, effective_underlying.as_deref())
+        {
             if chain
                 .iter()
                 .any(|policy| policy.eq_ignore_ascii_case(&leaf_name))
@@ -4006,6 +4036,7 @@ impl PolicyEngine {
                 )
                 .await;
         }
+        dial_context.group_underlying = effective_underlying;
         self.dial_inner(member, target_host, target_port, chain, dial_context)
             .await
     }
@@ -6532,6 +6563,7 @@ async fn probe_policy(
                         target_addresses: resolved_addresses,
                         probe_resolver: resolver.clone(),
                         proxy_target: None,
+                        group_underlying: None,
                     },
                 )
                 .await
@@ -6564,6 +6596,7 @@ async fn probe_policy(
                         target_addresses: resolved_addresses,
                         probe_resolver: resolver,
                         proxy_target: None,
+                        group_underlying: None,
                     },
                 )
                 .await
@@ -7704,7 +7737,7 @@ Inner = select, Exit
     }
 
     #[tokio::test]
-    async fn group_underlying_overrides_only_direct_concrete_members() {
+    async fn group_underlying_reaches_nested_concrete_members() {
         let engine = engine_from_profile(
             r#"
 [Proxy]
@@ -7729,8 +7762,11 @@ Outer = select, Inner, underlying-proxy=GroupEntry
         assert_eq!(leaf.underlying_chain, ["LeafEntry"]);
 
         let nested = engine.explain_policy("Outer", "example.com", "TCP").await;
-        assert_eq!(nested.policy_chain, ["Outer", "Inner", "Leaf", "LeafEntry"]);
-        assert_eq!(nested.underlying_chain, ["LeafEntry"]);
+        assert_eq!(
+            nested.policy_chain,
+            ["Outer", "Inner", "Leaf", "GroupEntry"]
+        );
+        assert_eq!(nested.underlying_chain, ["GroupEntry"]);
     }
 
     #[tokio::test]
@@ -7743,6 +7779,8 @@ LeafEntry = socks5, leaf-entry.example.test, 1080, udp-relay=true
 GroupEntry = socks5, group-entry.example.test, 1080, udp-relay=true
 [Proxy Group]
 G = select, Leaf, underlying-proxy=GroupEntry
+Inner = select, Leaf
+Outer = select, Inner, underlying-proxy=GroupEntry
 "#,
         );
 
@@ -7754,6 +7792,21 @@ G = select, Leaf, underlying-proxy=GroupEntry
             .await
             .unwrap();
         assert_eq!(revalidated.leaf.underlying.as_deref(), Some("GroupEntry"));
+
+        let nested = engine
+            .resolve_udp_leaf("Outer", "example.com")
+            .await
+            .unwrap();
+        assert_eq!(nested.leaf_name, "Leaf");
+        assert_eq!(nested.leaf.underlying.as_deref(), Some("GroupEntry"));
+        let nested_revalidated = engine
+            .revalidate_udp_leaf("Outer", "example.com", &nested.group_choices)
+            .await
+            .unwrap();
+        assert_eq!(
+            nested_revalidated.leaf.underlying.as_deref(),
+            Some("GroupEntry")
+        );
     }
 
     #[tokio::test]
