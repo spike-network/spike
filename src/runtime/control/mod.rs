@@ -450,6 +450,10 @@ impl ControlPlane {
             .await
     }
 
+    pub(crate) async fn flush_fake_ip_state(&self) -> Result<()> {
+        self.current_stores().fake_ip.flush().await
+    }
+
     pub fn readiness(&self) -> crate::runtime::ControlReadiness {
         let snap = self.state.load_full();
         let runtime = self.readiness.snapshot();

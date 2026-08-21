@@ -174,6 +174,7 @@ pub(crate) struct FakeIpStore {
     load_warning: StdMutex<Option<String>>,
     revision: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    stopping: Arc<AtomicBool>,
     write_lock: Arc<Mutex<()>>,
     writer: StdMutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
@@ -195,6 +196,7 @@ impl FakeIpStore {
         ));
         let revision = Arc::new(AtomicU64::new(0));
         let notify = Arc::new(Notify::new());
+        let stopping = Arc::new(AtomicBool::new(false));
         let write_lock = Arc::new(Mutex::new(()));
         let deferred_writes = Arc::new(AtomicU64::new(0));
         let store = Arc::new(Self {
@@ -203,6 +205,7 @@ impl FakeIpStore {
             load_warning: StdMutex::new(load_warning),
             revision: Arc::clone(&revision),
             notify: Arc::clone(&notify),
+            stopping: Arc::clone(&stopping),
             write_lock: Arc::clone(&write_lock),
             writer: StdMutex::new(None),
             #[cfg(test)]
@@ -212,7 +215,9 @@ impl FakeIpStore {
         let writer = tokio::spawn(async move {
             loop {
                 notify.notified().await;
-                tokio::time::sleep(FAKE_IP_WRITE_DEBOUNCE).await;
+                if !stopping.load(Ordering::Acquire) {
+                    tokio::time::sleep(FAKE_IP_WRITE_DEBOUNCE).await;
+                }
                 loop {
                     let target_revision = revision.load(Ordering::Acquire);
                     let snapshot: Vec<_> = leases.lock().await.values().cloned().collect();
@@ -231,6 +236,9 @@ impl FakeIpStore {
                             );
                         }
                     }
+                    break;
+                }
+                if stopping.load(Ordering::Acquire) {
                     break;
                 }
             }
@@ -298,18 +306,29 @@ impl FakeIpStore {
         }
         result
     }
+
+    pub(crate) async fn flush(&self) -> Result<()> {
+        loop {
+            let target_revision = self.revision.load(Ordering::Acquire);
+            let snapshot: Vec<_> = self.leases.lock().await.values().cloned().collect();
+            let _write = self.write_lock.lock().await;
+            if self.revision.load(Ordering::Acquire) != target_revision {
+                continue;
+            }
+            return persist_fake_ip_snapshot(&self.path, &snapshot).await;
+        }
+    }
 }
 
 impl Drop for FakeIpStore {
     fn drop(&mut self) {
-        if let Some(writer) = self
+        self.stopping.store(true, Ordering::Release);
+        self.notify.notify_one();
+        let _ = self
             .writer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            writer.abort();
-        }
+            .take();
     }
 }
 
@@ -1111,6 +1130,37 @@ mod tests {
         assert_eq!(restored.snapshot().await.len(), 100);
         drop(restored);
         drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_drop_flushes_pending_deferred_update() {
+        let root = temp_root("fake-ip-drop-flush");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        let path = store.path.clone();
+        store
+            .upsert_deferred(PersistedFakeIpLease {
+                name: "pending.example".into(),
+                address: "198.18.1.2".parse().unwrap(),
+                expires_at_unix: u64::MAX,
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let mut restored = Vec::new();
+        for _ in 0..50 {
+            restored = read_fake_ip_state(&path).await.unwrap();
+            if !restored.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].name, "pending.example");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -911,6 +911,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     if let Err(error) = plane.flush_group_runtime_state().await {
         warn!(%error, "final group runtime state flush failed");
     }
+    if let Err(error) = plane.flush_fake_ip_state().await {
+        warn!(%error, "final fake-IP state flush failed");
+    }
     drop(plane);
     drop(state);
     route_rollback?;
