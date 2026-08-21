@@ -832,6 +832,7 @@ pub struct PolicyEngine {
     table: PolicyTable,
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
+    probe_permits: tokio::sync::Semaphore,
     empty_group_warnings: StdMutex<HashSet<String>>,
     cyclic_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
@@ -888,6 +889,7 @@ impl PolicyEngine {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
             probe_flights: StdMutex::new(HashMap::new()),
+            probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
             empty_group_warnings: StdMutex::new(HashSet::new()),
             cyclic_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
@@ -5081,7 +5083,22 @@ impl PolicyEngine {
 
     /// Probe one policy name under a group's test-url/timeout settings.
     /// The name need not be a direct member (expanded nested leaves are allowed).
+    #[cfg(test)]
     pub(crate) async fn probe_member(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        member: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<u64> {
+        let _permit = self
+            .probe_permits
+            .acquire()
+            .await
+            .expect("group probe semaphore closed");
+        self.probe_member_unlimited(group, member, resolver).await
+    }
+
+    async fn probe_member_unlimited(
         self: &Arc<Self>,
         group: &GroupDef,
         member: &str,
@@ -5116,6 +5133,11 @@ impl PolicyEngine {
         member: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
+        let _permit = self
+            .probe_permits
+            .acquire()
+            .await
+            .expect("group probe semaphore closed");
         let udp_config = self.table.find_leaf(member).cloned().and_then(|leaf| {
             if uses_native_tailscale_probe(&leaf) || uses_native_wireguard_probe(&leaf) {
                 return None;
@@ -5126,7 +5148,7 @@ impl PolicyEngine {
                 .map(|target| (target, probe_timeout(&leaf, self.table.test_timeout)))
         });
         let tcp_resolver = resolver.clone();
-        let tcp = self.probe_member(group, member, tcp_resolver);
+        let tcp = self.probe_member_unlimited(group, member, tcp_resolver);
         let udp = async {
             let (target, udp_timeout) = udp_config?;
             let started = Instant::now();
@@ -7587,6 +7609,31 @@ Second = url-test, REJECT, interval=60, evaluate-before-use=true
         hook.release();
         first_task.await.unwrap();
         second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_entry_points_share_the_engine_wide_limit() {
+        let engine = engine_from_profile("[Proxy Group]\nAuto = url-test, REJECT\n");
+        let group = engine.table().find_group("Auto").unwrap().clone();
+        let mut held = Vec::new();
+        for _ in 0..GROUP_PROBE_CONCURRENCY {
+            held.push(engine.probe_permits.acquire().await.unwrap());
+        }
+        let blocked = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.probe_member_health(&group, "REJECT", None).await })
+        };
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!blocked.is_finished());
+
+        held.pop();
+        let (result, _) = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("probe did not start after a global permit was released")
+            .unwrap();
+        assert!(result.is_err());
     }
 
     #[tokio::test]
