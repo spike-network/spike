@@ -168,7 +168,7 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     )
     .unwrap();
 
-    let anytls = start_anytls_service(&network, "anytls-server");
+    let anytls = start_anytls_service(&network, "anytls-server", None);
     anytls
         .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
         .unwrap();
@@ -302,7 +302,7 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
         anytls_log.contains("domizhang/anytls:0.0.13@sha256:"),
         "{anytls_log}"
     );
-    let restarted = start_anytls_service(&network, "anytls-server-restarted");
+    let restarted = start_anytls_service(&network, "anytls-server-restarted", None);
     restarted
         .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
         .unwrap();
@@ -375,21 +375,34 @@ async fn anytls_mux_uot_endurance() {
         ]),
     )
     .unwrap();
-    let mut anytls = start_anytls_service(&network, "anytls-endurance-server");
+    let server_port = reserve_tcp_port();
+    let anytls = start_anytls_service(&network, "anytls-endurance-server", Some(server_port));
     anytls
         .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
         .unwrap();
-    let mut server_port = anytls.host_port(PublishedPort::tcp(ANYTLS_PORT)).unwrap();
-    let mut process = SpikeProcess::start_with_reuse(server_port, "true").await;
+    let process = SpikeProcess::start_with_reuse(server_port, "true").await;
     let udp_address = udp_echo
         .network_address(&network, interop::IpFamily::Ipv4)
         .unwrap();
-    let iterations = interop::soak_iterations();
+    interop::begin_soak_resource_baseline().await;
+
+    let configured_iterations = interop::soak_iterations();
+    let workload_deadline =
+        interop::soak_duration().map(|duration| tokio::time::Instant::now() + duration);
     let restart_every = interop::soak_restart_every();
     let concurrency = interop::soak_concurrency();
     let mut completed = 0usize;
+    let mut iterations = 0usize;
 
-    for iteration in 0..iterations {
+    loop {
+        if iterations > 0
+            && workload_deadline
+                .map(|deadline| tokio::time::Instant::now() >= deadline)
+                .unwrap_or(iterations >= configured_iterations)
+        {
+            break;
+        }
+        let iteration = iterations;
         let slow_tunnel = open_tcp_tunnel(
             process.http_port,
             &format!("slow AnyTLS consumer iteration {iteration}"),
@@ -426,15 +439,16 @@ async fn anytls_mux_uot_endurance() {
         )
         .await;
         completed += concurrency * 2 + 1;
+        iterations += 1;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        let has_more_work = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() < deadline)
+            .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&anytls);
-            anytls.refresh_host_ports().unwrap();
             anytls
                 .wait_for_tcp(ANYTLS_PORT, Duration::from_secs(20))
                 .unwrap();
-            server_port = anytls.host_port(PublishedPort::tcp(ANYTLS_PORT)).unwrap();
-            process = SpikeProcess::start_with_reuse(server_port, "true").await;
             assert_tcp_round_trip(process.http_port, "AnyTLS recovered after restart").await;
             assert_udp_round_trip_to(
                 process.socks_port,
@@ -448,6 +462,7 @@ async fn anytls_mux_uot_endurance() {
     }
 
     assert!(completed >= iterations * (concurrency * 2 + 1));
+    interop::finish_soak_resource_window().await;
     drop(process);
     let anytls_log = std::fs::read_to_string(anytls.stop().unwrap()).unwrap();
     assert!(anytls_log.contains("domizhang/anytls:0.0.13@sha256:"));
@@ -461,17 +476,27 @@ async fn anytls_mux_uot_endurance() {
     network.stop().unwrap();
 }
 
-fn start_anytls_service(network: &DockerNetwork, name: &str) -> DockerService {
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("anytls").unwrap())
-            .network(network)
-            .network_alias(ANYTLS_HOST)
-            .publish(PublishedPort::tcp(ANYTLS_PORT))
-            .extra_host(UDP_ECHO_HOST, network.host_gateway().unwrap())
-            .environment("PSK", PASSWORD)
-            .environment("LISTEN_ADDR", format!("0.0.0.0:{ANYTLS_PORT}")),
-    )
-    .unwrap()
+fn start_anytls_service(
+    network: &DockerNetwork,
+    name: &str,
+    host_port: Option<u16>,
+) -> DockerService {
+    let spec = DockerServiceSpec::new(name, interop::reference_image("anytls").unwrap())
+        .network(network)
+        .network_alias(ANYTLS_HOST)
+        .extra_host(UDP_ECHO_HOST, network.host_gateway().unwrap())
+        .environment("PSK", PASSWORD)
+        .environment("LISTEN_ADDR", format!("0.0.0.0:{ANYTLS_PORT}"));
+    let spec = if let Some(host_port) = host_port {
+        spec.publish_host(
+            PublishedPort::tcp(ANYTLS_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        )
+    } else {
+        spec.publish(PublishedPort::tcp(ANYTLS_PORT))
+    };
+    DockerService::start(spec).unwrap()
 }
 
 fn restart_service(service: &DockerService) {
