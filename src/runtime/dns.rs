@@ -3079,6 +3079,59 @@ impl DnsResolver {
             .context("encrypted DNS outbound exchange timed out")?
     }
 
+    async fn try_pooled_doh_exchange(
+        &self,
+        url: &reqwest::Url,
+        query: &[u8],
+        key: &str,
+        policy: &str,
+        generation: u64,
+    ) -> Option<Result<Vec<u8>>> {
+        if let Some(sender) = self.outbound_dns_pool.share_doh(key, policy, generation) {
+            let attempt = async {
+                let request = build_doh_request(url, DohHttpProtocol::Http2, query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((_sender, response))) => return Some(parse_doh_body(response).await),
+                Ok(Err(error)) => {
+                    self.outbound_dns_pool.discard_doh(key, policy, generation);
+                    debug!(%error, "shared DoH HTTP/2 request failed; redialing");
+                }
+                Err(_) => {
+                    self.outbound_dns_pool.discard_doh(key, policy, generation);
+                    debug!("shared DoH HTTP/2 request stalled; redialing");
+                }
+            }
+        }
+        if let Some(OutboundDnsConn::Doh(sender)) =
+            self.outbound_dns_pool.take(key, policy, generation)
+            && !sender.is_closed()
+        {
+            let attempt = async {
+                let request = build_doh_request(url, sender.protocol(), query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((sender, response))) => {
+                    let parsed = parse_doh_body(response).await;
+                    if parsed.is_ok() {
+                        self.outbound_dns_pool.put(
+                            key.to_string(),
+                            OutboundDnsConn::Doh(sender),
+                            policy.to_string(),
+                            generation,
+                        );
+                    }
+                    return Some(parsed);
+                }
+                Ok(Err(error)) => debug!(%error, "pooled DoH outbound request failed; redialing"),
+                Err(_) => debug!("pooled DoH outbound request stalled; redialing"),
+            }
+        }
+        None
+    }
+
     async fn doh_exchange_pooled(&self, url: &reqwest::Url, query: &[u8]) -> Result<Vec<u8>> {
         let host = url.host_str().context("DoH URL has no host")?;
         let port = url.port_or_known_default().context("DoH URL has no port")?;
@@ -3090,50 +3143,22 @@ impl DnsResolver {
             self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
         let generation = self.policy_generation_of(&lookup.policy);
         let key = format!("doh:{url}");
-        if let Some(sender) = self
-            .outbound_dns_pool
-            .share_doh(&key, &lookup.policy, generation)
+        if let Some(result) = self
+            .try_pooled_doh_exchange(url, query, &key, &lookup.policy, generation)
+            .await
         {
-            let attempt = async {
-                let request = build_doh_request(url, DohHttpProtocol::Http2, query)?;
-                send_doh_request(sender, request).await
-            };
-            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
-                Ok(Ok((_sender, response))) => return parse_doh_body(response).await,
-                Ok(Err(error)) => {
-                    self.outbound_dns_pool
-                        .discard_doh(&key, &lookup.policy, generation);
-                    debug!(%error, "shared DoH HTTP/2 request failed; redialing");
-                }
-                Err(_) => {
-                    self.outbound_dns_pool
-                        .discard_doh(&key, &lookup.policy, generation);
-                    debug!("shared DoH HTTP/2 request stalled; redialing");
-                }
-            }
+            return result;
         }
-        if let Some(OutboundDnsConn::Doh(sender)) =
-            self.outbound_dns_pool
-                .take(&key, &lookup.policy, generation)
-            && !sender.is_closed()
+        let dial_lock = self.outbound_dns_pool.doh_dial_lock(&key);
+        let _dial_guard = dial_lock.lock().await;
+        let lookup =
+            self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
+        let generation = self.policy_generation_of(&lookup.policy);
+        if let Some(result) = self
+            .try_pooled_doh_exchange(url, query, &key, &lookup.policy, generation)
+            .await
         {
-            let attempt = async {
-                let request = build_doh_request(url, sender.protocol(), query)?;
-                send_doh_request(sender, request).await
-            };
-            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
-                Ok(Ok((sender, response))) => {
-                    self.outbound_dns_pool.put(
-                        key,
-                        OutboundDnsConn::Doh(sender),
-                        lookup.policy,
-                        generation,
-                    );
-                    return parse_doh_body(response).await;
-                }
-                Ok(Err(error)) => debug!(%error, "pooled DoH outbound request failed; redialing"),
-                Err(_) => debug!("pooled DoH outbound request stalled; redialing"),
-            }
+            return result;
         }
         let route = self
             .route_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
@@ -3144,9 +3169,12 @@ impl DnsResolver {
             doh_handshake_over_stream(stream, url, self.cfg.skip_cert_verify).await?;
         let request = build_doh_request(url, protocol, query)?;
         let (sender, response) = send_doh_request(sender, request).await?;
-        self.outbound_dns_pool
-            .put(key, OutboundDnsConn::Doh(sender), route.policy, generation);
-        parse_doh_body(response).await
+        let parsed = parse_doh_body(response).await;
+        if parsed.is_ok() {
+            self.outbound_dns_pool
+                .put(key, OutboundDnsConn::Doh(sender), route.policy, generation);
+        }
+        parsed
     }
 
     async fn tcp_exchange_pooled_over_outbound(
@@ -4549,9 +4577,24 @@ struct PooledOutboundDnsConn {
 #[derive(Default)]
 struct OutboundDnsConnPool {
     connections: std::sync::Mutex<HashMap<String, Vec<PooledOutboundDnsConn>>>,
+    doh_dial_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl OutboundDnsConnPool {
+    fn doh_dial_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .doh_dial_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     #[cfg(any(target_os = "linux", test))]
     fn clear(&self) {
         self.connections
@@ -4695,6 +4738,24 @@ mod outbound_doh_pool_tests {
         drop(pool);
         driver.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_endpoint_connection_setup_is_single_flight() {
+        let pool = OutboundDnsConnPool::default();
+        let first = pool.doh_dial_lock("doh:test");
+        let second = pool.doh_dial_lock("doh:test");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let guard = first.lock().await;
+        let waiter = tokio::spawn(second.lock_owned());
+
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("setup waiter must be released")
+            .expect("setup waiter task succeeds");
     }
 }
 
