@@ -131,6 +131,12 @@ pub fn soak_duration() -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// Warm-up time excluded from stability resource growth measurements.
+pub fn soak_warmup_duration() -> Option<Duration> {
+    let seconds = u64_from_env("SPIKE_INTEROP_SOAK_WARMUP_SECONDS", 0);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 /// Record and hold the idle baseline window used by the Linux resource sampler.
 pub async fn begin_soak_resource_baseline() {
     let Ok(marker) = std::env::var("SPIKE_INTEROP_SOAK_BASELINE_MARKER") else {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly schema_version="3"
+readonly schema_version="4"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
@@ -21,6 +21,14 @@ readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
 readonly hop_cycles="${SPIKE_SOAK_HOP_CYCLES:-30}"
 readonly tcp_idle_timeout_seconds="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS:-$((idle_seconds + 60))}"
 readonly stability_gate="${SPIKE_SOAK_STABILITY_GATE:-0}"
+if [[ -n "${SPIKE_SOAK_WARMUP_SECONDS:-}" ]]; then
+    warmup_seconds="${SPIKE_SOAK_WARMUP_SECONDS}"
+elif [[ "${stability_gate}" == "1" ]]; then
+    warmup_seconds="300"
+else
+    warmup_seconds="0"
+fi
+readonly warmup_seconds
 readonly max_final_fd_growth="${SPIKE_SOAK_MAX_FINAL_FD_GROWTH:-16}"
 readonly max_final_rss_growth_kib="${SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB:-65536}"
 readonly max_final_task_growth="${SPIKE_SOAK_MAX_FINAL_TASK_GROWTH:-8}"
@@ -31,7 +39,7 @@ protocols="${SPIKE_SOAK_PROTOCOLS:-all}"
 protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
-readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\tcargo_profile\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
+readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\twarmup_seconds\tcargo_profile\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
 readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tbaseline_sample_count\tfinal_sample_count\tprocess_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
 readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count\tphase'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
@@ -161,6 +169,7 @@ validate_configuration() {
     require_positive_integer SPIKE_SOAK_RESTART_EVERY "${restart_every}"
     require_positive_integer SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS "${sample_interval_seconds}"
     require_positive_integer SPIKE_SOAK_SETTLE_SECONDS "${settle_seconds}"
+    require_non_negative_integer SPIKE_SOAK_WARMUP_SECONDS "${warmup_seconds}"
     require_non_negative_integer SPIKE_SOAK_NETEM_DELAY_MS "${netem_delay_ms}"
     require_percentage SPIKE_SOAK_NETEM_LOSS_PERCENT "${netem_loss_percent}"
     require_positive_integer SPIKE_SOAK_IDLE_SECONDS "${idle_seconds}"
@@ -191,9 +200,14 @@ validate_configuration() {
                 'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_DURATION_SECONDS >= 3600' >&2
             exit 2
         fi
-        if ((case_timeout_seconds <= duration_seconds)); then
+        if ((case_timeout_seconds <= duration_seconds + warmup_seconds + settle_seconds * 2)); then
             printf '%s\n' \
-                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_CASE_TIMEOUT_SECONDS to exceed SPIKE_SOAK_DURATION_SECONDS' >&2
+                'SPIKE_SOAK_STABILITY_GATE requires SPIKE_SOAK_CASE_TIMEOUT_SECONDS to exceed duration + warm-up + both settle windows' >&2
+            exit 2
+        fi
+        if ((warmup_seconds < settle_seconds)); then
+            printf '%s\n' \
+                'SPIKE_SOAK_STABILITY_GATE requires warm-up to be at least as long as the settle window' >&2
             exit 2
         fi
         if ((settle_seconds < sample_interval_seconds * 2)); then
@@ -595,6 +609,7 @@ run_case() (
     export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
     export SPIKE_INTEROP_IDLE_SECONDS="${idle_seconds}"
     export SPIKE_INTEROP_SOAK_SETTLE_SECONDS="${settle_seconds}"
+    export SPIKE_INTEROP_SOAK_WARMUP_SECONDS="${warmup_seconds}"
     export SPIKE_INTEROP_SOAK_BASELINE_MARKER="${baseline_marker}"
     export SPIKE_INTEROP_SOAK_FINAL_MARKER="${final_marker}"
 
@@ -826,12 +841,13 @@ mkdir -p "${campaign_dir}"
 : >"${active_run_ids}"
 
 printf '%s\n' "${campaign_header}" >"${campaign_dir}/campaign.tsv"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${schema_version}" "${campaign_id}" "$(date -u +%FT%TZ)" "${rounds}" \
     "${duration_seconds}" "${runner_concurrency}" "${workload_concurrency}" \
     "${workload_iterations}" "${effective_case_duration_seconds}" "${long_connection_seconds}" \
     "${restart_interval_seconds}" "${restart_every}" "${sample_interval_seconds}" \
-    "${settle_seconds}" "${cargo_profile}" "${netem_delay_ms}" "${netem_loss_percent}" \
+    "${settle_seconds}" "${warmup_seconds}" "${cargo_profile}" "${netem_delay_ms}" \
+    "${netem_loss_percent}" \
     "${protocols}" "${stability_gate}" "${max_final_fd_growth}" \
     "${max_final_rss_growth_kib}" "${max_final_task_growth}" \
     >>"${campaign_dir}/campaign.tsv"
