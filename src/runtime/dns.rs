@@ -1135,22 +1135,23 @@ impl FakeIpPool {
         }
     }
 
-    fn persisted_leases(&mut self, now: Instant, now_unix: u64) -> Vec<PersistedFakeIpLease> {
-        self.expire_all(now);
-        self.by_name
-            .iter()
-            .filter_map(|((name, family), address)| {
-                let remaining = self
-                    .expires
-                    .get(&(name.clone(), *family))?
-                    .checked_duration_since(now)?;
-                Some(PersistedFakeIpLease {
-                    name: name.clone(),
-                    address: *address,
-                    expires_at_unix: now_unix.saturating_add(remaining.as_secs()),
-                })
-            })
-            .collect()
+    fn persisted_lease(
+        &self,
+        name: &str,
+        family: FakeIpFamily,
+        address: IpAddr,
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<PersistedFakeIpLease> {
+        let remaining = self
+            .expires
+            .get(&(name.to_ascii_lowercase(), family))?
+            .checked_duration_since(now)?;
+        Some(PersistedFakeIpLease {
+            name: name.to_string(),
+            address,
+            expires_at_unix: now_unix.saturating_add(remaining.as_secs()),
+        })
     }
 
     fn expire_all(&mut self, now: Instant) {
@@ -1981,23 +1982,25 @@ impl DnsResolver {
     }
 
     async fn allocate_fake_ip(&self, name: &str, family: FakeIpFamily) -> Option<IpAddr> {
-        let (address, newly_allocated, leases) = {
+        let now = Instant::now();
+        let now_unix = unix_time_seconds();
+        let (address, lease) = {
             let mut pool = self.fake.write().await;
-            let allocation = pool.alloc_at(name, family, Instant::now())?;
-            let (address, newly_allocated) = match allocation {
-                FakeIpAllocation::Existing(address) => (address, false),
-                FakeIpAllocation::New(address) => (address, true),
+            let allocation = pool.alloc_at(name, family, now)?;
+            let (address, lease) = match allocation {
+                FakeIpAllocation::Existing(address) => (address, None),
+                FakeIpAllocation::New(address) => {
+                    let lease = self
+                        .fake_store
+                        .as_ref()
+                        .and_then(|_| pool.persisted_lease(name, family, address, now, now_unix));
+                    (address, lease)
+                }
             };
-            let leases = if newly_allocated && self.fake_store.is_some() {
-                pool.persisted_leases(Instant::now(), unix_time_seconds())
-            } else {
-                Vec::new()
-            };
-            (address, newly_allocated, leases)
+            (address, lease)
         };
-        if newly_allocated
-            && let Some(store) = &self.fake_store
-            && let Err(error) = store.replace(&leases).await
+        if let (Some(store), Some(lease)) = (&self.fake_store, lease)
+            && let Err(error) = store.upsert_deferred(lease).await
         {
             warn!(error = %error, "persist fake-IP state failed; keeping in-memory mapping");
         }

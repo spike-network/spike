@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
 
 const SELECTION_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_SELECTION_STATE_BYTES: usize = 1024 * 1024;
@@ -22,6 +23,10 @@ const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 2;
 const LEGACY_FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAKE_IP_STATE_ENTRIES: usize = 65_536;
+#[cfg(not(test))]
+const FAKE_IP_WRITE_DEBOUNCE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const FAKE_IP_WRITE_DEBOUNCE: Duration = Duration::from_millis(50);
 const DEVICE_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_DEVICE_STATE_BYTES: usize = 1024 * 1024;
 
@@ -165,8 +170,14 @@ impl DeviceStore {
 #[derive(Debug)]
 pub(crate) struct FakeIpStore {
     pub(crate) path: PathBuf,
-    leases: Mutex<Vec<PersistedFakeIpLease>>,
+    leases: Arc<Mutex<BTreeMap<IpAddr, PersistedFakeIpLease>>>,
     load_warning: StdMutex<Option<String>>,
+    revision: Arc<AtomicU64>,
+    notify: Arc<Notify>,
+    write_lock: Arc<Mutex<()>>,
+    writer: StdMutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    deferred_writes: Arc<AtomicU64>,
 }
 
 impl FakeIpStore {
@@ -176,11 +187,59 @@ impl FakeIpStore {
             Ok(leases) => (leases, None),
             Err(error) => (Vec::new(), Some(format!("{error:#}"))),
         };
-        Arc::new(Self {
+        let leases = Arc::new(Mutex::new(
+            leases
+                .into_iter()
+                .map(|lease| (lease.address, lease))
+                .collect(),
+        ));
+        let revision = Arc::new(AtomicU64::new(0));
+        let notify = Arc::new(Notify::new());
+        let write_lock = Arc::new(Mutex::new(()));
+        let deferred_writes = Arc::new(AtomicU64::new(0));
+        let store = Arc::new(Self {
             path,
-            leases: Mutex::new(leases),
+            leases: Arc::clone(&leases),
             load_warning: StdMutex::new(load_warning),
-        })
+            revision: Arc::clone(&revision),
+            notify: Arc::clone(&notify),
+            write_lock: Arc::clone(&write_lock),
+            writer: StdMutex::new(None),
+            #[cfg(test)]
+            deferred_writes: Arc::clone(&deferred_writes),
+        });
+        let writer_path = store.path.clone();
+        let writer = tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                tokio::time::sleep(FAKE_IP_WRITE_DEBOUNCE).await;
+                loop {
+                    let target_revision = revision.load(Ordering::Acquire);
+                    let snapshot: Vec<_> = leases.lock().await.values().cloned().collect();
+                    let _write = write_lock.lock().await;
+                    if revision.load(Ordering::Acquire) != target_revision {
+                        continue;
+                    }
+                    match persist_fake_ip_snapshot(&writer_path, &snapshot).await {
+                        Ok(()) => {
+                            deferred_writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "persist fake-IP state failed; keeping in-memory mapping"
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+        *store
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
+        store
     }
 
     #[cfg(test)]
@@ -196,18 +255,38 @@ impl FakeIpStore {
     }
 
     pub(crate) async fn snapshot(&self) -> Vec<PersistedFakeIpLease> {
-        self.leases.lock().await.clone()
+        self.leases.lock().await.values().cloned().collect()
     }
 
+    #[cfg(test)]
     pub(crate) async fn replace(&self, leases: &[PersistedFakeIpLease]) -> Result<()> {
         let mut state = self.leases.lock().await;
-        write_fake_ip_state(&self.path, leases)
-            .await
-            .map(|()| *state = leases.to_vec())
+        let _write = self.write_lock.lock().await;
+        write_fake_ip_state(&self.path, leases).await?;
+        *state = leases
+            .iter()
+            .cloned()
+            .map(|lease| (lease.address, lease))
+            .collect();
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) async fn upsert_deferred(&self, lease: PersistedFakeIpLease) -> Result<()> {
+        let mut state = self.leases.lock().await;
+        if !state.contains_key(&lease.address) && state.len() >= MAX_FAKE_IP_STATE_ENTRIES {
+            bail!("fake-IP state exceeds {MAX_FAKE_IP_STATE_ENTRIES} leases");
+        }
+        state.insert(lease.address, lease);
+        self.revision.fetch_add(1, Ordering::Release);
+        drop(state);
+        self.notify.notify_one();
+        Ok(())
     }
 
     pub(crate) async fn clear(&self) -> Result<()> {
         let mut state = self.leases.lock().await;
+        let _write = self.write_lock.lock().await;
         let result = match tokio::fs::remove_file(&self.path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -215,8 +294,22 @@ impl FakeIpStore {
         };
         if result.is_ok() {
             state.clear();
+            self.revision.fetch_add(1, Ordering::Release);
         }
         result
+    }
+}
+
+impl Drop for FakeIpStore {
+    fn drop(&mut self) {
+        if let Some(writer) = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            writer.abort();
+        }
     }
 }
 
@@ -659,6 +752,17 @@ async fn write_fake_ip_state(path: &Path, leases: &[PersistedFakeIpLease]) -> Re
         .context("fake-IP state writer task failed")?
 }
 
+async fn persist_fake_ip_snapshot(path: &Path, leases: &[PersistedFakeIpLease]) -> Result<()> {
+    if leases.is_empty() {
+        return match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+        };
+    }
+    write_fake_ip_state(path, leases).await
+}
+
 fn write_selection_state_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     write_state_file_sync(path, bytes, "selection")
 }
@@ -969,6 +1073,44 @@ mod tests {
         store.clear().await.unwrap();
         assert!(!store.path.exists());
         assert!(store.snapshot().await.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_deferred_updates_are_coalesced() {
+        let root = temp_root("fake-ip-coalesced");
+        let profile = root.join("profile.conf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60;
+
+        for index in 0..100_u8 {
+            store
+                .upsert_deferred(PersistedFakeIpLease {
+                    name: format!("host-{index}.example"),
+                    address: std::net::Ipv4Addr::new(198, 18, 1, index + 1).into(),
+                    expires_at_unix: expiry,
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..50 {
+            if store.deferred_writes.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(store.deferred_writes.load(Ordering::Relaxed), 1);
+
+        let restored = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        assert_eq!(restored.snapshot().await.len(), 100);
+        drop(restored);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
