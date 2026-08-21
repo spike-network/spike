@@ -4186,6 +4186,7 @@ struct ControlApiState {
     plane: Arc<ControlPlane>,
     password: Option<Arc<str>>,
     web_dashboard: bool,
+    require_local_host: bool,
 }
 
 pub async fn serve_control_api(
@@ -4199,10 +4200,12 @@ pub async fn serve_control_api(
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind(addr).await?;
+    let require_local_host = password.is_none();
     let state = ControlApiState {
         plane,
         password: password.map(Arc::from),
         web_dashboard,
+        require_local_host,
     };
     let app = control_router(state.clone());
     let max_connections = connection_permits.available_permits();
@@ -4253,6 +4256,7 @@ pub async fn serve_control_api_unix(
         plane,
         password: password.map(Arc::from),
         web_dashboard,
+        require_local_host: false,
     };
     let app = control_router(state.clone());
     let max_connections = connection_permits.available_permits();
@@ -4531,6 +4535,19 @@ async fn control_guard(
     request: Request,
     next: Next,
 ) -> Response {
+    if state.require_local_host {
+        let local_host = request
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(is_local_control_host);
+        if !local_host {
+            return control_error(
+                StatusCode::MISDIRECTED_REQUEST,
+                "control API Host must be localhost or a loopback address",
+            );
+        }
+    }
     if request
         .headers()
         .contains_key(axum::http::header::TRANSFER_ENCODING)
@@ -4562,6 +4579,21 @@ async fn control_guard(
     }
 
     control_response(next.run(request).await)
+}
+
+fn is_local_control_host(value: &str) -> bool {
+    let Ok(authority) = value.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn control_request_authorized(request: &Request, password: &str) -> bool {
@@ -6444,6 +6476,28 @@ mod tests {
             status: "ready".into(),
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
+        }
+    }
+
+    #[test]
+    fn unauthenticated_control_host_accepts_only_loopback_authorities() {
+        for host in [
+            "localhost",
+            "LOCALHOST:6170",
+            "localhost.:6170",
+            "127.0.0.1:6170",
+            "[::1]:6170",
+        ] {
+            assert!(is_local_control_host(host), "host={host}");
+        }
+        for host in [
+            "example.test:6170",
+            "127.0.0.2.example.test:6170",
+            "192.0.2.1:6170",
+            "[2001:db8::1]:6170",
+            "",
+        ] {
+            assert!(!is_local_control_host(host), "host={host}");
         }
     }
 
