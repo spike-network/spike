@@ -220,7 +220,8 @@ pub(crate) async fn load_bytes_with_policy(
         .await;
     }
     let path = resolve_local(base_dir, path_or_url);
-    let bytes = read_bounded_bytes(&path, opts.max_bytes, false)
+    let bytes = read_bounded_bytes_async(&path, opts.max_bytes, false)
+        .await
         .with_context(|| format!("read {}", path.display()))?;
     Ok((bytes, path))
 }
@@ -237,19 +238,21 @@ async fn fetch_url_cached(
     let safe_url = redact_remote_url(url);
     let cache_path = cache_file(&opts.cache_dir, namespace, url);
     if opts.cache_only {
-        let bytes = read_bounded_bytes(&cache_path, opts.max_bytes, true).with_context(|| {
-            format!(
-                "no usable cached remote resource for {safe_url} at {}",
-                cache_path.display()
-            )
-        })?;
+        let bytes = read_bounded_bytes_async(&cache_path, opts.max_bytes, true)
+            .await
+            .with_context(|| {
+                format!(
+                    "no usable cached remote resource for {safe_url} at {}",
+                    cache_path.display()
+                )
+            })?;
         debug!(url = %safe_url, resource = resource_kind, "remote cache-only hit");
         return Ok((bytes, cache_path));
     }
     let mut cache_writable = opts.cache_writes;
     if cache_writable
         && let Some(parent) = cache_path.parent()
-        && let Err(error) = crate::runtime::directories::ensure_private_directory(parent)
+        && let Err(error) = ensure_cache_directory(parent).await
     {
         cache_writable = false;
         warn!(error = %error, path = %parent.display(), "failed to create remote cache directory");
@@ -259,7 +262,7 @@ async fn fetch_url_cached(
         && let Some(age) = regular_file_age(&cache_path)
         && age < update_interval
     {
-        match read_bounded_bytes(&cache_path, opts.max_bytes, true) {
+        match read_bounded_bytes_async(&cache_path, opts.max_bytes, true).await {
             Ok(bytes) => {
                 debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "remote cache hit");
                 return Ok((bytes, cache_path));
@@ -273,7 +276,9 @@ async fn fetch_url_cached(
     info!(url = %safe_url, resource = resource_kind, route_mode = fetch_policy.mode(), "fetching remote resource");
     match fetch_remote_bytes(parsed_url, resource_kind, opts, fetch_policy).await {
         Ok(bytes) => {
-            if cache_writable && let Err(error) = write_cache_atomic(&cache_path, &bytes) {
+            if cache_writable
+                && let Err(error) = write_cache_atomic_async(&cache_path, &bytes).await
+            {
                 warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
             }
             Ok((bytes, cache_path))
@@ -282,7 +287,7 @@ async fn fetch_url_cached(
             if !opts.allow_stale_on_error {
                 return Err(fetch_error);
             }
-            match read_bounded_bytes(&cache_path, opts.max_bytes, true) {
+            match read_bounded_bytes_async(&cache_path, opts.max_bytes, true).await {
                 Ok(bytes) => {
                     warn!(url = %safe_url, error = %fetch_error, "remote fetch failed; using stale cache");
                     Ok((bytes, cache_path))
@@ -916,6 +921,26 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize, reject_symlink: bool) -> Re
     Ok(bytes)
 }
 
+async fn read_bounded_bytes_async(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_bounded_bytes(&path, max_bytes, reject_symlink))
+        .await
+        .context("remote resource reader task failed")?
+}
+
+async fn ensure_cache_directory(path: &Path) -> Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::directories::ensure_private_directory(&path)
+    })
+    .await
+    .context("remote cache directory task failed")?
+}
+
 #[cfg(test)]
 fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<String> {
     let bytes = read_bounded_bytes(path, max_bytes, reject_symlink)?;
@@ -957,6 +982,14 @@ fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+async fn write_cache_atomic_async(path: &Path, contents: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let contents = contents.to_vec();
+    tokio::task::spawn_blocking(move || write_cache_atomic(&path, &contents))
+        .await
+        .context("remote cache writer task failed")?
 }
 
 #[cfg(test)]
