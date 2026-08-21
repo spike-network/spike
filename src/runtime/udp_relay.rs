@@ -46,6 +46,7 @@ const DIRECT_ADDRESS_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
 const MAX_SNELL_QPM_FLOWS_PER_SESSION: usize = 256;
+const MAX_VMESS_UDP_FLOWS_PER_SESSION: usize = 256;
 const MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
 const MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
 const UDP_SESSION_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -3075,6 +3076,28 @@ fn vmess_udp_failure_drops_tunnel(stage: VmessUdpFailureStage, error: &std::io::
     stage == VmessUdpFailureStage::Flush || error.kind() != std::io::ErrorKind::InvalidInput
 }
 
+#[derive(Clone)]
+struct VmessUdpDial {
+    server: String,
+    sport: u16,
+    uuid: String,
+    security: crate::runtime::outbound::vmess::VmessSecurity,
+    use_tls: bool,
+    sni: Option<String>,
+    skip_cert_verify: bool,
+    server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    alpn: Vec<String>,
+    verify_name: Option<String>,
+    client_identity: Option<crate::runtime::outbound::trojan::TlsClientIdentity>,
+    legacy: bool,
+    ws: bool,
+    ws_path: Option<String>,
+    ws_headers: Option<String>,
+    shadow_tls: Option<ShadowTlsConfig>,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+}
+
 /// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
 #[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_vmess(
@@ -3100,110 +3123,191 @@ async fn session_vmess(
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // dest → open VMess UDP stream
-    let mut tunnels: HashMap<(String, u16), AnyStream> = HashMap::new();
-    let mut buf = vec![0u8; 65535];
+    let dial = VmessUdpDial {
+        server: server.to_string(),
+        sport,
+        uuid: uuid.to_string(),
+        security,
+        use_tls,
+        sni: sni.map(str::to_string),
+        skip_cert_verify,
+        server_cert_fingerprint_sha256,
+        alpn: alpn.to_vec(),
+        verify_name: verify_name.map(str::to_string),
+        client_identity: client_identity.cloned(),
+        legacy,
+        ws,
+        ws_path: ws_path.map(str::to_string),
+        ws_headers: ws_headers.map(str::to_string),
+        shadow_tls,
+        transport,
+        opts,
+    };
+    let mut destinations: HashMap<(String, u16), mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut flows = tokio::task::JoinSet::new();
+    let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
-    loop {
-        // Also poll all tunnels for replies — simplified: only process outbound
-        // and try non-blocking read after each send / with timeout select on one active.
+    let result = loop {
         tokio::select! {
             msg = rx.recv() => {
-                let Some((host, port, payload)) = msg else { break; };
+                let Some((host, port, payload)) = msg else { break Ok(()); };
                 let key = (host.clone(), port);
-                if !tunnels.contains_key(&key) {
-                    let t = if transport.is_some() || shadow_tls.is_some() {
-                            let stream = dial_shadowable_stream(
-                                transport.as_ref(),
-                                server,
-                                sport,
-                                shadow_tls.as_ref(),
-                                opts,
-                            )
-                            .await?;
-                            crate::runtime::outbound::vmess::dial_vmess_udp_over(
-                                stream,
-                                server,
-                                sport,
-                                uuid,
-                                security,
-                                use_tls,
-                                sni,
-                                skip_cert_verify,
-                                server_cert_fingerprint_sha256,
-                                alpn,
-                                verify_name,
-                                client_identity,
-                                legacy,
-                                ws,
-                                ws_path,
-                                ws_headers,
-                                &host,
-                                port,
-                            )
-                            .await?
-                        } else {
-                            crate::runtime::outbound::vmess::dial_vmess_udp(
-                                server,
-                                sport,
-                                uuid,
-                                security,
-                                use_tls,
-                                sni,
-                                skip_cert_verify,
-                                server_cert_fingerprint_sha256,
-                                alpn,
-                                verify_name,
-                                client_identity,
-                                legacy,
-                                ws,
-                                ws_path,
-                                ws_headers,
-                                &host,
-                                port,
-                                opts,
-                            )
-                            .await?
-                    };
-                    tunnels.insert(key.clone(), t);
+                let sender = match destinations.get(&key) {
+                    Some(sender) => sender.clone(),
+                    None => {
+                        if destinations.len() >= MAX_VMESS_UDP_FLOWS_PER_SESSION {
+                            break Err(anyhow::anyhow!(
+                                "VMess UDP destination limit ({MAX_VMESS_UDP_FLOWS_PER_SESSION}) reached"
+                            ));
+                        }
+                        let (flow_tx, flow_rx) = mpsc::channel(8);
+                        let flow_key = key.clone();
+                        let flow_dial = dial.clone();
+                        let replies = flow_reply_tx.clone();
+                        flows.spawn(async move {
+                            let result = vmess_udp_flow(flow_dial, flow_key.clone(), flow_rx, replies).await;
+                            (flow_key, result)
+                        });
+                        destinations.insert(key.clone(), flow_tx.clone());
+                        flow_tx
+                    }
+                };
+                if sender.send(payload).await.is_err() {
+                    destinations.remove(&key);
                 }
-                if let Some(t) = tunnels.get_mut(&key) {
-                    // Write as one VMess data chunk (= one UDP datagram)
-                    if let Err(e) = t.write_all(&payload).await {
-                        debug!(error = %e, "vmess-udp write");
-                        if vmess_udp_failure_drops_tunnel(VmessUdpFailureStage::WriteDatagram, &e) {
-                            tunnels.remove(&key);
-                        }
-                        continue;
+            }
+            reply = flow_reply_rx.recv() => {
+                let Some((host, port, payload)) = reply else {
+                    break Err(anyhow::anyhow!("VMess UDP reply channel closed"));
+                };
+                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                    break Err(error);
+                }
+            }
+            completed = flows.join_next(), if !flows.is_empty() => {
+                match completed {
+                    Some(Ok((key, Ok(())))) => {
+                        destinations.remove(&key);
                     }
-                    if let Err(e) = t.flush().await {
-                        debug!(error = %e, "vmess-udp flush");
-                        if vmess_udp_failure_drops_tunnel(VmessUdpFailureStage::Flush, &e) {
-                            tunnels.remove(&key);
-                        }
-                        continue;
+                    Some(Ok((key, Err(error)))) => {
+                        destinations.remove(&key);
+                        debug!(host = %key.0, port = key.1, %error, "VMess UDP flow closed");
                     }
-                    // Try short read for reply
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        t.read(&mut buf),
-                        )
-                        .await
-                    {
-                        Ok(Ok(n)) if n > 0 => {
-                            reply_sink.send(&host, port, &buf[..n]).await?;
-                        }
-                        _ => {}
-                    }
+                    Some(Err(error)) => break Err(anyhow::anyhow!(
+                        "VMess UDP flow task failed: {error}"
+                    )),
+                    None => break Err(anyhow::anyhow!("VMess UDP flow set stopped")),
                 }
             }
             _ = tokio::time::sleep(idle_timeout) => {
-                if rx.is_empty() { break; }
+                if rx.is_empty() { break Ok(()); }
+            }
+        }
+    };
+    flows.abort_all();
+    while flows.join_next().await.is_some() {}
+    result
+}
+
+async fn vmess_udp_flow(
+    dial: VmessUdpDial,
+    destination: (String, u16),
+    rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+) -> Result<()> {
+    let tunnel = if dial.transport.is_some() || dial.shadow_tls.is_some() {
+        let stream = dial_shadowable_stream(
+            dial.transport.as_ref(),
+            &dial.server,
+            dial.sport,
+            dial.shadow_tls.as_ref(),
+            dial.opts,
+        )
+        .await?;
+        crate::runtime::outbound::vmess::dial_vmess_udp_over(
+            stream,
+            &dial.server,
+            dial.sport,
+            &dial.uuid,
+            dial.security,
+            dial.use_tls,
+            dial.sni.as_deref(),
+            dial.skip_cert_verify,
+            dial.server_cert_fingerprint_sha256,
+            &dial.alpn,
+            dial.verify_name.as_deref(),
+            dial.client_identity.as_ref(),
+            dial.legacy,
+            dial.ws,
+            dial.ws_path.as_deref(),
+            dial.ws_headers.as_deref(),
+            &destination.0,
+            destination.1,
+        )
+        .await?
+    } else {
+        crate::runtime::outbound::vmess::dial_vmess_udp(
+            &dial.server,
+            dial.sport,
+            &dial.uuid,
+            dial.security,
+            dial.use_tls,
+            dial.sni.as_deref(),
+            dial.skip_cert_verify,
+            dial.server_cert_fingerprint_sha256,
+            &dial.alpn,
+            dial.verify_name.as_deref(),
+            dial.client_identity.as_ref(),
+            dial.legacy,
+            dial.ws,
+            dial.ws_path.as_deref(),
+            dial.ws_headers.as_deref(),
+            &destination.0,
+            destination.1,
+            dial.opts,
+        )
+        .await?
+    };
+    drive_vmess_udp_tunnel(tunnel, destination, rx, replies).await
+}
+
+async fn drive_vmess_udp_tunnel(
+    mut tunnel: AnyStream,
+    destination: (String, u16),
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = vec![0u8; 65535];
+    loop {
+        tokio::select! {
+            payload = rx.recv() => {
+                let Some(payload) = payload else { return Ok(()); };
+                if let Err(error) = tunnel.write_all(&payload).await {
+                    if vmess_udp_failure_drops_tunnel(VmessUdpFailureStage::WriteDatagram, &error) {
+                        return Err(error).context("write VMess UDP datagram");
+                    }
+                    debug!(%error, "VMess UDP datagram rejected locally");
+                    continue;
+                }
+                if let Err(error) = tunnel.flush().await {
+                    debug!(%error, "VMess UDP flush failed");
+                    return Err(error).context("flush VMess UDP datagram");
+                }
+            }
+            read = tunnel.read(&mut buf) => {
+                let count = read.context("read VMess UDP datagram")?;
+                if count == 0 {
+                    return Err(anyhow::anyhow!("VMess UDP tunnel closed"));
+                }
+                replies
+                    .send((destination.0.clone(), destination.1, buf[..count].to_vec()))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("VMess UDP reply receiver closed"))?;
             }
         }
     }
-    Ok(())
 }
 
 async fn session_h2_connect_udp(
@@ -4706,6 +4810,37 @@ mod tests {
 
     fn addr(a: u8, port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
+    }
+
+    #[tokio::test]
+    async fn vmess_udp_receives_replies_without_another_outbound_datagram() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let (send, receive) = mpsc::channel(1);
+        let (reply_send, mut replies) = mpsc::channel(1);
+        let flow = tokio::spawn(drive_vmess_udp_tunnel(
+            AnyStream::new(client),
+            ("example.test".to_string(), 53),
+            receive,
+            reply_send,
+        ));
+
+        send.send(b"query".to_vec()).await.unwrap();
+        let mut query = [0u8; 5];
+        peer.read_exact(&mut query).await.unwrap();
+        assert_eq!(&query, b"query");
+
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        peer.write_all(b"reply").await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_millis(100), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, ("example.test".to_string(), 53, b"reply".to_vec()));
+
+        flow.abort();
+        let _ = flow.await;
     }
 
     #[test]
