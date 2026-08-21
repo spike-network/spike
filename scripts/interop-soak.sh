@@ -540,7 +540,7 @@ run_case() (
     local workloads="$7"
     local case_dir
     case_dir="${campaign_dir}/round-$(printf '%04d' "${round}")/${suite}"
-    local run_id="soak-${campaign_id}-${round}-${suite}"
+    local run_id="soak-${campaign_id,,}-${round}-${suite}"
     local stop_file="${case_dir}/stop"
     local samples="${case_dir}/samples.tsv"
     local applied_netem="${case_dir}/netem-interfaces.txt"
