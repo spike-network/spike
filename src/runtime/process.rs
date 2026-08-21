@@ -301,7 +301,7 @@ fn parse_proc_endpoint(value: &str) -> Option<SocketAddr> {
         }
         32 => {
             let mut bytes = [0_u8; 16];
-            for (index, chunk) in address.as_bytes().chunks_exact(8).enumerate() {
+            for (index, chunk) in address.as_bytes().as_chunks::<8>().0.iter().enumerate() {
                 let chunk = std::str::from_utf8(chunk).ok()?;
                 let raw = u32::from_str_radix(chunk, 16).ok()?;
                 bytes[index * 4..index * 4 + 4].copy_from_slice(&raw.to_le_bytes());
@@ -653,7 +653,10 @@ fn process_socket_score(
         return Ok(None);
     }
     let mut best = None;
-    for chunk in fds[..written as usize].chunks_exact(std::mem::size_of::<libc::proc_fdinfo>()) {
+    for chunk in fds[..written as usize]
+        .as_chunks::<{ std::mem::size_of::<libc::proc_fdinfo>() }>()
+        .0
+    {
         let fd = i32::from_ne_bytes(chunk[0..4].try_into().unwrap_or([0; 4]));
         let fdtype = u32::from_ne_bytes(chunk[4..8].try_into().unwrap_or([0; 4]));
         if fdtype != libc::PROX_FDTYPE_SOCKET as u32 {

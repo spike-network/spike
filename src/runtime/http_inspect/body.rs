@@ -191,8 +191,7 @@ fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
             bail!("body rewrite requires regex/replacement pairs: `{line}`");
         }
         let mut replacements = Vec::new();
-        let mut pairs = rest[1..].chunks_exact(2);
-        for pair in &mut pairs {
+        for pair in rest[1..].as_chunks::<2>().0 {
             replacements.push(BodyReplace {
                 pattern: compile_body_regex(pair[0])?,
                 replacement: pair[1].to_string(),

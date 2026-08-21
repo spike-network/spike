@@ -370,7 +370,7 @@ fn parse_key(value: &str, label: &str) -> Result<[u8; 32]> {
     let value = value.trim().trim_matches('"');
     let decoded = if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut bytes = [0; 32];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
             bytes[index] = u8::from_str_radix(pair, 16)
                 .with_context(|| format!("invalid hexadecimal {label}"))?;
@@ -608,7 +608,7 @@ fn parse_client_id(value: &str) -> Result<[u8; 3]> {
     let hex = value.strip_prefix("0x").unwrap_or(value);
     if hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut output = [0; 3];
-        for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             output[index] =
                 u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII client-id hex"), 16)?;
         }
@@ -2964,7 +2964,7 @@ mod tests {
 
     fn ipv4_checksum(packet: &[u8]) -> u16 {
         let mut sum = 0_u32;
-        for chunk in packet[..20].chunks_exact(2) {
+        for chunk in packet[..20].as_chunks::<2>().0 {
             sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
         }
         while sum > 0xffff {

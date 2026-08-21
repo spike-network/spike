@@ -2819,7 +2819,9 @@ mod parse_tests {
         assert_eq!(candidates.len(), MAX_RESOLVED_ADDRESSES);
         assert!(
             candidates
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .all(|pair| pair[0].is_ipv6() && pair[1].is_ipv4())
         );
         assert_eq!(
