@@ -533,16 +533,36 @@ async fn snell_v1_v5_endurance() {
         (SNELL_V5_PORT, SnellCase::V5Reuse, "Snell v5 reuse", true),
     ];
     let mut processes = Vec::new();
+    let mut published_ports = Vec::new();
     for (container_port, case, label, udp) in cases {
         let server_port = snell.host_port(PublishedPort::tcp(container_port)).unwrap();
+        published_ports.push(server_port);
         processes.push((SpikeProcess::start(server_port, case).await, label, udp));
     }
-    let mut qpm_process = SpikeProcess::start(qpm_address.port(), SnellCase::V5QuicProxy).await;
+    let qpm_process = SpikeProcess::start(qpm_address.port(), SnellCase::V5QuicProxy).await;
 
-    let iterations = interop::soak_iterations();
+    let configured_iterations = interop::soak_iterations();
+    let measurement_duration = interop::soak_duration();
+    let warmup_deadline =
+        interop::soak_warmup_duration().map(|duration| tokio::time::Instant::now() + duration);
+    let mut measurement_started = warmup_deadline.is_none();
+    let mut workload_deadline = None;
+    if measurement_started {
+        interop::begin_soak_resource_baseline().await;
+        workload_deadline =
+            measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+    }
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    let mut iterations = 0usize;
+    loop {
+        let workload_finished = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() >= deadline)
+            .unwrap_or(measurement_started && iterations >= configured_iterations);
+        if iterations > 0 && workload_finished {
+            break;
+        }
+        let iteration = iterations;
         let mut operations = tokio::task::JoinSet::new();
         for (process, label, udp) in &processes {
             for operation in 0..interop::soak_concurrency() {
@@ -574,16 +594,23 @@ async fn snell_v1_v5_endurance() {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        iterations += 1;
+
+        let has_more_work = !measurement_started
+            || workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&snell);
             snell.refresh_host_ports().unwrap();
-            for (container_port, case, label, udp) in cases {
-                let server_port = snell.host_port(PublishedPort::tcp(container_port)).unwrap();
-                let index = processes
-                    .iter()
-                    .position(|(_, candidate, _)| *candidate == label)
-                    .unwrap();
-                processes[index] = (SpikeProcess::start(server_port, case).await, label, udp);
+            for ((container_port, _, _, _), expected_port) in cases.iter().zip(&published_ports) {
+                assert_eq!(
+                    snell
+                        .host_port(PublishedPort::tcp(*container_port))
+                        .unwrap(),
+                    *expected_port,
+                    "Snell restart changed the published endpoint"
+                );
             }
             restart_service(&qpm);
             qpm.refresh_host_ports().unwrap();
@@ -592,8 +619,45 @@ async fn snell_v1_v5_endurance() {
             let qpm_port = qpm
                 .host_port(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
                 .unwrap();
-            qpm_process = SpikeProcess::start(qpm_port, SnellCase::V5QuicProxy).await;
+            assert_eq!(
+                qpm_port,
+                qpm_address.port(),
+                "Snell v5 QUIC proxy restart changed the published endpoint"
+            );
+            for (process, label, udp) in &processes {
+                assert_tcp_round_trip(
+                    process.http_port,
+                    &format!("{label} restart recovery"),
+                    true,
+                )
+                .await;
+                if *udp {
+                    assert_udp_round_trip(
+                        process.socks_port,
+                        udp_echo_address,
+                        udp_echo_port,
+                        &format!("{label} UDP restart recovery"),
+                    )
+                    .await;
+                }
+            }
+            assert_quic_proxy_round_trip(
+                qpm_process.socks_port,
+                qpm_echo_address,
+                udp_echo_port,
+                "Snell v5 QPM restart recovery",
+            )
+            .await;
             restarts += 1;
+        }
+
+        if !measurement_started
+            && warmup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            interop::begin_soak_resource_baseline().await;
+            measurement_started = true;
+            workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
         }
     }
     assert!(
@@ -601,6 +665,7 @@ async fn snell_v1_v5_endurance() {
         "Snell endurance did not exercise recovery"
     );
 
+    interop::finish_soak_resource_window().await;
     drop(processes);
     drop(qpm_process);
     let snell_log = std::fs::read_to_string(snell.stop().unwrap()).unwrap();
