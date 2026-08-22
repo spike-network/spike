@@ -514,18 +514,18 @@ async fn udp_round_trip(socks_port: u16) {
     packet.extend_from_slice(&ECHO_PORT.to_be_bytes());
     let payload: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
     packet.extend_from_slice(&payload);
-    udp.send_to(&packet, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
-        .await
-        .unwrap();
-    let mut buf = [0u8; 4096];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
-        .await
-        .expect("udp echo timeout")
-        .unwrap();
+    let response = interop::udp_round_trip_with_loss_retry(
+        &udp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)),
+        &packet,
+        "Snell v6 UDP echo",
+    )
+    .await;
+    let n = response.len();
     // Response envelope: 0,0,0, atyp, addr, port, data (addr family aware).
     assert!(n >= 8, "short udp reply: {n}");
-    assert_eq!(&buf[..3], &[0, 0, 0], "socks5 udp reply fragment");
-    let atyp = buf[3];
+    assert_eq!(&response[..3], &[0, 0, 0], "socks5 udp reply fragment");
+    let atyp = response[3];
     let addr_len = match atyp {
         0x01 => 4,
         0x04 => 16,
@@ -533,7 +533,7 @@ async fn udp_round_trip(socks_port: u16) {
     };
     let header = 4 + addr_len + 2;
     assert!(n >= header, "short udp reply after header: {n}");
-    let data = &buf[header..n];
+    let data = &response[header..n];
     assert_eq!(data, payload.as_slice(), "udp echo mismatch");
 }
 

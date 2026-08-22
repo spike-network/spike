@@ -940,7 +940,6 @@ async fn assert_socks5_udp_payloads_round_trip(
     control.write_all(&associate).await.unwrap();
     let relay_port = read_socks5_reply_port(&mut control, case).await;
 
-    let mut response = vec![0u8; 65_535];
     for payload in payloads {
         let mut packet = vec![0x00, 0x00, 0x00];
         match echo_host {
@@ -955,22 +954,18 @@ async fn assert_socks5_udp_payloads_round_trip(
         }
         packet.extend_from_slice(&echo_port.to_be_bytes());
         packet.extend_from_slice(&payload);
-        client
-            .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-            .await
-            .unwrap();
-
-        let len = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-            .unwrap();
-        response.truncate(len);
+        let response = interop::udp_round_trip_with_loss_retry(
+            &client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port)),
+            &packet,
+            case,
+        )
+        .await;
         assert_eq!(
             socks5_udp_payload(&response),
             payload,
             "{case}: UDP payload"
         );
-        response.resize(65_535, 0);
     }
 }
 
