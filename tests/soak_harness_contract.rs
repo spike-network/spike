@@ -4,6 +4,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
+const H2_CONNECT_TESTS: &str = include_str!("interop_h2_connect.rs");
+const TRUST_TUNNEL_TESTS: &str = include_str!("interop_trust_tunnel.rs");
+
+fn async_test_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let signature = format!("async fn {name}()");
+    source
+        .split_once(&signature)
+        .unwrap_or_else(|| panic!("missing test `{name}`"))
+        .1
+        .split("#[tokio::test")
+        .next()
+        .expect("test body")
+}
 
 fn readonly_value(name: &str) -> String {
     let double_prefix = format!("readonly {name}=\"");
@@ -178,6 +191,18 @@ fn bundle_builder_pins_and_exports_masque_references() {
             BUNDLE_BUILDER.contains(value) || HARNESS.contains(value),
             "missing {value}"
         );
+    }
+}
+
+#[test]
+fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
+    for (source, test) in [
+        (H2_CONNECT_TESTS, "h2_connect_mux_endurance"),
+        (TRUST_TUNNEL_TESTS, "trust_tunnel_h2_endurance"),
+    ] {
+        let body = async_test_body(source, test);
+        assert!(body.contains("interop::manifest_dir()"), "{test}");
+        assert!(!body.contains("env!(\"CARGO_MANIFEST_DIR\")"), "{test}");
     }
 }
 

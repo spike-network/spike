@@ -295,7 +295,7 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn h2_connect_mux_endurance() {
     let network = DockerNetwork::start("h2-connect-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "h2-connect-endurance-origin",
