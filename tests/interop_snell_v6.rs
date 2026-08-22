@@ -550,7 +550,7 @@ fn start_echo_service(network: &DockerNetwork) -> DockerService {
         .command([
             "sh",
             "-c",
-            "socat TCP4-LISTEN:7777,fork,reuseaddr EXEC:/bin/cat & exec socat UDP4-RECVFROM:7777,fork,reuseaddr EXEC:/bin/cat",
+            "socat TCP4-LISTEN:7777,fork,reuseaddr PIPE & exec socat UDP4-RECVFROM:7777,fork,reuseaddr PIPE",
         ]),
     )
     .unwrap()
