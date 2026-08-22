@@ -110,7 +110,7 @@ impl SpikeProcess {
             port_hopping,
             underlying_port,
         );
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
