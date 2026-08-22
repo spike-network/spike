@@ -167,6 +167,14 @@ pub fn soak_restart_every() -> usize {
     usize_from_env("SPIKE_INTEROP_SOAK_RESTART_EVERY", 5)
 }
 
+/// Wall-clock interval between reference-service restarts in duration soaks.
+pub fn soak_restart_interval() -> Duration {
+    Duration::from_secs(u64_from_env(
+        "SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS",
+        60,
+    ))
+}
+
 /// Idle window exercised by protocol endurance cases.
 pub fn soak_idle_seconds() -> u64 {
     u64_from_env("SPIKE_INTEROP_IDLE_SECONDS", 2)

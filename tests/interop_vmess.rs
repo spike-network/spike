@@ -368,6 +368,11 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn vmess_tcp_udp_endurance() {
+    // The pinned reference keeps AEAD authentication IDs in a probabilistic
+    // replay filter. Churning a new VMess transport for every payload can make
+    // that filter reject a unique request, which tests the reference filter
+    // rather than Spike's stream lifetime. Keep the workload sessions alive
+    // and restart the reference on a wall-clock cadence in duration mode.
     let network = DockerNetwork::start("vmess-endurance", false).unwrap();
     let root = interop::manifest_dir();
     let root = root.as_path();
@@ -447,6 +452,12 @@ async fn vmess_tcp_udp_endurance() {
     }
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
+    let duration_restart_interval = interop::soak_restart_interval();
+    let duration_mode = warmup_deadline.is_some() || measurement_duration.is_some();
+    let mut next_duration_restart =
+        duration_mode.then(|| tokio::time::Instant::now() + duration_restart_interval);
+    let mut tcp_streams = open_endurance_tcp_streams(&processes, concurrency, "initial").await;
+    let udp_associations = open_endurance_udp_associations(&processes, udp_address).await;
     let mut restarts = 0usize;
     let mut iterations = 0usize;
 
@@ -457,37 +468,14 @@ async fn vmess_tcp_udp_endurance() {
         if iterations > 0 && workload_finished {
             break;
         }
-        let iteration = iterations;
-        let mut operations = tokio::task::JoinSet::new();
-        for (index, process) in processes.iter().enumerate() {
-            for operation in 0..concurrency {
-                let http_port = process.http_port;
-                operations.spawn(async move {
-                    assert_tcp_round_trip(
-                        http_port,
-                        &format!("VMess endurance TCP mode {index} {iteration}/{operation}"),
-                    )
-                    .await;
-                });
-            }
-            // The pinned V2Ray reference dispatches UDP replies by destination,
-            // so concurrent SOCKS associations to the same endpoint can consume
-            // each other's packets. Keep all transport modes concurrent while
-            // issuing one unambiguous UDP association per mode and batch.
-            let socks_port = process.socks_port;
-            let udp_port = 7777 + u16::try_from(index).unwrap();
-            operations.spawn(async move {
-                assert_udp_round_trip_to(
-                    socks_port,
-                    udp_address,
-                    udp_port,
-                    &format!("VMess endurance UDP mode {index} {iteration}"),
+        tcp_streams = exercise_endurance_tcp_streams(tcp_streams, iterations).await;
+        for (index, association) in udp_associations.iter().enumerate() {
+            association
+                .round_trip(
+                    format!("spike-udp-mode-{index}-iteration-{iterations}").as_bytes(),
+                    &format!("VMess endurance UDP mode {index} {iterations}"),
                 )
                 .await;
-            });
-        }
-        while let Some(result) = operations.join_next().await {
-            result.unwrap();
         }
         iterations += 1;
 
@@ -495,7 +483,11 @@ async fn vmess_tcp_udp_endurance() {
             || workload_deadline
                 .map(|deadline| tokio::time::Instant::now() < deadline)
                 .unwrap_or(iterations < configured_iterations);
-        if iterations.is_multiple_of(restart_every) && has_more_work {
+        let restart_due = next_duration_restart
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || (!duration_mode && iterations.is_multiple_of(restart_every));
+        if restart_due && has_more_work {
+            tcp_streams.clear();
             restart_service(&v2ray);
             v2ray.refresh_host_ports().unwrap();
             wait_for_v2ray(&v2ray);
@@ -511,21 +503,21 @@ async fn vmess_tcp_udp_endurance() {
                     "VMess restart changed the published endpoint"
                 );
             }
-            for (index, process) in processes.iter().enumerate() {
-                assert_tcp_round_trip(
-                    process.http_port,
-                    &format!("VMess mode {index} restart recovery"),
-                )
-                .await;
-                assert_udp_round_trip_to(
-                    process.socks_port,
-                    udp_address,
-                    7777,
-                    &format!("VMess mode {index} UDP restart recovery"),
-                )
-                .await;
+            tcp_streams =
+                open_endurance_tcp_streams(&processes, concurrency, "restart recovery").await;
+            tcp_streams = exercise_endurance_tcp_streams(tcp_streams, iterations).await;
+            for (index, association) in udp_associations.iter().enumerate() {
+                association
+                    .round_trip(
+                        format!("spike-udp-mode-{index}-restart-{restarts}").as_bytes(),
+                        &format!("VMess mode {index} UDP restart recovery"),
+                    )
+                    .await;
             }
             restarts += 1;
+            if let Some(deadline) = &mut next_duration_restart {
+                *deadline = tokio::time::Instant::now() + duration_restart_interval;
+            }
         }
 
         if !measurement_started
@@ -537,9 +529,11 @@ async fn vmess_tcp_udp_endurance() {
                 measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
         }
     }
-    assert!(restarts > 0 || iterations <= restart_every);
+    assert!(restarts > 0 || (!duration_mode && iterations <= restart_every));
 
     interop::finish_soak_resource_window().await;
+    drop(tcp_streams);
+    drop(udp_associations);
     drop(processes);
     let v2ray_log = std::fs::read_to_string(v2ray.stop().unwrap()).unwrap();
     assert!(v2ray_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"));
@@ -551,6 +545,136 @@ async fn vmess_tcp_udp_endurance() {
         "{origin_log}"
     );
     network.stop().unwrap();
+}
+
+async fn open_endurance_tcp_streams(
+    processes: &[SpikeProcess],
+    concurrency: usize,
+    phase: &str,
+) -> Vec<Vec<TcpStream>> {
+    let mut operations = tokio::task::JoinSet::new();
+    for (index, process) in processes.iter().enumerate() {
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            let case = format!("VMess endurance TCP mode {index} {phase}/{operation}");
+            operations.spawn(async move {
+                let stream = open_tcp_tunnel(http_port, &case).await;
+                (index, stream)
+            });
+        }
+    }
+    let mut streams = (0..processes.len())
+        .map(|_| Vec::with_capacity(concurrency))
+        .collect::<Vec<_>>();
+    while let Some(result) = operations.join_next().await {
+        let (index, stream) = result.unwrap();
+        streams[index].push(stream);
+    }
+    streams
+}
+
+async fn exercise_endurance_tcp_streams(
+    streams: Vec<Vec<TcpStream>>,
+    iteration: usize,
+) -> Vec<Vec<TcpStream>> {
+    let mode_count = streams.len();
+    let mut operations = tokio::task::JoinSet::new();
+    for (index, mode_streams) in streams.into_iter().enumerate() {
+        for (operation, mut stream) in mode_streams.into_iter().enumerate() {
+            operations.spawn(async move {
+                let case = format!("VMess endurance TCP mode {index} {iteration}/{operation}");
+                assert_tcp_keepalive_round_trip(&mut stream, &case).await;
+                (index, stream)
+            });
+        }
+    }
+    let mut streams = (0..mode_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    while let Some(result) = operations.join_next().await {
+        let (index, stream) = result.unwrap();
+        streams[index].push(stream);
+    }
+    streams
+}
+
+struct EnduranceUdpAssociation {
+    _control: TcpStream,
+    socket: UdpSocket,
+    relay: SocketAddr,
+    packet_prefix: Vec<u8>,
+}
+
+impl EnduranceUdpAssociation {
+    async fn open(
+        spike_port: u16,
+        echo_address: std::net::IpAddr,
+        echo_port: u16,
+        case: &str,
+    ) -> Self {
+        let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+            .await
+            .unwrap();
+        control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_port = socket.local_addr().unwrap().port();
+        let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
+        associate.extend_from_slice(&client_port.to_be_bytes());
+        control.write_all(&associate).await.unwrap();
+        let relay_port = read_socks5_reply_port(&mut control, case).await;
+
+        let mut packet_prefix = vec![0x00, 0x00, 0x00];
+        match echo_address {
+            std::net::IpAddr::V4(address) => {
+                packet_prefix.push(0x01);
+                packet_prefix.extend_from_slice(&address.octets());
+            }
+            std::net::IpAddr::V6(address) => {
+                packet_prefix.push(0x04);
+                packet_prefix.extend_from_slice(&address.octets());
+            }
+        }
+        packet_prefix.extend_from_slice(&echo_port.to_be_bytes());
+        Self {
+            _control: control,
+            socket,
+            relay: SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port)),
+            packet_prefix,
+        }
+    }
+
+    async fn round_trip(&self, payload: &[u8], case: &str) {
+        let mut packet = self.packet_prefix.clone();
+        packet.extend_from_slice(payload);
+        let response =
+            interop::udp_round_trip_with_loss_retry(&self.socket, self.relay, &packet, case).await;
+        assert_eq!(
+            socks5_udp_payload(&response),
+            payload,
+            "{case}: UDP payload"
+        );
+    }
+}
+
+async fn open_endurance_udp_associations(
+    processes: &[SpikeProcess],
+    echo_address: std::net::IpAddr,
+) -> Vec<EnduranceUdpAssociation> {
+    let mut associations = Vec::with_capacity(processes.len());
+    for (index, process) in processes.iter().enumerate() {
+        associations.push(
+            EnduranceUdpAssociation::open(
+                process.socks_port,
+                echo_address,
+                7777 + u16::try_from(index).unwrap(),
+                &format!("VMess endurance UDP mode {index}"),
+            )
+            .await,
+        );
+    }
+    associations
 }
 
 async fn start_endurance_processes(
@@ -846,17 +970,7 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     .await;
 }
 
-async fn assert_udp_round_trip_to(
-    spike_port: u16,
-    echo_address: std::net::IpAddr,
-    echo_port: u16,
-    case: &str,
-) {
-    assert_udp_round_trip_to_target(spike_port, UdpTarget::Ip(echo_address), echo_port, case).await;
-}
-
 enum UdpTarget<'a> {
-    Ip(std::net::IpAddr),
     Domain(&'a str),
 }
 
@@ -889,14 +1003,6 @@ async fn assert_udp_round_trip_to_target(
             packet.push(0x03);
             packet.push(length);
             packet.extend_from_slice(name.as_bytes());
-        }
-        UdpTarget::Ip(std::net::IpAddr::V4(address)) => {
-            packet.push(0x01);
-            packet.extend_from_slice(&address.octets());
-        }
-        UdpTarget::Ip(std::net::IpAddr::V6(address)) => {
-            packet.push(0x04);
-            packet.extend_from_slice(&address.octets());
         }
     }
     packet.extend_from_slice(&echo_port.to_be_bytes());
