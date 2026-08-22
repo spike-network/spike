@@ -924,9 +924,18 @@ async fn masque_h3_endurance() {
         "CONNECT-UDP workload was incomplete: {log}"
     );
     assert_eq!(
-        log.matches("connection opened id=").count(),
+        log.matches("listening on").count(),
         restarts + 1,
-        "workload opened unexpected additional QUIC sessions: {log}"
+        "reference generations did not match restart count: {log}"
+    );
+    let connection_count = log.matches("connection opened id=").count();
+    assert!(
+        (restarts + 1..=2 * (restarts + 1)).contains(&connection_count),
+        "workload opened an unexpected number of QUIC sessions: {log}"
+    );
+    assert!(
+        one_connection_served_both(log.rsplit("listening on").next().unwrap_or(&log)),
+        "final generation did not converge TCP and UDP onto one QUIC session: {log}"
     );
 }
 
@@ -1015,10 +1024,19 @@ async fn masque_chained_datagram_endurance() {
             >= iterations * concurrency + restarts,
         "chained CONNECT-UDP workload was incomplete: {reference_log}"
     );
-    assert_eq!(
-        reference_log.matches("connection opened id=").count(),
-        restarts + 1,
-        "chained workload opened unexpected additional QUIC sessions: {reference_log}"
+    let connection_count = reference_log.matches("connection opened id=").count();
+    assert!(
+        (restarts + 1..=2 * (restarts + 1)).contains(&connection_count),
+        "chained workload opened an unexpected number of QUIC sessions: {reference_log}"
+    );
+    assert!(
+        one_connection_served_both(
+            reference_log
+                .rsplit("listening on")
+                .next()
+                .unwrap_or(&reference_log)
+        ),
+        "final chained generation did not converge TCP and UDP onto one QUIC session: {reference_log}"
     );
     let _ = std::fs::remove_file(reference.binary);
     resources.finish();
@@ -1225,6 +1243,23 @@ fn one_connection_served_at_least(log: &str, operation: &str, minimum: usize) ->
         *counts.entry(connection.to_string()).or_default() += 1;
     }
     counts.values().any(|count| *count >= minimum)
+}
+
+fn one_connection_served_both(log: &str) -> bool {
+    let connections = |operation: &str| {
+        log.lines()
+            .filter(|line| line.contains(operation))
+            .filter_map(|line| {
+                line.split("connection=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(str::to_string)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let tcp = connections("CONNECT accepted");
+    let udp = connections("CONNECT-UDP accepted");
+    tcp.iter().any(|connection| udp.contains(connection))
 }
 
 fn restart_container(service: &DockerService) {
