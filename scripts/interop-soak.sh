@@ -597,6 +597,7 @@ run_case() (
     local test_pid=""
     local sampler_pid=""
     local netem_pid=""
+    local netem_enabled=0
     local status
     local cleanup_status=0
     local case_started_at
@@ -621,6 +622,12 @@ run_case() (
     local final_tasks
     local peak_tasks
     local test_command=()
+
+    if [[ ",${workloads}," == *",netem,"* ]]; then
+        if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+            netem_enabled=1
+        fi
+    fi
 
     mkdir -p "${case_dir}/services"
     rm -f "${stop_file}" "${baseline_marker}" "${final_marker}"
@@ -708,7 +715,7 @@ run_case() (
     sample_processes "${test_pid}" "${samples}" "${stop_file}" "${round}" "${suite}" \
         "${baseline_marker}" "${final_marker}" &
     sampler_pid=$!
-    if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+    if ((netem_enabled == 1)); then
         netem_controller "${run_id}" "${applied_netem}" "${netem_errors}" "${stop_file}" &
         netem_pid=$!
     fi
@@ -722,7 +729,7 @@ run_case() (
     trap - EXIT
     sampler_pid=""
     netem_pid=""
-    if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
+    if ((netem_enabled == 1)); then
         if [[ -s "${netem_errors}" ]] || [[ ! -s "${applied_netem}" ]]; then
             status=125
         fi

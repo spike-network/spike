@@ -155,6 +155,11 @@ fn soak_harness_exposes_required_endurance_controls() {
     }
     assert!(HARNESS.contains("if ((warmup_seconds > 0)); then"));
     assert!(HARNESS.contains("unset SPIKE_INTEROP_SOAK_WARMUP_SECONDS"));
+    assert!(HARNESS.contains("[[ \",${workloads},\" == *\",netem,\"* ]]"));
+    assert_eq!(
+        HARNESS.matches("if ((netem_enabled == 1)); then").count(),
+        2
+    );
 }
 
 #[test]
