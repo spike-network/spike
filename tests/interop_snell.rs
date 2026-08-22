@@ -359,8 +359,10 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
             "Snell v3 TLS obfs",
             true,
         ),
-        (SNELL_V4_PORT, SnellCase::V4, "Snell v4", false),
-        (SNELL_V5_PORT, SnellCase::V5, "Snell v5", false),
+        // The reference can transiently reject an otherwise correctly decoded
+        // target dial. A fresh client tunnel must still complete the full body.
+        (SNELL_V4_PORT, SnellCase::V4, "Snell v4", true),
+        (SNELL_V5_PORT, SnellCase::V5, "Snell v5", true),
         (SNELL_V4_PORT, SnellCase::V4Reuse, "Snell v4 reuse", true),
         (SNELL_V5_PORT, SnellCase::V5Reuse, "Snell v5 reuse", true),
         (
@@ -394,7 +396,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
         .host_port(PublishedPort::tcp(SNELL_V4_UDP_OVERRIDE_PORT))
         .unwrap();
     let spike = SpikeProcess::start(tcp_only_port, SnellCase::V4UdpPort(udp_override_port)).await;
-    assert_tcp_round_trip(spike.http_port, "Snell v4 udp-port TCP", false).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v4 udp-port TCP", true).await;
     assert_udp_round_trip(
         spike.socks_port,
         host_echo_address,
@@ -404,7 +406,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     .await;
 
     let spike = SpikeProcess::start(SNELL_V5_PORT, SnellCase::V5Underlying(relay_port)).await;
-    assert_tcp_round_trip(spike.http_port, "Snell v5 HTTP underlying", false).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v5 HTTP underlying", true).await;
     assert_quic_proxy_round_trip(
         spike.socks_port,
         host_echo_address,
@@ -427,7 +429,7 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     .await;
 
     let spike = SpikeProcess::start(SNELL_V4_PORT, SnellCase::V4Underlying(relay_port)).await;
-    assert_tcp_round_trip(spike.http_port, "Snell v4 HTTP underlying", false).await;
+    assert_tcp_round_trip(spike.http_port, "Snell v4 HTTP underlying", true).await;
     assert_udp_round_trip(
         spike.socks_port,
         host_echo_address,
