@@ -38,7 +38,9 @@ use tracing::debug;
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
 const MAX_CACHED_SESSIONS: usize = 128;
-const MAX_READY_UDP_SESSIONS_PER_KEY: usize = 32;
+// Allow one full batch of short UDP associations to finish asynchronously
+// while the next batch starts, without exceeding the global session bound.
+const MAX_READY_UDP_SESSIONS_PER_KEY: usize = 64;
 
 /// Dial options specific to Hysteria2.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
