@@ -407,6 +407,11 @@ async fn snell_v6_three_modes_interoperate() {
     echo_round_trip(closed.http_port, ECHO_PORT).await;
     udp_round_trip_fails(closed.socks_port).await;
 
+    drop(closed);
+    drop(split);
+    drop(udp_server);
+    drop(tcp_server);
+
     let relay_log = std::fs::read_to_string(relay.stop().unwrap()).unwrap();
     assert!(
         relay_log.contains("gogost/gost:3.2.6@sha256:"),
