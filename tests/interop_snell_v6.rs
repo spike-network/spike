@@ -479,8 +479,8 @@ async fn snell_v6_endurance() {
         if iterations > 0 && workload_finished {
             break;
         }
-        let mut operations = tokio::task::JoinSet::new();
         for (_, process, _, _) in &cases {
+            let mut operations = tokio::task::JoinSet::new();
             for _ in 0..interop::soak_concurrency() {
                 let http_port = process.http_port;
                 operations.spawn(async move {
@@ -491,9 +491,9 @@ async fn snell_v6_endurance() {
             operations.spawn(async move {
                 udp_round_trip(socks_port).await;
             });
-        }
-        while let Some(result) = operations.join_next().await {
-            result.unwrap();
+            while let Some(result) = operations.join_next().await {
+                result.unwrap();
+            }
         }
         iterations += 1;
 
