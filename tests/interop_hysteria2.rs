@@ -5,7 +5,7 @@ mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -211,7 +211,7 @@ impl Drop for UdpEcho {
 #[ignore = "requires Docker; run only in the dedicated Hysteria2 interop job"]
 async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     let network = DockerNetwork::start("hysteria2", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -395,7 +395,7 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn hysteria2_quic_endurance() {
     let network = DockerNetwork::start("hysteria2-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
     let origin = DockerService::start(
         DockerServiceSpec::new(

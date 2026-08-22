@@ -6,7 +6,7 @@ mod interop;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -199,7 +199,7 @@ impl Drop for UdpEcho {
 #[ignore = "requires Docker; run only in the dedicated TUIC interop job"]
 async fn tuic_v5_quic_tcp_and_udp_interoperate() {
     let network = DockerNetwork::start("tuic", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -411,7 +411,7 @@ async fn tuic_v5_quic_tcp_and_udp_interoperate() {
 #[ignore = "requires Docker; run only in the dedicated TUIC interop job"]
 async fn tuic_v4_token_tcp_and_udp_interoperate() {
     let network = DockerNetwork::start("tuic-v4", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -651,7 +651,7 @@ async fn tuic_endurance(version: TuicVersion) {
         TuicVersion::V5 => "v5",
     };
     let network = DockerNetwork::start(&format!("tuic-{label}-endurance"), false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
     let origin = DockerService::start(
         DockerServiceSpec::new(
