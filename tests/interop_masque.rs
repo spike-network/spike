@@ -364,7 +364,7 @@ impl SpikeProcess {
             socks_port = reserve_tcp_port();
         }
         let profile = write_profile(server, server_port, &options);
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",

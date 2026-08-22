@@ -53,7 +53,7 @@ impl SpikeProcess {
             underlying_port,
         );
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
