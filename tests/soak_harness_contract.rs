@@ -198,6 +198,14 @@ fn bundle_builder_pins_and_exports_masque_references() {
 
 #[test]
 fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
+    for source in [
+        H2_CONNECT_TESTS,
+        H2_CONNECT_UDP_TESTS,
+        TRUST_TUNNEL_TESTS,
+        MASQUE_TESTS,
+    ] {
+        assert!(!source.contains("env!(\"CARGO_MANIFEST_DIR\")"));
+    }
     for (source, test) in [
         (H2_CONNECT_TESTS, "h2_connect_mux_endurance"),
         (TRUST_TUNNEL_TESTS, "trust_tunnel_h2_endurance"),

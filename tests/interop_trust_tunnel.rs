@@ -180,7 +180,7 @@ impl OfficialEndpoint {
                 .as_nanos()
         ));
         std::fs::create_dir(&config_dir).unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = interop::manifest_dir();
         let credentials = config_dir.join("credentials.toml");
         let settings = config_dir.join("vpn.toml");
         let hosts = config_dir.join("hosts.toml");
@@ -281,7 +281,7 @@ impl ContainerEndpoint {
     async fn start(binary: &Path, network: &DockerNetwork) -> Self {
         let config_dir = std::env::temp_dir().join(unique_name("trust-tunnel-h3-container"));
         std::fs::create_dir(&config_dir).unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = interop::manifest_dir();
         let credentials = config_dir.join("credentials.toml");
         let settings = config_dir.join("vpn.toml");
         let hosts = config_dir.join("hosts.toml");

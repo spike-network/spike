@@ -5,7 +5,7 @@ mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -110,7 +110,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated HTTP/2 CONNECT interop job"]
 async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
     let network = DockerNetwork::start("h2-connect", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
 
     let origin = DockerService::start(
         DockerServiceSpec::new(

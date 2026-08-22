@@ -38,7 +38,7 @@ struct UpstreamReferenceProxy {
 impl UpstreamReferenceProxy {
     async fn start(binary: &Path, port: u16) -> Self {
         assert_upstream_reference_binary(binary);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = interop::manifest_dir();
         let log = reference_log("masque-upstream-reference.log");
         let authority = format!("127.0.0.1:{port}");
         let template =
