@@ -23,6 +23,28 @@ fn reference_image_inventory_is_digest_pinned() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn udp_port_leases_are_exclusive_across_file_descriptions() {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let path = interop::udp_port_lease_path(port);
+
+    let first = interop::try_acquire_udp_port_lease(port)
+        .unwrap()
+        .expect("first lease");
+    assert!(
+        interop::try_acquire_udp_port_lease(port).unwrap().is_none(),
+        "second file description acquired an active lease"
+    );
+    drop(first);
+    let second = interop::try_acquire_udp_port_lease(port)
+        .unwrap()
+        .expect("lease after release");
+    drop(second);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 #[ignore = "requires Docker; run only in the dedicated interop job"]
 fn docker_harness_allocates_ports_captures_logs_and_cleans_up() {

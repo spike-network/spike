@@ -7,9 +7,13 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -17,6 +21,8 @@ const RUN_LABEL: &str = "org.spike.interop.run";
 const SERVICE_LABEL: &str = "org.spike.interop.service";
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static NETWORK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+#[cfg(unix)]
+static UDP_PORT_LEASES: OnceLock<Mutex<Vec<fs::File>>> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
 struct ImageManifest {
@@ -98,11 +104,61 @@ pub fn host_udp_forward_port() -> u16 {
 
 /// Pick a loopback UDP port that a reference container can publish explicitly.
 pub fn reserve_udp_port() -> u16 {
+    #[cfg(unix)]
+    loop {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        match try_acquire_udp_port_lease(port).unwrap() {
+            Some(lease) => {
+                UDP_PORT_LEASES
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap()
+                    .push(lease);
+                return port;
+            }
+            None => continue,
+        }
+    }
+
+    #[cfg(not(unix))]
     std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
+}
+
+#[cfg(unix)]
+pub(crate) fn udp_port_lease_path(port: u16) -> PathBuf {
+    std::env::temp_dir()
+        .join("spike-interop-port-leases")
+        .join(format!("udp-{port}.lock"))
+}
+
+#[cfg(unix)]
+pub(crate) fn try_acquire_udp_port_lease(port: u16) -> std::io::Result<Option<fs::File>> {
+    let path = udp_port_lease_path(port);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lease = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    // SAFETY: flock only observes the valid file descriptor owned by `lease`.
+    let result = unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        return Ok(Some(lease));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(error)
+    }
 }
 
 /// Exchange one UDP packet while respecting intentional soak packet loss.
