@@ -717,7 +717,7 @@ async fn trust_tunnel_http3_datagram_underlying_interoperates() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn trust_tunnel_h2_endurance() {
     let network = DockerNetwork::start("trust-tunnel-h2-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
     let origin = DockerService::start(
         DockerServiceSpec::new(
