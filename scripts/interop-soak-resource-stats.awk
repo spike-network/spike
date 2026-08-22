@@ -9,6 +9,7 @@ NR > 1 {
     snapshot_pid[timestamp, pid] = 1
     fd[timestamp] += $7
     rss[timestamp] += $8
+    rss_by_pid[timestamp, pid] = $8
     tasks[timestamp] += $9
     if ($10 == "baseline") {
         baseline_observed[timestamp] = 1
@@ -87,8 +88,14 @@ END {
 
     initial = baseline_last == "" ? first : baseline_last
     final = final_last == "" ? last : final_last
-    printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d", \
+    for (pid in baseline_pid) {
+        growth = rss_by_pid[final, pid] - rss_by_pid[initial, pid]
+        if (growth > max_process_rss_growth) {
+            max_process_rss_growth = growth
+        }
+    }
+    printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", \
         count, baseline_count, final_count, baseline_pid_count, pid_mismatch, \
         fd[initial], fd[final], peak_fd, rss[initial], rss[final], peak_rss, \
-        tasks[initial], tasks[final], peak_tasks
+        max_process_rss_growth, tasks[initial], tasks[final], peak_tasks
 }

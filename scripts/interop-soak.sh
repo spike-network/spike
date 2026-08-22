@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 readonly script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly resource_stats_program="${script_dir}/interop-soak-resource-stats.awk"
-readonly schema_version="5"
+readonly schema_version="6"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
 readonly duration_seconds="${SPIKE_SOAK_DURATION_SECONDS:-0}"
@@ -48,7 +48,7 @@ protocols="${protocols//[[:space:]]/}"
 readonly protocols
 
 readonly campaign_header=$'schema_version\tcampaign_id\tstarted_at_utc\trounds\tduration_seconds\trunner_concurrency\tworkload_concurrency\tworkload_iterations\tcase_duration_seconds\tlong_connection_seconds\trestart_interval_seconds\trestart_every\tsample_interval_seconds\tsettle_seconds\twarmup_seconds\tcargo_profile\texecution_mode\tnetem_delay_ms\tnetem_loss_percent\tprotocols\tstability_gate\tmax_final_fd_growth\tmax_final_rss_growth_kib\tmax_final_task_growth'
-readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tbaseline_sample_count\tfinal_sample_count\tprocess_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
+readonly result_header=$'schema_version\tcampaign_id\tround\tsuite\tfamily\tworkloads\tstatus\texit_code\tstarted_at_utc\tfinished_at_utc\tduration_seconds\tsample_count\tbaseline_sample_count\tfinal_sample_count\tprocess_count\tinitial_fd_count\tfinal_fd_count\tpeak_fd_count\tinitial_rss_kib\tfinal_rss_kib\tpeak_rss_kib\tmax_process_rss_growth_kib\tinitial_os_task_count\tfinal_os_task_count\tpeak_os_task_count\tlog_path'
 readonly sample_header=$'schema_version\tcampaign_id\tround\tsuite\tobserved_at_utc\tpid\tfd_count\trss_kib\tos_task_count\tphase'
 readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkloads'
 
@@ -612,6 +612,7 @@ run_case() (
     local initial_rss
     local final_rss
     local peak_rss
+    local max_process_rss_growth
     local initial_tasks
     local final_tasks
     local peak_tasks
@@ -730,7 +731,7 @@ run_case() (
     fi
     sample_stats="$(awk -f "${resource_stats_program}" "${samples}")"
     read -r sample_count baseline_sample_count final_sample_count process_count pid_mismatch \
-        initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
+        initial_fd final_fd peak_fd initial_rss final_rss peak_rss max_process_rss_growth \
         initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
     if ((stability_gate == 1 && status == 0)); then
         : >"${resource_gate_log}"
@@ -747,10 +748,10 @@ run_case() (
                     "$((final_fd - initial_fd))" "${max_final_fd_growth}" \
                     "${initial_fd}" "${final_fd}" >>"${resource_gate_log}"
             fi
-            if ((final_rss > initial_rss + max_final_rss_growth_kib)); then
-                printf 'final RSS growth %d KiB exceeds limit %d KiB (%d -> %d)\n' \
-                    "$((final_rss - initial_rss))" "${max_final_rss_growth_kib}" \
-                    "${initial_rss}" "${final_rss}" >>"${resource_gate_log}"
+            if ((max_process_rss_growth > max_final_rss_growth_kib)); then
+                printf 'maximum per-process RSS growth %d KiB exceeds limit %d KiB\n' \
+                    "${max_process_rss_growth}" "${max_final_rss_growth_kib}" \
+                    >>"${resource_gate_log}"
             fi
             if ((final_tasks > initial_tasks + max_final_task_growth)); then
                 printf 'final OS task growth %d exceeds limit %d (%d -> %d)\n' \
@@ -765,14 +766,17 @@ run_case() (
         fi
     fi
     printf '%s\n' "${result_header}" >"${case_dir}/result.tsv"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "${schema_version}" "${campaign_id}" "${round}" "${suite}" "${family}" \
-        "${workloads}" "${result_status}" "${status}" "${case_started_at}" \
-        "${case_finished_at}" "${case_duration}" "${sample_count}" \
-        "${baseline_sample_count}" "${final_sample_count}" "${process_count}" \
-        "${initial_fd}" "${final_fd}" "${peak_fd}" "${initial_rss}" "${final_rss}" "${peak_rss}" \
-        "${initial_tasks}" "${final_tasks}" "${peak_tasks}" "${case_dir}/test.log" \
-        >>"${case_dir}/result.tsv"
+    {
+        printf '%s\t' \
+            "${schema_version}" "${campaign_id}" "${round}" "${suite}" "${family}" \
+            "${workloads}" "${result_status}" "${status}" "${case_started_at}" \
+            "${case_finished_at}" "${case_duration}" "${sample_count}" \
+            "${baseline_sample_count}" "${final_sample_count}" "${process_count}" \
+            "${initial_fd}" "${final_fd}" "${peak_fd}" "${initial_rss}" "${final_rss}" \
+            "${peak_rss}" "${max_process_rss_growth}" "${initial_tasks}" "${final_tasks}" \
+            "${peak_tasks}"
+        printf '%s\n' "${case_dir}/test.log"
+    } >>"${case_dir}/result.tsv"
 )
 
 reap_one_job() {

@@ -23,7 +23,7 @@ fn readonly_value(name: &str) -> String {
 
 #[test]
 fn soak_result_schema_is_versioned_and_stable() {
-    assert_eq!(readonly_value("schema_version"), "5");
+    assert_eq!(readonly_value("schema_version"), "6");
     assert_eq!(
         readonly_value("campaign_header"),
         [
@@ -78,6 +78,7 @@ fn soak_result_schema_is_versioned_and_stable() {
             "initial_rss_kib",
             "final_rss_kib",
             "peak_rss_kib",
+            "max_process_rss_growth_kib",
             "initial_os_task_count",
             "final_os_task_count",
             "peak_os_task_count",
@@ -150,17 +151,17 @@ fn resource_stats_ignore_partial_final_process_batches() {
     ));
     let header = readonly_value("sample_header");
     let rows = [
-        "5\tc\t1\ts\t2026-01-01T00:00:00Z\t100\t10\t100\t1\tbaseline",
-        "5\tc\t1\ts\t2026-01-01T00:00:00Z\t200\t20\t200\t2\tbaseline",
-        "5\tc\t1\ts\t2026-01-01T00:00:01Z\t100\t11\t110\t2\tbaseline",
-        "5\tc\t1\ts\t2026-01-01T00:00:01Z\t200\t21\t210\t3\tbaseline",
-        "5\tc\t1\ts\t2026-01-01T00:00:02Z\t100\t12\t120\t3\tfinal",
-        "5\tc\t1\ts\t2026-01-01T00:00:02Z\t200\t22\t220\t4\tfinal",
-        "5\tc\t1\ts\t2026-01-01T00:00:03Z\t100\t13\t130\t4\tfinal",
-        "5\tc\t1\ts\t2026-01-01T00:00:03Z\t200\t23\t230\t5\tfinal",
+        "6\tc\t1\ts\t2026-01-01T00:00:00Z\t100\t10\t100\t1\tbaseline",
+        "6\tc\t1\ts\t2026-01-01T00:00:00Z\t200\t20\t200\t2\tbaseline",
+        "6\tc\t1\ts\t2026-01-01T00:00:01Z\t100\t11\t110\t2\tbaseline",
+        "6\tc\t1\ts\t2026-01-01T00:00:01Z\t200\t21\t210\t3\tbaseline",
+        "6\tc\t1\ts\t2026-01-01T00:00:02Z\t100\t12\t120\t3\tfinal",
+        "6\tc\t1\ts\t2026-01-01T00:00:02Z\t200\t22\t220\t4\tfinal",
+        "6\tc\t1\ts\t2026-01-01T00:00:03Z\t100\t13\t130\t4\tfinal",
+        "6\tc\t1\ts\t2026-01-01T00:00:03Z\t200\t23\t230\t5\tfinal",
         // Cleanup raced the sampler after it recorded only one process. This
         // incomplete batch must not replace the preceding complete snapshot.
-        "5\tc\t1\ts\t2026-01-01T00:00:04Z\t100\t100\t1000\t100\tfinal",
+        "6\tc\t1\ts\t2026-01-01T00:00:04Z\t100\t100\t1000\t100\tfinal",
     ];
     std::fs::write(&path, format!("{header}\n{}\n", rows.join("\n"))).unwrap();
     let program = concat!(
@@ -176,7 +177,7 @@ fn resource_stats_ignore_partial_final_process_batches() {
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "4 2 2 2 0 32 36 36 320 360 360 5 9 9"
+        "4 2 2 2 0 32 36 36 320 360 360 20 5 9 9"
     );
 }
 
