@@ -248,6 +248,16 @@ impl SpikeProcess {
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
+        let log_directory = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| interop::manifest_dir().join("target/interop-logs/wireguard"));
+        std::fs::create_dir_all(&log_directory).unwrap();
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_directory.join(format!("spike-{http_port}-{socks_port}.log")))
+            .unwrap();
+        let stderr = log.try_clone().unwrap();
         let child = Command::new(interop::spike_binary())
             .env("SPIKE_INTEROP_WIREGUARD_REFRESH_MS", "200")
             .args([
@@ -261,10 +271,12 @@ impl SpikeProcess {
                 &http_port.to_string(),
                 "--socks-port",
                 &socks_port.to_string(),
+                "--log-level",
+                "verbose",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap();
         let mut process = Self {
@@ -926,6 +938,7 @@ async fn wireguard_l3_endurance() {
         let iteration = schedule.iteration();
         tokio::join!(
             run_l3_workload_iteration(
+                "direct",
                 direct.http_port,
                 direct.socks_port,
                 origin_ip,
@@ -935,6 +948,7 @@ async fn wireguard_l3_endurance() {
                 concurrency,
             ),
             run_l3_workload_iteration(
+                "chained",
                 chained.http_port,
                 chained.socks_port,
                 origin_ip,
@@ -1029,7 +1043,9 @@ fn wireguard_show(service: &DockerService) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[allow(clippy::too_many_arguments)] // arguments identify one explicit interop path and fixture set
 async fn run_l3_workload_iteration(
+    path: &'static str,
     http_port: u16,
     socks_port: u16,
     origin_ip: Ipv4Addr,
@@ -1041,9 +1057,10 @@ async fn run_l3_workload_iteration(
     let mut tasks = tokio::task::JoinSet::new();
     for operation in 0..concurrency {
         tasks.spawn(async move {
-            assert_http_round_trip(http_port, &origin_ip.to_string()).await;
+            assert_http_round_trip_labeled(path, http_port, &origin_ip.to_string()).await;
             let payload = workload_payload(iteration, operation, 256);
-            assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+            assert_socks_udp_round_trip_labeled(path, socks_port, udp_echo_ip, 7777, &payload)
+                .await;
             assert_socks_udp_dns(socks_port, dns_ip, origin_ip).await;
         });
     }
@@ -1051,7 +1068,7 @@ async fn run_l3_workload_iteration(
         result.unwrap();
     }
     let payload = workload_payload(iteration, 0, 1300);
-    assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+    assert_socks_udp_round_trip_labeled(path, socks_port, udp_echo_ip, 7777, &payload).await;
 }
 
 fn workload_payload(iteration: usize, operation: usize, length: usize) -> Vec<u8> {
@@ -1075,6 +1092,10 @@ fn wait_for_wireguard(service: &DockerService) {
 }
 
 async fn assert_http_round_trip(spike_port: u16, target: &str) {
+    assert_http_round_trip_labeled("WireGuard interop", spike_port, target).await;
+}
+
+async fn assert_http_round_trip_labeled(path: &'static str, spike_port: u16, target: &str) {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -1085,7 +1106,7 @@ async fn assert_http_round_trip(spike_port: u16, target: &str) {
     let head = read_http_head(&mut stream).await;
     assert!(
         head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{}",
+        "{path}: {}",
         String::from_utf8_lossy(&head)
     );
     stream
@@ -1202,10 +1223,51 @@ async fn assert_socks_udp_round_trip(
     target_port: u16,
     payload: &[u8],
 ) {
-    assert_socks_udp_round_trip_ip(socks_port, IpAddr::V4(target), target_port, payload).await;
+    assert_socks_udp_round_trip_labeled(
+        "WireGuard interop",
+        socks_port,
+        target,
+        target_port,
+        payload,
+    )
+    .await;
+}
+
+async fn assert_socks_udp_round_trip_labeled(
+    path: &'static str,
+    socks_port: u16,
+    target: Ipv4Addr,
+    target_port: u16,
+    payload: &[u8],
+) {
+    assert_socks_udp_round_trip_ip_labeled(
+        path,
+        socks_port,
+        IpAddr::V4(target),
+        target_port,
+        payload,
+    )
+    .await;
 }
 
 async fn assert_socks_udp_round_trip_ip(
+    socks_port: u16,
+    target: IpAddr,
+    target_port: u16,
+    payload: &[u8],
+) {
+    assert_socks_udp_round_trip_ip_labeled(
+        "WireGuard interop",
+        socks_port,
+        target,
+        target_port,
+        payload,
+    )
+    .await;
+}
+
+async fn assert_socks_udp_round_trip_ip_labeled(
+    path: &'static str,
     socks_port: u16,
     target: IpAddr,
     target_port: u16,
@@ -1249,7 +1311,12 @@ async fn assert_socks_udp_round_trip_ip(
     let (length, _) =
         tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut received))
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{path} UDP response timed out via SOCKS {socks_port} to {target}:{target_port} for {} bytes",
+                    payload.len()
+                )
+            })
             .unwrap();
     assert_eq!(&received[..3], &[0, 0, 0]);
     match target {
