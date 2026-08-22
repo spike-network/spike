@@ -409,13 +409,42 @@ async fn vmess_tcp_udp_endurance() {
         (Transport::TcpTls, true),
         (Transport::WebSocket, true),
     ];
-    let mut processes = start_endurance_processes(&v2ray, &modes).await;
-    let iterations = interop::soak_iterations();
+    let processes = start_endurance_processes(&v2ray, &modes).await;
+    let published_ports = modes
+        .iter()
+        .map(|(transport, _)| {
+            let port = match transport {
+                Transport::Tcp => VMESS_TCP_PORT,
+                Transport::TcpTls | Transport::TcpTlsVerify => VMESS_TLS_PORT,
+                Transport::WebSocket => VMESS_WS_PORT,
+            };
+            v2ray.host_port(PublishedPort::tcp(port)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let configured_iterations = interop::soak_iterations();
+    let measurement_duration = interop::soak_duration();
+    let warmup_deadline =
+        interop::soak_warmup_duration().map(|duration| tokio::time::Instant::now() + duration);
+    let mut measurement_started = warmup_deadline.is_none();
+    let mut workload_deadline = None;
+    if measurement_started {
+        interop::begin_soak_resource_baseline().await;
+        workload_deadline =
+            measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+    }
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
+    let mut iterations = 0usize;
 
-    for iteration in 0..iterations {
+    loop {
+        let workload_finished = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() >= deadline)
+            .unwrap_or(measurement_started && iterations >= configured_iterations);
+        if iterations > 0 && workload_finished {
+            break;
+        }
+        let iteration = iterations;
         let mut operations = tokio::task::JoinSet::new();
         for (index, process) in processes.iter().enumerate() {
             for operation in 0..concurrency {
@@ -442,12 +471,28 @@ async fn vmess_tcp_udp_endurance() {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
+        iterations += 1;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        let has_more_work = !measurement_started
+            || workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&v2ray);
             v2ray.refresh_host_ports().unwrap();
             wait_for_v2ray(&v2ray);
-            processes = start_endurance_processes(&v2ray, &modes).await;
+            for ((transport, _), expected_port) in modes.iter().zip(&published_ports) {
+                let port = match transport {
+                    Transport::Tcp => VMESS_TCP_PORT,
+                    Transport::TcpTls | Transport::TcpTlsVerify => VMESS_TLS_PORT,
+                    Transport::WebSocket => VMESS_WS_PORT,
+                };
+                assert_eq!(
+                    v2ray.host_port(PublishedPort::tcp(port)).unwrap(),
+                    *expected_port,
+                    "VMess restart changed the published endpoint"
+                );
+            }
             for (index, process) in processes.iter().enumerate() {
                 assert_tcp_round_trip(
                     process.http_port,
@@ -464,9 +509,19 @@ async fn vmess_tcp_udp_endurance() {
             }
             restarts += 1;
         }
+
+        if !measurement_started
+            && warmup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            interop::begin_soak_resource_baseline().await;
+            measurement_started = true;
+            workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+        }
     }
     assert!(restarts > 0 || iterations <= restart_every);
 
+    interop::finish_soak_resource_window().await;
     drop(processes);
     let v2ray_log = std::fs::read_to_string(v2ray.stop().unwrap()).unwrap();
     assert!(v2ray_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"));
