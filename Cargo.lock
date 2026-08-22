@@ -1518,8 +1518,6 @@ dependencies = [
 [[package]]
 name = "geiserx_ts_netstack_smoltcp_core"
 version = "0.43.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673500bfe7bb7608bf7e9060a65823b89495a4f03643114d76f4e2b34ac99872"
 dependencies = [
  "bytes",
  "flume",
