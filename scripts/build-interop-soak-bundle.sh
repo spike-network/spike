@@ -82,6 +82,23 @@ if [[ ",${tests_csv}," == *,interop_h2_connect_udp,* ]]; then
         "${go_builder_image}" \
         bash -lc 'test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5 && CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /output/h2-connect-udp-reference .'
 fi
+if [[ ",${tests_csv}," == *,interop_masque,* ]]; then
+    docker run --rm --platform linux/amd64 \
+        --volume "${source_root}:/source:ro" \
+        --volume "${auxiliary_root}:/output" \
+        "${go_builder_image}" \
+        bash -lc '
+            set -Eeuo pipefail
+            test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5
+            GOBIN=/output CGO_ENABLED=0 /usr/local/go/bin/go install github.com/quic-go/masque-go/cmd/proxy@v0.4.0
+            cd /source/testdata/interop/masque-reference
+            CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /output/masque-matrix-reference .
+            /usr/local/go/bin/go version -m /output/proxy | tee /output/masque-proxy.buildinfo
+            /usr/local/go/bin/go version -m /output/masque-matrix-reference | tee /output/masque-matrix-reference.buildinfo
+            awk '\''$2 == "github.com/quic-go/masque-go" && $3 == "v0.4.0" && $4 == "h1:7elD7yLRK2+84IUWtrfxqzJVu3o+6wNQzpOpBjlCGcU=" { found = 1 } END { exit !found }'\'' /output/masque-proxy.buildinfo
+            awk '\''$2 == "github.com/quic-go/masque-go" && $3 == "v0.4.0" && $4 == "h1:7elD7yLRK2+84IUWtrfxqzJVu3o+6wNQzpOpBjlCGcU=" { found = 1 } END { exit !found }'\'' /output/masque-matrix-reference.buildinfo
+        '
+fi
 if [[ ",${tests_csv}," == *,interop_trust_tunnel,* ]]; then
     trust_tunnel_archive="${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64.tar.gz"
     trust_tunnel_root="${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64"
@@ -128,6 +145,12 @@ if [[ -x "${auxiliary_root}/h2-connect-udp-reference" ]]; then
     install -m 0755 "${auxiliary_root}/h2-connect-udp-reference" \
         "${output}/testdata/interop/bin/h2-connect-udp-reference"
 fi
+for artifact in proxy masque-matrix-reference; do
+    if [[ -x "${auxiliary_root}/${artifact}" ]]; then
+        install -m 0755 "${auxiliary_root}/${artifact}" \
+            "${output}/testdata/interop/bin/${artifact}"
+    fi
+done
 if [[ -x "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" ]]; then
     install -m 0755 \
         "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" \
@@ -143,6 +166,14 @@ if [[ -x "${output}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
         "$(shasum -a 256 "${output}/testdata/interop/bin/h2-connect-udp-reference" | awk '{print $1}')" \
         "${go_builder_image}" >>"${output}/artifacts.tsv"
 fi
+for artifact in proxy masque-matrix-reference; do
+    if [[ -x "${output}/testdata/interop/bin/${artifact}" ]]; then
+        printf 'testdata/interop/bin/%s\t%s\t%s\n' \
+            "${artifact}" \
+            "$(shasum -a 256 "${output}/testdata/interop/bin/${artifact}" | awk '{print $1}')" \
+            "${go_builder_image}" >>"${output}/artifacts.tsv"
+    fi
+done
 if [[ -x "${output}/testdata/interop/bin/trusttunnel_endpoint" ]]; then
     printf 'testdata/interop/bin/trusttunnel_endpoint\t%s\tvendor-archive-sha256:%s\n' \
         "$(shasum -a 256 "${output}/testdata/interop/bin/trusttunnel_endpoint" | awk '{print $1}')" \

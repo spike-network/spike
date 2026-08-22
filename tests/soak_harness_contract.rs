@@ -166,6 +166,22 @@ fn bundle_builder_pins_and_exports_trust_tunnel_reference() {
 }
 
 #[test]
+fn bundle_builder_pins_and_exports_masque_references() {
+    for value in [
+        "github.com/quic-go/masque-go/cmd/proxy@v0.4.0",
+        "h1:7elD7yLRK2+84IUWtrfxqzJVu3o+6wNQzpOpBjlCGcU=",
+        "SPIKE_INTEROP_MASQUE_PROXY",
+        "SPIKE_INTEROP_MASQUE_MATRIX_REFERENCE",
+        "SPIKE_INTEROP_MASQUE_MATRIX_REFERENCE_LINUX_AMD64",
+    ] {
+        assert!(
+            BUNDLE_BUILDER.contains(value) || HARNESS.contains(value),
+            "missing {value}"
+        );
+    }
+}
+
+#[test]
 fn resource_stats_ignore_partial_final_process_batches() {
     let path = std::env::temp_dir().join(format!(
         "spike-soak-resource-stats-{}-{}.tsv",

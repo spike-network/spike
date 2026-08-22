@@ -162,7 +162,7 @@ impl MatrixReferenceProxy {
             port,
             fixture,
         };
-        proxy.wait_until_running().await;
+        proxy.wait_until_running(1).await;
         proxy
     }
 
@@ -179,7 +179,7 @@ impl MatrixReferenceProxy {
             port,
             fixture,
         };
-        proxy.wait_until_running().await;
+        proxy.wait_until_running(1).await;
         proxy
     }
 
@@ -213,9 +213,9 @@ impl MatrixReferenceProxy {
             .unwrap()
     }
 
-    async fn wait_until_running(&mut self) {
+    async fn wait_until_running(&mut self, minimum_starts: usize) {
         for _ in 0..150 {
-            if self.read_log().contains("listening on") {
+            if self.read_log().matches("listening on").count() >= minimum_starts {
                 return;
             }
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -234,6 +234,7 @@ impl MatrixReferenceProxy {
 
     async fn restart(&mut self) {
         self.stop_child();
+        let minimum_starts = self.read_log().matches("listening on").count() + 1;
         self.child = Self::spawn(
             &self.binary,
             &self.fixture,
@@ -241,7 +242,7 @@ impl MatrixReferenceProxy {
             &self.log_path,
             false,
         );
-        self.wait_until_running().await;
+        self.wait_until_running(minimum_starts).await;
     }
 
     fn read_log(&self) -> String {
@@ -528,10 +529,7 @@ impl UdpForwarder {
         let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = client_socket.local_addr().unwrap().port();
         let upstream_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        upstream_socket
-            .connect((Ipv4Addr::LOCALHOST, upstream_port))
-            .await
-            .unwrap();
+        let upstream = (Ipv4Addr::LOCALHOST, upstream_port);
         let forwarded = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&forwarded);
         let task = tokio::spawn(async move {
@@ -544,12 +542,18 @@ impl UdpForwarder {
                         let Ok((length, peer)) = received else { return; };
                         client_peer = Some(peer);
                         counter.fetch_add(1, Ordering::Relaxed);
-                        if upstream_socket.send(&client_buffer[..length]).await.is_err() {
-                            return;
+                        if upstream_socket.send_to(&client_buffer[..length], upstream).await.is_err() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
-                    received = upstream_socket.recv(&mut upstream_buffer) => {
-                        let Ok(length) = received else { return; };
+                    received = upstream_socket.recv_from(&mut upstream_buffer) => {
+                        let Ok((length, source)) = received else {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        };
+                        if source != upstream.into() {
+                            continue;
+                        }
                         if let Some(peer) = client_peer
                             && client_socket.send_to(&upstream_buffer[..length], peer).await.is_err()
                         {
@@ -857,11 +861,12 @@ async fn masque_h3_endurance() {
     assert!(hop_a.packet_count() > 0, "first hopping port was unused");
     assert!(hop_b.packet_count() > 0, "second hopping port was unused");
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -883,8 +888,9 @@ async fn masque_h3_endurance() {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             reference.restart().await;
             assert_tcp_round_trip(
                 process.http_port,
@@ -900,9 +906,12 @@ async fn masque_h3_endurance() {
                 .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
 
+    schedule.finish().await;
     let log = reference.read_log();
     let expected_tcp = 1 + iterations * concurrency + restarts;
     let expected_udp = iterations * concurrency + restarts;
@@ -916,8 +925,8 @@ async fn masque_h3_endurance() {
     );
     assert_eq!(
         log.matches("connection opened id=").count(),
-        2 * (restarts + 1),
-        "TCP and UDP scopes created unexpected extra QUIC sessions: {log}"
+        restarts + 1,
+        "workload opened unexpected additional QUIC sessions: {log}"
     );
 }
 
@@ -939,12 +948,13 @@ async fn masque_chained_datagram_endurance() {
         },
     )
     .await;
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
 
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -964,8 +974,9 @@ async fn masque_chained_datagram_endurance() {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             restart_container(&reference.service);
             reference
                 .service
@@ -987,9 +998,12 @@ async fn masque_chained_datagram_endurance() {
                 .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
 
+    schedule.finish().await;
     drop(process);
     let reference_log = std::fs::read_to_string(reference.service.stop().unwrap()).unwrap();
     assert!(
@@ -1003,8 +1017,8 @@ async fn masque_chained_datagram_endurance() {
     );
     assert_eq!(
         reference_log.matches("connection opened id=").count(),
-        2 * (restarts + 1),
-        "chained TCP and UDP scopes created unexpected extra QUIC sessions: {reference_log}"
+        restarts + 1,
+        "chained workload opened unexpected additional QUIC sessions: {reference_log}"
     );
     let _ = std::fs::remove_file(reference.binary);
     resources.finish();
@@ -1289,6 +1303,24 @@ fn build_matrix_reference_for(os: &str, architecture: &str) -> PathBuf {
 }
 
 fn build_matrix_reference_with_target(target: Option<(&str, &str)>) -> PathBuf {
+    let prebuilt = match target {
+        None => std::env::var_os("SPIKE_INTEROP_MASQUE_MATRIX_REFERENCE"),
+        Some(("linux", "amd64")) => {
+            std::env::var_os("SPIKE_INTEROP_MASQUE_MATRIX_REFERENCE_LINUX_AMD64")
+        }
+        Some(_) => None,
+    };
+    if let Some(prebuilt) = prebuilt {
+        let prebuilt = PathBuf::from(prebuilt);
+        assert!(
+            prebuilt.is_file(),
+            "prebuilt reference is not a file: {prebuilt:?}"
+        );
+        let binary = std::env::temp_dir().join(unique_name("masque-reference"));
+        std::fs::copy(prebuilt, &binary).unwrap();
+        return binary;
+    }
+
     let version = Command::new("go").arg("version").output().unwrap();
     assert!(version.status.success());
     assert!(
@@ -1296,7 +1328,7 @@ fn build_matrix_reference_with_target(target: Option<(&str, &str)>) -> PathBuf {
         "reference fixture requires {REFERENCE_GO_VERSION}: {}",
         String::from_utf8_lossy(&version.stdout)
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let reference = root.join("testdata/interop/masque-reference");
     let binary = std::env::temp_dir().join(unique_name("masque-reference"));
     let mut command = Command::new("go");
