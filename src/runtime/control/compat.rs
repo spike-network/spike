@@ -272,7 +272,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ss", CapabilityStatus::Partial),
     registered("snell", CapabilityStatus::Partial),
     registered("vmess", CapabilityStatus::Partial),
-    registered("trojan", CapabilityStatus::Partial),
+    registered("trojan", CapabilityStatus::Active),
     registered("tuic", CapabilityStatus::Partial),
     registered("tuic-v5", CapabilityStatus::Partial),
     registered("hysteria2", CapabilityStatus::Partial),
@@ -1344,9 +1344,13 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "built-in REJECT alias preserves its response and drop semantics",
         ),
-        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trojan" | "snell" | "anytls"
-        | "hysteria2" | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "masque" | "trust-tunnel"
-        | "ssh" | "wireguard" | "tailscale" | "external" => classified(
+        "trojan" => classified(
+            CapabilityStatus::Active,
+            "TLS, TCP, UDP, WebSocket, chaining, and recovery paths are qualified",
+        ),
+        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "snell" | "anytls" | "hysteria2"
+        | "tuic" | "tuic-v5" | "vmess" | "h2-connect" | "masque" | "trust-tunnel" | "ssh"
+        | "wireguard" | "tailscale" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
