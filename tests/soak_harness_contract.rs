@@ -163,6 +163,16 @@ fn soak_harness_exposes_required_endurance_controls() {
 }
 
 #[test]
+fn soak_harness_stops_after_a_failed_round() {
+    assert!(HARNESS.contains("round_has_failures()"));
+    assert!(
+        HARNESS
+            .contains("if ((runner_failure_count != 0)) || round_has_failures \"${round}\"; then")
+    );
+    assert!(HARNESS.contains("NR > 1 && $7 != \"passed\" { failed = 1 }"));
+}
+
+#[test]
 fn bundle_builder_pins_and_exports_h2_udp_reference() {
     assert!(BUNDLE_BUILDER.contains(
         "golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"

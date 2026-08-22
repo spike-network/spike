@@ -817,6 +817,21 @@ wait_for_all_jobs() {
     running_jobs=()
 }
 
+round_has_failures() {
+    local target_round="$1"
+    local result_file
+    for result_file in "${campaign_dir}/round-$(printf '%04d' "${target_round}")"/*/result.tsv; do
+        [[ -f "${result_file}" ]] || continue
+        if awk -F '\t' '
+            NR > 1 && $7 != "passed" { failed = 1 }
+            END { exit(failed ? 0 : 1) }
+        ' "${result_file}"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 cleanup_campaign() {
     local pid
     local run_id
@@ -965,6 +980,9 @@ while true; do
         running_jobs+=("$!")
     done
     wait_for_all_jobs
+    if ((runner_failure_count != 0)) || round_has_failures "${round}"; then
+        break
+    fi
     round=$((round + 1))
 done
 
