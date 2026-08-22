@@ -277,7 +277,8 @@ fn wireguard_endurance_uses_one_duration_and_resource_window() {
         "schedule.finish().await",
         "drop(direct)",
         "drop(chained)",
-        "drop(refreshing)",
+        "let chained_client = KeyPair::generate()",
+        "Some(endpoint_dns.address)",
     ] {
         assert!(body.contains(value), "missing {value}");
     }
@@ -287,7 +288,7 @@ fn wireguard_endurance_uses_one_duration_and_resource_window() {
             .contains("testdata/interop/shadowsocks-rust-aes128.json")
     );
     let final_marker = body.find("schedule.finish().await").unwrap();
-    for process_drop in ["drop(direct)", "drop(chained)", "drop(refreshing)"] {
+    for process_drop in ["drop(direct)", "drop(chained)"] {
         assert!(
             body.find(process_drop).unwrap() > final_marker,
             "{process_drop} precedes final resource marker"

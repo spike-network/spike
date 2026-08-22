@@ -162,6 +162,7 @@ impl TestFiles {
         peers: &[ProfilePeer<'_>],
         dns_server: Ipv4Addr,
         underlying: bool,
+        endpoint_dns: Option<SocketAddr>,
     ) -> PathBuf {
         let profile = self.directory.join(format!("{name}.conf"));
         let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);
@@ -177,6 +178,9 @@ impl TestFiles {
         } else {
             ""
         };
+        let general = endpoint_dns.map_or_else(String::new, |server| {
+            format!("[General]\nencrypted-dns-server = tcp://{server}\nipv6 = true\n\n")
+        });
         let peers = peers
             .iter()
             .map(|peer| {
@@ -193,7 +197,7 @@ impl TestFiles {
         std::fs::write(
             &profile,
             format!(
-                "[Proxy]\n\
+                "{general}[Proxy]\n\
                  {underlay}\
                  Reference = wireguard, section-name=reference{underlying_parameter}\n\
                  \n\
@@ -749,11 +753,11 @@ async fn wireguard_l3_endurance() {
 
     let server_a = KeyPair::generate();
     let server_b = KeyPair::generate();
-    let client = KeyPair::generate();
+    let direct_client = KeyPair::generate();
     let psk_a = rand::random::<[u8; 32]>();
     let psk_b = rand::random::<[u8; 32]>();
-    let files_a = TestFiles::new(&server_a, &client, &psk_a);
-    let files_b = TestFiles::new(&server_b, &client, &psk_b);
+    let files_a = TestFiles::new(&server_a, &direct_client, &psk_a);
+    let files_b = TestFiles::new(&server_b, &direct_client, &psk_b);
     let bridge_gateway = network.host_gateway().unwrap();
     let server_a_service = start_wireguard_server(
         &network,
@@ -775,17 +779,23 @@ async fn wireguard_l3_endurance() {
         .unwrap();
     wait_for_wireguard(&server_a_service);
     wait_for_wireguard(&server_b_service);
+    let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
+    let endpoint_relay = EndpointRelay::start(
+        endpoint_a.port(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint_a.port())),
+    )
+    .await;
 
     let route_a = format!("{origin_ip}/32,{udp_echo_ip}/32");
     let route_b = format!("{dns_ip}/32");
     let direct_profile = files_a.multi_peer_profile(
         "direct-endurance",
-        &client.private,
+        &direct_client.private,
         &[
             ProfilePeer {
                 public_key: &server_a.public,
                 preshared_key: &psk_a,
-                endpoint_host: endpoint_a.ip().to_string(),
+                endpoint_host: WG_REFRESH_NAME.to_string(),
                 endpoint_port: endpoint_a.port(),
                 allowed_ips: route_a.clone(),
             },
@@ -799,6 +809,7 @@ async fn wireguard_l3_endurance() {
         ],
         dns_ip,
         false,
+        Some(endpoint_dns.address),
     );
     let direct = SpikeProcess::start(direct_profile, None).await;
 
@@ -820,26 +831,53 @@ async fn wireguard_l3_endurance() {
         .wait_for_udp(8388, Duration::from_secs(20))
         .unwrap()
         .port();
-    let chained_endpoint_a = server_a_service
+    let chained_server_a = KeyPair::generate();
+    let chained_server_b = KeyPair::generate();
+    let chained_client = KeyPair::generate();
+    let chained_psk_a = rand::random::<[u8; 32]>();
+    let chained_psk_b = rand::random::<[u8; 32]>();
+    let chained_files_a = TestFiles::new(&chained_server_a, &chained_client, &chained_psk_a);
+    let chained_files_b = TestFiles::new(&chained_server_b, &chained_client, &chained_psk_b);
+    let chained_server_a_service = start_wireguard_server(
+        &network,
+        "wireguard-endurance-chained-server-a",
+        &chained_files_a,
+        &bridge_gateway,
+    );
+    let chained_server_b_service = start_wireguard_server(
+        &network,
+        "wireguard-endurance-chained-server-b",
+        &chained_files_b,
+        &bridge_gateway,
+    );
+    chained_server_a_service
+        .wait_for_udp(WG_PORT, Duration::from_secs(30))
+        .unwrap();
+    chained_server_b_service
+        .wait_for_udp(WG_PORT, Duration::from_secs(30))
+        .unwrap();
+    wait_for_wireguard(&chained_server_a_service);
+    wait_for_wireguard(&chained_server_b_service);
+    let chained_endpoint_a = chained_server_a_service
         .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
         .unwrap();
-    let chained_endpoint_b = server_b_service
+    let chained_endpoint_b = chained_server_b_service
         .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
         .unwrap();
-    let chained_profile = files_a.multi_peer_profile(
+    let chained_profile = chained_files_a.multi_peer_profile(
         "chained-endurance",
-        &client.private,
+        &chained_client.private,
         &[
             ProfilePeer {
-                public_key: &server_a.public,
-                preshared_key: &psk_a,
+                public_key: &chained_server_a.public,
+                preshared_key: &chained_psk_a,
                 endpoint_host: WG_ENDPOINT_NAME.to_string(),
                 endpoint_port: chained_endpoint_a,
                 allowed_ips: route_a,
             },
             ProfilePeer {
-                public_key: &server_b.public,
-                preshared_key: &psk_b,
+                public_key: &chained_server_b.public,
+                preshared_key: &chained_psk_b,
                 endpoint_host: WG_ENDPOINT_NAME.to_string(),
                 endpoint_port: chained_endpoint_b,
                 allowed_ips: route_b,
@@ -847,30 +885,13 @@ async fn wireguard_l3_endurance() {
         ],
         dns_ip,
         true,
+        None,
     );
     let chained = SpikeProcess::start(chained_profile, Some(shadowsocks_port)).await;
 
-    let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
-    let endpoint_relay = EndpointRelay::start(
-        endpoint_a.port(),
-        SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint_a.port())),
-    )
-    .await;
-    let refresh_profile = files_a.profile(
-        "endpoint-refresh-endurance",
-        &client.private,
-        &server_a.public,
-        &psk_a,
-        WG_REFRESH_NAME,
-        endpoint_a.port(),
-        dns_ip,
-        false,
-        Some(endpoint_dns.address),
-    );
-    let refreshing = SpikeProcess::start(refresh_profile, None).await;
     let concurrency = interop::soak_concurrency();
     for _ in 0..concurrency {
-        assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+        assert_http_round_trip(direct.http_port, &origin_ip.to_string()).await;
     }
     assert_eq!(endpoint_relay.forwarded(), 0);
     let initial_queries = endpoint_dns.query_count();
@@ -887,7 +908,7 @@ async fn wireguard_l3_endurance() {
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
     for _ in 0..concurrency {
-        assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
+        assert_http_round_trip(direct.http_port, &origin_ip.to_string()).await;
     }
     assert!(
         endpoint_relay.forwarded() > 0,
@@ -916,7 +937,6 @@ async fn wireguard_l3_endurance() {
                 iteration,
                 concurrency,
             ),
-            run_http_workload_iteration(refreshing.http_port, origin_ip, concurrency),
         );
         schedule.complete_iteration();
         schedule.begin_measurement_if_ready().await;
@@ -926,9 +946,13 @@ async fn wireguard_l3_endurance() {
 
     drop(direct);
     drop(chained);
-    drop(refreshing);
 
-    for service in [&server_a_service, &server_b_service] {
+    for service in [
+        &server_a_service,
+        &server_b_service,
+        &chained_server_a_service,
+        &chained_server_b_service,
+    ] {
         let show = wireguard_show(service);
         assert!(
             show.contains("latest handshake") && show.contains("transfer:"),
@@ -939,14 +963,20 @@ async fn wireguard_l3_endurance() {
     assert!(shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"));
     let server_a_log = std::fs::read_to_string(server_a_service.stop().unwrap()).unwrap();
     let server_b_log = std::fs::read_to_string(server_b_service.stop().unwrap()).unwrap();
+    let chained_server_a_log =
+        std::fs::read_to_string(chained_server_a_service.stop().unwrap()).unwrap();
+    let chained_server_b_log =
+        std::fs::read_to_string(chained_server_b_service.stop().unwrap()).unwrap();
     assert!(server_a_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
     assert!(server_b_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
+    assert!(chained_server_a_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
+    assert!(chained_server_b_log.contains("wireguard:1.0.20260223-r0-ls120@sha256:"));
     let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
     assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
     let dns_log = std::fs::read_to_string(dns.stop().unwrap()).unwrap();
     assert!(dns_log.contains("nicolaka/netshoot:v0.14@sha256:"));
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(origin_log.matches("GET / HTTP/1.1").count() >= (3 * iterations + 2) * concurrency);
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= (2 * iterations + 2) * concurrency);
     network.stop().unwrap();
 }
 
@@ -1016,18 +1046,6 @@ async fn run_l3_workload_iteration(
     }
     let payload = workload_payload(iteration, 0, 1300);
     assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
-}
-
-async fn run_http_workload_iteration(http_port: u16, origin_ip: Ipv4Addr, concurrency: usize) {
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..concurrency {
-        tasks.spawn(async move {
-            assert_http_round_trip(http_port, &origin_ip.to_string()).await;
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        result.unwrap();
-    }
 }
 
 fn workload_payload(iteration: usize, operation: usize, length: usize) -> Vec<u8> {
