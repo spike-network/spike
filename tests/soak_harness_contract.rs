@@ -282,6 +282,10 @@ fn wireguard_endurance_uses_one_duration_and_resource_window() {
         assert!(body.contains(value), "missing {value}");
     }
     assert!(!body.contains("interop::soak_iterations()"));
+    assert!(
+        include_str!("interop_wireguard.rs")
+            .contains("testdata/interop/shadowsocks-rust-aes128.json")
+    );
     let final_marker = body.find("schedule.finish().await").unwrap();
     for process_drop in ["drop(direct)", "drop(chained)", "drop(refreshing)"] {
         assert!(

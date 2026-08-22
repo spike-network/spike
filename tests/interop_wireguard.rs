@@ -528,7 +528,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
         .extra_host(WG_ENDPOINT_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(8388))
         .mount_read_only(
-            root.join("testdata/interop/shadowsocks-rust.json"),
+            root.join("testdata/interop/shadowsocks-rust-aes128.json"),
             "/etc/shadowsocks-rust/config.json",
         ),
     )
@@ -811,7 +811,7 @@ async fn wireguard_l3_endurance() {
         .extra_host(WG_ENDPOINT_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(8388))
         .mount_read_only(
-            root.join("testdata/interop/shadowsocks-rust.json"),
+            root.join("testdata/interop/shadowsocks-rust-aes128.json"),
             "/etc/shadowsocks-rust/config.json",
         ),
     )
