@@ -528,14 +528,12 @@ impl H3Session {
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
                 Ok(result) => result.context("send HTTP/3 CONNECT request")?,
                 Err(_) => {
-                    self.retire("CONNECT request timed out");
                     anyhow::bail!("HTTP/3 CONNECT request timed out after {timeout:?}");
                 }
             };
         let response = match tokio::time::timeout(timeout, request_stream.recv_response()).await {
             Ok(result) => result.context("receive HTTP/3 CONNECT response")?,
             Err(_) => {
-                self.retire("CONNECT response timed out");
                 anyhow::bail!("HTTP/3 CONNECT response timed out after {timeout:?}");
             }
         };
@@ -564,7 +562,6 @@ impl H3Session {
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
                 Ok(result) => result.context("send HTTP/3 CONNECT-UDP request")?,
                 Err(_) => {
-                    self.retire("CONNECT-UDP request timed out");
                     anyhow::bail!("HTTP/3 CONNECT-UDP request timed out after {timeout:?}");
                 }
             };
@@ -583,7 +580,6 @@ impl H3Session {
             }
             Err(_) => {
                 self.remove_datagram_flow(quarter_stream_id);
-                self.retire("CONNECT-UDP response timed out");
                 anyhow::bail!("HTTP/3 CONNECT-UDP response timed out after {timeout:?}");
             }
         };
@@ -1345,6 +1341,137 @@ mod tests {
         })
         .await
         .expect("HTTP/3 request transport recovery test timed out");
+    }
+
+    #[tokio::test]
+    async fn pooled_request_timeout_preserves_established_streams() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let first = endpoint
+                    .accept()
+                    .await
+                    .expect("first client did not connect")
+                    .await
+                    .expect("first QUIC handshake failed");
+                let first_guard = first.clone();
+                let mut first_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(first))
+                        .await
+                        .unwrap();
+                let resolver = first_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing established CONNECT request");
+                let (_, mut established) = resolver.resolve_request().await.unwrap();
+                established
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+                let established_task = tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    while let Some(mut data) = established.recv_data().await.unwrap() {
+                        while data.has_remaining() {
+                            let chunk = data.chunk();
+                            received.extend_from_slice(chunk);
+                            let length = chunk.len();
+                            data.advance(length);
+                        }
+                    }
+                    established.send_data(Bytes::from(received)).await.unwrap();
+                    established.finish().await.unwrap();
+                });
+
+                let resolver = first_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing slow CONNECT request");
+                let (_, slow) = resolver.resolve_request().await.unwrap();
+                tokio::time::sleep(POOLED_OPEN_TIMEOUT + Duration::from_millis(250)).await;
+                drop(slow);
+
+                let replacement = endpoint
+                    .accept()
+                    .await
+                    .expect("replacement client did not connect")
+                    .await
+                    .expect("replacement QUIC handshake failed");
+                let replacement_guard = replacement.clone();
+                let mut replacement_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(replacement))
+                        .await
+                        .unwrap();
+                let resolver = replacement_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing replacement CONNECT request");
+                let (_, mut replacement_stream) = resolver.resolve_request().await.unwrap();
+                replacement_stream
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+
+                established_task.await.unwrap();
+                (
+                    endpoint,
+                    first_guard,
+                    first_h3,
+                    replacement_guard,
+                    replacement_h3,
+                )
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 2,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let mut established = open_stream(
+                &config,
+                "h3-pooled-timeout-preserves-streams-test",
+                tcp_connect_request("established.example.test", 443, None).unwrap(),
+                crate::runtime::outbound::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            let replacement_config = config.clone();
+            let replacement = tokio::spawn(async move {
+                open_stream(
+                    &replacement_config,
+                    "h3-pooled-timeout-preserves-streams-test",
+                    tcp_connect_request("slow.example.test", 443, None).unwrap(),
+                    crate::runtime::outbound::DialOptions::default(),
+                )
+                .await
+                .unwrap()
+            })
+            .await
+            .unwrap();
+
+            established.write_all(b"still-alive").await.unwrap();
+            established.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            established.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"still-alive");
+            drop(replacement);
+            server.await.unwrap();
+        })
+        .await
+        .expect("pooled HTTP/3 timeout isolation test timed out");
     }
 
     #[tokio::test]
