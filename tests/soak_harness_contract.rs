@@ -3,6 +3,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
+const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
 
 fn readonly_value(name: &str) -> String {
     let double_prefix = format!("readonly {name}=\"");
@@ -139,6 +140,16 @@ fn soak_harness_exposes_required_endurance_controls() {
     }
     assert!(HARNESS.contains("if ((warmup_seconds > 0)); then"));
     assert!(HARNESS.contains("unset SPIKE_INTEROP_SOAK_WARMUP_SECONDS"));
+}
+
+#[test]
+fn bundle_builder_pins_and_exports_h2_udp_reference() {
+    assert!(BUNDLE_BUILDER.contains(
+        "golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"
+    ));
+    assert!(BUNDLE_BUILDER.contains("CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath"));
+    assert!(BUNDLE_BUILDER.contains("artifacts.tsv"));
+    assert!(HARNESS.contains("SPIKE_INTEROP_H2_CONNECT_UDP_REFERENCE"));
 }
 
 #[test]

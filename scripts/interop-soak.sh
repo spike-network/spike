@@ -663,6 +663,11 @@ run_case() (
     if [[ -n "${prebuilt_dir}" ]]; then
         export SPIKE_INTEROP_SPIKE_BINARY="${prebuilt_dir}/spike"
         export SPIKE_INTEROP_MANIFEST_DIR="${prebuilt_dir}"
+        if [[ -x "${prebuilt_dir}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
+            export SPIKE_INTEROP_H2_CONNECT_UDP_REFERENCE="${prebuilt_dir}/testdata/interop/bin/h2-connect-udp-reference"
+        else
+            unset SPIKE_INTEROP_H2_CONNECT_UDP_REFERENCE
+        fi
     fi
 
     printf '\n[%s] round=%d suite=%s workloads=%s\n' \

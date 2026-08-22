@@ -1,10 +1,14 @@
 #![cfg(feature = "interop-h2-connect")]
 
+#[path = "support/interop.rs"]
+mod interop;
+
 use spike_core::runtime::h2_connect_interop::{DialOptions, H2ConnectConfig, dial_h2_connect_udp};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 const REFERENCE_GO_VERSION: &str = "go1.26.5";
@@ -12,6 +16,7 @@ const REFERENCE_GO_VERSION: &str = "go1.26.5";
 struct ReferenceServer {
     child: Child,
     binary: PathBuf,
+    owns_binary: bool,
     log_path: PathBuf,
     port: u16,
     certificate: PathBuf,
@@ -20,30 +25,41 @@ struct ReferenceServer {
 
 impl ReferenceServer {
     async fn start(advertise: bool, fragment_output: bool) -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = interop::manifest_dir();
         let reference = root.join("testdata/interop/h2-connect-udp-reference");
         let certificate = root.join("testdata/interop/hy2-server.crt");
         let private_key = root.join("testdata/interop/hy2-server.key");
-        let binary = std::env::temp_dir().join(unique_name("h2-connect-udp-reference"));
-        let version = Command::new("go").arg("version").output().unwrap();
-        assert!(version.status.success());
-        assert!(
-            String::from_utf8_lossy(&version.stdout).contains(REFERENCE_GO_VERSION),
-            "reference fixture requires {REFERENCE_GO_VERSION}: {}",
-            String::from_utf8_lossy(&version.stdout)
-        );
-        let build = Command::new("go")
-            .current_dir(&reference)
-            .args(["build", "-trimpath", "-o"])
-            .arg(&binary)
-            .arg(".")
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "reference build failed: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
+        let (binary, owns_binary) =
+            if let Some(binary) = std::env::var_os("SPIKE_INTEROP_H2_CONNECT_UDP_REFERENCE") {
+                let binary = PathBuf::from(binary);
+                assert!(
+                    binary.is_file(),
+                    "prebuilt reference is not a file: {binary:?}"
+                );
+                (binary, false)
+            } else {
+                let binary = std::env::temp_dir().join(unique_name("h2-connect-udp-reference"));
+                let version = Command::new("go").arg("version").output().unwrap();
+                assert!(version.status.success());
+                assert!(
+                    String::from_utf8_lossy(&version.stdout).contains(REFERENCE_GO_VERSION),
+                    "reference fixture requires {REFERENCE_GO_VERSION}: {}",
+                    String::from_utf8_lossy(&version.stdout)
+                );
+                let build = Command::new("go")
+                    .current_dir(&reference)
+                    .args(["build", "-trimpath", "-o"])
+                    .arg(&binary)
+                    .arg(".")
+                    .output()
+                    .unwrap();
+                assert!(
+                    build.status.success(),
+                    "reference build failed: {}",
+                    String::from_utf8_lossy(&build.stderr)
+                );
+                (binary, true)
+            };
 
         let port = reserve_tcp_port();
         let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
@@ -70,6 +86,7 @@ impl ReferenceServer {
         let mut server = Self {
             child,
             binary,
+            owns_binary,
             log_path,
             port,
             certificate,
@@ -126,10 +143,72 @@ impl ReferenceServer {
     }
 }
 
+struct SpikeProcess {
+    child: Child,
+    profile: PathBuf,
+    socks_port: u16,
+}
+
+impl SpikeProcess {
+    async fn start(reference_port: u16) -> Self {
+        let profile = write_spike_profile(reference_port);
+        let http_port = reserve_tcp_port();
+        let socks_port = reserve_tcp_port();
+        let child = Command::new(interop::spike_binary())
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--http-port",
+                &http_port.to_string(),
+                "--socks-port",
+                &socks_port.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = Self {
+            child,
+            profile,
+            socks_port,
+        };
+        process.wait_until_ready().await;
+        process
+    }
+
+    async fn wait_until_ready(&mut self) {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port));
+        for _ in 0..200 {
+            if TcpStream::connect(address).await.is_ok() {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("Spike exited before listener startup: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("Spike SOCKS5 listener on {address} did not become ready");
+    }
+}
+
+impl Drop for SpikeProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
+}
+
 impl Drop for ReferenceServer {
     fn drop(&mut self) {
         self.stop_child();
-        let _ = std::fs::remove_file(&self.binary);
+        if self.owns_binary {
+            let _ = std::fs::remove_file(&self.binary);
+        }
     }
 }
 
@@ -256,73 +335,102 @@ async fn h2_connect_udp_rejects_auth_and_missing_extended_connect() {
 async fn h2_connect_udp_endurance() {
     let mut reference = ReferenceServer::start(true, true).await;
     let echo = UdpEcho::start().await;
-    let config = config(reference.port, "mock-pass");
-    let iterations = soak_iterations();
-    let concurrency = soak_concurrency();
-    let restart_every = soak_restart_every();
+    let process = SpikeProcess::start(reference.port).await;
+    let mut schedule = interop::SoakSchedule::start().await;
+    let concurrency = interop::soak_concurrency();
+    let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
 
-    for iteration in 0..iterations {
-        let mut tunnels = Vec::with_capacity(concurrency);
-        for _ in 0..concurrency {
-            tunnels.push(
-                dial_h2_connect_udp(&config, "127.0.0.1", echo.port, DialOptions::default())
-                    .await
-                    .unwrap(),
-            );
-        }
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
-        for (operation, tunnel) in tunnels.into_iter().enumerate() {
+        for operation in 0..concurrency {
+            let socks_port = process.socks_port;
+            let echo_port = echo.port;
             tasks.spawn(async move {
-                let (mut send, mut receive) = tunnel.split();
                 let payload = format!("h2-udp-endurance-{iteration}-{operation}").into_bytes();
-                send.send_datagram(&payload).await.unwrap();
-                assert_eq!(receive.recv_datagram().await.unwrap(), payload);
+                assert_socks5_udp_round_trip(socks_port, echo_port, &payload).await;
             });
         }
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             reference.restart();
             reference.wait_after_restart().await;
-            let tunnel =
-                dial_h2_connect_udp(&config, "127.0.0.1", echo.port, DialOptions::default())
-                    .await
-                    .unwrap();
-            let (mut send, mut receive) = tunnel.split();
-            send.send_datagram(b"restart-recovery").await.unwrap();
-            assert_eq!(receive.recv_datagram().await.unwrap(), b"restart-recovery");
+            assert_socks5_udp_round_trip(process.socks_port, echo.port, b"restart-recovery").await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
+    schedule.finish().await;
+    drop(process);
 }
 
-fn soak_concurrency() -> usize {
-    positive_env("SPIKE_INTEROP_SOAK_CONCURRENCY", 8)
+async fn assert_socks5_udp_round_trip(socks_port: u16, echo_port: u16, payload: &[u8]) {
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
+        .await
+        .unwrap();
+    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0_u8; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [0x05, 0x00]);
+
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let relay_port = read_socks5_reply_port(&mut control).await;
+    let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+    packet.extend_from_slice(&echo_port.to_be_bytes());
+    packet.extend_from_slice(payload);
+    client
+        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
+        .await
+        .unwrap();
+
+    let mut response = vec![0_u8; 65_535];
+    let length = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
+        .await
+        .expect("h2 CONNECT-UDP response timed out")
+        .unwrap();
+    response.truncate(length);
+    assert!(response.len() >= 10 && response[..4] == [0x00, 0x00, 0x00, 0x01]);
+    assert_eq!(&response[10..], payload);
 }
 
-fn soak_iterations() -> usize {
-    positive_env("SPIKE_INTEROP_SOAK_ITERATIONS", 10)
+async fn read_socks5_reply_port(control: &mut TcpStream) -> u16 {
+    let mut head = [0_u8; 4];
+    control.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[..3], [0x05, 0x00, 0x00]);
+    let address_length = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        address_type => panic!("unexpected SOCKS5 reply address type {address_type}"),
+    };
+    let mut address_and_port = vec![0_u8; address_length + 2];
+    control.read_exact(&mut address_and_port).await.unwrap();
+    u16::from_be_bytes([
+        address_and_port[address_length],
+        address_and_port[address_length + 1],
+    ])
 }
 
-fn soak_restart_every() -> usize {
-    positive_env("SPIKE_INTEROP_SOAK_RESTART_EVERY", 5)
-}
-
-fn positive_env(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .map(|value| {
-            value
-                .parse::<usize>()
-                .ok()
-                .filter(|value| *value > 0)
-                .unwrap_or_else(|| panic!("{name} must be a positive integer"))
-        })
-        .unwrap_or(default)
+fn write_spike_profile(reference_port: u16) -> PathBuf {
+    let path = std::env::temp_dir().join(unique_name("spike.conf"));
+    std::fs::write(
+        &path,
+        format!(
+            "[General]\nloglevel = error\n[Proxy]\nReference = h2-connect, 127.0.0.1, {reference_port}, username=mock-user, password=mock-pass, sni=hysteria.test, skip-cert-verify=true, udp-relay=true, max-streams=8\n[Rule]\nFINAL,Reference\n"
+        ),
+    )
+    .unwrap();
+    path
 }
 
 fn config(port: u16, password: &str) -> H2ConnectConfig {

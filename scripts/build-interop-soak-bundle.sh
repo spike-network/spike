@@ -7,9 +7,10 @@ readonly features="${SPIKE_SOAK_BUILD_FEATURES:-interop-trojan,interop-anytls}"
 readonly tests_csv="${SPIKE_SOAK_BUILD_TESTS:-interop_trojan,interop_anytls}"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly builder_image="${SPIKE_SOAK_BUILDER_IMAGE:-spike-soak-builder:rust-1.97.1-node-26}"
+readonly go_builder_image="golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"
 readonly build_root="target/interop-soak-build/${target}"
 
-for command_name in docker jq install cp git; do
+for command_name in docker jq install cp git shasum; do
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         printf 'required command is unavailable: %s\n' "${command_name}" >&2
         exit 2
@@ -36,6 +37,9 @@ fi
 mkdir -p "${build_root}"
 readonly source_root="$(pwd -P)"
 readonly build_root_absolute="${source_root}/${build_root}"
+readonly auxiliary_root="${build_root_absolute}/auxiliary"
+rm -rf "${auxiliary_root}"
+mkdir -p "${auxiliary_root}"
 build_args=(
     build
     --release
@@ -69,6 +73,15 @@ docker run --rm --platform linux/amd64 \
         exec cargo "$@"
     ' bash "${build_args[@]}" >"${artifact_log}"
 
+if [[ ",${tests_csv}," == *,interop_h2_connect_udp,* ]]; then
+    docker run --rm --platform linux/amd64 \
+        --volume "${source_root}:/source:ro" \
+        --volume "${auxiliary_root}:/output" \
+        --workdir /source/testdata/interop/h2-connect-udp-reference \
+        "${go_builder_image}" \
+        bash -lc 'test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5 && CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /output/h2-connect-udp-reference .'
+fi
+
 if [[ -e "${output}" && ! -f "${output}/.spike-soak-bundle" ]]; then
     printf 'refusing to replace directory not owned by the bundle builder: %s\n' \
         "${output}" >&2
@@ -93,8 +106,19 @@ install -m 0755 scripts/interop-soak.sh "${output}/interop-soak.sh"
 install -m 0644 scripts/interop-soak-resource-stats.awk \
     "${output}/interop-soak-resource-stats.awk"
 cp -R testdata/interop "${output}/testdata/interop"
+mkdir -p "${output}/testdata/interop/bin"
+if [[ -x "${auxiliary_root}/h2-connect-udp-reference" ]]; then
+    install -m 0755 "${auxiliary_root}/h2-connect-udp-reference" \
+        "${output}/testdata/interop/bin/h2-connect-udp-reference"
+fi
 touch "${output}/.spike-soak-bundle"
 printf 'commit\ttarget\tfeatures\ttests\n%s\t%s\t%s\t%s\n' \
     "$(git rev-parse HEAD)" "${target}" "${features}" "${tests_csv}" \
     >"${output}/bundle.tsv"
+printf 'artifact\tsha256\tbuilder\n' >"${output}/artifacts.tsv"
+if [[ -x "${output}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
+    printf 'testdata/interop/bin/h2-connect-udp-reference\t%s\t%s\n' \
+        "$(shasum -a 256 "${output}/testdata/interop/bin/h2-connect-udp-reference" | awk '{print $1}')" \
+        "${go_builder_image}" >>"${output}/artifacts.tsv"
+fi
 printf 'Linux soak bundle: %s\n' "${output}"

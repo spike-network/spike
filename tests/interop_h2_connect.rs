@@ -309,6 +309,7 @@ async fn h2_connect_mux_endurance() {
         ),
     )
     .unwrap();
+    let published_port = reserve_tcp_port();
     let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "h2-connect-endurance-server",
@@ -316,21 +317,23 @@ async fn h2_connect_mux_endurance() {
         )
         .network(&network)
         .network_alias(H2_HOST)
-        .publish(PublishedPort::tcp(H2_PORT))
+        .publish_host(PublishedPort::tcp(H2_PORT), "127.0.0.1", published_port)
         .command(["-DD", "-L", "http2://spike:interop-password@:8443"]),
     )
     .unwrap();
     proxy
         .wait_for_tcp(H2_PORT, Duration::from_secs(30))
         .unwrap();
-    let mut server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
-    let mut process = SpikeProcess::start(server_port, PASSWORD).await;
-    let iterations = interop::soak_iterations();
+    let server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
+    assert_eq!(server_port, published_port);
+    let process = SpikeProcess::start(server_port, PASSWORD).await;
+    let mut schedule = interop::SoakSchedule::start().await;
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
 
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -352,24 +355,31 @@ async fn h2_connect_mux_endurance() {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             restart_service(&proxy);
             proxy.refresh_host_ports().unwrap();
             proxy
                 .wait_for_tcp(H2_PORT, Duration::from_secs(30))
                 .unwrap();
-            server_port = proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap();
-            process = SpikeProcess::start(server_port, PASSWORD).await;
+            assert_eq!(
+                proxy.host_port(PublishedPort::tcp(H2_PORT)).unwrap(),
+                server_port,
+                "h2 CONNECT restart changed the published endpoint"
+            );
             let mut tunnel = open_connect(process.http_port).await;
             let head = read_http_head(&mut tunnel).await;
             assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
             assert_origin_round_trip(&mut tunnel, "h2 endurance restart recovery").await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
 
+    schedule.finish().await;
     drop(process);
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(proxy_log.contains("gogost/gost:3.2.6@sha256:"));
