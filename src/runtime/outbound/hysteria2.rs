@@ -17,7 +17,7 @@ use crate::runtime::outbound::gecko::{self, GeckoReassembler};
 use crate::runtime::outbound::port_hopping::{
     PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
 };
-use crate::runtime::outbound::quic_session::SessionCache;
+use crate::runtime::outbound::quic_session::{ExclusiveLease, ExclusivePool, SessionCache};
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -38,6 +38,7 @@ use tracing::debug;
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
 const MAX_CACHED_SESSIONS: usize = 128;
+const MAX_READY_UDP_SESSIONS_PER_KEY: usize = 32;
 
 /// Dial options specific to Hysteria2.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,14 +86,38 @@ enum Hy2TcpOpen {
 }
 
 static SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2Session>> = OnceLock::new();
+static UDP_SESSION_POOL: OnceLock<ExclusivePool<Hy2SessionKey, Hy2UdpConn>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2Session> {
     SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
 }
 
+fn udp_session_pool() -> &'static ExclusivePool<Hy2SessionKey, Hy2UdpConn> {
+    UDP_SESSION_POOL
+        .get_or_init(|| ExclusivePool::new(MAX_CACHED_SESSIONS, MAX_READY_UDP_SESSIONS_PER_KEY))
+}
+
 /// Drop cached sessions whose runtime scope starts with `prefix`.
 pub(crate) fn clear_session_scopes(prefix: &str) {
     session_cache().retain(|key| !key.scope.starts_with(prefix));
+    udp_session_pool().retain(|key| !key.scope.starts_with(prefix));
+}
+
+fn session_key(
+    cfg: &Hy2Config,
+    dial_opts: crate::runtime::outbound::DialOptions,
+    scope: &str,
+    policy_transport: bool,
+) -> Hy2SessionKey {
+    Hy2SessionKey {
+        scope: scope.to_string(),
+        config: cfg.clone(),
+        ipv6: dial_opts.ipv6,
+        ip_version: dial_opts.ip_version,
+        interface: dial_opts.interface,
+        ecn: dial_opts.ecn,
+        policy_transport,
+    }
 }
 
 /// Open a TCP tunnel to `target_host:target_port` via Hysteria2.
@@ -133,15 +158,7 @@ async fn dial_hysteria2_inner(
     scope: &str,
     datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
-    let key = Hy2SessionKey {
-        scope: scope.to_string(),
-        config: cfg.clone(),
-        ipv6: dial_opts.ipv6,
-        ip_version: dial_opts.ip_version,
-        interface: dial_opts.interface,
-        ecn: dial_opts.ecn,
-        policy_transport: datagram.is_some(),
-    };
+    let key = session_key(cfg, dial_opts, scope, datagram.is_some());
     let cache = session_cache();
     let mut datagram = datagram;
     let cached = cache
@@ -324,20 +341,63 @@ pub struct Hy2UdpConn {
     next_pkt: u16,
 }
 
+pub(crate) struct Hy2UdpLease {
+    lease: ExclusiveLease<'static, Hy2SessionKey, Hy2UdpConn>,
+}
+
+impl Hy2UdpLease {
+    pub(crate) async fn connect(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        scope: &str,
+    ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, scope, None).await
+    }
+
+    pub(crate) async fn connect_over_policy(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        scope: &str,
+        datagram: PolicyDatagram,
+    ) -> Result<Self> {
+        Self::connect_inner(cfg, dial_opts, scope, Some(datagram)).await
+    }
+
+    async fn connect_inner(
+        cfg: &Hy2Config,
+        dial_opts: crate::runtime::outbound::DialOptions,
+        scope: &str,
+        datagram: Option<PolicyDatagram>,
+    ) -> Result<Self> {
+        let key = session_key(cfg, dial_opts, scope, datagram.is_some());
+        let mut lease = udp_session_pool().lease(key, Hy2UdpConn::is_reusable);
+        if !lease.has_value() {
+            lease.insert(Hy2UdpConn::connect_inner(cfg, dial_opts, datagram).await?);
+        }
+        lease.value_mut().begin_logical_session();
+        Ok(Self { lease })
+    }
+
+    pub(crate) async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
+        self.lease.value_mut().send(host, port, payload).await
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<(String, u16, Vec<u8>)> {
+        self.lease.value_mut().recv().await
+    }
+
+    pub(crate) fn release(mut self, reusable: bool) {
+        self.lease.value_mut().begin_logical_session();
+        self.lease.release(reusable);
+    }
+}
+
 impl Hy2UdpConn {
     pub async fn connect(
         cfg: &Hy2Config,
         dial_opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Self> {
         Self::connect_inner(cfg, dial_opts, None).await
-    }
-
-    pub(crate) async fn connect_over_policy(
-        cfg: &Hy2Config,
-        dial_opts: crate::runtime::outbound::DialOptions,
-        datagram: PolicyDatagram,
-    ) -> Result<Self> {
-        Self::connect_inner(cfg, dial_opts, Some(datagram)).await
     }
 
     async fn connect_inner(
@@ -393,6 +453,14 @@ impl Hy2UdpConn {
         })
     }
 
+    fn is_reusable(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+
+    fn begin_logical_session(&mut self) {
+        self.sessions.clear();
+    }
+
     pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
         let key = (host.to_string(), port);
         let sid = *self
@@ -417,19 +485,30 @@ impl Hy2UdpConn {
     }
 
     pub async fn recv(&self) -> Result<(String, u16, Vec<u8>)> {
-        let reply = self
-            .conn
-            .read_datagram()
-            .await
-            .context("hysteria2-udp read_datagram")?;
-        parse_hy2_udp_message(&reply)
+        loop {
+            let reply = self
+                .conn
+                .read_datagram()
+                .await
+                .context("hysteria2-udp read_datagram")?;
+            let (session_id, host, port, payload) = parse_hy2_udp_message_with_session(&reply)?;
+            if self
+                .sessions
+                .values()
+                .any(|candidate| *candidate == session_id)
+            {
+                return Ok((host, port, payload));
+            }
+            debug!(session_id, "hysteria2 ignored stale UDP session reply");
+        }
     }
 }
 
-fn parse_hy2_udp_message(reply: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+fn parse_hy2_udp_message_with_session(reply: &[u8]) -> Result<(u32, String, u16, Vec<u8>)> {
     if reply.len() < 8 {
         bail!("hysteria2-udp reply too short");
     }
+    let session_id = u32::from_be_bytes(reply[..4].try_into().unwrap());
     let mut off = 8;
     let (addr_len, n) = decode_varint_at(reply, off)?;
     off += n;
@@ -440,7 +519,7 @@ fn parse_hy2_udp_message(reply: &[u8]) -> Result<(String, u16, Vec<u8>)> {
         .context("hysteria2-udp addr utf8")?;
     off += addr_len as usize;
     let (host, port) = parse_host_port(addr)?;
-    Ok((host, port, reply[off..].to_vec()))
+    Ok((session_id, host, port, reply[off..].to_vec()))
 }
 
 fn parse_host_port(s: &str) -> Result<(String, u16)> {

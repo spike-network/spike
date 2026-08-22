@@ -12,7 +12,7 @@ use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, proxy_target_host};
-use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpConn};
+use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpLease};
 use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
     Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,
@@ -2606,7 +2606,16 @@ async fn run_outbound_session(
                 download_bandwidth_bps: down,
                 upload_bandwidth_bps: up,
             };
-            session_hy2(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
+            session_hy2(
+                reply_sink,
+                cfg,
+                underlying,
+                reuse_scope,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
         }
         Outbound::Tuic {
             server,
@@ -4515,29 +4524,40 @@ async fn session_hy2(
     reply_sink: UdpReplySink,
     cfg: Hy2Config,
     underlying: Option<PolicyDatagram>,
+    reuse_scope: String,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut conn = match underlying {
-        Some(underlying) => Hy2UdpConn::connect_over_policy(&cfg, opts, underlying).await?,
-        None => Hy2UdpConn::connect(&cfg, opts).await?,
+        Some(underlying) => {
+            Hy2UdpLease::connect_over_policy(&cfg, opts, &reuse_scope, underlying).await?
+        }
+        None => Hy2UdpLease::connect(&cfg, opts, &reuse_scope).await?,
     };
+    let mut sent = false;
+    let mut received = false;
+    let mut reusable = true;
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 if let Err(e) = conn.send(&host, port, &payload).await {
                     debug!(error = ?e, "hy2 udp send");
+                    reusable = false;
+                    break;
                 }
+                sent = true;
             }
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
                         reply_sink.send(&h, p, &data).await?;
+                        received = true;
                     }
                     Err(e) => {
                         debug!(error = ?e, "hy2 udp recv");
+                        reusable = false;
                         break;
                     }
                 }
@@ -4547,6 +4567,7 @@ async fn session_hy2(
             }
         }
     }
+    conn.release(reusable && (!sent || received));
     Ok(())
 }
 
