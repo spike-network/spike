@@ -392,9 +392,12 @@ async fn vmess_tcp_udp_endurance() {
         .network(&network)
         .network_alias(HOST_ECHO_NAME)
         .command([
-            "socat",
-            "UDP4-RECVFROM:7777,fork,reuseaddr",
-            "EXEC:/bin/cat",
+            "sh",
+            "-c",
+            "socat UDP4-RECVFROM:7777,fork,reuseaddr PIPE & \
+             socat UDP4-RECVFROM:7778,fork,reuseaddr PIPE & \
+             socat UDP4-RECVFROM:7779,fork,reuseaddr PIPE & \
+             exec socat UDP4-RECVFROM:7780,fork,reuseaddr PIPE",
         ]),
     )
     .unwrap();
@@ -463,11 +466,12 @@ async fn vmess_tcp_udp_endurance() {
                     .await;
                 });
                 let socks_port = process.socks_port;
+                let udp_port = 7777 + u16::try_from(index).unwrap();
                 operations.spawn(async move {
                     assert_udp_round_trip_to(
                         socks_port,
                         udp_address,
-                        7777,
+                        udp_port,
                         &format!("VMess endurance UDP mode {index} {iteration}/{operation}"),
                     )
                     .await;
