@@ -251,7 +251,7 @@ impl SpikeProcess {
             "spike-snell-v6-{}-{mode}-{tag}-{nonce}.stdout.log",
             std::process::id()
         ));
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",

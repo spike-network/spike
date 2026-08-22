@@ -87,7 +87,7 @@ impl SpikeProcess {
                 .unwrap()
                 .as_nanos()
         ));
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -177,7 +177,8 @@ impl Drop for SpikeProcess {
 async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
     let network = DockerNetwork::start("snell", false).unwrap();
     let udp_echo = UdpEcho::start().await;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
+    let root = root.as_path();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -482,7 +483,8 @@ async fn snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn snell_v1_v5_endurance() {
     let network = DockerNetwork::start("snell-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
+    let root = root.as_path();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "snell-endurance-origin",

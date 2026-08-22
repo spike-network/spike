@@ -110,7 +110,7 @@ impl SpikeProcess {
             underlying_port,
         );
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -201,7 +201,8 @@ impl Drop for UdpEcho {
 #[ignore = "requires Docker; run only in the dedicated VMess interop job"]
 async fn vmess_tcp_websocket_and_udp_interoperate() {
     let network = DockerNetwork::start("vmess", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
+    let root = root.as_path();
 
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -368,7 +369,8 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn vmess_tcp_udp_endurance() {
     let network = DockerNetwork::start("vmess-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
+    let root = root.as_path();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "vmess-endurance-origin",
