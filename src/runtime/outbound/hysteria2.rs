@@ -80,6 +80,7 @@ struct Hy2SessionKey {
 struct Hy2Session {
     conn: Connection,
     _endpoint: Endpoint,
+    _auth: H3AuthGuard,
 }
 
 enum Hy2TcpOpen {
@@ -306,11 +307,12 @@ async fn connect_session(
         .with_context(|| format!("hysteria2 quic handshake {addr}"))?;
 
     // HTTP/3 auth on this connection
-    auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
+    let auth = auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
 
     Ok(Hy2Session {
         conn,
         _endpoint: endpoint,
+        _auth: auth,
     })
 }
 
@@ -338,6 +340,7 @@ pub async fn udp_exchange(
 pub struct Hy2UdpConn {
     conn: Connection,
     _endpoint: Endpoint,
+    _auth: H3AuthGuard,
     /// dest → session id
     sessions: std::collections::HashMap<(String, u16), u32>,
     next_pkt: u16,
@@ -491,10 +494,11 @@ impl Hy2UdpConn {
             .with_context(|| format!("hysteria2-udp connect setup {addr}"))?
             .await
             .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
-        auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
+        let auth = auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
         Ok(Self {
             conn,
             _endpoint: endpoint,
+            _auth: auth,
             sessions: std::collections::HashMap::new(),
             next_pkt: 1,
         })
@@ -985,7 +989,25 @@ fn make_client_config(
 }
 
 /// HTTP/3 POST /auth — status must be 233.
-async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -> Result<()> {
+struct H3AuthGuard {
+    driver: tokio::task::JoinHandle<()>,
+    request_keeper: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for H3AuthGuard {
+    fn drop(&mut self) {
+        if let Some(request_keeper) = self.request_keeper.take() {
+            request_keeper.abort();
+        }
+        self.driver.abort();
+    }
+}
+
+async fn auth_h3(
+    conn: &Connection,
+    password: &str,
+    download_bps: Option<u64>,
+) -> Result<H3AuthGuard> {
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) = h3::client::new(h3_conn).await.context("h3 client new")?;
 
@@ -997,6 +1019,10 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
         })
         .await;
     });
+    let mut guard = H3AuthGuard {
+        driver,
+        request_keeper: None,
+    };
 
     let mut padding = [0u8; 16];
     rand::rng().fill(&mut padding);
@@ -1035,13 +1061,6 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
         .is_some()
     {}
 
-    // Hysteria uses HTTP/3 only for authentication, then switches to its own
-    // QUIC streams and datagrams. Stop the H3 driver so it cannot consume
-    // those streams, and wait for cancellation before `send_request` drops:
-    // the last request handle wakes a live driver to close the connection.
-    driver.abort();
-    let _ = driver.await;
-
     if status.as_u16() != AUTH_STATUS_OK {
         // Also accept as StatusCode if somehow mapped
         if u16::from(status) != AUTH_STATUS_OK {
@@ -1051,8 +1070,16 @@ async fn auth_h3(conn: &Connection, password: &str, download_bps: Option<u64>) -
             );
         }
     }
+    // The h3 client closes the shared QUIC connection when its driver and last
+    // request handle are dropped. Keep both alive for the Hysteria session;
+    // the driver only owns HTTP/3 control state while Hysteria opens its data
+    // streams and datagrams directly on the cloned Quinn connection.
+    guard.request_keeper = Some(tokio::spawn(async move {
+        let _send_request = send_request;
+        std::future::pending::<()>().await;
+    }));
     debug!(%status, "hysteria2 auth ok");
-    Ok(())
+    Ok(guard)
 }
 
 fn encode_tcp_request(addr: &str) -> Vec<u8> {
