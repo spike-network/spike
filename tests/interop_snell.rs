@@ -507,11 +507,11 @@ async fn snell_v1_v5_endurance() {
         )
         .network(&network)
         .network_alias("udp-echo.test")
-        .command([
-            "socat",
-            "UDP4-RECVFROM:7777,fork,reuseaddr",
-            "EXEC:/bin/cat",
-        ]),
+        .mount_read_only(
+            root.join("testdata/interop/echo_server.py"),
+            "/fixtures/echo_server.py",
+        )
+        .command(["python3", "/fixtures/echo_server.py", "7777"]),
     )
     .unwrap();
     let snell_host_ports = std::array::from_fn(|_| reserve_tcp_port());

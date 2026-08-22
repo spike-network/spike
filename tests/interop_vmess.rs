@@ -391,13 +391,17 @@ async fn vmess_tcp_udp_endurance() {
         )
         .network(&network)
         .network_alias(HOST_ECHO_NAME)
+        .mount_read_only(
+            root.join("testdata/interop/echo_server.py"),
+            "/fixtures/echo_server.py",
+        )
         .command([
-            "sh",
-            "-c",
-            "socat UDP4-RECVFROM:7777,fork,reuseaddr PIPE & \
-             socat UDP4-RECVFROM:7778,fork,reuseaddr PIPE & \
-             socat UDP4-RECVFROM:7779,fork,reuseaddr PIPE & \
-             exec socat UDP4-RECVFROM:7780,fork,reuseaddr PIPE",
+            "python3",
+            "/fixtures/echo_server.py",
+            "7777",
+            "7778",
+            "7779",
+            "7780",
         ]),
     )
     .unwrap();

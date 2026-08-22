@@ -417,11 +417,8 @@ async fn hysteria2_quic_endurance() {
         )
         .network(&network)
         .network_alias(HOST_ECHO_NAME)
-        .command([
-            "socat",
-            "UDP4-RECVFROM:7777,fork,reuseaddr",
-            "EXEC:/bin/cat",
-        ]),
+        .mount_read_only(fixture("echo_server.py"), "/fixtures/echo_server.py")
+        .command(["python3", "/fixtures/echo_server.py", "7777"]),
     )
     .unwrap();
     let udp_address = udp_echo

@@ -540,6 +540,7 @@ async fn snell_v6_endurance() {
 }
 
 fn start_echo_service(network: &DockerNetwork) -> DockerService {
+    let script = interop::manifest_dir().join("testdata/interop/echo_server.py");
     DockerService::start(
         DockerServiceSpec::new(
             "snell-v6-echo",
@@ -547,11 +548,8 @@ fn start_echo_service(network: &DockerNetwork) -> DockerService {
         )
         .network(network)
         .network_alias(ECHO_HOST)
-        .command([
-            "sh",
-            "-c",
-            "socat TCP4-LISTEN:7777,fork,reuseaddr PIPE & exec socat UDP4-RECVFROM:7777,fork,reuseaddr PIPE",
-        ]),
+        .mount_read_only(script, "/fixtures/echo_server.py")
+        .command(["python3", "/fixtures/echo_server.py", "7777"]),
     )
     .unwrap()
 }
