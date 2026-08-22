@@ -418,11 +418,12 @@ async fn ssh_channel_endurance() {
     assert_origin_keepalive_round_trip(&mut live, "SSH live channel after idle timeout").await;
     assert_eq!(bridge.accepted(), 1, "active SSH session was replaced");
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    let mut schedule = interop::SoakSchedule::start().await;
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let spike_port = if operation % 2 == 0 {
@@ -447,7 +448,8 @@ async fn ssh_channel_endurance() {
         )
         .await;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        schedule.complete_iteration();
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             drop(live);
             restart_ssh_daemon(&ssh);
             ssh.wait_for_tcp(2222, Duration::from_secs(20)).unwrap();
@@ -465,7 +467,9 @@ async fn ssh_channel_endurance() {
             .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
 
     drop(live);
@@ -481,6 +485,7 @@ async fn ssh_channel_endurance() {
         "idle SSH session was not replaced exactly once"
     );
 
+    schedule.finish().await;
     drop(direct);
     drop(chained);
     let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();

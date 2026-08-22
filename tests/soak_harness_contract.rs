@@ -251,6 +251,20 @@ fn bundled_endurance_uses_runtime_spike_binary() {
 }
 
 #[test]
+fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
+    let body = async_test_body(include_str!("interop_ssh.rs"), "ssh_channel_endurance");
+    for value in [
+        "interop::SoakSchedule::start().await",
+        "schedule.should_run()",
+        "schedule.begin_measurement_if_ready().await",
+        "schedule.finish().await",
+    ] {
+        assert!(body.contains(value), "missing {value}");
+    }
+    assert!(!body.contains("interop::soak_iterations()"));
+}
+
+#[test]
 fn resource_stats_ignore_partial_final_process_batches() {
     let path = std::env::temp_dir().join(format!(
         "spike-soak-resource-stats-{}-{}.tsv",
