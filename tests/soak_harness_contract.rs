@@ -137,6 +137,8 @@ fn soak_harness_exposes_required_endurance_controls() {
     ] {
         assert!(HARNESS.contains(behavior), "missing {behavior}");
     }
+    assert!(HARNESS.contains("if ((warmup_seconds > 0)); then"));
+    assert!(HARNESS.contains("unset SPIKE_INTEROP_SOAK_WARMUP_SECONDS"));
 }
 
 #[test]

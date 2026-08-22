@@ -653,7 +653,11 @@ run_case() (
     export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
     export SPIKE_INTEROP_IDLE_SECONDS="${idle_seconds}"
     export SPIKE_INTEROP_SOAK_SETTLE_SECONDS="${settle_seconds}"
-    export SPIKE_INTEROP_SOAK_WARMUP_SECONDS="${warmup_seconds}"
+    if ((warmup_seconds > 0)); then
+        export SPIKE_INTEROP_SOAK_WARMUP_SECONDS="${warmup_seconds}"
+    else
+        unset SPIKE_INTEROP_SOAK_WARMUP_SECONDS
+    fi
     export SPIKE_INTEROP_SOAK_BASELINE_MARKER="${baseline_marker}"
     export SPIKE_INTEROP_SOAK_FINAL_MARKER="${final_marker}"
     if [[ -n "${prebuilt_dir}" ]]; then
