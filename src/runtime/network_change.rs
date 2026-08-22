@@ -4,6 +4,18 @@ use crate::runtime::control::ControlPlane;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
+fn subscription_groups() -> u32 {
+    // Address and route notifications describe changes that can alter an
+    // outbound path. RTMGRP_LINK also reports unrelated veth/tap lifecycle
+    // churn, which must not flush every reusable protocol session on a host
+    // that runs containers or virtual machines.
+    (libc::RTMGRP_IPV4_IFADDR
+        | libc::RTMGRP_IPV6_IFADDR
+        | libc::RTMGRP_IPV4_ROUTE
+        | libc::RTMGRP_IPV6_ROUTE) as u32
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io;
@@ -24,15 +36,10 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
         return Err(io::Error::last_os_error()).context("open route netlink socket");
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let groups = libc::RTMGRP_LINK
-        | libc::RTMGRP_IPV4_IFADDR
-        | libc::RTMGRP_IPV6_IFADDR
-        | libc::RTMGRP_IPV4_ROUTE
-        | libc::RTMGRP_IPV6_ROUTE;
     let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_nl>() };
     address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     address.nl_pid = 0;
-    address.nl_groups = groups as u32;
+    address.nl_groups = subscription_groups();
     let bound = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -113,4 +120,23 @@ fn recv_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<()>
 #[allow(dead_code)]
 pub(crate) async fn run(_plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     std::future::pending().await
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::subscription_groups;
+
+    #[test]
+    fn subscriptions_ignore_link_only_churn() {
+        let groups = subscription_groups();
+        assert_eq!(groups & libc::RTMGRP_LINK as u32, 0);
+        for required in [
+            libc::RTMGRP_IPV4_IFADDR,
+            libc::RTMGRP_IPV6_IFADDR,
+            libc::RTMGRP_IPV4_ROUTE,
+            libc::RTMGRP_IPV6_ROUTE,
+        ] {
+            assert_ne!(groups & required as u32, 0);
+        }
+    }
 }
