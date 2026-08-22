@@ -286,7 +286,7 @@ async fn shadow_tls_chain_endurance() {
         .wait_for_tcp(ShadowVersion::V3.container_port(), Duration::from_secs(20))
         .unwrap();
     let underlay_port = underlay.host_port(PublishedPort::tcp(8080)).unwrap();
-    let mut process = SpikeProcess::start_profile(write_chain_profile(underlay_port)).await;
+    let process = SpikeProcess::start_profile(write_chain_profile(underlay_port)).await;
 
     let mut live = open_tcp_tunnel(process.http_port, "ShadowTLS chained idle").await;
     tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
@@ -316,7 +316,6 @@ async fn shadow_tls_chain_endurance() {
             shadow
                 .wait_for_tcp(ShadowVersion::V3.container_port(), Duration::from_secs(20))
                 .unwrap();
-            process = SpikeProcess::start_profile(write_chain_profile(underlay_port)).await;
             assert_tcp_round_trip_eventually(
                 process.http_port,
                 "ShadowTLS chained restart recovery",
