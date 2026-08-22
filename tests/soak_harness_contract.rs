@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 
@@ -134,6 +136,48 @@ fn soak_harness_exposes_required_endurance_controls() {
     ] {
         assert!(HARNESS.contains(behavior), "missing {behavior}");
     }
+}
+
+#[test]
+fn resource_stats_ignore_partial_final_process_batches() {
+    let path = std::env::temp_dir().join(format!(
+        "spike-soak-resource-stats-{}-{}.tsv",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let header = readonly_value("sample_header");
+    let rows = [
+        "5\tc\t1\ts\t2026-01-01T00:00:00Z\t100\t10\t100\t1\tbaseline",
+        "5\tc\t1\ts\t2026-01-01T00:00:00Z\t200\t20\t200\t2\tbaseline",
+        "5\tc\t1\ts\t2026-01-01T00:00:01Z\t100\t11\t110\t2\tbaseline",
+        "5\tc\t1\ts\t2026-01-01T00:00:01Z\t200\t21\t210\t3\tbaseline",
+        "5\tc\t1\ts\t2026-01-01T00:00:02Z\t100\t12\t120\t3\tfinal",
+        "5\tc\t1\ts\t2026-01-01T00:00:02Z\t200\t22\t220\t4\tfinal",
+        "5\tc\t1\ts\t2026-01-01T00:00:03Z\t100\t13\t130\t4\tfinal",
+        "5\tc\t1\ts\t2026-01-01T00:00:03Z\t200\t23\t230\t5\tfinal",
+        // Cleanup raced the sampler after it recorded only one process. This
+        // incomplete batch must not replace the preceding complete snapshot.
+        "5\tc\t1\ts\t2026-01-01T00:00:04Z\t100\t100\t1000\t100\tfinal",
+    ];
+    std::fs::write(&path, format!("{header}\n{}\n", rows.join("\n"))).unwrap();
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/scripts/interop-soak-resource-stats.awk"
+    );
+    let output = Command::new("awk")
+        .args(["-f", program])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "4 2 2 2 0 32 36 36 320 360 360 5 9 9"
+    );
 }
 
 #[test]

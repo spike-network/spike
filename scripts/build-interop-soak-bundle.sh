@@ -90,6 +90,8 @@ for artifact in spike "${test_targets[@]}"; do
     install -m 0755 "${executable}" "${output}/${artifact}"
 done
 install -m 0755 scripts/interop-soak.sh "${output}/interop-soak.sh"
+install -m 0644 scripts/interop-soak-resource-stats.awk \
+    "${output}/interop-soak-resource-stats.awk"
 cp -R testdata/interop "${output}/testdata/interop"
 touch "${output}/.spike-soak-bundle"
 printf 'commit\ttarget\tfeatures\ttests\n%s\t%s\t%s\t%s\n' \

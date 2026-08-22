@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+readonly script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly resource_stats_program="${script_dir}/interop-soak-resource-stats.awk"
 readonly schema_version="5"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly rounds="${SPIKE_SOAK_ROUNDS:-1}"
@@ -166,6 +168,11 @@ validate_configuration() {
     local _test_name
     local _workloads
 
+    if [[ ! -r "${resource_stats_program}" ]]; then
+        printf 'missing soak resource statistics program: %s\n' \
+            "${resource_stats_program}" >&2
+        exit 2
+    fi
     require_positive_integer SPIKE_SOAK_ROUNDS "${rounds}"
     require_non_negative_integer SPIKE_SOAK_DURATION_SECONDS "${duration_seconds}"
     require_positive_integer SPIKE_SOAK_CASE_TIMEOUT_SECONDS "${case_timeout_seconds}"
@@ -721,49 +728,7 @@ run_case() (
     else
         result_status="failed"
     fi
-    sample_stats="$(awk -F '\t' '
-        NR > 1 {
-            observed[$5] = 1
-            fd[$5] += $7
-            rss[$5] += $8
-            tasks[$5] += $9
-            if (first == "" || $5 < first) first = $5
-            if (last == "" || $5 > last) last = $5
-            if ($10 == "baseline") {
-                baseline_observed[$5] = 1
-                baseline_pid[$6] = 1
-                if (baseline_last == "" || $5 > baseline_last) baseline_last = $5
-            }
-            if ($10 == "final") {
-                final_observed[$5] = 1
-                final_pid[$6] = 1
-                if (final_last == "" || $5 > final_last) final_last = $5
-            }
-        }
-        END {
-            for (timestamp in observed) {
-                count++
-                if (fd[timestamp] > peak_fd) peak_fd = fd[timestamp]
-                if (rss[timestamp] > peak_rss) peak_rss = rss[timestamp]
-                if (tasks[timestamp] > peak_tasks) peak_tasks = tasks[timestamp]
-            }
-            for (timestamp in baseline_observed) baseline_count++
-            for (timestamp in final_observed) final_count++
-            for (pid in baseline_pid) {
-                process_count++
-                if (!(pid in final_pid)) pid_mismatch = 1
-            }
-            for (pid in final_pid) {
-                if (!(pid in baseline_pid)) pid_mismatch = 1
-            }
-            initial = baseline_last == "" ? first : baseline_last
-            final = final_last == "" ? last : final_last
-            printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d", \
-                count, baseline_count, final_count, process_count, pid_mismatch, \
-                fd[initial], fd[final], peak_fd, rss[initial], rss[final], peak_rss, \
-                tasks[initial], tasks[final], peak_tasks
-        }
-    ' "${samples}")"
+    sample_stats="$(awk -f "${resource_stats_program}" "${samples}")"
     read -r sample_count baseline_sample_count final_sample_count process_count pid_mismatch \
         initial_fd final_fd peak_fd initial_rss final_rss peak_rss \
         initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
