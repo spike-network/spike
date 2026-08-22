@@ -4212,30 +4212,43 @@ async fn snell_v5_quic_proxy_flow(
     transport: SnellV5QuicTransport,
     opts: DialOptions,
 ) -> Result<()> {
-    let envelope = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
-        psk.as_bytes(),
-        &host,
-        port,
-        &first_payload,
-    )?;
-
     match transport {
         SnellV5QuicTransport::Direct => {
             snell_v5_quic_proxy_flow_direct(
-                &server, sport, &host, port, envelope, rx, replies, opts,
+                &server,
+                sport,
+                &psk,
+                &host,
+                port,
+                first_payload,
+                rx,
+                replies,
+                opts,
             )
             .await
         }
         SnellV5QuicTransport::Policy(underlying) => {
             let mut datagram = underlying.dial().await?;
+            let envelope = snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, false)?;
             datagram
                 .send(server.clone(), sport, envelope)
                 .await
                 .context("send Snell QUIC proxy envelope through underlying-proxy")?;
+            let mut established = false;
             loop {
                 tokio::select! {
                     message = rx.recv() => {
                         let Some(payload) = message else { break; };
+                        if !established {
+                            datagram = underlying.dial().await?;
+                        }
+                        let payload = snell_v5_quic_proxy_wire(
+                            &psk,
+                            &host,
+                            port,
+                            &payload,
+                            established,
+                        )?;
                         datagram
                             .send(server.clone(), sport, payload)
                             .await
@@ -4244,6 +4257,7 @@ async fn snell_v5_quic_proxy_flow(
                     received = datagram.recv() => {
                         let (_server, _server_port, payload) = received
                             .context("receive Snell QUIC proxy datagram through underlying-proxy")?;
+                        established = true;
                         replies
                             .send((host.clone(), port, payload))
                             .await
@@ -4260,9 +4274,10 @@ async fn snell_v5_quic_proxy_flow(
 async fn snell_v5_quic_proxy_flow_direct(
     server: &str,
     sport: u16,
+    psk: &str,
     host: &str,
     port: u16,
-    envelope: Vec<u8>,
+    first_payload: Vec<u8>,
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
     opts: DialOptions,
@@ -4272,22 +4287,29 @@ async fn snell_v5_quic_proxy_flow_direct(
         .into_iter()
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
-    let socket = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)
-        .context("bind Snell QUIC proxy socket")?;
-    socket
-        .connect(destination)
-        .await
-        .with_context(|| format!("connect Snell QUIC proxy {destination}"))?;
+    let mut socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+    let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, false)?;
     socket
         .send(&envelope)
         .await
         .context("send Snell QUIC proxy envelope")?;
 
     let mut buffer = vec![0u8; 65_535];
+    let mut established = false;
     loop {
         tokio::select! {
             message = rx.recv() => {
                 let Some(payload) = message else { break; };
+                if !established {
+                    socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+                }
+                let payload = snell_v5_quic_proxy_wire(
+                    psk,
+                    host,
+                    port,
+                    &payload,
+                    established,
+                )?;
                 socket
                     .send(&payload)
                     .await
@@ -4295,6 +4317,7 @@ async fn snell_v5_quic_proxy_flow_direct(
             }
             received = socket.recv(&mut buffer) => {
                 let length = received.context("receive Snell QUIC proxy datagram")?;
+                established = true;
                 replies
                     .send((host.to_string(), port, buffer[..length].to_vec()))
                     .await
@@ -4303,6 +4326,55 @@ async fn snell_v5_quic_proxy_flow_direct(
         }
     }
     Ok(())
+}
+
+async fn connect_snell_v5_quic_proxy_socket(
+    destination: SocketAddr,
+    opts: DialOptions,
+) -> Result<UdpSocket> {
+    let socket = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)
+        .context("bind Snell QUIC proxy socket")?;
+    socket
+        .connect(destination)
+        .await
+        .with_context(|| format!("connect Snell QUIC proxy {destination}"))?;
+    Ok(socket)
+}
+
+fn snell_v5_quic_proxy_wire(
+    psk: &str,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    established: bool,
+) -> Result<Vec<u8>> {
+    if established {
+        return Ok(payload.to_vec());
+    }
+    crate::runtime::outbound::snell::encode_quic_proxy_envelope(psk.as_bytes(), host, port, payload)
+}
+
+#[cfg(test)]
+mod snell_v5_quic_proxy_tests {
+    use super::snell_v5_quic_proxy_wire;
+
+    #[test]
+    fn unconfirmed_retries_remain_enveloped() {
+        let payload = b"mock-quic-initial";
+        let initial =
+            snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, false)
+                .unwrap();
+        let retry =
+            snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, false)
+                .unwrap();
+        let established =
+            snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, true)
+                .unwrap();
+
+        assert_ne!(initial, payload);
+        assert_ne!(retry, payload);
+        assert_eq!(established, payload);
+    }
 }
 
 fn is_quic_initial(packet: &[u8]) -> bool {
