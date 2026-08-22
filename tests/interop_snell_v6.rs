@@ -95,7 +95,21 @@ impl SnellServer {
         Self::start_on(network, mode, SERVER_PORT, SERVER_HOST)
     }
 
+    fn start_fixed(network: &DockerNetwork, mode: &str, host_port: u16) -> Self {
+        Self::start_on_host(network, mode, SERVER_PORT, SERVER_HOST, Some(host_port))
+    }
+
     fn start_on(network: &DockerNetwork, mode: &str, port: u16, alias: &str) -> Self {
+        Self::start_on_host(network, mode, port, alias, None)
+    }
+
+    fn start_on_host(
+        network: &DockerNetwork,
+        mode: &str,
+        port: u16,
+        alias: &str,
+        host_port: Option<u16>,
+    ) -> Self {
         let bin = snell_server_bin();
         let conf = std::env::temp_dir().join(format!(
             "spike-snell-v6-{}-{mode}-{port}-{}.conf",
@@ -110,23 +124,31 @@ impl SnellServer {
             format!("[snell-server]\nlisten = 0.0.0.0:{port}\npsk = {PASSWORD}\nmode = {mode}\n"),
         )
         .unwrap();
-        let service = DockerService::start(
-            DockerServiceSpec::new(
-                format!("snell-v6-{mode}-{port}"),
-                interop::reference_image("debian-snell-runtime").unwrap(),
+        let spec = DockerServiceSpec::new(
+            format!("snell-v6-{mode}-{port}"),
+            interop::reference_image("debian-snell-runtime").unwrap(),
+        )
+        .network(network)
+        .network_alias(alias);
+        let spec = if let Some(host_port) = host_port {
+            spec.publish_host(
+                PublishedPort::tcp(port),
+                Ipv4Addr::LOCALHOST.to_string(),
+                host_port,
             )
-            .network(network)
-            .network_alias(alias)
-            .publish(PublishedPort::tcp(port))
-            .mount_read_only(&bin, "/snell/snell-server")
-            .mount_read_only(&conf, "/conf/snell.conf")
-            .command([
-                "/snell/snell-server",
-                "-l",
-                "info",
-                "-c",
-                "/conf/snell.conf",
-            ]),
+        } else {
+            spec.publish(PublishedPort::tcp(port))
+        };
+        let service = DockerService::start(
+            spec.mount_read_only(&bin, "/snell/snell-server")
+                .mount_read_only(&conf, "/conf/snell.conf")
+                .command([
+                    "/snell/snell-server",
+                    "-l",
+                    "info",
+                    "-c",
+                    "/conf/snell.conf",
+                ]),
         )
         .unwrap();
         service.wait_for_tcp(port, Duration::from_secs(30)).unwrap();
@@ -430,7 +452,7 @@ async fn snell_v6_endurance() {
     let modes = ["default", "unshaped", "unsafe-raw"];
     let mut cases = Vec::with_capacity(modes.len());
     for mode in modes {
-        let server = SnellServer::start(&network, mode);
+        let server = SnellServer::start_fixed(&network, mode, reserve_tcp_port());
         let server_port = server.host_port();
         let process = SpikeProcess::start(server_port, mode, true).await;
         cases.push((mode, process, server, server_port));
