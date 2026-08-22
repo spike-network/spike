@@ -4535,29 +4535,22 @@ async fn session_hy2(
         }
         None => Hy2UdpLease::connect(&cfg, opts, &reuse_scope).await?,
     };
-    let mut sent = false;
-    let mut received = false;
-    let mut reusable = true;
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 if let Err(e) = conn.send(&host, port, &payload).await {
                     debug!(error = ?e, "hy2 udp send");
-                    reusable = false;
                     break;
                 }
-                sent = true;
             }
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
                         reply_sink.send(&h, p, &data).await?;
-                        received = true;
                     }
                     Err(e) => {
                         debug!(error = ?e, "hy2 udp recv");
-                        reusable = false;
                         break;
                     }
                 }
@@ -4567,7 +4560,7 @@ async fn session_hy2(
             }
         }
     }
-    conn.release(reusable && (!sent || received));
+    conn.release();
     Ok(())
 }
 

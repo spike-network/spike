@@ -342,7 +342,10 @@ pub struct Hy2UdpConn {
 }
 
 pub(crate) struct Hy2UdpLease {
-    lease: ExclusiveLease<'static, Hy2SessionKey, Hy2UdpConn>,
+    lease: Option<ExclusiveLease<'static, Hy2SessionKey, Hy2UdpConn>>,
+    sent: bool,
+    received: bool,
+    failed: bool,
 }
 
 impl Hy2UdpLease {
@@ -375,20 +378,62 @@ impl Hy2UdpLease {
             lease.insert(Hy2UdpConn::connect_inner(cfg, dial_opts, datagram).await?);
         }
         lease.value_mut().begin_logical_session();
-        Ok(Self { lease })
+        Ok(Self {
+            lease: Some(lease),
+            sent: false,
+            received: false,
+            failed: false,
+        })
     }
 
     pub(crate) async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
-        self.lease.value_mut().send(host, port, payload).await
+        let result = self
+            .lease
+            .as_mut()
+            .expect("Hysteria2 UDP lease was already released")
+            .value_mut()
+            .send(host, port, payload)
+            .await;
+        match &result {
+            Ok(()) => self.sent = true,
+            Err(_) => self.failed = true,
+        }
+        result
     }
 
     pub(crate) async fn recv(&mut self) -> Result<(String, u16, Vec<u8>)> {
-        self.lease.value_mut().recv().await
+        let result = self
+            .lease
+            .as_mut()
+            .expect("Hysteria2 UDP lease was already released")
+            .value_mut()
+            .recv()
+            .await;
+        match &result {
+            Ok(_) => self.received = true,
+            Err(_) => self.failed = true,
+        }
+        result
     }
 
-    pub(crate) fn release(mut self, reusable: bool) {
-        self.lease.value_mut().begin_logical_session();
-        self.lease.release(reusable);
+    pub(crate) fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        let Some(mut lease) = self.lease.take() else {
+            return;
+        };
+        let reusable =
+            !self.failed && (!self.sent || self.received) && lease.value_mut().is_reusable();
+        lease.value_mut().begin_logical_session();
+        lease.release(reusable);
+    }
+}
+
+impl Drop for Hy2UdpLease {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
 
