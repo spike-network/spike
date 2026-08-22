@@ -427,14 +427,38 @@ async fn snell_v6_endurance() {
     let network = DockerNetwork::start("snell-v6-endurance", false).unwrap();
     let echo = start_echo_service(&network);
 
-    let iterations = interop::soak_iterations();
+    let modes = ["default", "unshaped", "unsafe-raw"];
+    let mut cases = Vec::with_capacity(modes.len());
+    for mode in modes {
+        let server = SnellServer::start(&network, mode);
+        let server_port = server.host_port();
+        let process = SpikeProcess::start(server_port, mode, true).await;
+        cases.push((mode, process, server, server_port));
+    }
+
+    let configured_iterations = interop::soak_iterations();
+    let measurement_duration = interop::soak_duration();
+    let warmup_deadline =
+        interop::soak_warmup_duration().map(|duration| tokio::time::Instant::now() + duration);
+    let mut measurement_started = warmup_deadline.is_none();
+    let mut workload_deadline = None;
+    if measurement_started {
+        interop::begin_soak_resource_baseline().await;
+        workload_deadline =
+            measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+    }
     let restart_every = interop::soak_restart_every();
-    let mut completed = 0usize;
-    for mode in ["default", "unshaped", "unsafe-raw"] {
-        let mut server = SnellServer::start(&network, mode);
-        let mut process = SpikeProcess::start(server.host_port(), mode, true).await;
-        for iteration in 0..iterations {
-            let mut operations = tokio::task::JoinSet::new();
+    let mut restarts = 0usize;
+    let mut iterations = 0usize;
+    loop {
+        let workload_finished = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() >= deadline)
+            .unwrap_or(measurement_started && iterations >= configured_iterations);
+        if iterations > 0 && workload_finished {
+            break;
+        }
+        let mut operations = tokio::task::JoinSet::new();
+        for (_, process, _, _) in &cases {
             for _ in 0..interop::soak_concurrency() {
                 let http_port = process.http_port;
                 operations.spawn(async move {
@@ -445,20 +469,50 @@ async fn snell_v6_endurance() {
             operations.spawn(async move {
                 udp_round_trip(socks_port).await;
             });
-            while let Some(result) = operations.join_next().await {
-                result.unwrap();
-            }
-            completed += 1;
-            if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        iterations += 1;
+
+        let has_more_work = !measurement_started
+            || workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
+            for (mode, process, server, server_port) in &mut cases {
                 server.restart();
-                process = SpikeProcess::start(server.host_port(), mode, true).await;
+                assert_eq!(
+                    server.host_port(),
+                    *server_port,
+                    "Snell v6 {mode} restart changed the published endpoint"
+                );
                 echo_round_trip(process.http_port, ECHO_PORT).await;
                 udp_round_trip(process.socks_port).await;
             }
+            restarts += 1;
+        }
+
+        if !measurement_started
+            && warmup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            interop::begin_soak_resource_baseline().await;
+            measurement_started = true;
+            workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
         }
     }
-    assert_eq!(completed, iterations * 3, "Snell v6 skipped a mode");
+    assert_eq!(cases.len(), modes.len(), "Snell v6 skipped a mode");
+    assert!(
+        restarts > 0 || iterations <= restart_every,
+        "Snell v6 endurance did not exercise recovery"
+    );
 
+    interop::finish_soak_resource_window().await;
+    for (_, process, server, _) in cases {
+        drop(process);
+        drop(server);
+    }
     drop(echo);
     network.stop().unwrap();
 }
