@@ -797,17 +797,13 @@ impl Socks5UdpAssociation {
         packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
         packet.extend_from_slice(&echo_port.to_be_bytes());
         packet.extend_from_slice(&payload);
-        self.client
-            .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
-            .await
-            .unwrap();
-
-        let mut response = vec![0u8; 65_535];
-        let len = tokio::time::timeout(Duration::from_secs(10), self.client.recv(&mut response))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-            .unwrap();
-        response.truncate(len);
+        let response = interop::udp_round_trip_with_loss_retry(
+            &self.client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.relay_port)),
+            &packet,
+            case,
+        )
+        .await;
         assert_eq!(
             socks5_udp_payload(&response),
             payload,
@@ -830,16 +826,13 @@ impl Socks5UdpAssociation {
         }
         packet.extend_from_slice(&echo_port.to_be_bytes());
         packet.extend_from_slice(&payload);
-        self.client
-            .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
-            .await
-            .unwrap();
-        let mut response = vec![0u8; 65_535];
-        let len = tokio::time::timeout(Duration::from_secs(10), self.client.recv(&mut response))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-            .unwrap();
-        response.truncate(len);
+        let response = interop::udp_round_trip_with_loss_retry(
+            &self.client,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.relay_port)),
+            &packet,
+            case,
+        )
+        .await;
         assert_eq!(
             socks5_udp_payload(&response),
             payload,

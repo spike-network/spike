@@ -96,6 +96,44 @@ pub fn host_udp_forward_port() -> u16 {
     host_bind_port("SPIKE_INTEROP_HOST_UDP_FORWARD_PORT")
 }
 
+/// Exchange one UDP packet while respecting intentional soak packet loss.
+///
+/// Ordinary reference tests retain a single attempt. A non-zero netem loss
+/// rate permits up to three attempts because UDP relay does not guarantee
+/// delivery; every successful response must still be validated by the caller.
+pub async fn udp_round_trip_with_loss_retry(
+    socket: &tokio::net::UdpSocket,
+    destination: SocketAddr,
+    packet: &[u8],
+    case: &str,
+) -> Vec<u8> {
+    let lossy = std::env::var("SPIKE_SOAK_NETEM_LOSS_PERCENT")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .is_some_and(|value| value > 0.0);
+    let attempts = if lossy { 3 } else { 1 };
+    let response_timeout = if lossy {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(10)
+    };
+
+    for attempt in 1..=attempts {
+        socket.send_to(packet, destination).await.unwrap();
+        let mut response = vec![0u8; 65_535];
+        match tokio::time::timeout(response_timeout, socket.recv(&mut response)).await {
+            Ok(result) => {
+                let len = result.unwrap();
+                response.truncate(len);
+                return response;
+            }
+            Err(_) if attempt < attempts => continue,
+            Err(_) => panic!("{case}: UDP response timed out after {attempts} attempt(s)"),
+        }
+    }
+    unreachable!("UDP retry loop always returns or panics")
+}
+
 /// Global Spike TCP idle timeout used by long-lived interop cases.
 ///
 /// The default matches the runtime. Soak campaigns raise it above their
