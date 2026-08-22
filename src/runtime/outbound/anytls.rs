@@ -522,8 +522,8 @@ impl WritePipe {
         }
     }
 
-    fn wake_waiters(&self) {
-        if let Ok(mut waiters) = self.waiters.lock() {
+    fn wake_waiters(waiters: &Mutex<Vec<Waker>>) {
+        if let Ok(mut waiters) = waiters.lock() {
             for waker in waiters.drain(..) {
                 waker.wake();
             }
@@ -549,7 +549,15 @@ struct Session {
     dead: Arc<AtomicBool>,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
     pending: Arc<Mutex<HashMap<u32, PendingOpen>>>,
-    _reader: tokio::task::JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
 }
 
 impl Session {
@@ -599,21 +607,21 @@ impl Session {
             write_dead: write_dead.clone(),
         };
         let write_dead_w = write_dead.clone();
-        let write_wake = write.clone();
+        let write_waiters = Arc::clone(&write.waiters);
 
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some((permit, buf)) = write_rx.recv().await {
                 let failed = wr.write_all(&buf).await.is_err();
                 // Release the queue slot only once the frame has reached the
                 // socket, then let parked writers compete for the freed slot.
                 drop(permit);
-                write_wake.wake_waiters();
+                WritePipe::wake_waiters(&write_waiters);
                 if failed {
                     write_dead_w.store(true, Ordering::Relaxed);
                     break;
                 }
             }
-            write_wake.wake_waiters();
+            WritePipe::wake_waiters(&write_waiters);
             let _ = wr.shutdown().await;
         });
 
@@ -677,7 +685,8 @@ impl Session {
             dead,
             streams,
             pending,
-            _reader: reader,
+            reader,
+            writer,
         }))
     }
 
@@ -1343,6 +1352,23 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn dropping_session_closes_transport_halves() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let session = Session::from_raw(AnyStream::new(client), "secret")
+            .await
+            .unwrap();
+
+        drop(session);
+
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut wire))
+            .await
+            .expect("dropping the session must stop its transport tasks")
+            .unwrap();
+        assert!(!wire.is_empty());
     }
 
     #[tokio::test]
