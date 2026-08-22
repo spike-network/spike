@@ -7,7 +7,7 @@ use base64::Engine as _;
 use boringtun::x25519;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
@@ -244,7 +244,7 @@ impl SpikeProcess {
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .env("SPIKE_INTEROP_WIREGUARD_REFRESH_MS", "200")
             .args([
                 "run",
@@ -432,7 +432,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker NET_ADMIN; run only in the dedicated WireGuard interop job"]
 async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
     let network = DockerNetwork::start("wireguard", true).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "wireguard-origin",
@@ -699,7 +699,7 @@ async fn wireguard_tcp_udp_dns_auth_and_underlying_interoperate() {
 #[ignore = "requires Docker NET_ADMIN; run only through the opt-in endurance runner"]
 async fn wireguard_l3_endurance() {
     let network = DockerNetwork::start("wireguard-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "wireguard-endurance-origin",

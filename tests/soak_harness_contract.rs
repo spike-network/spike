@@ -204,6 +204,8 @@ fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
         include_str!("interop_tailscale.rs"),
+        include_str!("interop_ssh.rs"),
+        include_str!("interop_wireguard.rs"),
     ] {
         assert!(!source.contains("env!(\"CARGO_MANIFEST_DIR\")"));
     }
@@ -225,6 +227,8 @@ fn bundled_endurance_uses_runtime_spike_binary() {
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
         include_str!("interop_tailscale.rs"),
+        include_str!("interop_ssh.rs"),
+        include_str!("interop_wireguard.rs"),
     ] {
         assert!(source.contains("interop::spike_binary()"));
         assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));

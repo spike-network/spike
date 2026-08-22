@@ -8,7 +8,7 @@ use futures_util::future::join_all;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use russh::keys::ssh_key::LineEnding;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,7 +100,7 @@ impl SpikeProcess {
     async fn start(proxy_lines: &str, keystore: Option<&str>) -> Self {
         let http_port = reserve_tcp_port();
         let profile = write_profile(proxy_lines, keystore);
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -154,7 +154,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated SSH interop job"]
 async fn ssh_password_key_pin_reuse_idle_and_underlying_interoperate() {
     let network = DockerNetwork::start("ssh", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "ssh-origin",
@@ -341,7 +341,7 @@ async fn ssh_password_key_pin_reuse_idle_and_underlying_interoperate() {
 #[ignore = "requires Docker; run only through the opt-in endurance runner"]
 async fn ssh_channel_endurance() {
     let network = DockerNetwork::start("ssh-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "ssh-endurance-origin",
