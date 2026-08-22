@@ -432,16 +432,34 @@ async fn hysteria2_quic_endurance() {
     service
         .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
         .unwrap();
-    let mut server_port = service
+    let server_port = service
         .host_port(PublishedPort::udp(HYSTERIA_PORT))
         .unwrap();
-    let mut process = SpikeProcess::start(server_port, Variant::Plain).await;
-    let iterations = interop::soak_iterations();
+    let process = SpikeProcess::start(server_port, Variant::Plain).await;
+    let configured_iterations = interop::soak_iterations();
+    let measurement_duration = interop::soak_duration();
+    let warmup_deadline =
+        interop::soak_warmup_duration().map(|duration| tokio::time::Instant::now() + duration);
+    let mut measurement_started = warmup_deadline.is_none();
+    let mut workload_deadline = None;
+    if measurement_started {
+        interop::begin_soak_resource_baseline().await;
+        workload_deadline =
+            measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+    }
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
+    let mut iterations = 0usize;
 
-    for iteration in 0..iterations {
+    loop {
+        let workload_finished = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() >= deadline)
+            .unwrap_or(measurement_started && iterations >= configured_iterations);
+        if iterations > 0 && workload_finished {
+            break;
+        }
+        let iteration = iterations;
         let mut operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -466,17 +484,25 @@ async fn hysteria2_quic_endurance() {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
+        iterations += 1;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        let has_more_work = !measurement_started
+            || workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&service);
             service.refresh_host_ports().unwrap();
             service
                 .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
                 .unwrap();
-            server_port = service
-                .host_port(PublishedPort::udp(HYSTERIA_PORT))
-                .unwrap();
-            process = SpikeProcess::start(server_port, Variant::Plain).await;
+            assert_eq!(
+                service
+                    .host_port(PublishedPort::udp(HYSTERIA_PORT))
+                    .unwrap(),
+                server_port,
+                "Hysteria2 restart changed the published endpoint"
+            );
             assert_tcp_round_trip(process.http_port, "Hysteria2 restart recovery").await;
             assert_udp_round_trip_to(
                 process.socks_port,
@@ -487,9 +513,18 @@ async fn hysteria2_quic_endurance() {
             .await;
             restarts += 1;
         }
+        if !measurement_started
+            && warmup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            interop::begin_soak_resource_baseline().await;
+            measurement_started = true;
+            workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+        }
     }
     assert!(restarts > 0 || iterations <= restart_every);
 
+    interop::finish_soak_resource_window().await;
     drop(process);
     let service_log = std::fs::read_to_string(service.stop().unwrap()).unwrap();
     assert!(service_log.contains("tobyxdd/hysteria:v2.11.0@sha256:"));

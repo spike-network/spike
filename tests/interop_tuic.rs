@@ -691,14 +691,32 @@ async fn tuic_endurance(version: TuicVersion) {
     server
         .wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
-    let mut server_port = server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
-    let mut process = SpikeProcess::start(server_port, version).await;
-    let iterations = interop::soak_iterations();
+    let server_port = server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
+    let process = SpikeProcess::start(server_port, version).await;
+    let configured_iterations = interop::soak_iterations();
+    let measurement_duration = interop::soak_duration();
+    let warmup_deadline =
+        interop::soak_warmup_duration().map(|duration| tokio::time::Instant::now() + duration);
+    let mut measurement_started = warmup_deadline.is_none();
+    let mut workload_deadline = None;
+    if measurement_started {
+        interop::begin_soak_resource_baseline().await;
+        workload_deadline =
+            measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+    }
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
+    let mut iterations = 0usize;
 
-    for iteration in 0..iterations {
+    loop {
+        let workload_finished = workload_deadline
+            .map(|deadline| tokio::time::Instant::now() >= deadline)
+            .unwrap_or(measurement_started && iterations >= configured_iterations);
+        if iterations > 0 && workload_finished {
+            break;
+        }
+        let iteration = iterations;
         let mut operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -724,15 +742,24 @@ async fn tuic_endurance(version: TuicVersion) {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
+        iterations += 1;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        let has_more_work = !measurement_started
+            || workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(iterations < configured_iterations);
+        if iterations.is_multiple_of(restart_every) && has_more_work {
             restart_service(&server);
             server.refresh_host_ports().unwrap();
             server
                 .wait_for_udp(TUIC_PORT, Duration::from_secs(30))
                 .unwrap();
-            server_port = server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap();
-            process = SpikeProcess::start(server_port, version).await;
+            assert_eq!(
+                server.host_port(PublishedPort::udp(TUIC_PORT)).unwrap(),
+                server_port,
+                "TUIC {label} restart changed the published endpoint"
+            );
+            tokio::time::sleep(SESSION_RECOVERY_WAIT).await;
             assert_tcp_round_trip(process.http_port, &format!("TUIC {label} restart recovery"))
                 .await;
             assert_udp_round_trip_to(
@@ -744,9 +771,18 @@ async fn tuic_endurance(version: TuicVersion) {
             .await;
             restarts += 1;
         }
+        if !measurement_started
+            && warmup_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            interop::begin_soak_resource_baseline().await;
+            measurement_started = true;
+            workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+        }
     }
     assert!(restarts > 0 || iterations <= restart_every);
 
+    interop::finish_soak_resource_window().await;
     drop(process);
     let server_log = std::fs::read_to_string(server.stop().unwrap()).unwrap();
     let expected_image = match version {
