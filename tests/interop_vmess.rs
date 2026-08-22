@@ -465,18 +465,22 @@ async fn vmess_tcp_udp_endurance() {
                     )
                     .await;
                 });
-                let socks_port = process.socks_port;
-                let udp_port = 7777 + u16::try_from(index).unwrap();
-                operations.spawn(async move {
-                    assert_udp_round_trip_to(
-                        socks_port,
-                        udp_address,
-                        udp_port,
-                        &format!("VMess endurance UDP mode {index} {iteration}/{operation}"),
-                    )
-                    .await;
-                });
             }
+            // The pinned V2Ray reference dispatches UDP replies by destination,
+            // so concurrent SOCKS associations to the same endpoint can consume
+            // each other's packets. Keep all transport modes concurrent while
+            // issuing one unambiguous UDP association per mode and batch.
+            let socks_port = process.socks_port;
+            let udp_port = 7777 + u16::try_from(index).unwrap();
+            operations.spawn(async move {
+                assert_udp_round_trip_to(
+                    socks_port,
+                    udp_address,
+                    udp_port,
+                    &format!("VMess endurance UDP mode {index} {iteration}"),
+                )
+                .await;
+            });
         }
         while let Some(result) = operations.join_next().await {
             result.unwrap();
