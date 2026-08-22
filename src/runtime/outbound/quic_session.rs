@@ -137,33 +137,35 @@ where
         mut reusable: impl FnMut(&V) -> bool,
     ) -> ExclusiveLease<'_, K, V> {
         let mut discarded = Vec::new();
-        let (epoch, value, removed) = {
+        let (epoch, value) = {
             let mut state = self.state.lock().unwrap();
-            let entry = state
-                .entries
-                .entry(key.clone())
-                .or_insert_with(|| ExclusivePoolEntry {
-                    epoch: 0,
-                    active: 0,
-                    ready: Vec::new(),
-                });
-            let mut removed = 0;
-            let value = loop {
-                let Some(candidate) = entry.ready.pop() else {
-                    break None;
+            let (epoch, value, removed) = {
+                let entry =
+                    state
+                        .entries
+                        .entry(key.clone())
+                        .or_insert_with(|| ExclusivePoolEntry {
+                            epoch: 0,
+                            active: 0,
+                            ready: Vec::new(),
+                        });
+                let mut removed = 0;
+                let value = loop {
+                    let Some(candidate) = entry.ready.pop() else {
+                        break None;
+                    };
+                    removed += 1;
+                    if reusable(&candidate) {
+                        break Some(candidate);
+                    }
+                    discarded.push(candidate);
                 };
-                removed += 1;
-                if reusable(&candidate) {
-                    break Some(candidate);
-                }
-                discarded.push(candidate);
+                entry.active += 1;
+                (entry.epoch, value, removed)
             };
-            entry.active += 1;
-            (entry.epoch, value, removed)
+            state.ready -= removed;
+            (epoch, value)
         };
-        if removed > 0 {
-            self.state.lock().unwrap().ready -= removed;
-        }
         drop(discarded);
         ExclusiveLease {
             pool: self,
