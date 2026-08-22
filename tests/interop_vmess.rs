@@ -218,7 +218,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
     )
     .unwrap();
 
-    let v2ray = start_v2ray_service(&network, "v2ray-vmess", root);
+    let v2ray = start_v2ray_service(&network, "v2ray-vmess", root, None);
     wait_for_v2ray(&v2ray);
 
     let underlying = DockerService::start(
@@ -334,7 +334,7 @@ async fn vmess_tcp_websocket_and_udp_interoperate() {
         v2ray_log.contains("v2fly/v2fly-core:v5.41.0@sha256:"),
         "{v2ray_log}"
     );
-    let restarted = start_v2ray_service(&network, "v2ray-vmess-restarted", root);
+    let restarted = start_v2ray_service(&network, "v2ray-vmess-restarted", root, None);
     wait_for_v2ray(&restarted);
     assert_tcp_round_trip(chained.http_port, "VMess after server restart").await;
     assert_udp_round_trip(
@@ -401,7 +401,13 @@ async fn vmess_tcp_udp_endurance() {
     let udp_address = udp_echo
         .network_address(&network, interop::IpFamily::Ipv4)
         .unwrap();
-    let mut v2ray = start_v2ray_service(&network, "v2ray-vmess-endurance", root);
+    let v2ray_host_ports = [reserve_tcp_port(), reserve_tcp_port(), reserve_tcp_port()];
+    let mut v2ray = start_v2ray_service(
+        &network,
+        "v2ray-vmess-endurance",
+        root,
+        Some(v2ray_host_ports),
+    );
     wait_for_v2ray(&v2ray);
     let modes = [
         (Transport::Tcp, true),
@@ -570,16 +576,39 @@ fn restart_service(service: &DockerService) {
     );
 }
 
-fn start_v2ray_service(network: &DockerNetwork, name: &str, root: &Path) -> DockerService {
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("v2fly-core").unwrap())
-            .network(network)
-            .network_alias(VMESS_HOST)
-            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
-            .publish(PublishedPort::tcp(VMESS_TCP_PORT))
+fn start_v2ray_service(
+    network: &DockerNetwork,
+    name: &str,
+    root: &Path,
+    host_ports: Option<[u16; 3]>,
+) -> DockerService {
+    let spec = DockerServiceSpec::new(name, interop::reference_image("v2fly-core").unwrap())
+        .network(network)
+        .network_alias(VMESS_HOST)
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap());
+    let spec = if let Some([tcp, websocket, tls]) = host_ports {
+        spec.publish_host(
+            PublishedPort::tcp(VMESS_TCP_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            tcp,
+        )
+        .publish_host(
+            PublishedPort::tcp(VMESS_WS_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            websocket,
+        )
+        .publish_host(
+            PublishedPort::tcp(VMESS_TLS_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            tls,
+        )
+    } else {
+        spec.publish(PublishedPort::tcp(VMESS_TCP_PORT))
             .publish(PublishedPort::tcp(VMESS_WS_PORT))
             .publish(PublishedPort::tcp(VMESS_TLS_PORT))
-            .environment("v2ray.vmess.aead.forced", "false")
+    };
+    DockerService::start(
+        spec.environment("v2ray.vmess.aead.forced", "false")
             .mount_read_only(
                 root.join("testdata/interop/v2ray-vmess.json"),
                 "/etc/v2ray/config.json",
