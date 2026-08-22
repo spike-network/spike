@@ -265,6 +265,33 @@ fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
 }
 
 #[test]
+fn wireguard_endurance_uses_one_duration_and_resource_window() {
+    let body = async_test_body(
+        include_str!("interop_wireguard.rs"),
+        "wireguard_l3_endurance",
+    );
+    for value in [
+        "interop::SoakSchedule::start().await",
+        "schedule.should_run()",
+        "schedule.begin_measurement_if_ready().await",
+        "schedule.finish().await",
+        "drop(direct)",
+        "drop(chained)",
+        "drop(refreshing)",
+    ] {
+        assert!(body.contains(value), "missing {value}");
+    }
+    assert!(!body.contains("interop::soak_iterations()"));
+    let final_marker = body.find("schedule.finish().await").unwrap();
+    for process_drop in ["drop(direct)", "drop(chained)", "drop(refreshing)"] {
+        assert!(
+            body.find(process_drop).unwrap() > final_marker,
+            "{process_drop} precedes final resource marker"
+        );
+    }
+}
+
+#[test]
 fn resource_stats_ignore_partial_final_process_batches() {
     let path = std::env::temp_dir().join(format!(
         "spike-soak-resource-stats-{}-{}.tsv",

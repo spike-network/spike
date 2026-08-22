@@ -801,15 +801,6 @@ async fn wireguard_l3_endurance() {
         false,
     );
     let direct = SpikeProcess::start(direct_profile, None).await;
-    run_l3_workload(
-        direct.http_port,
-        direct.socks_port,
-        origin_ip,
-        udp_echo_ip,
-        dns_ip,
-    )
-    .await;
-    drop(direct);
 
     let shadowsocks = DockerService::start(
         DockerServiceSpec::new(
@@ -858,15 +849,6 @@ async fn wireguard_l3_endurance() {
         true,
     );
     let chained = SpikeProcess::start(chained_profile, Some(shadowsocks_port)).await;
-    run_l3_workload(
-        chained.http_port,
-        chained.socks_port,
-        origin_ip,
-        udp_echo_ip,
-        dns_ip,
-    )
-    .await;
-    drop(chained);
 
     let endpoint_dns = EndpointDns::start(Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST).await;
     let endpoint_relay = EndpointRelay::start(
@@ -886,7 +868,8 @@ async fn wireguard_l3_endurance() {
         Some(endpoint_dns.address),
     );
     let refreshing = SpikeProcess::start(refresh_profile, None).await;
-    for _ in 0..interop::soak_concurrency() {
+    let concurrency = interop::soak_concurrency();
+    for _ in 0..concurrency {
         assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
     }
     assert_eq!(endpoint_relay.forwarded(), 0);
@@ -903,13 +886,46 @@ async fn wireguard_l3_endurance() {
         "WireGuard endpoint was not re-resolved during endurance coverage"
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
-    for _ in 0..interop::soak_concurrency() {
+    for _ in 0..concurrency {
         assert_http_round_trip(refreshing.http_port, &origin_ip.to_string()).await;
     }
     assert!(
         endpoint_relay.forwarded() > 0,
         "WireGuard did not move encrypted datagrams to the refreshed endpoint"
     );
+
+    let mut schedule = interop::SoakSchedule::start().await;
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
+        tokio::join!(
+            run_l3_workload_iteration(
+                direct.http_port,
+                direct.socks_port,
+                origin_ip,
+                udp_echo_ip,
+                dns_ip,
+                iteration,
+                concurrency,
+            ),
+            run_l3_workload_iteration(
+                chained.http_port,
+                chained.socks_port,
+                origin_ip,
+                udp_echo_ip,
+                dns_ip,
+                iteration,
+                concurrency,
+            ),
+            run_http_workload_iteration(refreshing.http_port, origin_ip, concurrency),
+        );
+        schedule.complete_iteration();
+        schedule.begin_measurement_if_ready().await;
+    }
+    let iterations = schedule.iteration();
+    schedule.finish().await;
+
+    drop(direct);
+    drop(chained);
     drop(refreshing);
 
     for service in [&server_a_service, &server_b_service] {
@@ -930,10 +946,7 @@ async fn wireguard_l3_endurance() {
     let dns_log = std::fs::read_to_string(dns.stop().unwrap()).unwrap();
     assert!(dns_log.contains("nicolaka/netshoot:v0.14@sha256:"));
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(
-        origin_log.matches("GET / HTTP/1.1").count()
-            >= (2 * interop::soak_iterations() + 2) * interop::soak_concurrency()
-    );
+    assert!(origin_log.matches("GET / HTTP/1.1").count() >= (3 * iterations + 2) * concurrency);
     network.stop().unwrap();
 }
 
@@ -980,28 +993,40 @@ fn wireguard_show(service: &DockerService) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-async fn run_l3_workload(
+async fn run_l3_workload_iteration(
     http_port: u16,
     socks_port: u16,
     origin_ip: Ipv4Addr,
     udp_echo_ip: Ipv4Addr,
     dns_ip: Ipv4Addr,
+    iteration: usize,
+    concurrency: usize,
 ) {
-    for iteration in 0..interop::soak_iterations() {
-        let mut tasks = tokio::task::JoinSet::new();
-        for operation in 0..interop::soak_concurrency() {
-            tasks.spawn(async move {
-                assert_http_round_trip(http_port, &origin_ip.to_string()).await;
-                let payload = workload_payload(iteration, operation, 256);
-                assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
-                assert_socks_udp_dns(socks_port, dns_ip, origin_ip).await;
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            result.unwrap();
-        }
-        let payload = workload_payload(iteration, 0, 1300);
-        assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for operation in 0..concurrency {
+        tasks.spawn(async move {
+            assert_http_round_trip(http_port, &origin_ip.to_string()).await;
+            let payload = workload_payload(iteration, operation, 256);
+            assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+            assert_socks_udp_dns(socks_port, dns_ip, origin_ip).await;
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let payload = workload_payload(iteration, 0, 1300);
+    assert_socks_udp_round_trip(socks_port, udp_echo_ip, 7777, &payload).await;
+}
+
+async fn run_http_workload_iteration(http_port: u16, origin_ip: Ipv4Addr, concurrency: usize) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..concurrency {
+        tasks.spawn(async move {
+            assert_http_round_trip(http_port, &origin_ip.to_string()).await;
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
     }
 }
 
