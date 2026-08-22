@@ -837,7 +837,6 @@ async fn wireguard_l3_endurance() {
             interop::reference_image("shadowsocks-rust").unwrap(),
         )
         .network(&network)
-        .extra_host(WG_ENDPOINT_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::udp(8388))
         .mount_read_only(
             root.join("testdata/interop/shadowsocks-rust-aes128.json"),
@@ -876,12 +875,8 @@ async fn wireguard_l3_endurance() {
         .unwrap();
     wait_for_wireguard(&chained_server_a_service);
     wait_for_wireguard(&chained_server_b_service);
-    let chained_endpoint_a = chained_server_a_service
-        .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
-        .unwrap();
-    let chained_endpoint_b = chained_server_b_service
-        .host_port_at(PublishedPort::udp(WG_PORT), &bridge_gateway)
-        .unwrap();
+    let chained_endpoint_a = ipv4_address(&chained_server_a_service, &network).to_string();
+    let chained_endpoint_b = ipv4_address(&chained_server_b_service, &network).to_string();
     let chained_profile = chained_files_a.multi_peer_profile(
         "chained-endurance",
         &chained_client.private,
@@ -889,15 +884,15 @@ async fn wireguard_l3_endurance() {
             ProfilePeer {
                 public_key: &chained_server_a.public,
                 preshared_key: &chained_psk_a,
-                endpoint_host: WG_ENDPOINT_NAME.to_string(),
-                endpoint_port: chained_endpoint_a,
+                endpoint_host: chained_endpoint_a,
+                endpoint_port: WG_PORT,
                 allowed_ips: route_a,
             },
             ProfilePeer {
                 public_key: &chained_server_b.public,
                 preshared_key: &chained_psk_b,
-                endpoint_host: WG_ENDPOINT_NAME.to_string(),
-                endpoint_port: chained_endpoint_b,
+                endpoint_host: chained_endpoint_b,
+                endpoint_port: WG_PORT,
                 allowed_ips: route_b,
             },
         ],
