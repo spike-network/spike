@@ -174,8 +174,8 @@ async fn standard_proxy_chain_endurance() {
     for port in [8080, 8443, 1081] {
         proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
     }
-    let mut foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
-    let mut process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+    let foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
+    let process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
 
     let (mut live, head) = connect_response(process.port, "origin.test", 80).await;
     assert_status(&head, 200, ProxyKind::Https, "three-hop idle tunnel");
@@ -210,8 +210,11 @@ async fn standard_proxy_chain_endurance() {
             for port in [8080, 8443, 1081] {
                 proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
             }
-            foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
-            process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+            assert_eq!(
+                proxy.host_port(PublishedPort::tcp(8080)).unwrap(),
+                foundation_port,
+                "reference restart changed its published port"
+            );
             assert_tcp_round_trip_eventually(
                 process.port,
                 ProxyKind::Https,

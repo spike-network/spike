@@ -611,7 +611,7 @@ async fn shadowsocks_chain_endurance() {
         .wait_for_tcp(CIPHERS[0].port, Duration::from_secs(20))
         .unwrap();
     let foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
-    let mut process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+    let process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
 
     let mut live = open_tcp_tunnel(process.http_port, "Shadowsocks chained idle").await;
     tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
@@ -642,7 +642,6 @@ async fn shadowsocks_chain_endurance() {
             shadowsocks
                 .wait_for_tcp(CIPHERS[0].port, Duration::from_secs(20))
                 .unwrap();
-            process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
             assert_tcp_round_trip_eventually(
                 process.http_port,
                 "Shadowsocks chained restart recovery",
