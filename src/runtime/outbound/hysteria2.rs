@@ -17,7 +17,7 @@ use crate::runtime::outbound::gecko::{self, GeckoReassembler};
 use crate::runtime::outbound::port_hopping::{
     PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp,
 };
-use crate::runtime::outbound::quic_session::{ExclusiveLease, ExclusivePool, SessionCache};
+use crate::runtime::outbound::quic_session::{SessionCache, SessionCell};
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::PolicyDatagram;
@@ -33,14 +33,13 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
 use tracing::debug;
 
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
 const MAX_CACHED_SESSIONS: usize = 128;
-// Allow one full batch of short UDP associations to finish asynchronously
-// while the next batch starts, without exceeding the global session bound.
-const MAX_READY_UDP_SESSIONS_PER_KEY: usize = 64;
+const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
 
 /// Dial options specific to Hysteria2.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -89,21 +88,20 @@ enum Hy2TcpOpen {
 }
 
 static SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2Session>> = OnceLock::new();
-static UDP_SESSION_POOL: OnceLock<ExclusivePool<Hy2SessionKey, Hy2UdpConn>> = OnceLock::new();
+static UDP_SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2UdpSession>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2Session> {
     SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
 }
 
-fn udp_session_pool() -> &'static ExclusivePool<Hy2SessionKey, Hy2UdpConn> {
-    UDP_SESSION_POOL
-        .get_or_init(|| ExclusivePool::new(MAX_CACHED_SESSIONS, MAX_READY_UDP_SESSIONS_PER_KEY))
+fn udp_session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2UdpSession> {
+    UDP_SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
 }
 
 /// Drop cached sessions whose runtime scope starts with `prefix`.
 pub(crate) fn clear_session_scopes(prefix: &str) {
     session_cache().retain(|key| !key.scope.starts_with(prefix));
-    udp_session_pool().retain(|key| !key.scope.starts_with(prefix));
+    udp_session_cache().retain(|key| !key.scope.starts_with(prefix));
 }
 
 fn session_key(
@@ -338,16 +336,33 @@ pub async fn udp_exchange(
 
 /// Long-lived Hysteria2 QUIC connection for multiplexed UDP sessions.
 pub struct Hy2UdpConn {
-    conn: Connection,
-    _endpoint: Endpoint,
-    _auth: H3AuthGuard,
-    /// dest → session id
+    session: Arc<Hy2UdpSession>,
+    reply_tx: mpsc::Sender<Hy2UdpPacket>,
+    reply_rx: mpsc::Receiver<Hy2UdpPacket>,
+    /// dest -> session id
     sessions: std::collections::HashMap<(String, u16), u32>,
     next_pkt: u16,
 }
 
+type Hy2UdpPacket = (String, u16, Vec<u8>);
+
+struct Hy2UdpSession {
+    conn: Connection,
+    _endpoint: Endpoint,
+    _auth: H3AuthGuard,
+    router: Arc<Hy2UdpRouter>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Hy2UdpRouter {
+    routes: std::sync::Mutex<std::collections::HashMap<u32, mpsc::Sender<Hy2UdpPacket>>>,
+}
+
 pub(crate) struct Hy2UdpLease {
-    lease: Option<ExclusiveLease<'static, Hy2SessionKey, Hy2UdpConn>>,
+    conn: Option<Hy2UdpConn>,
+    key: Option<Hy2SessionKey>,
+    cell: Option<SessionCell<Hy2UdpSession>>,
     sent: bool,
     received: bool,
     failed: bool,
@@ -375,16 +390,39 @@ impl Hy2UdpLease {
         cfg: &Hy2Config,
         dial_opts: crate::runtime::outbound::DialOptions,
         scope: &str,
-        datagram: Option<PolicyDatagram>,
+        mut datagram: Option<PolicyDatagram>,
     ) -> Result<Self> {
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
-        let mut lease = udp_session_pool().lease(key, Hy2UdpConn::is_reusable);
-        if !lease.has_value() {
-            lease.insert(Hy2UdpConn::connect_inner(cfg, dial_opts, datagram).await?);
-        }
-        lease.value_mut().begin_logical_session();
+        let cache = udp_session_cache();
+        let cached = cache.get(&key);
+        let (cell, session) = match cached {
+            Some((cell, session)) if session.is_reusable() => (cell, session),
+            Some((cell, _)) => {
+                cache.remove_if(&key, &cell);
+                let config = cfg.clone();
+                cache
+                    .get_or_try_init(key.clone(), || async move {
+                        Hy2UdpSession::connect(&config, dial_opts, datagram.take())
+                            .await
+                            .map(Arc::new)
+                    })
+                    .await?
+            }
+            None => {
+                let config = cfg.clone();
+                cache
+                    .get_or_try_init(key.clone(), || async move {
+                        Hy2UdpSession::connect(&config, dial_opts, datagram.take())
+                            .await
+                            .map(Arc::new)
+                    })
+                    .await?
+            }
+        };
         Ok(Self {
-            lease: Some(lease),
+            conn: Some(Hy2UdpConn::new(session)),
+            key: Some(key),
+            cell: Some(cell),
             sent: false,
             received: false,
             failed: false,
@@ -393,10 +431,9 @@ impl Hy2UdpLease {
 
     pub(crate) async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
         let result = self
-            .lease
+            .conn
             .as_mut()
             .expect("Hysteria2 UDP lease was already released")
-            .value_mut()
             .send(host, port, payload)
             .await;
         match &result {
@@ -408,10 +445,9 @@ impl Hy2UdpLease {
 
     pub(crate) async fn recv(&mut self) -> Result<(String, u16, Vec<u8>)> {
         let result = self
-            .lease
+            .conn
             .as_mut()
             .expect("Hysteria2 UDP lease was already released")
-            .value_mut()
             .recv()
             .await;
         match &result {
@@ -426,13 +462,14 @@ impl Hy2UdpLease {
     }
 
     fn release_inner(&mut self) {
-        let Some(mut lease) = self.lease.take() else {
+        let Some(conn) = self.conn.take() else {
             return;
         };
-        let reusable =
-            !self.failed && (!self.sent || self.received) && lease.value_mut().is_reusable();
-        lease.value_mut().begin_logical_session();
-        lease.release(reusable);
+        let reusable = !self.failed && (!self.sent || self.received) && conn.is_reusable();
+        if !reusable && let (Some(key), Some(cell)) = (self.key.take(), self.cell.take()) {
+            udp_session_cache().remove_if(&key, &cell);
+        }
+        drop(conn);
     }
 }
 
@@ -447,10 +484,70 @@ impl Hy2UdpConn {
         cfg: &Hy2Config,
         dial_opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Self> {
-        Self::connect_inner(cfg, dial_opts, None).await
+        let session = Arc::new(Hy2UdpSession::connect(cfg, dial_opts, None).await?);
+        Ok(Self::new(session))
     }
 
-    async fn connect_inner(
+    fn new(session: Arc<Hy2UdpSession>) -> Self {
+        let (reply_tx, reply_rx) = mpsc::channel(UDP_REPLY_QUEUE_CAPACITY);
+        Self {
+            session,
+            reply_tx,
+            reply_rx,
+            sessions: std::collections::HashMap::new(),
+            next_pkt: 1,
+        }
+    }
+
+    fn is_reusable(&self) -> bool {
+        self.session.is_reusable()
+    }
+
+    pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
+        let key = (host.to_string(), port);
+        let sid = if let Some(session_id) = self.sessions.get(&key) {
+            *session_id
+        } else {
+            let session_id = self.session.router.register(self.reply_tx.clone());
+            self.sessions.insert(key, session_id);
+            session_id
+        };
+        let pkt_id = self.next_pkt;
+        self.next_pkt = self.next_pkt.wrapping_add(1);
+        let addr_str = format!("{host}:{port}");
+        let mut msg = Vec::with_capacity(16 + addr_str.len() + payload.len());
+        msg.extend_from_slice(&sid.to_be_bytes());
+        msg.extend_from_slice(&pkt_id.to_be_bytes());
+        msg.push(0);
+        msg.push(1);
+        put_varint(&mut msg, addr_str.len() as u64);
+        msg.extend_from_slice(addr_str.as_bytes());
+        msg.extend_from_slice(payload);
+        self.session
+            .conn
+            .send_datagram(bytes::Bytes::from(msg))
+            .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Result<Hy2UdpPacket> {
+        self.reply_rx
+            .recv()
+            .await
+            .context("hysteria2-udp connection closed")
+    }
+}
+
+impl Drop for Hy2UdpConn {
+    fn drop(&mut self) {
+        for session_id in self.sessions.values() {
+            self.session.router.unregister(*session_id);
+        }
+    }
+}
+
+impl Hy2UdpSession {
+    async fn connect(
         cfg: &Hy2Config,
         dial_opts: crate::runtime::outbound::DialOptions,
         datagram: Option<PolicyDatagram>,
@@ -495,63 +592,106 @@ impl Hy2UdpConn {
             .await
             .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
         let auth = auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
+        let router = Arc::new(Hy2UdpRouter::default());
+        let reader_conn = conn.clone();
+        let reader_router = Arc::clone(&router);
+        let reader = tokio::spawn(async move {
+            loop {
+                let reply = match reader_conn.read_datagram().await {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        debug!(%error, "hysteria2 UDP session reader stopped");
+                        break;
+                    }
+                };
+                match parse_hy2_udp_message_with_session(&reply) {
+                    Ok((session_id, host, port, payload)) => {
+                        if !reader_router.dispatch(session_id, (host, port, payload)) {
+                            debug!(
+                                session_id,
+                                "hysteria2 ignored stale or backpressured UDP reply"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        debug!(%error, "hysteria2 ignored malformed UDP reply");
+                    }
+                }
+            }
+            reader_router.clear();
+        });
         Ok(Self {
             conn,
             _endpoint: endpoint,
             _auth: auth,
-            sessions: std::collections::HashMap::new(),
-            next_pkt: 1,
+            router,
+            reader,
         })
     }
 
     fn is_reusable(&self) -> bool {
         self.conn.close_reason().is_none()
     }
+}
 
-    fn begin_logical_session(&mut self) {
-        self.sessions.clear();
+impl Drop for Hy2UdpSession {
+    fn drop(&mut self) {
+        self.reader.abort();
     }
+}
 
-    pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
-        let key = (host.to_string(), port);
-        let sid = *self
-            .sessions
-            .entry(key)
-            .or_insert_with(|| rand::rng().random());
-        let pkt_id = self.next_pkt;
-        self.next_pkt = self.next_pkt.wrapping_add(1);
-        let addr_str = format!("{host}:{port}");
-        let mut msg = Vec::with_capacity(16 + addr_str.len() + payload.len());
-        msg.extend_from_slice(&sid.to_be_bytes());
-        msg.extend_from_slice(&pkt_id.to_be_bytes());
-        msg.push(0);
-        msg.push(1);
-        put_varint(&mut msg, addr_str.len() as u64);
-        msg.extend_from_slice(addr_str.as_bytes());
-        msg.extend_from_slice(payload);
-        self.conn
-            .send_datagram(bytes::Bytes::from(msg))
-            .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
-        Ok(())
-    }
-
-    pub async fn recv(&self) -> Result<(String, u16, Vec<u8>)> {
+impl Hy2UdpRouter {
+    fn register(&self, sender: mpsc::Sender<Hy2UdpPacket>) -> u32 {
+        let mut routes = self.routes.lock().unwrap();
         loop {
-            let reply = self
-                .conn
-                .read_datagram()
-                .await
-                .context("hysteria2-udp read_datagram")?;
-            let (session_id, host, port, payload) = parse_hy2_udp_message_with_session(&reply)?;
-            if self
-                .sessions
-                .values()
-                .any(|candidate| *candidate == session_id)
-            {
-                return Ok((host, port, payload));
+            let session_id = rand::rng().random();
+            if let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(session_id) {
+                entry.insert(sender);
+                return session_id;
             }
-            debug!(session_id, "hysteria2 ignored stale UDP session reply");
         }
+    }
+
+    fn unregister(&self, session_id: u32) {
+        self.routes.lock().unwrap().remove(&session_id);
+    }
+
+    fn dispatch(&self, session_id: u32, packet: Hy2UdpPacket) -> bool {
+        let sender = self.routes.lock().unwrap().get(&session_id).cloned();
+        sender.is_some_and(|sender| sender.try_send(packet).is_ok())
+    }
+
+    fn clear(&self) {
+        self.routes.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod hy2_udp_router_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_udp_router_isolates_logical_sessions() {
+        let router = Hy2UdpRouter::default();
+        let (first_tx, mut first_rx) = mpsc::channel(1);
+        let (second_tx, mut second_rx) = mpsc::channel(1);
+        let first = router.register(first_tx);
+        let second = router.register(second_tx);
+        assert_ne!(first, second);
+
+        assert!(router.dispatch(first, ("first.example.test".to_string(), 53, vec![1])));
+        assert!(router.dispatch(second, ("second.example.test".to_string(), 443, vec![2])));
+        assert_eq!(
+            first_rx.recv().await.unwrap(),
+            ("first.example.test".to_string(), 53, vec![1])
+        );
+        assert_eq!(
+            second_rx.recv().await.unwrap(),
+            ("second.example.test".to_string(), 443, vec![2])
+        );
+
+        router.unregister(first);
+        assert!(!router.dispatch(first, ("stale.example.test".to_string(), 53, vec![3])));
     }
 }
 
