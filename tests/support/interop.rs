@@ -267,6 +267,120 @@ pub async fn finish_soak_resource_window() {
     tokio::time::sleep(soak_settle_duration()).await;
 }
 
+/// Shared warm-up, measurement, and resource-window schedule for endurance cases.
+pub struct SoakSchedule {
+    configured_iterations: usize,
+    measurement_duration: Option<Duration>,
+    warmup_deadline: Option<tokio::time::Instant>,
+    measurement_started: bool,
+    workload_deadline: Option<tokio::time::Instant>,
+    iterations: usize,
+}
+
+impl SoakSchedule {
+    pub async fn start() -> Self {
+        let warmup_duration = soak_warmup_duration();
+        let mut schedule = Self::new(
+            soak_iterations(),
+            soak_duration(),
+            warmup_duration,
+            tokio::time::Instant::now(),
+        );
+        if warmup_duration.is_none() {
+            schedule.begin_measurement().await;
+        }
+        schedule
+    }
+
+    fn new(
+        configured_iterations: usize,
+        measurement_duration: Option<Duration>,
+        warmup_duration: Option<Duration>,
+        now: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            configured_iterations,
+            measurement_duration,
+            warmup_deadline: warmup_duration.map(|duration| now + duration),
+            measurement_started: false,
+            workload_deadline: None,
+            iterations: 0,
+        }
+    }
+
+    pub fn should_run(&self) -> bool {
+        let workload_finished = self
+            .workload_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || (self.measurement_started
+                && self.workload_deadline.is_none()
+                && self.iterations >= self.configured_iterations);
+        self.iterations == 0 || !workload_finished
+    }
+
+    pub fn iteration(&self) -> usize {
+        self.iterations
+    }
+
+    pub fn complete_iteration(&mut self) {
+        self.iterations += 1;
+    }
+
+    pub fn has_more_work(&self) -> bool {
+        !self.measurement_started
+            || self
+                .workload_deadline
+                .map(|deadline| tokio::time::Instant::now() < deadline)
+                .unwrap_or(self.iterations < self.configured_iterations)
+    }
+
+    pub async fn begin_measurement_if_ready(&mut self) {
+        if !self.measurement_started
+            && self
+                .warmup_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            self.begin_measurement().await;
+        }
+    }
+
+    async fn begin_measurement(&mut self) {
+        begin_soak_resource_baseline().await;
+        self.measurement_started = true;
+        self.workload_deadline = self
+            .measurement_duration
+            .map(|duration| tokio::time::Instant::now() + duration);
+    }
+
+    pub async fn finish(self) {
+        assert!(
+            self.measurement_started,
+            "endurance workload ended before its measurement window"
+        );
+        finish_soak_resource_window().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        configured_iterations: usize,
+        measurement_duration: Option<Duration>,
+        warmup_duration: Option<Duration>,
+    ) -> Self {
+        let mut schedule = Self::new(
+            configured_iterations,
+            measurement_duration,
+            warmup_duration,
+            tokio::time::Instant::now(),
+        );
+        if warmup_duration.is_none() {
+            schedule.measurement_started = true;
+            schedule.workload_deadline =
+                measurement_duration.map(|duration| tokio::time::Instant::now() + duration);
+        }
+        schedule
+    }
+}
+
 fn soak_settle_duration() -> Duration {
     Duration::from_secs(u64_from_env("SPIKE_INTEROP_SOAK_SETTLE_SECONDS", 10))
 }

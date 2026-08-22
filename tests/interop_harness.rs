@@ -45,6 +45,26 @@ fn udp_port_leases_are_exclusive_across_file_descriptions() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[tokio::test]
+async fn soak_schedule_supports_iterations_and_timed_measurement() {
+    let mut iterations = interop::SoakSchedule::for_test(3, None, None);
+    for expected in 0..3 {
+        assert!(iterations.should_run());
+        assert_eq!(iterations.iteration(), expected);
+        iterations.complete_iteration();
+    }
+    assert!(!iterations.should_run());
+    iterations.finish().await;
+
+    let mut timed = interop::SoakSchedule::for_test(1, Some(Duration::ZERO), Some(Duration::ZERO));
+    assert!(timed.should_run());
+    timed.complete_iteration();
+    assert!(timed.has_more_work());
+    timed.begin_measurement_if_ready().await;
+    assert!(!timed.should_run());
+    timed.finish().await;
+}
+
 #[test]
 #[ignore = "requires Docker; run only in the dedicated interop job"]
 fn docker_harness_allocates_ports_captures_logs_and_cleans_up() {
