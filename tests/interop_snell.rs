@@ -542,6 +542,9 @@ async fn snell_v1_v5_endurance() {
         processes.push((SpikeProcess::start(server_port, case).await, label, udp));
     }
     let qpm_process = SpikeProcess::start(qpm_address.port(), SnellCase::V5QuicProxy).await;
+    let mut qpm_association = std::sync::Arc::new(
+        Socks5UdpAssociation::connect(qpm_process.socks_port, "Snell v5 QPM endurance").await,
+    );
 
     let configured_iterations = interop::soak_iterations();
     let measurement_duration = interop::soak_duration();
@@ -584,9 +587,10 @@ async fn snell_v1_v5_endurance() {
             }
         }
         let qpm_socks_port = qpm_process.socks_port;
+        let iteration_qpm_association = std::sync::Arc::clone(&qpm_association);
         operations.spawn(async move {
-            assert_quic_proxy_round_trip(
-                qpm_socks_port,
+            assert_quic_proxy_round_trip_on(
+                &iteration_qpm_association,
                 qpm_echo_address,
                 udp_echo_port,
                 &format!("Snell v5 QPM iteration {iteration}"),
@@ -614,6 +618,7 @@ async fn snell_v1_v5_endurance() {
                     "Snell restart changed the published endpoint"
                 );
             }
+            drop(qpm_association);
             restart_service(&qpm);
             qpm.refresh_host_ports().unwrap();
             qpm.wait_for_udp(SNELL_V5_QUIC_PROXY_PORT, Duration::from_secs(30))
@@ -625,6 +630,9 @@ async fn snell_v1_v5_endurance() {
                 qpm_port,
                 qpm_address.port(),
                 "Snell v5 QUIC proxy restart changed the published endpoint"
+            );
+            qpm_association = std::sync::Arc::new(
+                Socks5UdpAssociation::connect(qpm_socks_port, "Snell v5 QPM restart").await,
             );
             for (process, label, udp) in &processes {
                 assert_tcp_round_trip(
@@ -643,8 +651,8 @@ async fn snell_v1_v5_endurance() {
                     .await;
                 }
             }
-            assert_quic_proxy_round_trip(
-                qpm_process.socks_port,
+            assert_quic_proxy_round_trip_on(
+                &qpm_association,
                 qpm_echo_address,
                 udp_echo_port,
                 "Snell v5 QPM restart recovery",
@@ -669,6 +677,7 @@ async fn snell_v1_v5_endurance() {
 
     interop::finish_soak_resource_window().await;
     drop(processes);
+    drop(qpm_association);
     drop(qpm_process);
     let snell_log = std::fs::read_to_string(snell.stop().unwrap()).unwrap();
     assert!(snell_log.contains("metacubex/mihomo:v1.19.29@sha256:"));
@@ -1011,14 +1020,88 @@ async fn assert_quic_proxy_round_trip(
     payload[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
     payload[5..29].copy_from_slice(b"spike-quic-proxy-initial");
     let subsequent = b"\x40spike-quic-proxy-short-header".to_vec();
-    assert_socks5_udp_payloads_round_trip(
-        spike_port,
-        echo_host,
-        echo_port,
-        case,
-        vec![payload, subsequent],
-    )
-    .await;
+    let association = Socks5UdpAssociation::connect(spike_port, case).await;
+    association
+        .assert_payloads_round_trip(echo_host, echo_port, case, vec![payload, subsequent])
+        .await;
+}
+
+async fn assert_quic_proxy_round_trip_on(
+    association: &Socks5UdpAssociation,
+    echo_host: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+) {
+    let mut payload = vec![0u8; 1200];
+    payload[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
+    payload[5..29].copy_from_slice(b"spike-quic-proxy-initial");
+    let subsequent = b"\x40spike-quic-proxy-short-header".to_vec();
+    association
+        .assert_payloads_round_trip(echo_host, echo_port, case, vec![payload, subsequent])
+        .await;
+}
+
+struct Socks5UdpAssociation {
+    _control: TcpStream,
+    client: UdpSocket,
+    relay: SocketAddr,
+}
+
+impl Socks5UdpAssociation {
+    async fn connect(spike_port: u16, case: &str) -> Self {
+        let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+            .await
+            .unwrap();
+        control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
+        associate.extend_from_slice(&client_port.to_be_bytes());
+        control.write_all(&associate).await.unwrap();
+        let relay_port = read_socks5_reply_port(&mut control, case).await;
+
+        Self {
+            _control: control,
+            client,
+            relay: SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port)),
+        }
+    }
+
+    async fn assert_payloads_round_trip(
+        &self,
+        echo_host: std::net::IpAddr,
+        echo_port: u16,
+        case: &str,
+        payloads: Vec<Vec<u8>>,
+    ) {
+        for payload in payloads {
+            let mut packet = vec![0x00, 0x00, 0x00];
+            match echo_host {
+                std::net::IpAddr::V4(address) => {
+                    packet.push(0x01);
+                    packet.extend_from_slice(&address.octets());
+                }
+                std::net::IpAddr::V6(address) => {
+                    packet.push(0x04);
+                    packet.extend_from_slice(&address.octets());
+                }
+            }
+            packet.extend_from_slice(&echo_port.to_be_bytes());
+            packet.extend_from_slice(&payload);
+            let response =
+                interop::udp_round_trip_with_loss_retry(&self.client, self.relay, &packet, case)
+                    .await;
+            assert_eq!(
+                socks5_udp_payload(&response),
+                payload,
+                "{case}: UDP payload"
+            );
+        }
+    }
 }
 
 async fn assert_socks5_udp_payloads_round_trip(
@@ -1028,48 +1111,10 @@ async fn assert_socks5_udp_payloads_round_trip(
     case: &str,
     payloads: Vec<Vec<u8>>,
 ) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
-
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client_port = client.local_addr().unwrap().port();
-    let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
-    associate.extend_from_slice(&client_port.to_be_bytes());
-    control.write_all(&associate).await.unwrap();
-    let relay_port = read_socks5_reply_port(&mut control, case).await;
-
-    for payload in payloads {
-        let mut packet = vec![0x00, 0x00, 0x00];
-        match echo_host {
-            std::net::IpAddr::V4(address) => {
-                packet.push(0x01);
-                packet.extend_from_slice(&address.octets());
-            }
-            std::net::IpAddr::V6(address) => {
-                packet.push(0x04);
-                packet.extend_from_slice(&address.octets());
-            }
-        }
-        packet.extend_from_slice(&echo_port.to_be_bytes());
-        packet.extend_from_slice(&payload);
-        let response = interop::udp_round_trip_with_loss_retry(
-            &client,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port)),
-            &packet,
-            case,
-        )
+    let association = Socks5UdpAssociation::connect(spike_port, case).await;
+    association
+        .assert_payloads_round_trip(echo_host, echo_port, case, payloads)
         .await;
-        assert_eq!(
-            socks5_udp_payload(&response),
-            payload,
-            "{case}: UDP payload"
-        );
-    }
 }
 
 async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {
