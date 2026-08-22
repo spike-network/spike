@@ -45,6 +45,7 @@ const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
 const DATAGRAM_FLOW_CHANNEL_CAPACITY: usize = 64;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SETTINGS_WAIT_LIMIT: Duration = Duration::from_secs(2);
+const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -281,10 +282,11 @@ impl H3SessionPool {
     ) -> Result<H3ConnectStream> {
         let retry_request = clone_request(&request)?;
         let mut datagram = datagram;
-        let (session, permit) = self
+        let (session, permit, reused) = self
             .reserve_or_connect(config, opts, &mut datagram, policy_transport)
             .await?;
-        match session.open_stream(request, permit, opts.timeout).await {
+        let open_timeout = session_open_timeout(opts.timeout, reused);
+        match session.open_stream(request, permit, open_timeout).await {
             Ok(stream) => Ok(stream),
             Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
                 if !session.alive() {
@@ -292,17 +294,17 @@ impl H3SessionPool {
                 }
                 Err(error)
             }
-            Err(error) if !session.alive() => {
+            Err(error) => {
                 self.remove(&session).await;
-                let (replacement, permit) = self
+                let (replacement, permit, reused) = self
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
+                let open_timeout = session_open_timeout(opts.timeout, reused);
                 replacement
-                    .open_stream(retry_request, permit, opts.timeout)
+                    .open_stream(retry_request, permit, open_timeout)
                     .await
                     .with_context(|| format!("HTTP/3 replacement after: {error:#}"))
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -316,11 +318,12 @@ impl H3SessionPool {
     ) -> Result<H3ConnectUdp> {
         let retry_request = clone_request(&request)?;
         let mut datagram = datagram;
-        let (session, permit) = self
+        let (session, permit, reused) = self
             .reserve_or_connect(config, opts, &mut datagram, policy_transport)
             .await?;
+        let open_timeout = session_open_timeout(opts.timeout, reused);
         match session
-            .open_connect_udp(request, permit, opts.timeout)
+            .open_connect_udp(request, permit, open_timeout)
             .await
         {
             Ok(flow) => Ok(flow),
@@ -330,17 +333,17 @@ impl H3SessionPool {
                 }
                 Err(error)
             }
-            Err(error) if !session.alive() => {
+            Err(error) => {
                 self.remove(&session).await;
-                let (replacement, permit) = self
+                let (replacement, permit, reused) = self
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
+                let open_timeout = session_open_timeout(opts.timeout, reused);
                 replacement
-                    .open_connect_udp(retry_request, permit, opts.timeout)
+                    .open_connect_udp(retry_request, permit, open_timeout)
                     .await
                     .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -350,14 +353,14 @@ impl H3SessionPool {
         opts: crate::runtime::outbound::DialOptions,
         datagram: &mut Option<PolicyDatagram>,
         policy_transport: bool,
-    ) -> Result<(Arc<H3Session>, OwnedSemaphorePermit)> {
+    ) -> Result<(Arc<H3Session>, OwnedSemaphorePermit, bool)> {
         if let Some(reservation) = self.reserve_existing().await {
-            return Ok(reservation);
+            return Ok((reservation.0, reservation.1, true));
         }
 
         let _creation = self.creation.lock().await;
         if let Some(reservation) = self.reserve_existing().await {
-            return Ok(reservation);
+            return Ok((reservation.0, reservation.1, true));
         }
 
         if policy_transport && datagram.is_none() {
@@ -371,7 +374,7 @@ impl H3SessionPool {
             .context("reserve new HTTP/3 stream capacity")?;
         let mut sessions = self.sessions.lock().await;
         push_bounded(&mut sessions, Arc::clone(&session), MAX_SESSIONS_PER_POOL);
-        Ok((session, permit))
+        Ok((session, permit, false))
     }
 
     async fn reserve_existing(&self) -> Option<(Arc<H3Session>, OwnedSemaphorePermit)> {
@@ -406,6 +409,14 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, value: T, capacity: usize) {
         queue.pop_front();
     }
     queue.push_back(value);
+}
+
+fn session_open_timeout(caller_timeout: Duration, reused: bool) -> Duration {
+    if reused {
+        caller_timeout.min(POOLED_OPEN_TIMEOUT)
+    } else {
+        caller_timeout
+    }
 }
 
 fn clone_request(request: &Request<()>) -> Result<Request<()>> {
@@ -1237,6 +1248,103 @@ mod tests {
         })
         .await
         .expect("HTTP/3 CONNECT reuse test timed out");
+    }
+
+    #[tokio::test]
+    async fn rebuilds_h3_session_after_request_transport_failure() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let first = endpoint
+                    .accept()
+                    .await
+                    .expect("first client did not connect")
+                    .await
+                    .expect("first QUIC handshake failed");
+                let first_guard = first.clone();
+                let mut first_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(first))
+                        .await
+                        .unwrap();
+                let resolver = first_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing first CONNECT request");
+                let _ = resolver.resolve_request().await.unwrap();
+                first_guard.close(0_u32.into(), b"replace transport");
+                drop(first_h3);
+
+                let second = endpoint
+                    .accept()
+                    .await
+                    .expect("replacement client did not connect")
+                    .await
+                    .expect("replacement QUIC handshake failed");
+                let second_guard = second.clone();
+                let mut second_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(second))
+                        .await
+                        .unwrap();
+                let resolver = second_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing replacement CONNECT request");
+                let (request, mut stream) = resolver.resolve_request().await.unwrap();
+                assert_eq!(request.method(), Method::CONNECT);
+                stream
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+                let mut received = Vec::new();
+                while let Some(mut data) = stream.recv_data().await.unwrap() {
+                    while data.has_remaining() {
+                        let chunk = data.chunk();
+                        received.extend_from_slice(chunk);
+                        let length = chunk.len();
+                        data.advance(length);
+                    }
+                }
+                stream.send_data(Bytes::from(received)).await.unwrap();
+                stream.finish().await.unwrap();
+                (endpoint, second_guard, second_h3)
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 1,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let request = tcp_connect_request("target.example.test", 443, None).unwrap();
+            let mut stream = open_stream(
+                &config,
+                "h3-request-transport-rebuild-test",
+                request,
+                crate::runtime::outbound::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"replacement").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"replacement");
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 request transport recovery test timed out");
     }
 
     #[tokio::test]
