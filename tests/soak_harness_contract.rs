@@ -197,6 +197,21 @@ fn bundle_builder_pins_and_exports_masque_references() {
 }
 
 #[test]
+fn bundle_builder_pins_and_exports_tailscale_reference() {
+    for value in [
+        "tailscale.com/cmd/derper@v1.98.8",
+        "h1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw=",
+        "SPIKE_INTEROP_TAILSCALE_DERPER",
+        "testdata/interop/bin/derper",
+    ] {
+        assert!(
+            BUNDLE_BUILDER.contains(value) || HARNESS.contains(value),
+            "missing {value}"
+        );
+    }
+}
+
+#[test]
 fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
     for source in [
         H2_CONNECT_TESTS,

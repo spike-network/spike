@@ -115,6 +115,19 @@ if [[ ",${tests_csv}," == *,interop_trust_tunnel,* ]]; then
         --directory "${trust_tunnel_root}" --strip-components=1
     test -x "${trust_tunnel_root}/trusttunnel_endpoint"
 fi
+if [[ ",${tests_csv}," == *,interop_tailscale,* ]]; then
+    docker run --rm --platform linux/amd64 \
+        --volume "${auxiliary_root}:/output" \
+        "${go_builder_image}" \
+        bash -lc '
+            set -Eeuo pipefail
+            test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5
+            GOBIN=/output CGO_ENABLED=0 /usr/local/go/bin/go install tailscale.com/cmd/derper@v1.98.8
+            /usr/local/go/bin/go version -m /output/derper | tee /output/derper.buildinfo
+            grep -F $'\''path\ttailscale.com/cmd/derper'\'' /output/derper.buildinfo
+            grep -F $'\''mod\ttailscale.com\tv1.98.8\th1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw='\'' /output/derper.buildinfo
+        '
+fi
 
 if [[ -e "${output}" && ! -f "${output}/.spike-soak-bundle" ]]; then
     printf 'refusing to replace directory not owned by the bundle builder: %s\n' \
@@ -151,6 +164,10 @@ for artifact in proxy masque-matrix-reference; do
             "${output}/testdata/interop/bin/${artifact}"
     fi
 done
+if [[ -x "${auxiliary_root}/derper" ]]; then
+    install -m 0755 "${auxiliary_root}/derper" \
+        "${output}/testdata/interop/bin/derper"
+fi
 if [[ -x "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" ]]; then
     install -m 0755 \
         "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" \
@@ -174,6 +191,11 @@ for artifact in proxy masque-matrix-reference; do
             "${go_builder_image}" >>"${output}/artifacts.tsv"
     fi
 done
+if [[ -x "${output}/testdata/interop/bin/derper" ]]; then
+    printf 'testdata/interop/bin/derper\t%s\t%s\n' \
+        "$(shasum -a 256 "${output}/testdata/interop/bin/derper" | awk '{print $1}')" \
+        "${go_builder_image}" >>"${output}/artifacts.tsv"
+fi
 if [[ -x "${output}/testdata/interop/bin/trusttunnel_endpoint" ]]; then
     printf 'testdata/interop/bin/trusttunnel_endpoint\t%s\tvendor-archive-sha256:%s\n' \
         "$(shasum -a 256 "${output}/testdata/interop/bin/trusttunnel_endpoint" | awk '{print $1}')" \

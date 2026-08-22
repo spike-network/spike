@@ -346,6 +346,10 @@ prepare_tailscale_reference() {
     if [[ -n "${SPIKE_INTEROP_TAILSCALE_DERPER:-}" ]]; then
         return
     fi
+    if [[ -n "${prebuilt_dir}" && -x "${prebuilt_dir}/testdata/interop/bin/derper" ]]; then
+        export SPIKE_INTEROP_TAILSCALE_DERPER="${prebuilt_dir}/testdata/interop/bin/derper"
+        return
+    fi
     if ! command -v go >/dev/null 2>&1; then
         printf 'required command is unavailable for Tailscale soak: go\n' >&2
         exit 2
