@@ -21,7 +21,7 @@ fn readonly_value(name: &str) -> String {
 
 #[test]
 fn soak_result_schema_is_versioned_and_stable() {
-    assert_eq!(readonly_value("schema_version"), "1");
+    assert_eq!(readonly_value("schema_version"), "5");
     assert_eq!(
         readonly_value("campaign_header"),
         [
@@ -38,9 +38,17 @@ fn soak_result_schema_is_versioned_and_stable() {
             "restart_interval_seconds",
             "restart_every",
             "sample_interval_seconds",
+            "settle_seconds",
+            "warmup_seconds",
+            "cargo_profile",
+            "execution_mode",
             "netem_delay_ms",
             "netem_loss_percent",
             "protocols",
+            "stability_gate",
+            "max_final_fd_growth",
+            "max_final_rss_growth_kib",
+            "max_final_task_growth",
         ]
         .join("\t")
     );
@@ -59,6 +67,9 @@ fn soak_result_schema_is_versioned_and_stable() {
             "finished_at_utc",
             "duration_seconds",
             "sample_count",
+            "baseline_sample_count",
+            "final_sample_count",
+            "process_count",
             "initial_fd_count",
             "final_fd_count",
             "peak_fd_count",
@@ -84,6 +95,7 @@ fn soak_result_schema_is_versioned_and_stable() {
             "fd_count",
             "rss_kib",
             "os_task_count",
+            "phase",
         ]
         .join("\t")
     );
@@ -101,8 +113,14 @@ fn soak_harness_exposes_required_endurance_controls() {
         "SPIKE_SOAK_RESTART_INTERVAL_SECONDS",
         "SPIKE_SOAK_RESTART_EVERY",
         "SPIKE_SOAK_SAMPLE_INTERVAL_SECONDS",
+        "SPIKE_SOAK_SETTLE_SECONDS",
+        "SPIKE_SOAK_WARMUP_SECONDS",
         "SPIKE_SOAK_NETEM_DELAY_MS",
         "SPIKE_SOAK_NETEM_LOSS_PERCENT",
+        "SPIKE_SOAK_STABILITY_GATE",
+        "SPIKE_SOAK_MAX_FINAL_FD_GROWTH",
+        "SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB",
+        "SPIKE_SOAK_MAX_FINAL_TASK_GROWTH",
     ] {
         assert!(HARNESS.contains(variable), "missing {variable}");
     }
