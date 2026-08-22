@@ -8,9 +8,10 @@ readonly tests_csv="${SPIKE_SOAK_BUILD_TESTS:-interop_trojan,interop_anytls}"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
 readonly builder_image="${SPIKE_SOAK_BUILDER_IMAGE:-spike-soak-builder:rust-1.97.1-node-26}"
 readonly go_builder_image="golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"
+readonly trust_tunnel_archive_sha256="48802662bc745aed60207c6ed6465d9fed428b1e53532045689d89bcad19bdd9"
 readonly build_root="target/interop-soak-build/${target}"
 
-for command_name in docker jq install cp git shasum; do
+for command_name in docker jq install cp git shasum curl tar; do
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         printf 'required command is unavailable: %s\n' "${command_name}" >&2
         exit 2
@@ -81,6 +82,22 @@ if [[ ",${tests_csv}," == *,interop_h2_connect_udp,* ]]; then
         "${go_builder_image}" \
         bash -lc 'test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5 && CGO_ENABLED=0 /usr/local/go/bin/go build -trimpath -o /output/h2-connect-udp-reference .'
 fi
+if [[ ",${tests_csv}," == *,interop_trust_tunnel,* ]]; then
+    trust_tunnel_archive="${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64.tar.gz"
+    trust_tunnel_root="${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64"
+    curl --fail --location --retry 3 \
+        https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.0.33/trusttunnel-v1.0.33-linux-x86_64.tar.gz \
+        --output "${trust_tunnel_archive}"
+    actual_sha256="$(shasum -a 256 "${trust_tunnel_archive}" | awk '{print $1}')"
+    if [[ "${actual_sha256}" != "${trust_tunnel_archive_sha256}" ]]; then
+        printf 'TrustTunnel endpoint archive checksum mismatch: %s\n' "${actual_sha256}" >&2
+        exit 1
+    fi
+    mkdir -p "${trust_tunnel_root}"
+    tar --extract --gzip --file "${trust_tunnel_archive}" \
+        --directory "${trust_tunnel_root}" --strip-components=1
+    test -x "${trust_tunnel_root}/trusttunnel_endpoint"
+fi
 
 if [[ -e "${output}" && ! -f "${output}/.spike-soak-bundle" ]]; then
     printf 'refusing to replace directory not owned by the bundle builder: %s\n' \
@@ -111,6 +128,11 @@ if [[ -x "${auxiliary_root}/h2-connect-udp-reference" ]]; then
     install -m 0755 "${auxiliary_root}/h2-connect-udp-reference" \
         "${output}/testdata/interop/bin/h2-connect-udp-reference"
 fi
+if [[ -x "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" ]]; then
+    install -m 0755 \
+        "${auxiliary_root}/trusttunnel-v1.0.33-linux-x86_64/trusttunnel_endpoint" \
+        "${output}/testdata/interop/bin/trusttunnel_endpoint"
+fi
 touch "${output}/.spike-soak-bundle"
 printf 'commit\ttarget\tfeatures\ttests\n%s\t%s\t%s\t%s\n' \
     "$(git rev-parse HEAD)" "${target}" "${features}" "${tests_csv}" \
@@ -120,5 +142,10 @@ if [[ -x "${output}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
     printf 'testdata/interop/bin/h2-connect-udp-reference\t%s\t%s\n' \
         "$(shasum -a 256 "${output}/testdata/interop/bin/h2-connect-udp-reference" | awk '{print $1}')" \
         "${go_builder_image}" >>"${output}/artifacts.tsv"
+fi
+if [[ -x "${output}/testdata/interop/bin/trusttunnel_endpoint" ]]; then
+    printf 'testdata/interop/bin/trusttunnel_endpoint\t%s\tvendor-archive-sha256:%s\n' \
+        "$(shasum -a 256 "${output}/testdata/interop/bin/trusttunnel_endpoint" | awk '{print $1}')" \
+        "${trust_tunnel_archive_sha256}" >>"${output}/artifacts.tsv"
 fi
 printf 'Linux soak bundle: %s\n' "${output}"

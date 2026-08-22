@@ -153,6 +153,19 @@ fn bundle_builder_pins_and_exports_h2_udp_reference() {
 }
 
 #[test]
+fn bundle_builder_pins_and_exports_trust_tunnel_reference() {
+    assert!(
+        BUNDLE_BUILDER.contains("48802662bc745aed60207c6ed6465d9fed428b1e53532045689d89bcad19bdd9")
+    );
+    assert!(
+        BUNDLE_BUILDER.contains(
+            "TrustTunnel/releases/download/v1.0.33/trusttunnel-v1.0.33-linux-x86_64.tar.gz"
+        )
+    );
+    assert!(HARNESS.contains("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT"));
+}
+
+#[test]
 fn resource_stats_ignore_partial_final_process_batches() {
     let path = std::env::temp_dir().join(format!(
         "spike-soak-resource-stats-{}-{}.tsv",

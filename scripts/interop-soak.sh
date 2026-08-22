@@ -899,6 +899,9 @@ export SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_TUIC_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_MASQUE_HOP_CYCLES="${hop_cycles}"
 export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${tcp_idle_timeout_seconds}"
+if [[ -n "${prebuilt_dir}" && -x "${prebuilt_dir}/testdata/interop/bin/trusttunnel_endpoint" ]]; then
+    export SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT="${prebuilt_dir}/testdata/interop/bin/trusttunnel_endpoint"
+fi
 
 if [[ -n "${toolchain}" ]]; then
     cargo_command=(cargo "+${toolchain}")

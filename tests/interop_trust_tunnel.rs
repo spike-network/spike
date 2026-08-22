@@ -424,7 +424,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated Trust Tunnel interop job"]
 async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let network = DockerNetwork::start("trust-tunnel", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let fixture = |name: &str| root.join("testdata/interop").join(name);
 
     let origin = DockerService::start(
@@ -796,14 +796,15 @@ async fn trust_tunnel_h2_endurance() {
     assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
     assert_origin_keepalive_round_trip(&mut live, "h2 endurance live before workload").await;
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "h2 endurance wrong credentials").await;
     drop(wrong_auth);
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let spike_port = if operation % 2 == 0 {
@@ -832,8 +833,9 @@ async fn trust_tunnel_h2_endurance() {
             &format!("h2 endurance live after batch {iteration}"),
         )
         .await;
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             drop(live);
             restart_service(&proxy);
             wait_for_service_log(
@@ -853,10 +855,13 @@ async fn trust_tunnel_h2_endurance() {
                 .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
     assert_origin_round_trip(&mut live, "h2 endurance live after workload").await;
 
+    schedule.finish().await;
     drop(live);
     drop(process);
     drop(chained);
@@ -903,7 +908,6 @@ async fn trust_tunnel_h3_endurance() {
     assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
     assert_echo_round_trip(&mut live, b"h3-live-before", "h3 live before workload").await;
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let wrong_auth = SpikeProcess::start_h3_configured(
@@ -922,8 +926,10 @@ async fn trust_tunnel_h3_endurance() {
     )
     .await;
     drop(wrong_auth);
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = process.http_port;
@@ -947,15 +953,16 @@ async fn trust_tunnel_h3_endurance() {
             "h3 live after batch",
         )
         .await;
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             drop(live);
             endpoint.restart();
             assert_h3_large_echo_round_trip(
                 process.http_port,
                 CONTAINER_ECHO_NAME,
                 7,
-                iterations * concurrency + restarts,
+                schedule.iteration() * concurrency + restarts,
             )
             .await;
             live = open_target_connect_to(process.http_port, CONTAINER_ECHO_NAME, 7).await;
@@ -969,10 +976,13 @@ async fn trust_tunnel_h3_endurance() {
             .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
     assert_echo_round_trip(&mut live, b"h3-live-after", "h3 live after workload").await;
 
+    schedule.finish().await;
     drop(live);
     drop(process);
     let endpoint_log = endpoint.stop();
