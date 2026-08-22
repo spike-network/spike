@@ -203,6 +203,7 @@ fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
         H2_CONNECT_UDP_TESTS,
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
+        include_str!("interop_tailscale.rs"),
     ] {
         assert!(!source.contains("env!(\"CARGO_MANIFEST_DIR\")"));
     }
@@ -223,6 +224,7 @@ fn bundled_endurance_uses_runtime_spike_binary() {
         H2_CONNECT_UDP_TESTS,
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
+        include_str!("interop_tailscale.rs"),
     ] {
         assert!(source.contains("interop::spike_binary()"));
         assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));

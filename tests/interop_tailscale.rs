@@ -55,9 +55,7 @@ impl TestFiles {
         let binaries = root.join("bin");
         let log_directory = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("target/interop-logs/tailscale")
-            });
+            .unwrap_or_else(|| interop::manifest_dir().join("target/interop-logs/tailscale"));
         for directory in [
             &headscale_state,
             &peer_state,
@@ -224,7 +222,7 @@ impl SpikeProcess {
             .open(&files.spike_log)
             .unwrap();
         let stderr_log = stdout_log.try_clone().unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        let mut command = Command::new(interop::spike_binary());
         command
             .args([
                 "run",
@@ -308,7 +306,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker NET_ADMIN and official Tailscale binaries; run in the dedicated Tailscale interop job"]
 async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     let files = TestFiles::new();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let network = DockerNetwork::start("tailscale", false).unwrap();
     let headscale = DockerService::start(
         DockerServiceSpec::new("headscale", interop::reference_image("headscale").unwrap())
@@ -389,7 +387,7 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
 #[ignore = "requires Docker NET_ADMIN and an official DERP binary; run only through the opt-in endurance runner"]
 async fn tailscale_userspace_endurance() {
     let files = TestFiles::new();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let network = DockerNetwork::start("tailscale-endurance", false).unwrap();
     let tailscale_image = interop::reference_image("tailscale").unwrap();
     let derper_binary = std::env::var_os("SPIKE_INTEROP_TAILSCALE_DERPER")
@@ -477,12 +475,13 @@ async fn tailscale_userspace_endurance() {
     assert_tcp_round_trip(spike.http_port, EXIT_TARGET, "automatic exit node").await;
     assert_derp_relay(&binaries, spike.id(), "interop").await;
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
     let mut restarts = 0usize;
     let initial_identity_count = headscale_node_count(&headscale, "spike-reference").unwrap();
-    for iteration in 0..iterations {
+    let mut schedule = interop::SoakSchedule::start().await;
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = spike.http_port;
@@ -509,7 +508,8 @@ async fn tailscale_userspace_endurance() {
         start_udp_echo_server(&peer, udp_port).unwrap();
         assert_udp_round_trip(spike.socks_port, &peer_ip, udp_port).await;
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        schedule.complete_iteration();
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             let old_daemon = wait_for_tailscaled_child(spike.id(), &binaries.tailscaled).await;
             let old_socket = tailscaled_socket(old_daemon);
             send_signal(old_daemon, libc::SIGKILL);
@@ -525,7 +525,9 @@ async fn tailscale_userspace_endurance() {
             );
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
 
     let idle_daemon = wait_for_tailscaled_child(spike.id(), &binaries.tailscaled).await;
@@ -538,6 +540,7 @@ async fn tailscale_userspace_endurance() {
     let active_socket = tailscaled_socket(active_daemon);
     assert_ne!(idle_daemon, active_daemon, "idle session was not replaced");
 
+    schedule.finish().await;
     spike.terminate().await;
     wait_for_process_gone(active_daemon).await;
     wait_for_path_gone(&active_socket).await;
