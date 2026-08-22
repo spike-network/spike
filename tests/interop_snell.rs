@@ -514,12 +514,14 @@ async fn snell_v1_v5_endurance() {
         ]),
     )
     .unwrap();
-    let mut snell = start_endurance_snell(&network, root);
+    let snell_host_ports = std::array::from_fn(|_| reserve_tcp_port());
+    let mut snell = start_endurance_snell(&network, root, snell_host_ports);
     let udp_echo_address = udp_echo
         .network_address(&network, interop::IpFamily::Ipv4)
         .unwrap();
     let udp_echo_port = 7777;
-    let mut qpm = start_endurance_qpm(&network);
+    let qpm_host_port = reserve_udp_port();
+    let mut qpm = start_endurance_qpm(&network, qpm_host_port);
     let qpm_address = qpm
         .wait_for_udp(SNELL_V5_QUIC_PROXY_PORT, Duration::from_secs(30))
         .unwrap();
@@ -679,7 +681,11 @@ async fn snell_v1_v5_endurance() {
     network.stop().unwrap();
 }
 
-fn start_endurance_snell(network: &DockerNetwork, root: &Path) -> DockerService {
+fn start_endurance_snell(
+    network: &DockerNetwork,
+    root: &Path,
+    host_ports: [u16; 5],
+) -> DockerService {
     let service = DockerService::start(
         DockerServiceSpec::new(
             "snell-endurance-server",
@@ -688,11 +694,31 @@ fn start_endurance_snell(network: &DockerNetwork, root: &Path) -> DockerService 
         .network(network)
         .network_alias(SNELL_HOST)
         .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
-        .publish(PublishedPort::tcp(SNELL_V1_PORT))
-        .publish(PublishedPort::tcp(SNELL_V2_PORT))
-        .publish(PublishedPort::tcp(SNELL_V3_PORT))
-        .publish(PublishedPort::tcp(SNELL_V4_PORT))
-        .publish(PublishedPort::tcp(SNELL_V5_PORT))
+        .publish_host(
+            PublishedPort::tcp(SNELL_V1_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_ports[0],
+        )
+        .publish_host(
+            PublishedPort::tcp(SNELL_V2_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_ports[1],
+        )
+        .publish_host(
+            PublishedPort::tcp(SNELL_V3_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_ports[2],
+        )
+        .publish_host(
+            PublishedPort::tcp(SNELL_V4_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_ports[3],
+        )
+        .publish_host(
+            PublishedPort::tcp(SNELL_V5_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_ports[4],
+        )
         .mount_read_only(
             root.join("testdata/interop/mihomo-snell.yaml"),
             "/root/.config/mihomo/config.yaml",
@@ -712,7 +738,7 @@ fn start_endurance_snell(network: &DockerNetwork, root: &Path) -> DockerService 
     service
 }
 
-fn start_endurance_qpm(network: &DockerNetwork) -> DockerService {
+fn start_endurance_qpm(network: &DockerNetwork, host_port: u16) -> DockerService {
     DockerService::start(
         DockerServiceSpec::new(
             "snell-endurance-qpm",
@@ -721,7 +747,11 @@ fn start_endurance_qpm(network: &DockerNetwork) -> DockerService {
         .network(network)
         .network_alias(SNELL_QPM_HOST)
         .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
-        .publish(PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT))
+        .publish_host(
+            PublishedPort::udp(SNELL_V5_QUIC_PROXY_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        )
         .environment(
             "SNELL_LISTEN",
             format!("0.0.0.0:{SNELL_V5_QUIC_PROXY_PORT}"),
@@ -749,6 +779,14 @@ fn restart_service(service: &DockerService) {
 
 fn reserve_tcp_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn reserve_udp_port() -> u16 {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
         .unwrap()
