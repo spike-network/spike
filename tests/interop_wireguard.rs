@@ -381,32 +381,38 @@ struct EndpointRelay {
 
 impl EndpointRelay {
     async fn start(port: u16, target: SocketAddr) -> Self {
-        let socket = Arc::new(UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.unwrap());
+        let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.unwrap();
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let forwarded = Arc::new(AtomicUsize::new(0));
         let task = {
-            let socket = Arc::clone(&socket);
             let forwarded = Arc::clone(&forwarded);
             tokio::spawn(async move {
-                let mut packet = vec![0; 65_535];
-                while let Ok((length, client)) = socket.recv_from(&mut packet).await {
-                    forwarded.fetch_add(1, Ordering::Relaxed);
-                    let request = packet[..length].to_vec();
-                    let socket = Arc::clone(&socket);
-                    tokio::spawn(async move {
-                        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-                        if upstream.send_to(&request, target).await.is_err() {
-                            return;
+                let mut request = vec![0; 65_535];
+                let mut response = vec![0; 65_535];
+                let mut client = None;
+                loop {
+                    tokio::select! {
+                        received = socket.recv_from(&mut request) => {
+                            let Ok((length, source)) = received else {
+                                return;
+                            };
+                            client = Some(source);
+                            forwarded.fetch_add(1, Ordering::Relaxed);
+                            if upstream.send_to(&request[..length], target).await.is_err() {
+                                return;
+                            }
                         }
-                        let mut response = vec![0; 65_535];
-                        if let Ok(Ok((length, _))) = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            upstream.recv_from(&mut response),
-                        )
-                        .await
-                        {
-                            let _ = socket.send_to(&response[..length], client).await;
+                        received = upstream.recv_from(&mut response) => {
+                            let Ok((length, _)) = received else {
+                                return;
+                            };
+                            if let Some(client) = client
+                                && socket.send_to(&response[..length], client).await.is_err()
+                            {
+                                return;
+                            }
                         }
-                    });
+                    }
                 }
             })
         };
