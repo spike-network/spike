@@ -119,7 +119,7 @@ async fn dial_tuic_inner(
     target_port: u16,
     dial_opts: crate::runtime::outbound::DialOptions,
     scope: &str,
-    datagram: Option<PolicyDatagram>,
+    mut datagram: Option<PolicyDatagram>,
 ) -> Result<AnyStream> {
     let key = TuicSessionKey {
         scope: scope.to_string(),
@@ -130,34 +130,7 @@ async fn dial_tuic_inner(
         ecn: dial_opts.ecn,
         policy_transport: datagram.is_some(),
     };
-    let cache = session_cache();
-    let cached = cache
-        .get(&key)
-        .filter(|(_, session)| session.conn.close_reason().is_none());
-    let (cell, session) = if let Some(cached) = cached {
-        cached
-    } else {
-        if let Some((cell, _)) = cache.get(&key) {
-            cache.remove_if(&key, &cell);
-        }
-        let config = cfg.clone();
-        cache
-            .get_or_try_init(key.clone(), || async move {
-                connect_session(&config, dial_opts, datagram)
-                    .await
-                    .map(Arc::new)
-            })
-            .await?
-    };
-
     // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
-    let (mut send, mut recv) = match session.conn.open_bi().await {
-        Ok(streams) => streams,
-        Err(error) => {
-            cache.remove_if(&key, &cell);
-            return Err(error).context("tuic open_bi");
-        }
-    };
     let mut hdr = Vec::new();
     if cfg.token.is_some() {
         hdr.push(VER4);
@@ -166,27 +139,70 @@ async fn dial_tuic_inner(
     }
     hdr.push(CMD_CONNECT);
     append_addr(&mut hdr, target_host, target_port)?;
-    if let Err(error) = send.write_all(&hdr).await {
-        cache.remove_if(&key, &cell);
-        return Err(error).context("tuic write Connect");
-    }
+    let cache = session_cache();
+    for attempt in 0..2 {
+        let cached = cache
+            .get(&key)
+            .filter(|(_, session)| session.conn.close_reason().is_none());
+        let (cell, session) = if let Some(cached) = cached {
+            cached
+        } else {
+            if let Some((cell, _)) = cache.get(&key) {
+                cache.remove_if(&key, &cell);
+            }
+            let config = cfg.clone();
+            let session_datagram = datagram.take();
+            cache
+                .get_or_try_init(key.clone(), || async move {
+                    connect_session(&config, dial_opts, session_datagram)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?
+        };
 
-    if cfg.token.is_some() {
-        let mut response = [0_u8; 3];
-        if let Err(error) = recv.read_exact(&mut response).await {
+        let (mut send, mut recv) = match session.conn.open_bi().await {
+            Ok(streams) => streams,
+            Err(error) => {
+                cache.remove_if(&key, &cell);
+                if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
+                    debug!(%error, "tuic session open failed; rebuilding once");
+                    continue;
+                }
+                return Err(error).context("tuic open_bi");
+            }
+        };
+        if let Err(error) = send.write_all(&hdr).await {
             cache.remove_if(&key, &cell);
-            return Err(error).context("tuic v4 read Connect response");
+            if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
+                debug!(%error, "tuic session Connect write failed; rebuilding once");
+                continue;
+            }
+            return Err(error).context("tuic write Connect");
         }
-        if response != [VER4, 0xff, 0x00] {
-            bail!("tuic v4 Connect failed: response {response:02x?}");
-        }
-    }
 
-    Ok(AnyStream::new(TuicStream {
-        send,
-        recv,
-        _session: session,
-    }))
+        if cfg.token.is_some() {
+            let mut response = [0_u8; 3];
+            if let Err(error) = recv.read_exact(&mut response).await {
+                cache.remove_if(&key, &cell);
+                if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
+                    debug!(%error, "tuic v4 Connect response failed; rebuilding once");
+                    continue;
+                }
+                return Err(error).context("tuic v4 read Connect response");
+            }
+            if response != [VER4, 0xff, 0x00] {
+                bail!("tuic v4 Connect failed: response {response:02x?}");
+            }
+        }
+
+        return Ok(AnyStream::new(TuicStream {
+            send,
+            recv,
+            _session: session,
+        }));
+    }
+    unreachable!("TUIC Connect retries return from every attempt")
 }
 
 async fn connect_session(
