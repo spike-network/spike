@@ -741,9 +741,9 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
-    assert_udp_round_trip_to(
+    assert_udp_round_trip_to_target(
         spike_port,
-        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        UdpTarget::Domain(HOST_ECHO_NAME),
         echo_port,
         case,
     )
@@ -753,6 +753,20 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
 async fn assert_udp_round_trip_to(
     spike_port: u16,
     echo_address: std::net::IpAddr,
+    echo_port: u16,
+    case: &str,
+) {
+    assert_udp_round_trip_to_target(spike_port, UdpTarget::Ip(echo_address), echo_port, case).await;
+}
+
+enum UdpTarget<'a> {
+    Ip(std::net::IpAddr),
+    Domain(&'a str),
+}
+
+async fn assert_udp_round_trip_to_target(
+    spike_port: u16,
+    target: UdpTarget<'_>,
     echo_port: u16,
     case: &str,
 ) {
@@ -773,12 +787,18 @@ async fn assert_udp_round_trip_to(
 
     let payload = format!("spike-udp-{case}").into_bytes();
     let mut packet = vec![0x00, 0x00, 0x00];
-    match echo_address {
-        std::net::IpAddr::V4(address) => {
+    match target {
+        UdpTarget::Domain(name) => {
+            let length = u8::try_from(name.len()).expect("UDP target domain is too long");
+            packet.push(0x03);
+            packet.push(length);
+            packet.extend_from_slice(name.as_bytes());
+        }
+        UdpTarget::Ip(std::net::IpAddr::V4(address)) => {
             packet.push(0x01);
             packet.extend_from_slice(&address.octets());
         }
-        std::net::IpAddr::V6(address) => {
+        UdpTarget::Ip(std::net::IpAddr::V6(address)) => {
             packet.push(0x04);
             packet.extend_from_slice(&address.octets());
         }
