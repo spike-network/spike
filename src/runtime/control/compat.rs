@@ -271,7 +271,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("socks5-tls", CapabilityStatus::Partial),
     registered("ss", CapabilityStatus::Partial),
     registered("snell", CapabilityStatus::Partial),
-    registered("vmess", CapabilityStatus::Partial),
+    registered("vmess", CapabilityStatus::Active),
     registered("trojan", CapabilityStatus::Active),
     registered("tuic", CapabilityStatus::Partial),
     registered("tuic-v5", CapabilityStatus::Partial),
@@ -1356,9 +1356,13 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "QUIC TCP/UDP, authentication, chaining, recovery, and impaired-network paths are qualified",
         ),
+        "vmess" => classified(
+            CapabilityStatus::Active,
+            "AEAD and legacy TCP/UDP, TLS, WebSocket, chaining, recovery, and impaired-network paths are qualified",
+        ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "snell" | "tuic" | "tuic-v5"
-        | "vmess" | "h2-connect" | "masque" | "trust-tunnel" | "ssh" | "wireguard"
-        | "tailscale" | "external" => classified(
+        | "h2-connect" | "masque" | "trust-tunnel" | "ssh" | "wireguard" | "tailscale"
+        | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
