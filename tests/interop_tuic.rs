@@ -428,7 +428,7 @@ async fn tuic_v4_token_tcp_and_udp_interoperate() {
     )
     .unwrap();
 
-    let tuic = start_tuic_v4_service(&network, "tuic-v4-server", &fixture);
+    let tuic = start_tuic_v4_service(&network, "tuic-v4-server", None, &fixture);
     tuic.wait_for_udp(TUIC_PORT, Duration::from_secs(30))
         .unwrap();
     let datagram_relay = start_ss_datagram_relay(&network, "tuic-v4-ss-relay");
@@ -684,9 +684,20 @@ async fn tuic_endurance(version: TuicVersion) {
         .network_address(&network, interop::IpFamily::Ipv4)
         .unwrap()
         .to_string();
+    let endpoint_port = interop::reserve_udp_port();
     let mut server = match version {
-        TuicVersion::V4 => start_tuic_v4_service(&network, "tuic-v4-endurance-server", &fixture),
-        TuicVersion::V5 => start_tuic_v5_service(&network, "tuic-v5-endurance-server", &fixture),
+        TuicVersion::V4 => start_tuic_v4_service(
+            &network,
+            "tuic-v4-endurance-server",
+            Some(endpoint_port),
+            &fixture,
+        ),
+        TuicVersion::V5 => start_tuic_v5_service(
+            &network,
+            "tuic-v5-endurance-server",
+            Some(endpoint_port),
+            &fixture,
+        ),
     };
     server
         .wait_for_udp(TUIC_PORT, Duration::from_secs(30))
@@ -851,51 +862,63 @@ fn start_ss_datagram_relay(network: &DockerNetwork, name: &str) -> DockerService
 fn start_tuic_v4_service(
     network: &DockerNetwork,
     name: &str,
+    host_port: Option<u16>,
     fixture: &impl Fn(&str) -> PathBuf,
 ) -> DockerService {
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("mihomo").unwrap())
-            .network(network)
-            .network_alias(TUIC_HOST)
-            .publish(PublishedPort::udp(TUIC_PORT))
-            .publish_host(
-                PublishedPort::udp(TUIC_PORT),
-                network.host_gateway().unwrap(),
-                interop::host_udp_forward_port(),
-            )
-            .mount_read_only(
-                fixture("mihomo-tuic-v4.yaml"),
-                "/root/.config/mihomo/config.yaml",
-            )
-            .mount_read_only(
-                fixture("trojan-server.crt"),
-                "/root/.config/mihomo/server.crt",
-            )
-            .mount_read_only(
-                fixture("trojan-server.key"),
-                "/root/.config/mihomo/server.key",
-            )
-            .command(["-f", "/root/.config/mihomo/config.yaml"]),
-    )
+    let spec = DockerServiceSpec::new(name, interop::reference_image("mihomo").unwrap())
+        .network(network)
+        .network_alias(TUIC_HOST)
+        .mount_read_only(
+            fixture("mihomo-tuic-v4.yaml"),
+            "/root/.config/mihomo/config.yaml",
+        )
+        .mount_read_only(
+            fixture("trojan-server.crt"),
+            "/root/.config/mihomo/server.crt",
+        )
+        .mount_read_only(
+            fixture("trojan-server.key"),
+            "/root/.config/mihomo/server.key",
+        )
+        .command(["-f", "/root/.config/mihomo/config.yaml"]);
+    let spec = match host_port {
+        Some(host_port) => spec.publish_host(
+            PublishedPort::udp(TUIC_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        ),
+        None => spec.publish(PublishedPort::udp(TUIC_PORT)),
+    };
+    DockerService::start(spec.publish_host(
+        PublishedPort::udp(TUIC_PORT),
+        network.host_gateway().unwrap(),
+        interop::host_udp_forward_port(),
+    ))
     .unwrap()
 }
 
 fn start_tuic_v5_service(
     network: &DockerNetwork,
     name: &str,
+    host_port: Option<u16>,
     fixture: &impl Fn(&str) -> PathBuf,
 ) -> DockerService {
-    DockerService::start(
-        DockerServiceSpec::new(name, interop::reference_image("tuic-server").unwrap())
-            .network(network)
-            .network_alias(TUIC_HOST)
-            .publish(PublishedPort::udp(TUIC_PORT))
-            .mount_read_only(fixture("tuic.toml"), "/etc/tuic/config.toml")
-            .mount_read_only(fixture("trojan-server.crt"), "/etc/tuic/server.crt")
-            .mount_read_only(fixture("trojan-server.key"), "/etc/tuic/server.key")
-            .command(["-c", "/etc/tuic/config.toml"]),
-    )
-    .unwrap()
+    let spec = DockerServiceSpec::new(name, interop::reference_image("tuic-server").unwrap())
+        .network(network)
+        .network_alias(TUIC_HOST)
+        .mount_read_only(fixture("tuic.toml"), "/etc/tuic/config.toml")
+        .mount_read_only(fixture("trojan-server.crt"), "/etc/tuic/server.crt")
+        .mount_read_only(fixture("trojan-server.key"), "/etc/tuic/server.key")
+        .command(["-c", "/etc/tuic/config.toml"]);
+    let spec = match host_port {
+        Some(host_port) => spec.publish_host(
+            PublishedPort::udp(TUIC_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        ),
+        None => spec.publish(PublishedPort::udp(TUIC_PORT)),
+    };
+    DockerService::start(spec).unwrap()
 }
 
 fn reserve_tcp_port() -> u16 {

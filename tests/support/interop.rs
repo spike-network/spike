@@ -96,6 +96,15 @@ pub fn host_udp_forward_port() -> u16 {
     host_bind_port("SPIKE_INTEROP_HOST_UDP_FORWARD_PORT")
 }
 
+/// Pick a loopback UDP port that a reference container can publish explicitly.
+pub fn reserve_udp_port() -> u16 {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 /// Exchange one UDP packet while respecting intentional soak packet loss.
 ///
 /// Ordinary reference tests retain a single attempt. A non-zero netem loss

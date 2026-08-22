@@ -228,8 +228,8 @@ async fn hysteria2_quic_tcp_udp_and_salamander_interoperate() {
     )
     .unwrap();
 
-    let plain = start_hysteria_service(&network, "hysteria2-plain", false, &fixture);
-    let salamander = start_hysteria_service(&network, "hysteria2-salamander", true, &fixture);
+    let plain = start_hysteria_service(&network, "hysteria2-plain", false, None, &fixture);
+    let salamander = start_hysteria_service(&network, "hysteria2-salamander", true, None, &fixture);
     plain
         .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
         .unwrap();
@@ -427,8 +427,14 @@ async fn hysteria2_quic_endurance() {
     let udp_address = udp_echo
         .network_address(&network, interop::IpFamily::Ipv4)
         .unwrap();
-    let mut service =
-        start_hysteria_service(&network, "hysteria2-endurance-server", false, &fixture);
+    let endpoint_port = interop::reserve_udp_port();
+    let mut service = start_hysteria_service(
+        &network,
+        "hysteria2-endurance-server",
+        false,
+        Some(endpoint_port),
+        &fixture,
+    );
     service
         .wait_for_udp(HYSTERIA_PORT, Duration::from_secs(30))
         .unwrap();
@@ -552,6 +558,7 @@ fn start_hysteria_service(
     network: &DockerNetwork,
     name: &str,
     salamander: bool,
+    host_port: Option<u16>,
     fixture: &impl Fn(&str) -> PathBuf,
 ) -> DockerService {
     let config = if salamander {
@@ -559,15 +566,22 @@ fn start_hysteria_service(
     } else {
         fixture("hysteria2.yaml")
     };
-    let mut spec = DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
+    let spec = DockerServiceSpec::new(name, interop::reference_image("hysteria").unwrap())
         .network(network)
         .network_alias(name)
         .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
-        .publish(PublishedPort::udp(HYSTERIA_PORT))
         .mount_read_only(config, "/etc/hysteria/config.yaml")
         .mount_read_only(fixture("hy2-server.crt"), "/etc/hysteria/server.crt")
         .mount_read_only(fixture("hy2-server.key"), "/etc/hysteria/server.key")
         .command(["server", "-c", "/etc/hysteria/config.yaml"]);
+    let mut spec = match host_port {
+        Some(host_port) => spec.publish_host(
+            PublishedPort::udp(HYSTERIA_PORT),
+            Ipv4Addr::LOCALHOST.to_string(),
+            host_port,
+        ),
+        None => spec.publish(PublishedPort::udp(HYSTERIA_PORT)),
+    };
     if !salamander {
         spec = spec.publish_host(
             PublishedPort::udp(HYSTERIA_PORT),
