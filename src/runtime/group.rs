@@ -1662,7 +1662,7 @@ impl PolicyEngine {
         &self.directories
     }
 
-    fn clear_policy_scoped_sessions(&self) {
+    fn clear_policy_scoped_sessions_with_wireguard(&self, clear_wireguard: bool) {
         let prefix = format!("{:p}:", self);
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(&prefix);
         crate::runtime::outbound::h2_connect::clear_session_scopes(&prefix);
@@ -1671,9 +1671,15 @@ impl PolicyEngine {
         crate::runtime::outbound::tuic::clear_session_scopes(&prefix);
         crate::runtime::outbound::h3_connect::clear_session_scopes(&prefix);
         crate::runtime::outbound::ssh::clear_session_scopes(&prefix);
-        crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
+        if clear_wireguard {
+            crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
+        }
         crate::runtime::outbound::tailscale::clear_session_scopes(&prefix);
         crate::runtime::outbound::external::clear_process_scopes(&prefix);
+    }
+
+    fn clear_policy_scoped_sessions(&self) {
+        self.clear_policy_scoped_sessions_with_wireguard(true);
     }
 
     /// Invalidate decisions and long-lived transports tied to the previous
@@ -1736,7 +1742,7 @@ impl PolicyEngine {
             self.bump_policy_generation(&group);
         }
         self.mark_group_runtime_dirty();
-        self.clear_policy_scoped_sessions();
+        self.clear_policy_scoped_sessions_with_wireguard(false);
     }
 
     fn bump_policy_generation(&self, group: &str) {
@@ -5491,11 +5497,7 @@ impl PolicyEngine {
             .as_deref()
             .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
             .map(str::to_string);
-        let scope = format!(
-            "{:p}:{policy}:{}",
-            Arc::as_ptr(self),
-            underlying.as_deref().unwrap_or("DIRECT")
-        );
+        let scope = self.reusable_transport_scope(policy, underlying.as_deref());
         let config = Arc::clone(config);
         let chain = vec![group.name.clone(), policy.to_string()];
         crate::runtime::outbound::wireguard::native_probe_reused(

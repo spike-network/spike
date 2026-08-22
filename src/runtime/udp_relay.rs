@@ -1884,11 +1884,7 @@ async fn open_leaf_datagram(
             cycle.push(underlying.to_string());
             bail!("policy chain cycle: {}", cycle.join(" -> "));
         }
-        let scope = format!(
-            "{:p}:{leaf_name}:{}",
-            Arc::as_ptr(engine),
-            underlying.as_deref().unwrap_or("DIRECT")
-        );
+        let scope = engine.reusable_transport_scope(leaf_name, underlying.as_deref());
         let config = Arc::clone(config);
         Some(
             crate::runtime::outbound::wireguard::session_reused(

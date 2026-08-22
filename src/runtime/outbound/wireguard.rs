@@ -921,6 +921,22 @@ fn is_handshake_packet(packet: &[u8]) -> bool {
     matches!(packet.first(), Some(1..=3))
 }
 
+fn packet_diagnostics(packet: &[u8]) -> (Option<u32>, Option<u32>, Option<u64>) {
+    let message_type = packet
+        .get(..4)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_le_bytes);
+    let receiver_index = packet
+        .get(4..8)
+        .and_then(|value| <[u8; 4]>::try_from(value).ok())
+        .map(u32::from_le_bytes);
+    let counter = packet
+        .get(8..16)
+        .and_then(|value| <[u8; 8]>::try_from(value).ok())
+        .map(u64::from_le_bytes);
+    (message_type, receiver_index, counter)
+}
+
 #[cfg(any(
     target_os = "android",
     target_os = "dragonfly",
@@ -1003,7 +1019,17 @@ async fn run_policy_peer(
             }
             received = datagram.recv() => {
                 match received {
-                    Ok((_, _, packet)) => {
+                    Ok((reply_host, reply_port, packet)) => {
+                        if reply_port != endpoint_port {
+                            tracing::debug!(
+                                peer,
+                                %reply_host,
+                                reply_port,
+                                endpoint_port,
+                                "dropping WireGuard datagram for a different peer endpoint"
+                            );
+                            continue;
+                        }
                         if incoming.send(PeerEvent::Packet { peer, packet }).await.is_err() {
                             return;
                         }
@@ -1385,6 +1411,8 @@ async fn run_wireguard_driver(
                         }
                         PeerEvent::Packet { peer, mut packet } => {
                             let is_handshake_response = packet.first() == Some(&2);
+                            let (message_type, receiver_index, counter) =
+                                packet_diagnostics(&packet);
                             if peers[peer].config.client_id.is_some() && packet.len() >= 4 {
                                 packet[1..4].fill(0);
                             }
@@ -1421,7 +1449,14 @@ async fn run_wireguard_driver(
                                         }
                                     }
                                     OwnedTunnResult::Error(error) => {
-                                        tracing::debug!(peer, %error, "dropping invalid WireGuard datagram");
+                                        tracing::debug!(
+                                            peer,
+                                            ?message_type,
+                                            ?receiver_index,
+                                            ?counter,
+                                            %error,
+                                            "dropping invalid WireGuard datagram"
+                                        );
                                         break;
                                     }
                                 }
@@ -2034,6 +2069,7 @@ where
     }
     let transports = make_transports().await?;
     let session = WireGuardSession::start(config, transports, ecn).await?;
+    tracing::debug!(scope = %key.scope, "created WireGuard session");
     store_session(key, Arc::clone(&session));
     Ok(session)
 }
@@ -2624,6 +2660,19 @@ mod tests {
         );
         clear_session_scopes(scope);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn packet_diagnostics_decode_wireguard_header_fields() {
+        let mut packet = vec![0_u8; 16];
+        packet[..4].copy_from_slice(&4_u32.to_le_bytes());
+        packet[4..8].copy_from_slice(&0x0102_0304_u32.to_le_bytes());
+        packet[8..16].copy_from_slice(&42_u64.to_le_bytes());
+        assert_eq!(
+            packet_diagnostics(&packet),
+            (Some(4), Some(0x0102_0304), Some(42))
+        );
+        assert_eq!(packet_diagnostics(&packet[..3]), (None, None, None));
     }
 
     #[test]
