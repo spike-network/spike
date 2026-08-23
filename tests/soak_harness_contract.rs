@@ -293,6 +293,22 @@ fn bundled_endurance_uses_runtime_spike_binary() {
 }
 
 #[test]
+fn direct_udp_endurance_uses_duration_schedule_and_session_churn() {
+    let body = async_test_body(STANDARD_PROXY_TESTS, "direct_udp_endurance");
+    for value in [
+        "interop::SoakSchedule::start().await",
+        "schedule.should_run()",
+        "schedule.begin_measurement_if_ready().await",
+        "schedule.finish().await",
+        "assert_udp_round_trip",
+        "drop(process)",
+    ] {
+        assert!(body.contains(value), "missing {value}");
+    }
+    assert!(HARNESS.contains("direct_udp_endurance"));
+}
+
+#[test]
 fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
     let body = async_test_body(include_str!("interop_ssh.rs"), "ssh_channel_endurance");
     for value in [

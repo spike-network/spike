@@ -135,6 +135,42 @@ impl SpikeProcess {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Linux; run only through the opt-in endurance runner"]
+async fn direct_udp_endurance() {
+    let echo = UdpEcho::start().await;
+    let process = SpikeProcess::start_profile(write_direct_profile()).await;
+    let concurrency = interop::soak_concurrency();
+    let mut schedule = interop::SoakSchedule::start().await;
+
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let socks_port = process.socks_port;
+            let echo_port = echo.port;
+            operations.spawn(async move {
+                assert_udp_round_trip(
+                    socks_port,
+                    echo_port,
+                    &format!("direct UDP endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        schedule.complete_iteration();
+        schedule.begin_measurement_if_ready().await;
+    }
+
+    assert!(schedule.iteration() > 0);
+    schedule.finish().await;
+    drop(process);
+    drop(echo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn standard_proxy_chain_endurance() {
     let network = DockerNetwork::start("standard-proxy-endurance", false).unwrap();
@@ -678,6 +714,30 @@ fn write_chain_profile(foundation_port: u16, socks_host_port: u16) -> PathBuf {
              [Rule]\n\
              PROTOCOL,UDP,UdpReference\n\
              FINAL,Exit\n"
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn write_direct_profile() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-direct-udp-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        format!(
+            "[General]\n\
+             loglevel = error\n\
+             [Host]\n\
+             {HOST_ECHO_NAME} = 127.0.0.1\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
         ),
     )
     .unwrap();
