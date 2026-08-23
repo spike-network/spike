@@ -273,8 +273,8 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("snell", CapabilityStatus::Active),
     registered("vmess", CapabilityStatus::Active),
     registered("trojan", CapabilityStatus::Active),
-    registered("tuic", CapabilityStatus::Partial),
-    registered("tuic-v5", CapabilityStatus::Partial),
+    registered("tuic", CapabilityStatus::Active),
+    registered("tuic-v5", CapabilityStatus::Active),
     registered("hysteria2", CapabilityStatus::Active),
     registered("anytls", CapabilityStatus::Active),
     registered("trust-tunnel", CapabilityStatus::Partial),
@@ -1356,6 +1356,10 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "QUIC TCP/UDP, authentication, chaining, recovery, and impaired-network paths are qualified",
         ),
+        "tuic" | "tuic-v5" => classified(
+            CapabilityStatus::Active,
+            "QUIC TCP/UDP, authentication, session reuse, chaining, recovery, hopping, impaired-network, and endurance paths are qualified",
+        ),
         "vmess" => classified(
             CapabilityStatus::Active,
             "AEAD and legacy TCP/UDP, TLS, WebSocket, chaining, recovery, and impaired-network paths are qualified",
@@ -1376,8 +1380,8 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "multiplexed channels, password and key authentication, host pinning, chaining, idle lifecycle, recovery, and endurance paths are qualified",
         ),
-        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "tuic" | "tuic-v5" | "masque"
-        | "trust-tunnel" | "tailscale" | "external" => classified(
+        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "masque" | "trust-tunnel"
+        | "tailscale" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
