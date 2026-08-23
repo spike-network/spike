@@ -66,16 +66,19 @@ impl PortHoppingConfig {
     }
 
     pub(crate) fn schedule(&self) -> PortHoppingSchedule {
-        let schedule = self.paused_schedule();
-        schedule.activate();
-        schedule
+        PortHoppingSchedule {
+            ports: Arc::clone(&self.ports),
+            interval: self.interval,
+            epoch: PortHoppingEpoch::Started(Instant::now()),
+            initial_index: rand::rng().random_range(0..self.ports.len()),
+        }
     }
 
     pub(crate) fn paused_schedule(&self) -> PortHoppingSchedule {
         PortHoppingSchedule {
             ports: Arc::clone(&self.ports),
             interval: self.interval,
-            activated_at: Arc::new(OnceLock::new()),
+            epoch: PortHoppingEpoch::Paused(Arc::new(OnceLock::new())),
             initial_index: rand::rng().random_range(0..self.ports.len()),
         }
     }
@@ -106,22 +109,32 @@ fn parse_port(value: &str) -> Result<u16> {
 pub(crate) struct PortHoppingSchedule {
     ports: Arc<[u16]>,
     interval: Duration,
-    activated_at: Arc<OnceLock<Instant>>,
+    epoch: PortHoppingEpoch,
     initial_index: usize,
+}
+
+#[derive(Debug, Clone)]
+enum PortHoppingEpoch {
+    Started(Instant),
+    Paused(Arc<OnceLock<Instant>>),
 }
 
 impl PortHoppingSchedule {
     pub(crate) fn activate(&self) {
-        let _ = self.activated_at.set(Instant::now());
+        if let PortHoppingEpoch::Paused(activated_at) = &self.epoch {
+            let _ = activated_at.set(Instant::now());
+        }
     }
 
     pub(crate) fn current_port(&self) -> u16 {
-        self.port_at(
-            self.activated_at
+        let elapsed = match &self.epoch {
+            PortHoppingEpoch::Started(started) => started.elapsed(),
+            PortHoppingEpoch::Paused(activated_at) => activated_at
                 .get()
                 .map(Instant::elapsed)
                 .unwrap_or(Duration::ZERO),
-        )
+        };
+        self.port_at(elapsed)
     }
 
     fn port_at(&self, elapsed: Duration) -> u16 {
@@ -244,7 +257,7 @@ mod tests {
         let schedule = PortHoppingSchedule {
             ports: Arc::clone(&config.ports),
             interval: config.interval,
-            activated_at: Arc::new(OnceLock::new()),
+            epoch: PortHoppingEpoch::Started(Instant::now()),
             initial_index: 1,
         };
         assert_eq!(schedule.port_at(Duration::ZERO), 2000);
@@ -258,10 +271,20 @@ mod tests {
         let schedule = config.paused_schedule();
         let initial = schedule.current_port();
         assert_eq!(schedule.current_port(), initial);
-        assert!(schedule.activated_at.get().is_none());
+        let PortHoppingEpoch::Paused(activated_at) = &schedule.epoch else {
+            panic!("paused schedule used an immediate epoch");
+        };
+        assert!(activated_at.get().is_none());
 
         schedule.activate();
-        assert!(schedule.activated_at.get().is_some());
+        assert!(activated_at.get().is_some());
         assert_eq!(schedule.current_port(), initial);
+    }
+
+    #[test]
+    fn regular_schedule_uses_an_immediate_epoch() {
+        let config = PortHoppingConfig::parse("1000;2000", Some("1")).unwrap();
+        let schedule = config.schedule();
+        assert!(matches!(schedule.epoch, PortHoppingEpoch::Started(_)));
     }
 }
