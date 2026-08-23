@@ -604,7 +604,7 @@ async fn shadowsocks_chain_endurance() {
             shadowsocks_host_port,
         )
         .mount_read_only(
-            root.join("testdata/interop/shadowsocks-rust.json"),
+            root.join("testdata/interop/shadowsocks-rust-endurance.json"),
             "/etc/shadowsocks-rust/config.json",
         ),
     )
