@@ -122,10 +122,10 @@ if [[ ",${tests_csv}," == *,interop_tailscale,* ]]; then
         bash -lc '
             set -Eeuo pipefail
             test "$(/usr/local/go/bin/go version | awk "{print \$3}")" = go1.26.5
-            GOBIN=/output CGO_ENABLED=0 /usr/local/go/bin/go install tailscale.com/cmd/derper@v1.98.8
+            GOBIN=/output CGO_ENABLED=0 /usr/local/go/bin/go install tailscale.com/cmd/derper@v1.102.2
             /usr/local/go/bin/go version -m /output/derper | tee /output/derper.buildinfo
             grep -F $'\''path\ttailscale.com/cmd/derper'\'' /output/derper.buildinfo
-            grep -F $'\''mod\ttailscale.com\tv1.98.8\th1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw='\'' /output/derper.buildinfo
+            grep -F $'\''mod\ttailscale.com\tv1.102.2\th1:K0TJMOFv0F9aJDSjM/C2uVtrwnLn+ek22c42x61FXeA='\'' /output/derper.buildinfo
         '
 fi
 

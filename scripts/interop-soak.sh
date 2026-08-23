@@ -354,13 +354,13 @@ prepare_tailscale_reference() {
         printf 'required command is unavailable for Tailscale soak: go\n' >&2
         exit 2
     fi
-    local tool_dir="${campaign_dir}/tools/tailscale-v1.98.8"
+    local tool_dir="${campaign_dir}/tools/tailscale-v1.102.2"
     local build_info
     mkdir -p "${tool_dir}"
-    GOBIN="${tool_dir}" CGO_ENABLED=0 go install tailscale.com/cmd/derper@v1.98.8
+    GOBIN="${tool_dir}" CGO_ENABLED=0 go install tailscale.com/cmd/derper@v1.102.2
     build_info="$(go version -m "${tool_dir}/derper")"
     if [[ "${build_info}" != *$'path\ttailscale.com/cmd/derper'* ]] ||
-        [[ "${build_info}" != *$'mod\ttailscale.com\tv1.98.8\th1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw='* ]]; then
+        [[ "${build_info}" != *$'mod\ttailscale.com\tv1.102.2\th1:K0TJMOFv0F9aJDSjM/C2uVtrwnLn+ek22c42x61FXeA='* ]]; then
         printf 'unexpected Tailscale DERP build provenance:\n%s\n' "${build_info}" >&2
         exit 2
     fi

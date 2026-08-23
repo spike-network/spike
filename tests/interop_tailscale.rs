@@ -127,7 +127,7 @@ impl TestFiles {
                  \x20   nodes:\n\
                  \x20     - name: interop-a\n\
                  \x20       regionid: 900\n\
-                 \x20       hostname: derp.example.test\n\
+                 \x20       hostname: {address}\n\
                  \x20       ipv4: {address}\n\
                  \x20       ipv6: none\n\
                  \x20       stunport: -1\n\
@@ -374,7 +374,10 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     drop(invalid);
 
     let peer_log = std::fs::read_to_string(peer.stop().unwrap()).unwrap();
-    assert!(peer_log.contains("tailscale:v1.98.8@sha256:"), "{peer_log}");
+    assert!(
+        peer_log.contains("tailscale:v1.102.2@sha256:"),
+        "{peer_log}"
+    );
     let headscale_log = std::fs::read_to_string(headscale.stop().unwrap()).unwrap();
     assert!(
         headscale_log.contains("headscale:0.28.0@sha256:"),
@@ -392,7 +395,7 @@ async fn tailscale_userspace_endurance() {
     let tailscale_image = interop::reference_image("tailscale").unwrap();
     let derper_binary = std::env::var_os("SPIKE_INTEROP_TAILSCALE_DERPER")
         .map(PathBuf::from)
-        .expect("SPIKE_INTEROP_TAILSCALE_DERPER must point to official derper v1.98.8");
+        .expect("SPIKE_INTEROP_TAILSCALE_DERPER must point to official derper v1.102.2");
     let derper = DockerService::start(
         DockerServiceSpec::new("tailscale-endurance-derper", tailscale_image.clone())
             .network(&network)
@@ -552,10 +555,13 @@ async fn tailscale_userspace_endurance() {
     );
 
     let peer_log = std::fs::read_to_string(peer.stop().unwrap()).unwrap();
-    assert!(peer_log.contains("tailscale:v1.98.8@sha256:"), "{peer_log}");
+    assert!(
+        peer_log.contains("tailscale:v1.102.2@sha256:"),
+        "{peer_log}"
+    );
     let derper_log = std::fs::read_to_string(derper.stop().unwrap()).unwrap();
     assert!(
-        derper_log.contains("tailscale:v1.98.8@sha256:")
+        derper_log.contains("tailscale:v1.102.2@sha256:")
             && derper_log.contains("Running in dev mode"),
         "{derper_log}"
     );
@@ -734,7 +740,7 @@ fn start_echo_servers(peer: &DockerService) -> Result<()> {
 }
 
 fn start_udp_echo_server(peer: &DockerService, port: u16) -> Result<()> {
-    let command = format!("nc -u -l -p {port} -w 30 -e cat");
+    let command = format!("nc -u -l -k -p {port} -w 30 -e cat");
     let output = docker_output([
         "exec",
         "--detach",

@@ -42,9 +42,9 @@
             "reference": "lscr.io/linuxserver/wireguard:1.0.20260223-r0-ls120@sha256:917277d4b3f490d96120c56279c3fd2bdd1f8081e631921bb7c3fec02d3a0d1b"
         },
         "tailscale": {
-            "version": "v1.98.8",
+            "version": "v1.102.2",
             "platform": "linux/amd64",
-            "reference": "docker.io/tailscale/tailscale:v1.98.8@sha256:2f4584ddb5b8254868f1e2874efa11e7ef1fc554a824ff36e0ab538382e42a8e"
+            "reference": "docker.io/tailscale/tailscale:v1.102.2@sha256:4107a12b1a0466bb3f2c968d5fa35acf509cd7865a958ce1af36724e9f016342"
         },
         "headscale": {
             "version": "0.28.0",

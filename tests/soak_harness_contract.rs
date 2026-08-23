@@ -214,8 +214,8 @@ fn bundle_builder_pins_and_exports_masque_references() {
 #[test]
 fn bundle_builder_pins_and_exports_tailscale_reference() {
     for value in [
-        "tailscale.com/cmd/derper@v1.98.8",
-        "h1:moVdqYsmD6FtJFbYBcAU7trKypzMfdeeEyJfu8Lf6xw=",
+        "tailscale.com/cmd/derper@v1.102.2",
+        "h1:K0TJMOFv0F9aJDSjM/C2uVtrwnLn+ek22c42x61FXeA=",
         "SPIKE_INTEROP_TAILSCALE_DERPER",
         "testdata/interop/bin/derper",
     ] {
