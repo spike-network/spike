@@ -970,7 +970,10 @@ fn policy_peer(
 }
 
 enum WriteMessage {
-    Data(Bytes),
+    Data {
+        data: Bytes,
+        acknowledge: oneshot::Sender<Result<(), String>>,
+    },
     Flush(oneshot::Sender<Result<(), String>>),
     Finish(oneshot::Sender<Result<(), String>>),
 }
@@ -981,6 +984,7 @@ pub(crate) struct H3ConnectStream {
     read_buffer: Bytes,
     write_task: tokio::task::JoinHandle<()>,
     read_task: tokio::task::JoinHandle<()>,
+    write_ack: Option<(usize, oneshot::Receiver<Result<(), String>>)>,
     flush_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_complete: bool,
@@ -995,8 +999,14 @@ impl H3ConnectStream {
         let write_task = tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
                 match message {
-                    WriteMessage::Data(data) => {
-                        if send.send_data(data).await.is_err() {
+                    WriteMessage::Data { data, acknowledge } => {
+                        let result = send
+                            .send_data(data)
+                            .await
+                            .map_err(|error| error.to_string());
+                        let failed = result.is_err();
+                        let _ = acknowledge.send(result);
+                        if failed {
                             return;
                         }
                     }
@@ -1040,12 +1050,41 @@ impl H3ConnectStream {
             read_buffer: Bytes::new(),
             write_task,
             read_task,
+            write_ack: None,
             flush_ack: None,
             shutdown_ack: None,
             shutdown_complete: false,
             _permit: permit,
             _session: session,
         }
+    }
+}
+
+fn poll_data_write_ack(
+    acknowledge: &mut Option<(usize, oneshot::Receiver<Result<(), String>>)>,
+    cx: &mut TaskContext<'_>,
+) -> Poll<io::Result<usize>> {
+    let (length, receiver) = acknowledge
+        .as_mut()
+        .expect("HTTP/3 DATA acknowledgment must be pending");
+    let length = *length;
+    match Pin::new(receiver).poll(cx) {
+        Poll::Ready(Ok(Ok(()))) => {
+            *acknowledge = None;
+            Poll::Ready(Ok(length))
+        }
+        Poll::Ready(Ok(Err(error))) => {
+            *acknowledge = None;
+            Poll::Ready(Err(io::Error::other(error)))
+        }
+        Poll::Ready(Err(_)) => {
+            *acknowledge = None;
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "HTTP/3 CONNECT writer stopped",
+            )))
+        }
+        Poll::Pending => Poll::Pending,
     }
 }
 
@@ -1113,6 +1152,9 @@ impl AsyncWrite for H3ConnectStream {
         cx: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.write_ack.is_some() {
+            return poll_data_write_ack(&mut self.write_ack, cx);
+        }
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -1125,12 +1167,15 @@ impl AsyncWrite for H3ConnectStream {
         let length = buffer.len().min(MAX_STREAM_WRITE_CHUNK);
         match self.writer.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
-                match self
-                    .writer
-                    .send_item(WriteMessage::Data(Bytes::copy_from_slice(
-                        &buffer[..length],
-                    ))) {
-                    Ok(()) => Poll::Ready(Ok(length)),
+                let (send, receive) = oneshot::channel();
+                match self.writer.send_item(WriteMessage::Data {
+                    data: Bytes::copy_from_slice(&buffer[..length]),
+                    acknowledge: send,
+                }) {
+                    Ok(()) => {
+                        self.write_ack = Some((length, receive));
+                        poll_data_write_ack(&mut self.write_ack, cx)
+                    }
                     Err(_) => Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "HTTP/3 CONNECT writer stopped",
@@ -1146,6 +1191,13 @@ impl AsyncWrite for H3ConnectStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_ack.is_some() {
+            match poll_data_write_ack(&mut self.write_ack, cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         if self.shutdown_complete {
             return Poll::Ready(Ok(()));
         }
@@ -1183,6 +1235,13 @@ impl AsyncWrite for H3ConnectStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_ack.is_some() {
+            match poll_data_write_ack(&mut self.write_ack, cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
         if self.shutdown_complete {
             return Poll::Ready(Ok(()));
         }
@@ -1251,9 +1310,10 @@ mod tests {
                 let incoming = endpoint.accept().await.expect("client did not connect");
                 let connection = incoming.await.expect("QUIC handshake failed");
                 let connection_guard = connection.clone();
-                let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
-                    .await
-                    .unwrap();
+                let mut h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                        .await
+                        .unwrap();
                 for expected in [b"first".as_slice(), b"second".as_slice()] {
                     let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
                     let (request, mut stream) = resolver.resolve_request().await.unwrap();
@@ -1426,6 +1486,72 @@ mod tests {
         })
         .await
         .expect("HTTP/3 request transport recovery test timed out");
+    }
+
+    #[tokio::test]
+    async fn stream_write_reports_transport_shutdown() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (close_tx, close_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let incoming = endpoint.accept().await.expect("client did not connect");
+                let connection = incoming.await.expect("QUIC handshake failed");
+                let connection_guard = connection.clone();
+                let mut h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                        .await
+                        .unwrap();
+                let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                stream
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+                close_rx.await.unwrap();
+                connection_guard.close(0_u32.into(), b"close before DATA");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                (endpoint, connection_guard, h3, stream)
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 1,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let request = tcp_connect_request("target.example.test", 443, None).unwrap();
+            let mut stream = open_stream(
+                &config,
+                "h3-stream-write-failure-test",
+                request,
+                crate::runtime::outbound::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            close_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let error = stream.write_all(b"must fail").await.unwrap_err();
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::Other
+                ),
+                "unexpected write error: {error}"
+            );
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 CONNECT write failure test timed out");
     }
 
     #[tokio::test]
