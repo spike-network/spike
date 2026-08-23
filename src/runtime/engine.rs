@@ -899,6 +899,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         deadline_seconds = shutdown_grace.as_secs_f64(),
         "shutdown connection drain complete"
     );
+    crate::runtime::outbound::tailscale::shutdown_sessions();
     if let Some(runtime) = tun_udp_runtime {
         runtime.shutdown().await?;
     }

@@ -2087,6 +2087,13 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
     pool.retain(|key, _| !key.scope.starts_with(prefix));
 }
 
+pub(crate) fn shutdown_sessions() {
+    session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 async fn wait_for_socks_listener(
     child: &mut Child,
     stderr: ChildStderr,
