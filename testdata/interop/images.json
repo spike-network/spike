@@ -86,6 +86,11 @@
             "platform": "linux/amd64",
             "reference": "docker.io/metacubex/mihomo:v1.19.29@sha256:5e7bcc5e7a866afcc8b007ef827c9ba773f2f34b6d7311b6d39ed1751f37cfd5"
         },
+        "mihomo-trust-tunnel": {
+            "version": "v1.19.30",
+            "platform": "linux/amd64",
+            "reference": "docker.io/metacubex/mihomo:v1.19.30@sha256:baf38d282b785d7037337676714a69e3fdd1f2d9bf748dfd25fce681a624ea74"
+        },
         "opensnell-server": {
             "version": "1.0.3",
             "platform": "linux/amd64",

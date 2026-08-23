@@ -450,7 +450,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "trust-tunnel-server",
-            interop::reference_image("mihomo").unwrap(),
+            interop::reference_image("mihomo-trust-tunnel").unwrap(),
         )
         .network(&network)
         .network_alias(TRUST_TUNNEL_HOST)
@@ -588,7 +588,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
 
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(
-        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
+        proxy_log.contains("metacubex/mihomo:v1.19.30@sha256:"),
         "{proxy_log}"
     );
     let clients = successful_clients(&proxy_log);
@@ -751,7 +751,7 @@ async fn trust_tunnel_h2_endurance() {
     let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "trust-tunnel-h2-endurance-server",
-            interop::reference_image("mihomo").unwrap(),
+            interop::reference_image("mihomo-trust-tunnel").unwrap(),
         )
         .network(&network)
         .network_alias(TRUST_TUNNEL_HOST)
@@ -908,7 +908,7 @@ async fn trust_tunnel_h2_endurance() {
     drop(chained);
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(
-        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
+        proxy_log.contains("metacubex/mihomo:v1.19.30@sha256:"),
         "{proxy_log}"
     );
     let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
