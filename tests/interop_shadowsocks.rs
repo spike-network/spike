@@ -560,7 +560,6 @@ async fn shadowsocks_2022_multi_user_interoperates() {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn shadowsocks_chain_endurance() {
     let network = DockerNetwork::start("shadowsocks-endurance", false).unwrap();
-    let udp_echo = UdpEcho::start().await;
     let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -573,6 +572,20 @@ async fn shadowsocks_chain_endurance() {
             root.join("testdata/interop/nginx-dual-stack.conf"),
             "/etc/nginx/conf.d/default.conf",
         ),
+    )
+    .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "shadowsocks-endurance-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(HOST_ECHO_NAME)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
     )
     .unwrap();
     let proxy = DockerService::start(
@@ -599,7 +612,6 @@ async fn shadowsocks_chain_endurance() {
         )
         .network(&network)
         .network_alias("shadowsocks-endurance.example.test")
-        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish_host(
             PublishedPort::tcp(CIPHERS[0].port),
             "127.0.0.1",
@@ -655,11 +667,10 @@ async fn shadowsocks_chain_endurance() {
         let mut udp_operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency.min(8) {
             let socks_port = process.socks_port;
-            let echo_port = udp_echo.port;
             udp_operations.spawn(async move {
                 assert_udp_round_trip(
                     socks_port,
-                    echo_port,
+                    7777,
                     &format!("Shadowsocks UDP endurance {iteration}/{operation}"),
                 )
                 .await;
@@ -699,7 +710,11 @@ async fn shadowsocks_chain_endurance() {
         proxy_log.contains("gogost/gost:3.2.6@sha256:"),
         "{proxy_log}"
     );
-    drop(udp_echo);
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(
+        udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"),
+        "{udp_echo_log}"
+    );
     origin.stop().unwrap();
     network.stop().unwrap();
 }
