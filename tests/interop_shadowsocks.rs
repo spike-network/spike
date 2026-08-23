@@ -560,6 +560,7 @@ async fn shadowsocks_2022_multi_user_interoperates() {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn shadowsocks_chain_endurance() {
     let network = DockerNetwork::start("shadowsocks-endurance", false).unwrap();
+    let udp_echo = UdpEcho::start().await;
     let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -603,6 +604,11 @@ async fn shadowsocks_chain_endurance() {
             "127.0.0.1",
             shadowsocks_host_port,
         )
+        .publish_host(
+            PublishedPort::udp(CIPHERS[0].port),
+            "127.0.0.1",
+            shadowsocks_host_port,
+        )
         .mount_read_only(
             root.join("testdata/interop/shadowsocks-rust-endurance.json"),
             "/etc/shadowsocks-rust/config.json",
@@ -616,7 +622,9 @@ async fn shadowsocks_chain_endurance() {
         .wait_for_tcp(CIPHERS[0].port, Duration::from_secs(20))
         .unwrap();
     let foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
-    let process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+    let process =
+        SpikeProcess::start_profile(write_chain_profile(foundation_port, shadowsocks_host_port))
+            .await;
 
     let mut live = open_tcp_tunnel(process.http_port, "Shadowsocks chained idle").await;
     tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
@@ -640,6 +648,23 @@ async fn shadowsocks_chain_endurance() {
             });
         }
         while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        let mut udp_operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency.min(8) {
+            let socks_port = process.socks_port;
+            let echo_port = udp_echo.port;
+            udp_operations.spawn(async move {
+                assert_udp_round_trip(
+                    socks_port,
+                    echo_port,
+                    &format!("Shadowsocks UDP endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = udp_operations.join_next().await {
             result.unwrap();
         }
         schedule.complete_iteration();
@@ -673,6 +698,7 @@ async fn shadowsocks_chain_endurance() {
         proxy_log.contains("gogost/gost:3.2.6@sha256:"),
         "{proxy_log}"
     );
+    drop(udp_echo);
     origin.stop().unwrap();
     network.stop().unwrap();
 }
@@ -768,7 +794,7 @@ fn write_profile(case: CipherCase, server_port: u16, obfs: Option<&str>) -> Path
     path
 }
 
-fn write_chain_profile(foundation_port: u16) -> PathBuf {
+fn write_chain_profile(foundation_port: u16, shadowsocks_host_port: u16) -> PathBuf {
     let path = unique_temp_path("shadowsocks-chain-profile", "conf");
     std::fs::write(
         &path,
@@ -779,7 +805,9 @@ fn write_chain_profile(foundation_port: u16) -> PathBuf {
              Foundation = http, 127.0.0.1, {foundation_port}, spike, interop-password\n\
              Middle = socks5-tls, 127.0.0.1, 1081, spike, interop-password, sni=localhost, skip-cert-verify=true, underlying-proxy=Foundation\n\
              Reference = ss, shadowsocks-endurance.example.test, 8388, encrypt-method=aes-128-gcm, password=interop-password, underlying-proxy=Middle\n\
+             UdpReference = ss, 127.0.0.1, {shadowsocks_host_port}, encrypt-method=aes-128-gcm, password=interop-password, udp-relay=true\n\
              [Rule]\n\
+             PROTOCOL,UDP,UdpReference\n\
              FINAL,Reference\n"
         ),
     )
