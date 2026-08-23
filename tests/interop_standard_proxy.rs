@@ -10,7 +10,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,7 +90,7 @@ impl SpikeProcess {
     async fn start_profile(profile: PathBuf) -> Self {
         let port = reserve_tcp_port();
         let socks_port = reserve_tcp_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -138,7 +138,7 @@ impl SpikeProcess {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn standard_proxy_chain_endurance() {
     let network = DockerNetwork::start("standard-proxy-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "standard-proxy-endurance-origin",
@@ -391,8 +391,7 @@ async fn http_and_socks5_reference_servers_interoperate() {
     let network = DockerNetwork::start("standard-proxy", true).unwrap();
     let udp_echo = UdpEcho::start().await;
     let mtls = MtlsFixture::generate();
-    let nginx_config =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/nginx-dual-stack.conf");
+    let nginx_config = interop::manifest_dir().join("testdata/interop/nginx-dual-stack.conf");
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "standard-origin",

@@ -42,9 +42,7 @@ impl TestFiles {
         let runtime_directory = root.join("run");
         let artifact_directory = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("target/interop-logs/external")
-            });
+            .unwrap_or_else(|| interop::manifest_dir().join("target/interop-logs/external"));
         for directory in [
             &binary_directory,
             &state_directory,
@@ -270,7 +268,7 @@ impl SpikeProcess {
             .open(&files.spike_log)
             .unwrap();
         let stderr = stdout.try_clone().unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",

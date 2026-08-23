@@ -167,7 +167,7 @@ impl SpikeProcess {
         while socks_port == http_port {
             socks_port = reserve_tcp_port();
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -260,7 +260,7 @@ impl Drop for UdpEcho {
 #[ignore = "requires Docker; run only in the dedicated Shadowsocks interop job"]
 async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     let network = DockerNetwork::start("shadowsocks", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let nginx_config = root.join("testdata/interop/nginx-dual-stack.conf");
     let shadowsocks_config = root.join("testdata/interop/shadowsocks-rust.json");
 
@@ -483,7 +483,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
 #[ignore = "requires Docker; run only in the dedicated Shadowsocks interop job"]
 async fn shadowsocks_2022_multi_user_interoperates() {
     let network = DockerNetwork::start("shadowsocks-multi-user", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadowsocks-multi-user-origin",
@@ -560,7 +560,7 @@ async fn shadowsocks_2022_multi_user_interoperates() {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn shadowsocks_chain_endurance() {
     let network = DockerNetwork::start("shadowsocks-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadowsocks-endurance-origin",
@@ -812,7 +812,7 @@ fn write_sip003_profile(
 }
 
 fn compile_sip003_plugin() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = interop::manifest_dir();
     let source = root.join("tests/support/sip003_passthrough.rs");
     let executable = unique_temp_path("sip003-plugin", std::env::consts::EXE_EXTENSION);
     let status = Command::new("rustc")

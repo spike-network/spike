@@ -8,6 +8,9 @@ const H2_CONNECT_TESTS: &str = include_str!("interop_h2_connect.rs");
 const H2_CONNECT_UDP_TESTS: &str = include_str!("interop_h2_connect_udp.rs");
 const TRUST_TUNNEL_TESTS: &str = include_str!("interop_trust_tunnel.rs");
 const MASQUE_TESTS: &str = include_str!("interop_masque.rs");
+const STANDARD_PROXY_TESTS: &str = include_str!("interop_standard_proxy.rs");
+const SHADOWSOCKS_TESTS: &str = include_str!("interop_shadowsocks.rs");
+const EXTERNAL_TESTS: &str = include_str!("interop_external.rs");
 
 fn async_test_body<'a>(source: &'a str, name: &str) -> &'a str {
     let signature = format!("async fn {name}()");
@@ -233,6 +236,9 @@ fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
         H2_CONNECT_UDP_TESTS,
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
+        STANDARD_PROXY_TESTS,
+        SHADOWSOCKS_TESTS,
+        EXTERNAL_TESTS,
         include_str!("interop_tailscale.rs"),
         include_str!("interop_ssh.rs"),
         include_str!("interop_wireguard.rs"),
@@ -242,6 +248,8 @@ fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
     for (source, test) in [
         (H2_CONNECT_TESTS, "h2_connect_mux_endurance"),
         (TRUST_TUNNEL_TESTS, "trust_tunnel_h2_endurance"),
+        (STANDARD_PROXY_TESTS, "standard_proxy_chain_endurance"),
+        (SHADOWSOCKS_TESTS, "shadowsocks_chain_endurance"),
     ] {
         let body = async_test_body(source, test);
         assert!(body.contains("interop::manifest_dir()"), "{test}");
@@ -256,6 +264,9 @@ fn bundled_endurance_uses_runtime_spike_binary() {
         H2_CONNECT_UDP_TESTS,
         TRUST_TUNNEL_TESTS,
         MASQUE_TESTS,
+        STANDARD_PROXY_TESTS,
+        SHADOWSOCKS_TESTS,
+        EXTERNAL_TESTS,
         include_str!("interop_tailscale.rs"),
         include_str!("interop_ssh.rs"),
         include_str!("interop_wireguard.rs"),
