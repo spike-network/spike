@@ -266,7 +266,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("http", CapabilityStatus::Partial),
     registered("https", CapabilityStatus::Partial),
     registered("h2-connect", CapabilityStatus::Active),
-    registered("masque", CapabilityStatus::Partial),
+    registered("masque", CapabilityStatus::Active),
     registered("socks5", CapabilityStatus::Partial),
     registered("socks5-tls", CapabilityStatus::Partial),
     registered("ss", CapabilityStatus::Partial),
@@ -1380,15 +1380,20 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "multiplexed TCP and CONNECT-UDP, authentication, chaining, recovery, backpressure, and endurance paths are qualified",
         ),
+        "masque" => classified(
+            CapabilityStatus::Active,
+            "HTTP/3 CONNECT TCP/UDP, authentication, chaining, hopping, recovery, impaired-network, and endurance paths are qualified",
+        ),
         "ssh" => classified(
             CapabilityStatus::Active,
             "multiplexed channels, password and key authentication, host pinning, chaining, idle lifecycle, recovery, and endurance paths are qualified",
         ),
-        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "masque" | "trust-tunnel"
-        | "external" => classified(
-            CapabilityStatus::Partial,
-            "runtime dialer exists with documented protocol and parameter limits",
-        ),
+        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "trust-tunnel" | "external" => {
+            classified(
+                CapabilityStatus::Partial,
+                "runtime dialer exists with documented protocol and parameter limits",
+            )
+        }
         _ if lookup_proxy_type(name).is_some() => {
             classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
         }
