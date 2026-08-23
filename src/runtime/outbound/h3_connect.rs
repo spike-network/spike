@@ -22,8 +22,8 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -48,6 +48,10 @@ const SETTINGS_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
+const SURPLUS_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SURPLUS_SESSION_IDLE_TIMEOUT: Duration = Duration::from_millis(50);
 
 type DatagramFlows = Arc<RwLock<HashMap<u64, mpsc::Sender<Result<Bytes, String>>>>>;
 
@@ -93,7 +97,10 @@ pub(crate) struct H3Session {
     dead: Arc<AtomicBool>,
     retiring: AtomicBool,
     users: AtomicUsize,
+    usage_epoch: AtomicU64,
+    surplus_reap_scheduled: AtomicBool,
     streams: Arc<Semaphore>,
+    stream_capacity: usize,
     headers: Vec<ProxyHeader>,
     authorization: Option<http::HeaderValue>,
     port_hopping: Option<PortHoppingSchedule>,
@@ -277,7 +284,7 @@ async fn open_connect_udp_inner(
 
 impl H3SessionPool {
     async fn open_stream(
-        &self,
+        self: &Arc<Self>,
         config: &H3ConnectConfig,
         request: Request<()>,
         opts: crate::runtime::outbound::DialOptions,
@@ -291,7 +298,10 @@ impl H3SessionPool {
             .reserve_or_connect(config, opts, &mut datagram, policy_transport)
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
-        match session.open_stream(request, permit, open_timeout).await {
+        match session
+            .open_stream(request, permit, open_timeout, Arc::downgrade(self))
+            .await
+        {
             Ok(stream) => Ok(stream),
             Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
                 if !session.alive() {
@@ -306,7 +316,7 @@ impl H3SessionPool {
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 let replacement_error = match replacement
-                    .open_stream(retry_request, permit, open_timeout)
+                    .open_stream(retry_request, permit, open_timeout, Arc::downgrade(self))
                     .await
                 {
                     Ok(stream) => return Ok(stream),
@@ -335,7 +345,12 @@ impl H3SessionPool {
                         .context("reserve HTTP/3 replacement request retry capacity")?;
                     let retry_timeout = session_open_timeout(opts.timeout, true);
                     return match replacement
-                        .open_stream(retry_on_replacement, retry_permit, retry_timeout)
+                        .open_stream(
+                            retry_on_replacement,
+                            retry_permit,
+                            retry_timeout,
+                            Arc::downgrade(self),
+                        )
                         .await
                     {
                         Ok(stream) => Ok(stream),
@@ -366,7 +381,12 @@ impl H3SessionPool {
                     })?;
                 let retry_timeout = session_open_timeout(opts.timeout, true);
                 match retry_session
-                    .open_stream(retry_on_replacement, retry_permit, retry_timeout)
+                    .open_stream(
+                        retry_on_replacement,
+                        retry_permit,
+                        retry_timeout,
+                        Arc::downgrade(self),
+                    )
                     .await
                 {
                     Ok(stream) => Ok(stream),
@@ -388,7 +408,7 @@ impl H3SessionPool {
     }
 
     async fn open_connect_udp(
-        &self,
+        self: &Arc<Self>,
         config: &H3ConnectConfig,
         request: Request<()>,
         opts: crate::runtime::outbound::DialOptions,
@@ -402,7 +422,7 @@ impl H3SessionPool {
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
         match session
-            .open_connect_udp(request, permit, open_timeout)
+            .open_connect_udp(request, permit, open_timeout, Arc::downgrade(self))
             .await
         {
             Ok(flow) => Ok(flow),
@@ -419,7 +439,7 @@ impl H3SessionPool {
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 replacement
-                    .open_connect_udp(retry_request, permit, open_timeout)
+                    .open_connect_udp(retry_request, permit, open_timeout, Arc::downgrade(self))
                     .await
                     .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))
             }
@@ -427,7 +447,7 @@ impl H3SessionPool {
     }
 
     async fn reserve_or_connect(
-        &self,
+        self: &Arc<Self>,
         config: &H3ConnectConfig,
         opts: crate::runtime::outbound::DialOptions,
         datagram: &mut Option<PolicyDatagram>,
@@ -485,6 +505,55 @@ impl H3SessionPool {
             .lock()
             .await
             .retain(|session| !Arc::ptr_eq(session, target));
+    }
+
+    fn schedule_surplus_reap(self: &Arc<Self>, session: Arc<H3Session>, usage_epoch: u64) {
+        if session
+            .surplus_reap_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pool = Arc::downgrade(self);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            session
+                .surplus_reap_scheduled
+                .store(false, Ordering::Release);
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(SURPLUS_SESSION_IDLE_TIMEOUT).await;
+            session
+                .surplus_reap_scheduled
+                .store(false, Ordering::Release);
+            if session.usage_epoch.load(Ordering::Acquire) != usage_epoch {
+                if session.fully_idle()
+                    && let Some(pool) = pool.upgrade()
+                {
+                    let next_epoch = session.usage_epoch.load(Ordering::Acquire);
+                    pool.schedule_surplus_reap(session, next_epoch);
+                }
+                return;
+            }
+            if session.fully_idle()
+                && let Some(pool) = pool.upgrade()
+            {
+                pool.retire_surplus_idle(&session).await;
+            }
+        });
+    }
+
+    async fn retire_surplus_idle(&self, target: &Arc<H3Session>) {
+        let mut sessions = self.sessions.lock().await;
+        let target_is_pooled = sessions.iter().any(|session| Arc::ptr_eq(session, target));
+        let another_live = sessions
+            .iter()
+            .any(|session| !Arc::ptr_eq(session, target) && session.alive());
+        if target_is_pooled && target.alive() && target.fully_idle() && another_live {
+            target.retire("surplus pooled HTTP/3 session idle");
+        }
+        sessions.retain(|session| session.alive());
     }
 }
 
@@ -573,6 +642,11 @@ impl H3Session {
         let datagram_flows = Arc::new(RwLock::new(HashMap::new()));
         let datagram_driver =
             spawn_datagram_driver(connection.clone(), Arc::clone(&datagram_flows));
+        let stream_capacity = if config.max_streams == 0 {
+            DEFAULT_MAX_STREAMS
+        } else {
+            config.max_streams
+        };
         Ok(Self {
             sender,
             connection,
@@ -583,11 +657,10 @@ impl H3Session {
             dead,
             retiring: AtomicBool::new(false),
             users: AtomicUsize::new(0),
-            streams: Arc::new(Semaphore::new(if config.max_streams == 0 {
-                DEFAULT_MAX_STREAMS
-            } else {
-                config.max_streams
-            })),
+            usage_epoch: AtomicU64::new(0),
+            surplus_reap_scheduled: AtomicBool::new(false),
+            streams: Arc::new(Semaphore::new(stream_capacity)),
+            stream_capacity,
             headers: proxy_headers::parse_and_expand(config.headers.as_deref())?,
             authorization: config.username.as_deref().map(|username| {
                 let credentials =
@@ -611,9 +684,10 @@ impl H3Session {
         mut request: Request<()>,
         permit: OwnedSemaphorePermit,
         timeout: Duration,
+        pool: Weak<H3SessionPool>,
     ) -> Result<H3ConnectStream> {
         self.apply_request_headers(&mut request)?;
-        let session = H3SessionLease::acquire(Arc::clone(self))?;
+        let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
         let mut sender = self.sender.clone();
         let mut request_stream =
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
@@ -643,9 +717,10 @@ impl H3Session {
         mut request: Request<()>,
         permit: OwnedSemaphorePermit,
         timeout: Duration,
+        pool: Weak<H3SessionPool>,
     ) -> Result<H3ConnectUdp> {
         self.apply_request_headers(&mut request)?;
-        let session = H3SessionLease::acquire(Arc::clone(self))?;
+        let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
         let mut sender = self.sender.clone();
         let mut request_stream =
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
@@ -751,7 +826,7 @@ impl H3Session {
         }
     }
 
-    fn release_user(&self) {
+    fn release_user(&self) -> Option<u64> {
         let previous = self.users.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0, "HTTP/3 session user count underflow");
         if previous == 1
@@ -762,6 +837,12 @@ impl H3Session {
                 b"retired HTTP/3 session became idle",
             );
         }
+        (previous == 1).then(|| self.usage_epoch.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    fn fully_idle(&self) -> bool {
+        self.users.load(Ordering::Acquire) == 0
+            && self.streams.available_permits() == self.stream_capacity
     }
 
     async fn wait_for_datagram_support(&self, timeout: Duration) -> Result<()> {
@@ -1097,19 +1178,21 @@ impl H3ConnectStream {
 
 struct H3SessionLease {
     session: Arc<H3Session>,
+    pool: Weak<H3SessionPool>,
 }
 
 impl H3SessionLease {
-    fn acquire(session: Arc<H3Session>) -> Result<Self> {
+    fn acquire(session: Arc<H3Session>, pool: Weak<H3SessionPool>) -> Result<Self> {
         if !session.alive() {
             anyhow::bail!("HTTP/3 session retired before request registration");
         }
+        session.usage_epoch.fetch_add(1, Ordering::AcqRel);
         session.users.fetch_add(1, Ordering::AcqRel);
         if !session.alive() {
-            session.release_user();
+            let _ = session.release_user();
             anyhow::bail!("HTTP/3 session retired during request registration");
         }
-        Ok(Self { session })
+        Ok(Self { session, pool })
     }
 
     #[cfg(test)]
@@ -1128,7 +1211,12 @@ impl std::ops::Deref for H3SessionLease {
 
 impl Drop for H3SessionLease {
     fn drop(&mut self) {
-        self.session.release_user();
+        let Some(usage_epoch) = self.session.release_user() else {
+            return;
+        };
+        if let Some(pool) = self.pool.upgrade() {
+            pool.schedule_surplus_reap(Arc::clone(&self.session), usage_epoch);
+        }
     }
 }
 
@@ -1520,6 +1608,105 @@ mod tests {
         })
         .await
         .expect("HTTP/3 retirement test timed out");
+    }
+
+    #[tokio::test]
+    async fn retires_surplus_sessions_after_idle_grace() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut connections = Vec::new();
+                let mut h3_connections = Vec::new();
+                for _ in 0..2 {
+                    let incoming = endpoint.accept().await.expect("client did not connect");
+                    let connection = incoming.await.expect("QUIC handshake failed");
+                    connections.push(connection.clone());
+                    h3_connections.push(
+                        h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(
+                            connection,
+                        ))
+                        .await
+                        .unwrap(),
+                    );
+                }
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                (endpoint, connections, h3_connections)
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 2,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let first = Arc::new(
+                H3Session::connect(
+                    &config,
+                    crate::runtime::outbound::DialOptions::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            let second = Arc::new(
+                H3Session::connect(
+                    &config,
+                    crate::runtime::outbound::DialOptions::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            ready_rx.await.unwrap();
+
+            let pool = Arc::new(H3SessionPool::default());
+            pool.sessions
+                .lock()
+                .await
+                .extend([Arc::clone(&first), Arc::clone(&second)]);
+            let first_lease =
+                H3SessionLease::acquire(Arc::clone(&first), Arc::downgrade(&pool)).unwrap();
+            let second_lease =
+                H3SessionLease::acquire(Arc::clone(&second), Arc::downgrade(&pool)).unwrap();
+            drop(second_lease);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if pool.sessions.lock().await.len() == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("surplus idle HTTP/3 session stayed pooled");
+            assert!(first.alive());
+            assert!(!second.alive());
+            drop(first_lease);
+
+            for session in pool.sessions.lock().await.drain(..) {
+                session.retire("test cleanup");
+            }
+            release_tx.send(()).unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 surplus retirement test timed out");
     }
 
     #[tokio::test]

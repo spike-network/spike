@@ -940,12 +940,8 @@ async fn trust_tunnel_h3_endurance() {
             result.unwrap();
         }
 
-        assert_echo_round_trip(
-            &mut live,
-            format!("h3-live-after-batch-{iteration}").as_bytes(),
-            "h3 live after batch",
-        )
-        .await;
+        let live_case = format!("h3 live after batch {iteration}");
+        assert_echo_round_trip(&mut live, live_case.as_bytes(), &live_case).await;
         schedule.complete_iteration();
 
         if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
@@ -1315,12 +1311,15 @@ async fn assert_h3_echo_round_trip(spike_port: u16, echo_port: u16, index: usize
         String::from_utf8_lossy(&head)
     );
     let payload = format!("trust-tunnel-h3-{index}").into_bytes();
-    stream.write_all(&payload).await.unwrap();
+    stream
+        .write_all(&payload)
+        .await
+        .unwrap_or_else(|error| panic!("chained H3 tunnel {index}: write failed: {error}"));
     let mut echoed = vec![0_u8; payload.len()];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
         .await
         .unwrap_or_else(|_| panic!("H3 tunnel {index}: echo timed out"))
-        .unwrap();
+        .unwrap_or_else(|error| panic!("chained H3 tunnel {index}: echo read failed: {error}"));
     assert_eq!(echoed, payload);
 }
 
@@ -1350,12 +1349,15 @@ async fn assert_h3_large_echo_round_trip(
 }
 
 async fn assert_echo_round_trip(stream: &mut TcpStream, payload: &[u8], case: &str) {
-    stream.write_all(payload).await.unwrap();
+    stream
+        .write_all(payload)
+        .await
+        .unwrap_or_else(|error| panic!("{case}: write failed: {error}"));
     let mut echoed = vec![0_u8; payload.len()];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
         .await
         .unwrap_or_else(|_| panic!("{case}: echo timed out"))
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{case}: echo read failed: {error}"));
     assert_eq!(echoed, payload, "{case}");
 }
 
