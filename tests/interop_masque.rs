@@ -1045,7 +1045,6 @@ async fn masque_chained_datagram_endurance() {
 struct Socks5UdpAssociation {
     _control: TcpStream,
     socket: UdpSocket,
-    relay_port: u16,
 }
 
 impl Socks5UdpAssociation {
@@ -1064,10 +1063,13 @@ impl Socks5UdpAssociation {
         request.extend_from_slice(&client_port.to_be_bytes());
         control.write_all(&request).await.unwrap();
         let relay_port = read_socks5_reply_port(&mut control, case).await;
+        socket
+            .connect((Ipv4Addr::LOCALHOST, relay_port))
+            .await
+            .unwrap();
         Self {
             _control: control,
             socket,
-            relay_port,
         }
     }
 
@@ -1075,10 +1077,7 @@ impl Socks5UdpAssociation {
         let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
         packet.extend_from_slice(&destination_port.to_be_bytes());
         packet.extend_from_slice(payload);
-        self.socket
-            .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
-            .await
-            .unwrap();
+        self.socket.send(&packet).await.unwrap();
 
         let mut response = vec![0_u8; 65_535];
         let length = tokio::time::timeout(Duration::from_secs(25), self.socket.recv(&mut response))
@@ -1095,10 +1094,7 @@ impl Socks5UdpAssociation {
         packet.extend_from_slice(payload);
         let mut response = vec![0_u8; 65_535];
         for _ in 0..5 {
-            self.socket
-                .send_to(&packet, (Ipv4Addr::LOCALHOST, self.relay_port))
-                .await
-                .unwrap();
+            self.socket.send(&packet).await.unwrap();
             if let Ok(Ok(length)) =
                 tokio::time::timeout(Duration::from_secs(3), self.socket.recv(&mut response)).await
                 && socks5_udp_payload(&response[..length]) == payload
@@ -1162,11 +1158,7 @@ async fn assert_udp_failure(spike_port: u16, destination_port: u16, case: &str) 
     let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
     packet.extend_from_slice(&destination_port.to_be_bytes());
     packet.extend_from_slice(case.as_bytes());
-    association
-        .socket
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, association.relay_port))
-        .await
-        .unwrap();
+    association.socket.send(&packet).await.unwrap();
     let mut response = [0_u8; 1024];
     assert!(
         tokio::time::timeout(
