@@ -731,7 +731,6 @@ fn start_libev(network: &DockerNetwork, case: CipherCase) -> DockerService {
             interop::reference_image("shadowsocks-libev").unwrap(),
         )
         .network(network)
-        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish(PublishedPort::tcp(case.port))
         .publish(PublishedPort::udp(case.port))
         .command([
