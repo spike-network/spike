@@ -74,6 +74,13 @@ docker run --rm --platform linux/amd64 \
         exec cargo "$@"
     ' bash "${build_args[@]}" >"${artifact_log}"
 
+if [[ ",${tests_csv}," == *,interop_shadowsocks,* ]]; then
+    docker run --rm --platform linux/amd64 \
+        --volume "${source_root}:/source:ro" \
+        --volume "${auxiliary_root}:/output" \
+        "${builder_image}" \
+        bash -lc 'rustc --edition=2024 -O -o /output/sip003-passthrough /source/tests/support/sip003_passthrough.rs'
+fi
 if [[ ",${tests_csv}," == *,interop_h2_connect_udp,* ]]; then
     docker run --rm --platform linux/amd64 \
         --volume "${source_root}:/source:ro" \
@@ -154,6 +161,10 @@ install -m 0644 scripts/interop-soak-resource-stats.awk \
     "${output}/interop-soak-resource-stats.awk"
 cp -R testdata/interop "${output}/testdata/interop"
 mkdir -p "${output}/testdata/interop/bin"
+if [[ -x "${auxiliary_root}/sip003-passthrough" ]]; then
+    install -m 0755 "${auxiliary_root}/sip003-passthrough" \
+        "${output}/testdata/interop/bin/sip003-passthrough"
+fi
 if [[ -x "${auxiliary_root}/h2-connect-udp-reference" ]]; then
     install -m 0755 "${auxiliary_root}/h2-connect-udp-reference" \
         "${output}/testdata/interop/bin/h2-connect-udp-reference"
@@ -178,6 +189,11 @@ printf 'commit\ttarget\tfeatures\ttests\n%s\t%s\t%s\t%s\n' \
     "$(git rev-parse HEAD)" "${target}" "${features}" "${tests_csv}" \
     >"${output}/bundle.tsv"
 printf 'artifact\tsha256\tbuilder\n' >"${output}/artifacts.tsv"
+if [[ -x "${output}/testdata/interop/bin/sip003-passthrough" ]]; then
+    printf 'testdata/interop/bin/sip003-passthrough\t%s\t%s\n' \
+        "$(shasum -a 256 "${output}/testdata/interop/bin/sip003-passthrough" | awk '{print $1}')" \
+        "${builder_image}" >>"${output}/artifacts.tsv"
+fi
 if [[ -x "${output}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
     printf 'testdata/interop/bin/h2-connect-udp-reference\t%s\t%s\n' \
         "$(shasum -a 256 "${output}/testdata/interop/bin/h2-connect-udp-reference" | awk '{print $1}')" \

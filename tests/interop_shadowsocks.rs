@@ -851,6 +851,10 @@ fn write_sip003_profile(
 
 fn compile_sip003_plugin() -> PathBuf {
     let root = interop::manifest_dir();
+    let bundled = root.join("testdata/interop/bin/sip003-passthrough");
+    if bundled.is_file() {
+        return bundled;
+    }
     let source = root.join("tests/support/sip003_passthrough.rs");
     let executable = unique_temp_path("sip003-plugin", std::env::consts::EXE_EXTENSION);
     let status = Command::new("rustc")

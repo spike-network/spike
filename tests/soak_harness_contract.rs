@@ -195,6 +195,13 @@ fn bundle_builder_pins_and_exports_h2_udp_reference() {
 }
 
 #[test]
+fn bundle_builder_exports_shadowsocks_sip003_fixture() {
+    assert!(BUNDLE_BUILDER.contains("tests/support/sip003_passthrough.rs"));
+    assert!(BUNDLE_BUILDER.contains("testdata/interop/bin/sip003-passthrough"));
+    assert!(SHADOWSOCKS_TESTS.contains("testdata/interop/bin/sip003-passthrough"));
+}
+
+#[test]
 fn bundle_builder_pins_and_exports_trust_tunnel_reference() {
     assert!(
         BUNDLE_BUILDER.contains("48802662bc745aed60207c6ed6465d9fed428b1e53532045689d89bcad19bdd9")
