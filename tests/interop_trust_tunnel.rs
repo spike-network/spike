@@ -303,12 +303,14 @@ impl ContainerEndpoint {
         .unwrap();
         std::fs::write(
             &settings,
-            "listen_address = \"0.0.0.0:8443\"\n\
-             ipv6_available = false\n\
-             allow_private_network_connections = true\n\
-             client_listener_timeout_secs = {QUALIFICATION_LISTENER_TIMEOUT_SECS}\n\
-             credentials_file = \"/etc/trust-tunnel/credentials.toml\"\n\
-             [listen_protocols.quic]\n",
+            format!(
+                "listen_address = \"0.0.0.0:8443\"\n\
+                 ipv6_available = false\n\
+                 allow_private_network_connections = true\n\
+                 client_listener_timeout_secs = {QUALIFICATION_LISTENER_TIMEOUT_SECS}\n\
+                 credentials_file = \"/etc/trust-tunnel/credentials.toml\"\n\
+                 [listen_protocols.quic]\n"
+            ),
         )
         .unwrap();
         std::fs::write(
