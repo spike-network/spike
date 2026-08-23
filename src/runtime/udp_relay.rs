@@ -6588,6 +6588,55 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
     }
 
     #[tokio::test]
+    async fn quinn_socket_keeps_sending_when_policy_receive_queue_is_full() {
+        use crate::runtime::outbound::quinn_datagram::{
+            POLICY_PACKET_QUEUE_CAPACITY, PolicyUdpSocket,
+        };
+        use quinn::AsyncUdpSocket;
+        use std::future::pending;
+
+        let (session_tx, mut session_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = mpsc::channel(POLICY_PACKET_QUEUE_CAPACITY + 1);
+        let (done_tx, done) = oneshot::channel::<Result<()>>();
+        let task = tokio::spawn(async move {
+            let _done_tx = done_tx;
+            pending::<()>().await;
+        });
+        let datagram = PolicyDatagram {
+            tx: session_tx,
+            rx: reply_rx,
+            done,
+            task,
+            smart_observer: None,
+        };
+        let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
+
+        for _ in 0..=POLICY_PACKET_QUEUE_CAPACITY {
+            reply_tx
+                .send(("proxy.example.test".into(), peer.port(), vec![0]))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        socket
+            .try_send(&quinn::udp::Transmit {
+                destination: peer,
+                ecn: None,
+                contents: b"quic ack",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(1), session_rx.recv())
+            .await
+            .expect("full receive queue blocked policy datagram sends")
+            .unwrap();
+        assert_eq!(sent.2, b"quic ack");
+    }
+
+    #[tokio::test]
     async fn datagram_underlying_supports_five_recursive_layers() {
         let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let echo_port = echo.local_addr().unwrap().port();

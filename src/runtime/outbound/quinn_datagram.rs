@@ -52,8 +52,9 @@ impl PolicyUdpSocket {
                         }
                         reply = datagram.recv() => {
                             let (_host, _port, packet) = reply?;
-                            if incoming_tx.send(packet).await.is_err() {
-                                break;
+                            match incoming_tx.try_send(packet) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
                             }
                         }
                     }
