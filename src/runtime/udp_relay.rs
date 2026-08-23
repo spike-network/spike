@@ -1949,11 +1949,7 @@ async fn open_leaf_datagram(
             .as_deref()
             .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
             .map(str::to_string);
-        let scope = format!(
-            "{:p}:{leaf_name}:{}",
-            Arc::as_ptr(engine),
-            underlying.as_deref().unwrap_or("DIRECT")
-        );
+        let scope = engine.reusable_transport_scope(leaf_name, underlying.as_deref());
         let underlying_dial = underlying.map(|underlying| {
             let engine = Arc::downgrade(engine);
             let chain = chain.clone();
