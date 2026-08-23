@@ -21,6 +21,7 @@ readonly netem_delay_ms="${SPIKE_SOAK_NETEM_DELAY_MS:-0}"
 readonly netem_loss_percent="${SPIKE_SOAK_NETEM_LOSS_PERCENT:-0}"
 readonly idle_seconds="${SPIKE_SOAK_IDLE_SECONDS:-30}"
 readonly hop_cycles="${SPIKE_SOAK_HOP_CYCLES:-30}"
+readonly tcp_idle_timeout_overridden="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS+x}"
 readonly tcp_idle_timeout_seconds="${SPIKE_SOAK_TCP_IDLE_TIMEOUT_SECONDS:-$((idle_seconds + 60))}"
 readonly stability_gate="${SPIKE_SOAK_STABILITY_GATE:-0}"
 if [[ -n "${SPIKE_SOAK_WARMUP_SECONDS:-}" ]]; then
@@ -621,12 +622,17 @@ run_case() (
     local initial_tasks
     local final_tasks
     local peak_tasks
+    local effective_tcp_idle_timeout_seconds="${tcp_idle_timeout_seconds}"
     local test_command=()
 
     if [[ ",${workloads}," == *",netem,"* ]]; then
         if ((netem_delay_ms > 0)) || [[ "${netem_loss_percent}" != "0" ]]; then
             netem_enabled=1
         fi
+    fi
+    if [[ -z "${tcp_idle_timeout_overridden}" ]] \
+        && [[ ",${workloads}," == *",long-connection,"* ]]; then
+        effective_tcp_idle_timeout_seconds=$((long_connection_seconds + 60))
     fi
 
     mkdir -p "${case_dir}/services"
@@ -663,6 +669,7 @@ run_case() (
     export SPIKE_INTEROP_SOAK_RESTART_INTERVAL_SECONDS="${restart_interval_seconds}"
     export SPIKE_INTEROP_SOAK_RESTART_EVERY="${restart_every}"
     export SPIKE_INTEROP_IDLE_SECONDS="${idle_seconds}"
+    export SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS="${effective_tcp_idle_timeout_seconds}"
     export SPIKE_INTEROP_SOAK_SETTLE_SECONDS="${settle_seconds}"
     if ((warmup_seconds > 0)); then
         export SPIKE_INTEROP_SOAK_WARMUP_SECONDS="${warmup_seconds}"

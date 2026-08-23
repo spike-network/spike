@@ -156,6 +156,14 @@ fn soak_harness_exposes_required_endurance_controls() {
     assert!(HARNESS.contains("if ((warmup_seconds > 0)); then"));
     assert!(HARNESS.contains("unset SPIKE_INTEROP_SOAK_WARMUP_SECONDS"));
     assert!(HARNESS.contains("[[ \",${workloads},\" == *\",netem,\"* ]]"));
+    assert!(HARNESS.contains("[[ -z \"${tcp_idle_timeout_overridden}\" ]]"));
+    assert!(HARNESS.contains("[[ \",${workloads},\" == *\",long-connection,\"* ]]"));
+    assert!(
+        HARNESS.contains("effective_tcp_idle_timeout_seconds=$((long_connection_seconds + 60))")
+    );
+    assert!(HARNESS.contains(
+        "SPIKE_INTEROP_TCP_IDLE_TIMEOUT_SECONDS=\"${effective_tcp_idle_timeout_seconds}\""
+    ));
     assert_eq!(
         HARNESS.matches("if ((netem_enabled == 1)); then").count(),
         2
