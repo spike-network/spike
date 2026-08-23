@@ -152,13 +152,14 @@ async fn standard_proxy_chain_endurance() {
         ),
     )
     .unwrap();
+    let foundation_port = reserve_tcp_port();
     let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "standard-proxy-endurance-server",
             interop::reference_image("gost-standard-proxy").unwrap(),
         )
         .network(&network)
-        .publish(PublishedPort::tcp(8080))
+        .publish_host(PublishedPort::tcp(8080), "127.0.0.1", foundation_port)
         .publish(PublishedPort::tcp(8443))
         .publish(PublishedPort::tcp(1081))
         .command([
@@ -174,7 +175,6 @@ async fn standard_proxy_chain_endurance() {
     for port in [8080, 8443, 1081] {
         proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
     }
-    let foundation_port = proxy.host_port(PublishedPort::tcp(8080)).unwrap();
     let process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
 
     let (mut live, head) = connect_response(process.port, "origin.test", 80).await;

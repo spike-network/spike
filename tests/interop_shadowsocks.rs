@@ -590,6 +590,7 @@ async fn shadowsocks_chain_endurance() {
         ]),
     )
     .unwrap();
+    let shadowsocks_host_port = reserve_tcp_port();
     let mut shadowsocks = DockerService::start(
         DockerServiceSpec::new(
             "shadowsocks-endurance-server",
@@ -597,7 +598,11 @@ async fn shadowsocks_chain_endurance() {
         )
         .network(&network)
         .network_alias("shadowsocks-endurance.example.test")
-        .publish(PublishedPort::tcp(CIPHERS[0].port))
+        .publish_host(
+            PublishedPort::tcp(CIPHERS[0].port),
+            "127.0.0.1",
+            shadowsocks_host_port,
+        )
         .mount_read_only(
             root.join("testdata/interop/shadowsocks-rust.json"),
             "/etc/shadowsocks-rust/config.json",
