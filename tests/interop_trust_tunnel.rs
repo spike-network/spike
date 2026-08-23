@@ -817,6 +817,7 @@ async fn trust_tunnel_h2_endurance() {
     let wrong_auth = SpikeProcess::start(server_port, "wrong-password").await;
     assert_connect_failure(wrong_auth.http_port, "h2 endurance wrong credentials").await;
     drop(wrong_auth);
+    wait_for_service_log(&proxy, "authorization failed", Duration::from_secs(30));
     let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
     let mut last_restart = Instant::now() - RESTART_MIN_INTERVAL;
@@ -907,8 +908,7 @@ async fn trust_tunnel_h2_endurance() {
     drop(chained);
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
     assert!(
-        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:")
-            && proxy_log.contains("authorization failed"),
+        proxy_log.contains("metacubex/mihomo:v1.19.29@sha256:"),
         "{proxy_log}"
     );
     let underlying_log = std::fs::read_to_string(underlying.stop().unwrap()).unwrap();
