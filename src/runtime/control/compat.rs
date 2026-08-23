@@ -265,7 +265,7 @@ const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
 const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("http", CapabilityStatus::Partial),
     registered("https", CapabilityStatus::Partial),
-    registered("h2-connect", CapabilityStatus::Partial),
+    registered("h2-connect", CapabilityStatus::Active),
     registered("masque", CapabilityStatus::Partial),
     registered("socks5", CapabilityStatus::Partial),
     registered("socks5-tls", CapabilityStatus::Partial),
@@ -1368,8 +1368,12 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "userspace TCP/UDP, DNS, fragmentation, chaining, endpoint migration, and recovery paths are qualified",
         ),
-        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "tuic" | "tuic-v5" | "h2-connect"
-        | "masque" | "trust-tunnel" | "ssh" | "tailscale" | "external" => classified(
+        "h2-connect" => classified(
+            CapabilityStatus::Active,
+            "multiplexed TCP and CONNECT-UDP, authentication, chaining, recovery, backpressure, and endurance paths are qualified",
+        ),
+        "http" | "https" | "socks5" | "socks5-tls" | "ss" | "tuic" | "tuic-v5" | "masque"
+        | "trust-tunnel" | "ssh" | "tailscale" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
