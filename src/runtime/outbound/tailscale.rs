@@ -827,6 +827,7 @@ impl TailscaleSession {
                 .env("HTTPS_PROXY", &value)
                 .env("https_proxy", &value);
         }
+        configure_parent_death_signal(&mut command);
         let mut child = command.spawn().with_context(|| {
             format!(
                 "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
@@ -1431,6 +1432,111 @@ impl Drop for TailscaleSession {
 
 fn terminate_child(child: Child) {
     crate::runtime::outbound::terminate_child_in_background(child, None);
+}
+
+#[cfg(target_os = "linux")]
+fn configure_parent_death_signal(command: &mut Command) {
+    let parent_pid = i32::try_from(std::process::id()).expect("process ID fits Linux pid_t");
+    // SAFETY: the closure only invokes async-signal-safe Linux syscalls between
+    // fork and exec. Checking the parent after prctl closes the race where Spike
+    // exits before the child installs its parent-death signal.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command.as_std_mut(), move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_parent_death_signal(_command: &mut Command) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod parent_death_tests {
+    use super::*;
+
+    const HELPER_ENV: &str = "SPIKE_TEST_TAILSCALE_PARENT_DEATH_HELPER";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tailscale_child_exits_when_runtime_parent_dies() {
+        if let Some(pid_file) = std::env::var_os(HELPER_ENV) {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            configure_parent_death_signal(&mut command);
+            let child = command.spawn().expect("spawn parent-death test child");
+            let pid = child.id().expect("test child has a process ID");
+            std::fs::write(pid_file, pid.to_string()).expect("publish test child process ID");
+            let _child = child;
+            std::future::pending::<()>().await;
+            unreachable!();
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock follows the Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "spike-tailscale-parent-death-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).expect("create parent-death test directory");
+        let pid_file = directory.join("child.pid");
+        let mut helper = std::process::Command::new(
+            std::env::current_exe().expect("resolve current test executable"),
+        )
+        .arg("tailscale_child_exits_when_runtime_parent_dies")
+        .arg("--nocapture")
+        .env(HELPER_ENV, &pid_file)
+        .spawn()
+        .expect("spawn parent-death test helper");
+
+        let child_pid = loop {
+            if let Ok(value) = std::fs::read_to_string(&pid_file) {
+                break value
+                    .trim()
+                    .parse::<i32>()
+                    .expect("parse test child process ID");
+            }
+            assert!(
+                helper.try_wait().expect("inspect test helper").is_none(),
+                "parent-death test helper exited before publishing its child"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // SAFETY: helper.id() identifies the owned child process.
+        assert_eq!(
+            unsafe { libc::kill(helper.id().cast_signed(), libc::SIGKILL) },
+            0,
+            "kill parent-death test helper"
+        );
+        helper.wait().expect("reap parent-death test helper");
+
+        for _ in 0..250 {
+            // SAFETY: signal zero only checks whether this test-owned PID exists.
+            if unsafe { libc::kill(child_pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                std::fs::remove_file(&pid_file).expect("remove parent-death child PID file");
+                std::fs::remove_dir(&directory).expect("remove parent-death test directory");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // SAFETY: best-effort cleanup of the test-owned child before failing.
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
+        }
+        let _ = std::fs::remove_file(pid_file);
+        let _ = std::fs::remove_dir(directory);
+        panic!("Tailscale child {child_pid} survived its runtime parent");
+    }
 }
 
 struct OwnedTailscaleStream {
