@@ -550,6 +550,22 @@ pub(crate) fn clear_process_scopes(prefix: &str) {
     }
 }
 
+pub(crate) fn shutdown_processes() {
+    let processes = {
+        let mut pool = process_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.drain().map(|(_, process)| process).collect::<Vec<_>>()
+    };
+    drop(processes);
+    if let Some(locks) = PROCESS_LOCKS.get() {
+        locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
 fn process_log_id(key: &ProcessKey) -> String {
     let mut digest = blake3::Hasher::new();
     digest.update(key.scope.as_bytes());
