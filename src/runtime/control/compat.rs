@@ -280,7 +280,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("trust-tunnel", CapabilityStatus::Partial),
     registered("ssh", CapabilityStatus::Active),
     registered("wireguard", CapabilityStatus::Active),
-    registered("tailscale", CapabilityStatus::Partial),
+    registered("tailscale", CapabilityStatus::Active),
     registered("direct", CapabilityStatus::Active),
     registered("reject", CapabilityStatus::Active),
     registered("reject-drop", CapabilityStatus::Active),
@@ -1372,6 +1372,10 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "userspace TCP/UDP, DNS, fragmentation, chaining, endpoint migration, and recovery paths are qualified",
         ),
+        "tailscale" => classified(
+            CapabilityStatus::Active,
+            "userspace TCP/UDP, MagicDNS, relay-only and exit-node routing, persistent identity, daemon and idle recovery, cleanup, and endurance paths are qualified",
+        ),
         "h2-connect" => classified(
             CapabilityStatus::Active,
             "multiplexed TCP and CONNECT-UDP, authentication, chaining, recovery, backpressure, and endurance paths are qualified",
@@ -1381,7 +1385,7 @@ fn proxy_type_classification(name: &str) -> Classification {
             "multiplexed channels, password and key authentication, host pinning, chaining, idle lifecycle, recovery, and endurance paths are qualified",
         ),
         "http" | "https" | "socks5" | "socks5-tls" | "ss" | "masque" | "trust-tunnel"
-        | "tailscale" | "external" => classified(
+        | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
