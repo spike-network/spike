@@ -227,35 +227,6 @@ impl Drop for SpikeProcess {
     }
 }
 
-struct UdpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl UdpEcho {
-    async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
-            .await
-            .unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_535];
-            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
-                if socket.send_to(&buf[..len], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for UdpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated Shadowsocks interop job"]
 async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
@@ -275,6 +246,20 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         .mount_read_only(nginx_config, "/etc/nginx/conf.d/default.conf"),
     )
     .unwrap();
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "shadowsocks-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(HOST_ECHO_NAME)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
 
     let mut server_spec = DockerServiceSpec::new(
         "shadowsocks-server",
@@ -282,7 +267,6 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     )
     .network(&network)
     .network_alias("shadowsocks.test")
-    .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
     .mount_read_only(shadowsocks_config, "/etc/shadowsocks-rust/config.json");
     for case in CIPHERS.into_iter().chain(LEGACY_RUST_CIPHERS) {
         server_spec = server_spec
@@ -308,7 +292,6 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         DockerServiceSpec::new("singbox-ss", interop::reference_image("sing-box").unwrap())
             .network(&network)
             .network_alias("singbox.test")
-            .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
             .publish(PublishedPort::tcp(8394))
             .publish(PublishedPort::udp(8394))
             .mount_read_only(
@@ -337,7 +320,6 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         .wait_for_tcp(9001, Duration::from_secs(20))
         .unwrap();
 
-    let udp_echo = UdpEcho::start().await;
     let xchacha = CipherCase {
         method: "xchacha20-ietf-poly1305",
         password: "interop-password",
@@ -348,7 +330,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     assert_tcp_round_trip(x_spike.http_port, xchacha.method).await;
     let x_udp_server_port = singbox.host_port(PublishedPort::udp(8394)).unwrap();
     let x_udp_spike = SpikeProcess::start(xchacha, x_udp_server_port, None).await;
-    assert_udp_round_trip(x_udp_spike.socks_port, udp_echo.port, xchacha.method).await;
+    assert_udp_round_trip(x_udp_spike.socks_port, 7777, xchacha.method).await;
 
     for case in CIPHERS {
         let server_port = shadowsocks
@@ -361,7 +343,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
             .host_port(PublishedPort::udp(case.port))
             .unwrap();
         let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
-        assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
+        assert_udp_round_trip(udp_spike.socks_port, 7777, case.method).await;
     }
 
     for case in LEGACY_RUST_CIPHERS {
@@ -375,7 +357,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
             .host_port(PublishedPort::udp(case.port))
             .unwrap();
         let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
-        assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
+        assert_udp_round_trip(udp_spike.socks_port, 7777, case.method).await;
     }
 
     for (case, service) in LIBEV_CIPHERS.into_iter().zip(&libev) {
@@ -385,7 +367,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
 
         let udp_server_port = service.host_port(PublishedPort::udp(case.port)).unwrap();
         let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
-        assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
+        assert_udp_round_trip(udp_spike.socks_port, 7777, case.method).await;
     }
 
     let none_server_port = shadowsocks
@@ -397,12 +379,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         .host_port(PublishedPort::udp(NONE_CIPHER.port))
         .unwrap();
     let none_udp_spike = SpikeProcess::start(NONE_CIPHER, none_udp_server_port, None).await;
-    assert_udp_round_trip(
-        none_udp_spike.socks_port,
-        udp_echo.port,
-        "none without password",
-    )
-    .await;
+    assert_udp_round_trip(none_udp_spike.socks_port, 7777, "none without password").await;
 
     let obfs_cipher = CIPHERS[0];
     for (mode, service, port) in [("http", &obfs_http, 9000), ("tls", &obfs_tls, 9001)] {
@@ -455,7 +432,11 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     let _ = std::fs::remove_file(chained_marker);
     let _ = std::fs::remove_file(sip003);
 
-    drop(udp_echo);
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(
+        udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"),
+        "{udp_echo_log}"
+    );
     let http_log = std::fs::read_to_string(obfs_http.stop().unwrap()).unwrap();
     assert!(http_log.contains("liaohuqiu/simple-obfs:0.0.2@sha256:"));
     let tls_log = std::fs::read_to_string(obfs_tls.stop().unwrap()).unwrap();
