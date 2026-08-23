@@ -74,6 +74,13 @@ impl SpikeProcess {
             underlying_port,
         );
         let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
+        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log =
+            std::fs::File::create(log_dir.join(format!("spike-trust-tunnel-h3-{http_port}.log")))
+                .unwrap();
         let child = Command::new(interop::spike_binary())
             .args([
                 "run",
@@ -88,8 +95,8 @@ impl SpikeProcess {
                 &tcp_idle_timeout,
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
             .spawn()
             .unwrap();
         let mut process = Self {
