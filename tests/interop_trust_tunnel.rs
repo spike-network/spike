@@ -800,6 +800,15 @@ async fn trust_tunnel_h2_endurance() {
     drop(wrong_auth);
     let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
+    let keepalive_seconds = interop::tcp_idle_timeout_seconds()
+        .parse::<u64>()
+        .expect("TCP idle timeout must be an integer")
+        .saturating_div(3)
+        .max(1);
+    let mut live_keepalive = tokio::time::interval(Duration::from_secs(keepalive_seconds));
+    live_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    live_keepalive.tick().await;
+    let mut live_keepalive_checks = 0usize;
     while schedule.should_run() {
         let iteration = schedule.iteration();
         let mut tasks = tokio::task::JoinSet::new();
@@ -821,8 +830,19 @@ async fn trust_tunnel_h2_endurance() {
                 assert_origin_round_trip(&mut tunnel, &case).await;
             });
         }
-        while let Some(result) = tasks.join_next().await {
-            result.unwrap();
+        loop {
+            tokio::select! {
+                result = tasks.join_next() => match result {
+                    Some(result) => result.unwrap(),
+                    None => break,
+                },
+                _ = live_keepalive.tick() => {
+                    let live_case =
+                        format!("h3 live during batch {iteration} check {live_keepalive_checks}");
+                    assert_echo_round_trip(&mut live, live_case.as_bytes(), &live_case).await;
+                    live_keepalive_checks += 1;
+                }
+            }
         }
 
         assert_origin_keepalive_round_trip(
