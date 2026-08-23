@@ -599,6 +599,7 @@ async fn shadowsocks_chain_endurance() {
         )
         .network(&network)
         .network_alias("shadowsocks-endurance.example.test")
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish_host(
             PublishedPort::tcp(CIPHERS[0].port),
             "127.0.0.1",

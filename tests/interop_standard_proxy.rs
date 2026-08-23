@@ -161,6 +161,7 @@ async fn standard_proxy_chain_endurance() {
             interop::reference_image("gost-standard-proxy").unwrap(),
         )
         .network(&network)
+        .extra_host(HOST_ECHO_NAME, network.host_gateway().unwrap())
         .publish_host(PublishedPort::tcp(8080), "127.0.0.1", foundation_port)
         .publish(PublishedPort::tcp(8443))
         .publish_host(PublishedPort::tcp(1081), "127.0.0.1", socks_host_port)
