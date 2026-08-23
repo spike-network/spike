@@ -393,12 +393,13 @@ async fn external_supervisor_endurance() {
     let mut spike = SpikeProcess::start(&profile, &files).await;
 
     let baseline_fds = process_fd_count(spike.id());
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut external_generations = Vec::new();
 
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut tcp_tasks = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let http_port = spike.http_port;
@@ -423,6 +424,7 @@ async fn external_supervisor_endurance() {
         while let Some(result) = udp_tasks.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
         let external = wait_for_reference_child(spike.id(), &reference.binary).await;
         if external_generations.last().copied() != Some(external) {
@@ -434,7 +436,7 @@ async fn external_supervisor_endurance() {
             "concurrent workload started duplicate external processes"
         );
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             send_signal(external, libc::SIGKILL);
             wait_for_process_exit_or_zombie(external).await;
             assert_tcp_round_trip(spike.http_port, echo.tcp_port, b"external-crash-recovery").await;
@@ -443,12 +445,15 @@ async fn external_supervisor_endurance() {
             assert_ne!(external, replacement, "external process was not replaced");
             external_generations.push(replacement);
         }
+        schedule.begin_measurement_if_ready().await;
     }
 
+    let iterations = schedule.iteration();
     assert!(
         external_generations.len() > 1 || iterations <= restart_every,
         "endurance campaign did not exercise crash recovery"
     );
+    schedule.finish().await;
     let active_external = wait_for_reference_child(spike.id(), &reference.binary).await;
     let tracked_processes = recorded_processes(&files.process_pids);
     let helper_processes = tracked_processes

@@ -182,11 +182,12 @@ async fn standard_proxy_chain_endurance() {
     tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
     assert_http_response(&mut live, ProxyKind::Https, "three-hop idle tunnel").await;
 
-    let iterations = interop::soak_iterations();
     let concurrency = interop::soak_concurrency();
     let restart_every = interop::soak_restart_every();
+    let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
-    for iteration in 0..iterations {
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
         let mut operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
             let port = process.port;
@@ -204,8 +205,9 @@ async fn standard_proxy_chain_endurance() {
         while let Some(result) = operations.join_next().await {
             result.unwrap();
         }
+        schedule.complete_iteration();
 
-        if (iteration + 1) % restart_every == 0 && iteration + 1 < iterations {
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
             proxy.restart().unwrap();
             for port in [8080, 8443, 1081] {
                 proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
@@ -223,8 +225,11 @@ async fn standard_proxy_chain_endurance() {
             .await;
             restarts += 1;
         }
+        schedule.begin_measurement_if_ready().await;
     }
+    let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
+    schedule.finish().await;
 
     drop(process);
     let proxy_log = std::fs::read_to_string(proxy.stop().unwrap()).unwrap();
