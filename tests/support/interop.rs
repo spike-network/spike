@@ -785,7 +785,7 @@ impl DockerService {
             "--log-opt",
             "max-size=1m",
             "--log-opt",
-            "max-file=1",
+            "max-file=2",
             "--name",
             &container_name,
             "--platform",
