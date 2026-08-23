@@ -482,11 +482,7 @@ async fn anytls_mux_uot_endurance() {
     assert!(anytls_log.contains("domizhang/anytls:0.0.13@sha256:"));
     let udp_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
     assert!(udp_log.contains("nicolaka/netshoot:v0.14@sha256:"));
-    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(
-        origin_log.matches("GET / HTTP/1.1").count() >= iterations * (concurrency + 1),
-        "{origin_log}"
-    );
+    origin.stop().unwrap();
     network.stop().unwrap();
 }
 

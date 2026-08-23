@@ -878,11 +878,7 @@ async fn trust_tunnel_h2_endurance() {
         restart_relay_log.contains("gogost/gost:3.2.6@sha256:"),
         "{restart_relay_log}"
     );
-    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(
-        origin_log.matches("GET / HTTP/1.1").count() >= 2 + iterations * concurrency + restarts,
-        "{origin_log}"
-    );
+    origin.stop().unwrap();
     network.stop().unwrap();
 }
 

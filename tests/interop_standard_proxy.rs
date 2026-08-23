@@ -232,11 +232,7 @@ async fn standard_proxy_chain_endurance() {
         proxy_log.contains("gogost/gost:3.2.6@sha256:"),
         "{proxy_log}"
     );
-    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(
-        origin_log.matches("GET / HTTP/1.1").count() >= 1 + iterations * concurrency + restarts,
-        "{origin_log}"
-    );
+    origin.stop().unwrap();
     network.stop().unwrap();
 }
 

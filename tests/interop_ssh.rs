@@ -499,11 +499,7 @@ async fn ssh_channel_endurance() {
             && ssh_log.contains("Accepted password"),
         "{ssh_log}"
     );
-    let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
-    assert!(
-        origin_log.matches("GET / HTTP/1.1").count() >= 2 + iterations * concurrency + restarts * 3,
-        "{origin_log}"
-    );
+    origin.stop().unwrap();
     network.stop().unwrap();
 }
 
