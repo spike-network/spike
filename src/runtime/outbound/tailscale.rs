@@ -827,7 +827,7 @@ impl TailscaleSession {
                 .env("HTTPS_PROXY", &value)
                 .env("https_proxy", &value);
         }
-        configure_parent_death_signal(&mut command);
+        super::configure_child_parent_death_signal(&mut command);
         let mut child = command.spawn().with_context(|| {
             format!(
                 "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
@@ -1434,28 +1434,6 @@ fn terminate_child(child: Child) {
     crate::runtime::outbound::terminate_child_in_background(child, None);
 }
 
-#[cfg(target_os = "linux")]
-fn configure_parent_death_signal(command: &mut Command) {
-    let parent_pid = i32::try_from(std::process::id()).expect("process ID fits Linux pid_t");
-    // SAFETY: the closure only invokes async-signal-safe Linux syscalls between
-    // fork and exec. Checking the parent after prctl closes the race where Spike
-    // exits before the child installs its parent-death signal.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command.as_std_mut(), move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::getppid() != parent_pid {
-                libc::_exit(1);
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn configure_parent_death_signal(_command: &mut Command) {}
-
 #[cfg(all(test, target_os = "linux"))]
 mod parent_death_tests {
     use super::*;
@@ -1467,7 +1445,7 @@ mod parent_death_tests {
         if let Some(pid_file) = std::env::var_os(HELPER_ENV) {
             let mut command = Command::new("sleep");
             command.arg("60");
-            configure_parent_death_signal(&mut command);
+            crate::runtime::outbound::configure_child_parent_death_signal(&mut command);
             let child = command.spawn().expect("spawn parent-death test child");
             let pid = child.id().expect("test child has a process ID");
             std::fs::write(pid_file, pid.to_string()).expect("publish test child process ID");

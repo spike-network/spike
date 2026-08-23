@@ -327,6 +327,30 @@ pub(crate) fn terminate_child_in_background(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_child_parent_death_signal(command: &mut tokio::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = i32::try_from(std::process::id()).expect("process ID fits Linux pid_t");
+    // SAFETY: the closure only invokes async-signal-safe Linux syscalls between
+    // fork and exec. Checking the parent after prctl closes the race where Spike
+    // exits before the child installs its parent-death signal.
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_child_parent_death_signal(_command: &mut tokio::process::Command) {}
+
 fn child_reaper() -> &'static std::sync::mpsc::SyncSender<tokio::process::Child> {
     static REAPER: std::sync::OnceLock<std::sync::mpsc::SyncSender<tokio::process::Child>> =
         std::sync::OnceLock::new();

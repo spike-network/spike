@@ -200,6 +200,7 @@ impl ExternalProcess {
             use std::os::unix::process::CommandExt;
             command.as_std_mut().process_group(0);
         }
+        super::configure_child_parent_death_signal(&mut command);
         let child = command.spawn().with_context(|| {
             format!(
                 "start external proxy `{}`; process log: {}",
