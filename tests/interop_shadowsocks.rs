@@ -260,6 +260,9 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         ]),
     )
     .unwrap();
+    let udp_echo_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap();
 
     let mut server_spec = DockerServiceSpec::new(
         "shadowsocks-server",
@@ -367,7 +370,13 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
 
         let udp_server_port = service.host_port(PublishedPort::udp(case.port)).unwrap();
         let udp_spike = SpikeProcess::start(case, udp_server_port, None).await;
-        assert_udp_round_trip(udp_spike.socks_port, 7777, case.method).await;
+        assert_udp_round_trip_to(
+            udp_spike.socks_port,
+            &udp_echo_address.to_string(),
+            7777,
+            case.method,
+        )
+        .await;
     }
 
     let none_server_port = shadowsocks
@@ -981,6 +990,10 @@ async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
+    assert_udp_round_trip_to(spike_port, HOST_ECHO_NAME, echo_port, case).await;
+}
+
+async fn assert_udp_round_trip_to(spike_port: u16, echo_host: &str, echo_port: u16, case: &str) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
@@ -997,8 +1010,14 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     let relay_port = read_socks5_reply_port(&mut control, case).await;
 
     let payload = format!("spike-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
-    packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
+    let mut packet = vec![0x00, 0x00, 0x00];
+    if let Ok(address) = echo_host.parse::<Ipv4Addr>() {
+        packet.push(0x01);
+        packet.extend_from_slice(&address.octets());
+    } else {
+        packet.extend_from_slice(&[0x03, echo_host.len() as u8]);
+        packet.extend_from_slice(echo_host.as_bytes());
+    }
     packet.extend_from_slice(&echo_port.to_be_bytes());
     packet.extend_from_slice(&payload);
     client
