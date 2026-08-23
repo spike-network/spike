@@ -974,16 +974,17 @@ async fn trust_tunnel_h3_endurance() {
         }
         loop {
             tokio::select! {
-                result = tasks.join_next() => match result {
-                    Some(result) => result.unwrap(),
-                    None => break,
-                },
+                biased;
                 _ = live_keepalive.tick() => {
                     let live_case =
                         format!("h3 live during batch {iteration} check {live_keepalive_checks}");
                     assert_echo_round_trip(&mut live, live_case.as_bytes(), &live_case).await;
                     live_keepalive_checks += 1;
                 }
+                result = tasks.join_next() => match result {
+                    Some(result) => result.unwrap(),
+                    None => break,
+                },
             }
         }
 
