@@ -176,6 +176,15 @@ fn soak_harness_stops_after_a_failed_round() {
 }
 
 #[test]
+fn short_negative_cases_skip_the_resource_sample_gate() {
+    assert!(HARNESS.contains("case_requires_resource_samples()"));
+    assert!(HARNESS.contains("external-port-conflict)"));
+    assert!(HARNESS.contains(
+        "if ((stability_gate == 1 && status == 0)) && case_requires_resource_samples \"${suite}\"; then"
+    ));
+}
+
+#[test]
 fn bundle_builder_pins_and_exports_h2_udp_reference() {
     assert!(BUNDLE_BUILDER.contains(
         "golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"

@@ -85,6 +85,17 @@ readonly cases=(
     "doh3|dns|interop-dns|interop_dns|doh3_reference_server_endurance|udp,mux,concurrency,restart,netem"
 )
 
+case_requires_resource_samples() {
+    case "$1" in
+    external-port-conflict)
+        # This negative case completes before a baseline window by design and
+        # verifies its own process and runtime-artifact cleanup.
+        return 1
+        ;;
+    *) return 0 ;;
+    esac
+}
+
 usage() {
     printf '%s\n' \
         "usage: scripts/interop-soak.sh [run|validate|list]" \
@@ -752,7 +763,7 @@ run_case() (
     read -r sample_count baseline_sample_count final_sample_count process_count pid_mismatch \
         initial_fd final_fd peak_fd initial_rss final_rss peak_rss max_process_rss_growth \
         initial_tasks final_tasks peak_tasks <<<"${sample_stats}"
-    if ((stability_gate == 1 && status == 0)); then
+    if ((stability_gate == 1 && status == 0)) && case_requires_resource_samples "${suite}"; then
         : >"${resource_gate_log}"
         if ((baseline_sample_count < 2 || final_sample_count < 2 || process_count == 0 || pid_mismatch != 0)); then
             printf 'resource gate requires matching process sets and at least 2 baseline/final samples (baseline=%d final=%d processes=%d pid_mismatch=%d)\n' \
