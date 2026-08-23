@@ -269,7 +269,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("masque", CapabilityStatus::Active),
     registered("socks5", CapabilityStatus::Active),
     registered("socks5-tls", CapabilityStatus::Active),
-    registered("ss", CapabilityStatus::Partial),
+    registered("ss", CapabilityStatus::Active),
     registered("snell", CapabilityStatus::Active),
     registered("vmess", CapabilityStatus::Active),
     registered("trojan", CapabilityStatus::Active),
@@ -1392,7 +1392,11 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "TCP, authentication, TLS, chaining, UDP relay, idle lifecycle, recovery, and endurance paths are qualified",
         ),
-        "ss" | "trust-tunnel" | "external" => classified(
+        "ss" => classified(
+            CapabilityStatus::Active,
+            "2017/2022 and legacy TCP/UDP, obfuscation, plugins, chaining, recovery, and endurance paths are qualified",
+        ),
+        "trust-tunnel" | "external" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
