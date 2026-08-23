@@ -526,7 +526,6 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     wait_for_service_log(
         &proxy,
         "TrustTunnel[trust-tunnel] proxy listening at: [::]:8443",
-        2,
         Duration::from_secs(30),
     );
     let mut recovered = open_connect(spike.http_port).await;
@@ -883,7 +882,6 @@ async fn trust_tunnel_h2_endurance() {
             wait_for_service_log(
                 &proxy,
                 "TrustTunnel[trust-tunnel] proxy listening at: [::]:8443",
-                restarts + 2,
                 Duration::from_secs(30),
             );
             let mut recovered = open_connect(process.http_port).await;
@@ -1135,16 +1133,12 @@ fn start_container_echo(network: &DockerNetwork) -> DockerService {
     echo
 }
 
-fn wait_for_service_log(
-    service: &DockerService,
-    needle: &str,
-    minimum_occurrences: usize,
-    timeout: Duration,
-) {
+fn wait_for_service_log(service: &DockerService, needle: &str, timeout: Duration) {
+    let started_at = service.started_at().unwrap();
     let deadline = Instant::now() + timeout;
     loop {
         let output = Command::new("docker")
-            .args(["logs", service.container_id()])
+            .args(["logs", "--since", &started_at, service.container_id()])
             .output()
             .unwrap();
         assert!(
@@ -1159,7 +1153,7 @@ fn wait_for_service_log(
             + String::from_utf8_lossy(&output.stderr)
                 .matches(needle)
                 .count();
-        if occurrences >= minimum_occurrences {
+        if occurrences >= 1 {
             return;
         }
         assert!(

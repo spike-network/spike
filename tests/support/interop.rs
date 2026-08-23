@@ -1063,7 +1063,7 @@ impl DockerService {
         )
     }
 
-    fn started_at(&self) -> Result<String> {
+    pub fn started_at(&self) -> Result<String> {
         let output = docker_output([
             "inspect",
             "--format",
