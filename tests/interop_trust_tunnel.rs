@@ -860,7 +860,7 @@ async fn trust_tunnel_h2_endurance() {
                 _ = live_keepalive.tick() => {
                     let live_case =
                         format!("h2 live during batch {iteration} check {live_keepalive_checks}");
-                    assert_echo_round_trip(&mut live, live_case.as_bytes(), &live_case).await;
+                    assert_origin_keepalive_round_trip(&mut live, &live_case).await;
                     live_keepalive_checks += 1;
                 }
             }
