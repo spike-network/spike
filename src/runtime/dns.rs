@@ -1257,12 +1257,14 @@ struct RealResolution {
     ips: Vec<IpAddr>,
     source: &'static str,
     cached: bool,
+    upstream_failed: bool,
     steps: Vec<ControlDnsStep>,
 }
 
 struct ClientAddressResolution {
     ips: Vec<IpAddr>,
     fake: bool,
+    upstream_failed: bool,
 }
 
 enum HostLookup<'a> {
@@ -1296,6 +1298,7 @@ struct UpstreamOutcome {
     ips: Vec<IpAddr>,
     ttl: Option<Duration>,
     source: &'static str,
+    failed: bool,
     steps: Vec<ControlDnsStep>,
 }
 
@@ -1908,13 +1911,18 @@ impl DnsResolver {
     ) -> ClientAddressResolution {
         let host_l = normalize_name(host);
         if self.must_real_ip(host, 0) || !self.cfg.fake_ip_enabled {
-            let mut ips = self.resolve_inner(host, false).await;
+            let resolution = self.resolve_real_with_trace(host, false).await;
+            let mut ips = resolution.ips;
             if qtype == 1 {
                 ips.retain(|i| i.is_ipv4());
             } else if qtype == 28 {
                 ips.retain(|i| i.is_ipv6());
             }
-            return ClientAddressResolution { ips, fake: false };
+            return ClientAddressResolution {
+                ips,
+                fake: false,
+                upstream_failed: resolution.upstream_failed,
+            };
         }
         let family = match qtype {
             1 => FakeIpFamily::Ipv4,
@@ -1923,12 +1931,14 @@ impl DnsResolver {
                 return ClientAddressResolution {
                     ips: Vec::new(),
                     fake: false,
+                    upstream_failed: false,
                 };
             }
             _ => {
                 return ClientAddressResolution {
                     ips: self.resolve_inner(&host_l, false).await,
                     fake: false,
+                    upstream_failed: false,
                 };
             }
         };
@@ -1936,29 +1946,34 @@ impl DnsResolver {
             return ClientAddressResolution {
                 ips: Vec::new(),
                 fake: false,
+                upstream_failed: false,
             };
         }
         if !matches!(qtype, 1 | 28) {
             return ClientAddressResolution {
                 ips: self.resolve_inner(&host_l, false).await,
                 fake: false,
+                upstream_failed: false,
             };
         }
         match self.allocate_fake_ip(&host_l, family).await {
             Some(fake) => ClientAddressResolution {
                 ips: vec![fake],
                 fake: true,
+                upstream_failed: false,
             },
             None => {
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
-                let mut real = self.resolve_inner(&host_l, false).await;
-                real.retain(|address| match family {
+                let resolution = self.resolve_real_with_trace(&host_l, false).await;
+                let mut ips = resolution.ips;
+                ips.retain(|address| match family {
                     FakeIpFamily::Ipv4 => address.is_ipv4(),
                     FakeIpFamily::Ipv6 => address.is_ipv6(),
                 });
                 ClientAddressResolution {
-                    ips: real,
+                    ips,
                     fake: false,
+                    upstream_failed: resolution.upstream_failed,
                 }
             }
         }
@@ -2227,6 +2242,7 @@ impl DnsResolver {
                     ips: Vec::new(),
                     source: "none",
                     cached: false,
+                    upstream_failed: false,
                     steps,
                 };
             }
@@ -2238,6 +2254,7 @@ impl DnsResolver {
                 ips: Vec::new(),
                 source: "none",
                 cached: false,
+                upstream_failed: false,
                 steps,
             };
         }
@@ -2248,6 +2265,7 @@ impl DnsResolver {
                 ips: vec![ip],
                 source: "literal",
                 cached: false,
+                upstream_failed: false,
                 steps,
             };
         }
@@ -2274,6 +2292,7 @@ impl DnsResolver {
                         ips: entry.ips.clone(),
                         source: "cache",
                         cached: true,
+                        upstream_failed: false,
                         steps,
                     };
                 }
@@ -2289,6 +2308,7 @@ impl DnsResolver {
                 ips,
                 source: "cache-stale",
                 cached: true,
+                upstream_failed: false,
                 steps,
             };
         }
@@ -2297,6 +2317,7 @@ impl DnsResolver {
         let mut ips = Vec::new();
         let mut source = "none";
         let mut ttl = None;
+        let mut upstream_failed = false;
 
         let started = Instant::now();
         if let HostLookup::Addresses { addresses, .. } = &host_lookup {
@@ -2351,6 +2372,7 @@ impl DnsResolver {
             ips = outcome.ips.clone();
             source = outcome.source;
             ttl = outcome.ttl;
+            upstream_failed = outcome.failed;
         }
 
         if !self.cfg.ipv6 {
@@ -2366,6 +2388,7 @@ impl DnsResolver {
             source: if ips.is_empty() { "none" } else { source },
             ips,
             cached: false,
+            upstream_failed,
             steps,
         }
     }
@@ -2427,6 +2450,7 @@ impl DnsResolver {
                             ips: addresses,
                             ttl: result.ttl,
                             source: "script",
+                            failed: false,
                             steps: Vec::new(),
                         });
                     }
@@ -2445,6 +2469,7 @@ impl DnsResolver {
                                     ips: found.ips,
                                     ttl: found.ttl.or(result.ttl),
                                     source: "script-server",
+                                    failed: false,
                                     steps: Vec::new(),
                                 });
                             }
@@ -2471,6 +2496,7 @@ impl DnsResolver {
                     ips: Vec::new(),
                     ttl: None,
                     source: "none",
+                    failed: false,
                     steps: Vec::new(),
                 });
             }
@@ -2486,6 +2512,7 @@ impl DnsResolver {
                 ips,
                 ttl: None,
                 source: "static-host",
+                failed: false,
                 steps: Vec::new(),
             });
         }
@@ -2612,6 +2639,7 @@ impl DnsResolver {
         let mut ips = Vec::new();
         let mut ttl = None;
         let mut source = "none";
+        let mut upstream_failed = false;
 
         // Per-domain DNS from the first matching [Host] item. Legacy
         // programmatic configs without ordered mappings retain suffix lookup.
@@ -2633,6 +2661,7 @@ impl DnsResolver {
             .flatten();
         if let Some(resolvers) = mapped_resolvers {
             let (found, failed) = self.query_host_resolvers(resolvers, host).await;
+            upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
                 ttl = found.ttl;
@@ -2658,6 +2687,7 @@ impl DnsResolver {
                     .map(|server| query_udp(*server, host, self.cfg.ipv6)),
             )
             .await;
+            upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
                 ttl = found.ttl;
@@ -2691,7 +2721,7 @@ impl DnsResolver {
             && legacy_servers.is_none()
             && uses_system_hostname_resolver(host);
         if special_system {
-            match query_system_addresses(host, self.cfg.ipv6).await {
+            upstream_failed = match query_system_addresses(host, self.cfg.ipv6).await {
                 Ok(found) => {
                     ips = found.ips;
                     ttl = found.ttl;
@@ -2705,13 +2735,18 @@ impl DnsResolver {
                         if ips.is_empty() { "miss" } else { "success" },
                         started,
                     );
+                    false
                 }
-                Err(_) => record_dns_step(&mut steps, true, "system-special", "failed", started),
-            }
+                Err(_) => {
+                    record_dns_step(&mut steps, true, "system-special", "failed", started);
+                    true
+                }
+            };
             return Arc::new(UpstreamOutcome {
                 ips,
                 ttl,
                 source,
+                failed: upstream_failed,
                 steps,
             });
         }
@@ -2724,6 +2759,7 @@ impl DnsResolver {
                 record_dns_step(&mut steps, true, "encrypted", "skipped", started);
             } else if self.cfg.encrypted.is_empty() {
                 record_dns_step(&mut steps, true, "encrypted", "unavailable", started);
+                upstream_failed = true;
             } else {
                 let (found, failed) = race_first_nonempty(
                     self.cfg
@@ -2732,6 +2768,7 @@ impl DnsResolver {
                         .map(|upstream| self.query_encrypted(upstream, host)),
                 )
                 .await;
+                upstream_failed = failed;
                 if let Some(found) = found {
                     ips = found.ips;
                     ttl = found.ttl;
@@ -2771,6 +2808,7 @@ impl DnsResolver {
                         .map(|server| query_udp(*server, host, self.cfg.ipv6)),
                 )
                 .await;
+                upstream_failed = failed;
                 if let Some(found) = found {
                     ips = found.ips;
                     ttl = found.ttl;
@@ -2806,6 +2844,7 @@ impl DnsResolver {
             } else {
                 match tokio::net::lookup_host((host, 0)).await {
                     Ok(addresses) => {
+                        upstream_failed = false;
                         for address in addresses {
                             let ip = address.ip();
                             if !self.cfg.ipv6 && ip.is_ipv6() {
@@ -2824,7 +2863,10 @@ impl DnsResolver {
                             started,
                         );
                     }
-                    Err(_) => record_dns_step(&mut steps, true, "system", "failed", started),
+                    Err(_) => {
+                        upstream_failed = true;
+                        record_dns_step(&mut steps, true, "system", "failed", started);
+                    }
                 }
             }
         } else {
@@ -2855,6 +2897,7 @@ impl DnsResolver {
                     .map(|server| self.query_failed_server(server, host)),
             )
             .await;
+            upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
                 ttl = found.ttl;
@@ -2879,6 +2922,7 @@ impl DnsResolver {
             ips,
             ttl,
             source,
+            failed: upstream_failed,
             steps,
         })
     }
@@ -5437,6 +5481,9 @@ async fn answer_query_for_client(
     let resolution = resolver
         .resolve_for_client_family(&question.name, question.qtype, client_family)
         .await;
+    if resolution.upstream_failed && resolution.ips.is_empty() {
+        return Ok(Some(dns_error_response(req, &question, 2)?));
+    }
 
     // Build response: copy question, add answers
     let mut out = Vec::with_capacity(512);
@@ -6043,7 +6090,7 @@ async fn tcp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8
 }
 
 /// Races futures and returns the first non-empty success, dropping the rest.
-/// The second value reports whether any candidate failed.
+/// The second value reports whether every candidate failed.
 async fn race_first_nonempty<F>(
     futures: impl IntoIterator<Item = F>,
 ) -> (Option<AddressAnswer>, bool)
@@ -6053,14 +6100,15 @@ where
     use futures_util::StreamExt;
     let mut running: futures_util::stream::FuturesUnordered<F> = futures.into_iter().collect();
     let mut failed = false;
+    let mut responded = false;
     while let Some(result) = running.next().await {
         match result {
             Ok(found) if !found.ips.is_empty() => return (Some(found), failed),
-            Ok(_) => {}
+            Ok(_) => responded = true,
             Err(_) => failed = true,
         }
     }
-    (None, failed)
+    (None, failed && !responded)
 }
 
 /// Returns the first structurally valid wire response. An upstream rcode is a
@@ -8685,6 +8733,57 @@ mod tests {
         let response = answer_query(&resolver, &query).await.unwrap().unwrap();
         assert_eq!(response, domain_task.await.unwrap());
         assert!(normal_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn address_query_transport_failure_returns_servfail() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+            let mut response = empty_response(&query[..length]);
+            response[0] ^= 1;
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            fake_ip_enabled: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+
+        let query = build_query("transport-failure.example.test", 1).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn address_query_empty_upstream_answer_remains_nodata() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+            let response = empty_response(&query[..length]);
+            upstream.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![upstream_address],
+            fake_ip_enabled: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+
+        let query = build_query("nodata.example.test", 1).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+        assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 0);
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+        server.await.unwrap();
     }
 
     #[tokio::test]
