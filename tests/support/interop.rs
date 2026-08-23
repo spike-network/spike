@@ -1045,9 +1045,35 @@ impl DockerService {
     /// Restart the pinned reference container while preserving its identity,
     /// private-network addresses, and published ports.
     pub fn restart(&mut self) -> Result<()> {
-        let output = docker_output(["restart", self.container_id.as_str()])?;
-        ensure_command_success("docker restart", &output)?;
-        self.refresh_host_ports()
+        let previous_started_at = self.started_at()?;
+        for attempt in 0..3 {
+            let output = docker_output(["restart", self.container_id.as_str()])?;
+            ensure_command_success("docker restart", &output)?;
+            self.refresh_host_ports()?;
+            if self.started_at()? != previous_started_at {
+                return Ok(());
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        bail!(
+            "docker restart did not advance the start generation for {}",
+            self.container_id
+        )
+    }
+
+    fn started_at(&self) -> Result<String> {
+        let output = docker_output([
+            "inspect",
+            "--format",
+            "{{.State.StartedAt}}",
+            self.container_id.as_str(),
+        ])?;
+        ensure_command_success("docker inspect start generation", &output)?;
+        String::from_utf8(output.stdout)
+            .context("docker inspect start generation returned non-UTF-8 output")
+            .map(|value| value.trim().to_string())
     }
 
     fn resolve_host_port(&self, port: PublishedPort) -> Result<u16> {

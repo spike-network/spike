@@ -360,9 +360,9 @@ impl ContainerEndpoint {
         }
     }
 
-    fn restart(&self) {
-        let service = self.service.as_ref().unwrap();
-        restart_service(service);
+    fn restart(&mut self) {
+        let service = self.service.as_mut().unwrap();
+        service.restart().unwrap();
         service
             .wait_for_udp(TRUST_TUNNEL_PORT, Duration::from_secs(20))
             .unwrap();
@@ -447,7 +447,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     )
     .unwrap();
 
-    let proxy = DockerService::start(
+    let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "trust-tunnel-server",
             interop::reference_image("mihomo").unwrap(),
@@ -522,7 +522,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
     }
     drop(tunnels);
 
-    restart_service(&proxy);
+    proxy.restart().unwrap();
     wait_for_service_log(
         &proxy,
         "TrustTunnel[trust-tunnel] proxy listening at: [::]:8443",
@@ -663,7 +663,7 @@ async fn trust_tunnel_http3_datagram_underlying_interoperates() {
         .map(PathBuf::from)
         .expect("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT must point to endpoint v1.0.33");
     let network = DockerNetwork::start("trust-tunnel-h3-chain", false).unwrap();
-    let endpoint = ContainerEndpoint::start(&binary, &network).await;
+    let mut endpoint = ContainerEndpoint::start(&binary, &network).await;
     let echo = start_container_echo(&network);
     let relay = start_ss_datagram_relay(&network);
     let relay_port = relay.host_port(PublishedPort::udp(SS_RELAY_PORT)).unwrap();
@@ -749,7 +749,7 @@ async fn trust_tunnel_h2_endurance() {
         ),
     )
     .unwrap();
-    let proxy = DockerService::start(
+    let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "trust-tunnel-h2-endurance-server",
             interop::reference_image("mihomo").unwrap(),
@@ -878,7 +878,7 @@ async fn trust_tunnel_h2_endurance() {
             && last_restart.elapsed() >= RESTART_MIN_INTERVAL
         {
             drop(live);
-            restart_service(&proxy);
+            proxy.restart().unwrap();
             last_restart = Instant::now();
             wait_for_service_log(
                 &proxy,
@@ -934,7 +934,7 @@ async fn trust_tunnel_h3_endurance() {
         .map(PathBuf::from)
         .expect("SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT must point to endpoint v1.0.33");
     let network = DockerNetwork::start("trust-tunnel-h3-endurance", false).unwrap();
-    let endpoint = ContainerEndpoint::start(&binary, &network).await;
+    let mut endpoint = ContainerEndpoint::start(&binary, &network).await;
     let echo = start_container_echo(&network);
     let relay = start_ss_datagram_relay(&network);
     let relay_port = relay.host_port(PublishedPort::udp(SS_RELAY_PORT)).unwrap();
@@ -1058,19 +1058,6 @@ async fn trust_tunnel_h3_endurance() {
         "{echo_log}"
     );
     network.stop().unwrap();
-}
-
-fn restart_service(service: &DockerService) {
-    let output = Command::new("docker")
-        .args(["restart", service.container_id()])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "docker restart failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn assert_container_endpoint_version(service: &DockerService) {
