@@ -12,9 +12,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
+
+#[cfg(test)]
+use std::cell::RefCell;
 
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -42,6 +46,26 @@ struct RemoteFetchFlight {
 static REMOTE_FETCH_FLIGHTS: OnceLock<
     Mutex<HashMap<RemoteFetchFlightKey, Weak<RemoteFetchFlight>>>,
 > = OnceLock::new();
+
+const MACOS_SYSTEM_CURL: &str = "/usr/bin/curl";
+
+#[cfg(test)]
+#[derive(Default)]
+struct MacosLanCurlTestHooks {
+    treat_as_macos: bool,
+    fail_native: bool,
+    program: Option<PathBuf>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MACOS_LAN_CURL_TEST_HOOKS: RefCell<MacosLanCurlTestHooks> =
+        const { RefCell::new(MacosLanCurlTestHooks {
+            treat_as_macos: false,
+            fail_native: false,
+            program: None,
+        }) };
+}
 
 fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
     let mut flights = REMOTE_FETCH_FLIGHTS
@@ -558,6 +582,21 @@ struct PolicyHttpResponse {
     body: Vec<u8>,
 }
 
+struct ClassifiedRemoteFetch {
+    host: String,
+    port: u16,
+    uses_direct: bool,
+    selected_policy: String,
+    route_policy: String,
+    matched_rule: String,
+    resolved_addresses: crate::runtime::outbound::ResolvedAddresses,
+    empty_group: bool,
+    self_referential: bool,
+    bootstrap_error: Option<String>,
+    lan_addresses: Vec<IpAddr>,
+    ipv4_only: bool,
+}
+
 async fn fetch_once(
     url: &reqwest::Url,
     safe_url: &str,
@@ -565,99 +604,237 @@ async fn fetch_once(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<PolicyHttpResponse> {
+    let classified = classify_remote_fetch(url, safe_url, resource_kind, fetch_policy).await?;
+    #[cfg(test)]
+    if macos_lan_curl_test_fail_native() {
+        return recover_macos_lan_curl(
+            url,
+            safe_url,
+            resource_kind,
+            opts,
+            &classified,
+            anyhow::anyhow!("native LAN fetch failed (test)"),
+        )
+        .await;
+    }
+    match fetch_once_native(
+        url,
+        safe_url,
+        resource_kind,
+        opts,
+        fetch_policy,
+        &classified,
+    )
+    .await
+    {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            recover_macos_lan_curl(url, safe_url, resource_kind, opts, &classified, error).await
+        }
+    }
+}
+
+async fn classify_remote_fetch(
+    url: &reqwest::Url,
+    safe_url: &str,
+    resource_kind: &str,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<ClassifiedRemoteFetch> {
     let scheme = url.scheme();
     let host = url.host_str().context("remote URL has no host")?;
     let port = url
         .port_or_known_default()
         .context("remote URL has no port")?;
-    let mut resolved_addresses = bootstrap_host_addresses(host).await;
-    if fetch_policy
+    let ipv4_only = fetch_policy
         .routing
         .as_ref()
-        .is_some_and(|routing| !routing.engine.dial_options().ipv6)
-    {
-        resolved_addresses.retain(IpAddr::is_ipv4);
+        .is_some_and(|routing| !routing.engine.dial_options().ipv6);
+    let mut resolved_ips = bootstrap_host_addresses(host).await;
+    if ipv4_only {
+        resolved_ips.retain(IpAddr::is_ipv4);
     }
-    let resolved_ip = resolved_addresses.first().copied();
-    let resolved_addresses =
-        crate::runtime::outbound::ResolvedAddresses::resolved(resolved_addresses);
+    let lan_addresses = lan_fetch_addresses(host, &resolved_ips);
+    let resolved_ip = resolved_ips.first().copied();
+    let resolved_addresses = crate::runtime::outbound::ResolvedAddresses::resolved(resolved_ips);
     let protocol = if scheme == "https" { "HTTPS" } else { "HTTP" };
 
-    let (stream, selected_policy, matched_rule) = if let Some(routing) = &fetch_policy.routing {
-        let meta = crate::runtime::router::RequestMeta {
+    let Some(routing) = &fetch_policy.routing else {
+        return Ok(ClassifiedRemoteFetch {
             host: host.to_string(),
             port,
-            ip: resolved_ip,
-            protocol: Some(protocol.to_string()),
-            url: Some(url.as_str().to_string()),
-            dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
-            ..Default::default()
-        };
-        let route = routing.router.match_meta_with_resolved_addresses(
-            &meta,
-            Some(&routing.geoip),
-            resolved_addresses.clone(),
+            uses_direct: true,
+            selected_policy: "DIRECT".to_string(),
+            route_policy: "DIRECT".to_string(),
+            matched_rule: "BOOTSTRAP".to_string(),
+            resolved_addresses,
+            empty_group: false,
+            self_referential: false,
+            bootstrap_error: None,
+            lan_addresses,
+            ipv4_only,
+        });
+    };
+
+    let meta = crate::runtime::router::RequestMeta {
+        host: host.to_string(),
+        port,
+        ip: resolved_ip,
+        protocol: Some(protocol.to_string()),
+        url: Some(url.as_str().to_string()),
+        dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
+        ..Default::default()
+    };
+    let route = routing.router.match_meta_with_resolved_addresses(
+        &meta,
+        Some(&routing.geoip),
+        resolved_addresses,
+    );
+    if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
+        bail!(
+            "{resource_kind} request to {safe_url} blocked by policy `{}` (rule {})",
+            route.policy,
+            route.rule_type
         );
-        if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
-            bail!(
-                "{resource_kind} request to {safe_url} blocked by policy `{}` (rule {})",
-                route.policy,
-                route.rule_type
+    }
+    let explanation = routing
+        .engine
+        .explain_policy(&route.policy, host, protocol)
+        .await;
+    let bootstrap_error = explanation
+        .error
+        .as_deref()
+        .filter(|error| error.contains("has no members"))
+        .map(str::to_string);
+    let empty_group = bootstrap_error.is_some();
+    let self_referential = resource_kind == "policy-path"
+        && policy_path_fetch_is_self_referential(routing, &route.policy, url.as_str());
+    let uses_direct =
+        empty_group || self_referential || route.policy.eq_ignore_ascii_case("DIRECT");
+    let route_policy = route.policy.clone();
+    let selected_policy = if empty_group || self_referential {
+        "DIRECT".to_string()
+    } else {
+        route.policy
+    };
+    Ok(ClassifiedRemoteFetch {
+        host: host.to_string(),
+        port,
+        uses_direct,
+        selected_policy,
+        route_policy,
+        matched_rule: route.rule_type,
+        resolved_addresses: route.resolved_addresses,
+        empty_group,
+        self_referential,
+        bootstrap_error,
+        lan_addresses,
+        ipv4_only,
+    })
+}
+
+async fn recover_macos_lan_curl(
+    url: &reqwest::Url,
+    safe_url: &str,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    classified: &ClassifiedRemoteFetch,
+    error: anyhow::Error,
+) -> Result<PolicyHttpResponse> {
+    if !lan_curl_fallback_enabled(classified.uses_direct, &classified.lan_addresses) {
+        return Err(error);
+    }
+    warn!(
+        url = %safe_url,
+        resource = resource_kind,
+        error = %error,
+        "native LAN fetch failed; retrying with system curl"
+    );
+    match fetch_via_system_curl(
+        url,
+        safe_url,
+        resource_kind,
+        opts,
+        &classified.lan_addresses,
+        classified.ipv4_only,
+    )
+    .await
+    {
+        Ok(response) => {
+            info!(
+                url = %safe_url,
+                resource = resource_kind,
+                "remote resource recovered via system curl"
             );
+            Ok(response)
         }
-        let explanation = routing
-            .engine
-            .explain_policy(&route.policy, host, protocol)
-            .await;
-        let bootstrap_error = explanation
-            .error
-            .as_deref()
-            .filter(|error| error.contains("has no members"));
-        // policy-path refresh must not dial through the group that owns that
-        // path (or it will CONNECT via its own imported members in a loop).
-        let self_referential_policy_path = resource_kind == "policy-path"
-            && policy_path_fetch_is_self_referential(routing, &route.policy, url.as_str());
-        if let Some(error) = bootstrap_error {
+        Err(curl_error) => {
+            Err(error).context(format!("system curl fallback failed: {curl_error:#}"))
+        }
+    }
+}
+
+async fn fetch_once_native(
+    url: &reqwest::Url,
+    safe_url: &str,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+    classified: &ClassifiedRemoteFetch,
+) -> Result<PolicyHttpResponse> {
+    let scheme = url.scheme();
+    let host = classified.host.as_str();
+    let port = classified.port;
+
+    let (stream, selected_policy, matched_rule) = if let Some(routing) = &fetch_policy.routing {
+        if classified.empty_group {
             warn!(
                 url = safe_url,
                 resource = resource_kind,
-                policy = %route.policy,
-                error,
+                policy = %classified.route_policy,
+                error = classified.bootstrap_error.as_deref().unwrap_or("has no members"),
                 "remote resource policy is not bootstrapped; falling back to Spike DIRECT"
             );
             let stream = dial_bootstrap_direct(
                 host,
                 port,
                 routing.engine.dial_options(),
-                route.resolved_addresses,
+                classified.resolved_addresses.clone(),
                 resource_kind,
             )
             .await?;
-            (stream, "DIRECT".to_string(), route.rule_type)
-        } else if self_referential_policy_path {
+            (
+                stream,
+                classified.selected_policy.clone(),
+                classified.matched_rule.clone(),
+            )
+        } else if classified.self_referential {
             warn!(
                 url = safe_url,
                 resource = resource_kind,
-                policy = %route.policy,
+                policy = %classified.route_policy,
                 "policy-path fetch matched its own group; falling back to Spike DIRECT"
             );
             let stream = dial_bootstrap_direct(
                 host,
                 port,
                 routing.engine.dial_options(),
-                route.resolved_addresses,
+                classified.resolved_addresses.clone(),
                 resource_kind,
             )
             .await?;
-            (stream, "DIRECT".to_string(), route.rule_type)
+            (
+                stream,
+                classified.selected_policy.clone(),
+                classified.matched_rule.clone(),
+            )
         } else {
             let stream = routing
                 .engine
                 .dial_with_resolution(
-                    &route.policy,
+                    &classified.selected_policy,
                     host,
                     port,
-                    route.resolved_addresses,
+                    classified.resolved_addresses.clone(),
                     None,
                     None,
                 )
@@ -665,10 +842,14 @@ async fn fetch_once(
                 .with_context(|| {
                     format!(
                         "dial {resource_kind} host {host}:{port} via policy `{}`",
-                        route.policy
+                        classified.selected_policy
                     )
                 })?;
-            (stream, route.policy, route.rule_type)
+            (
+                stream,
+                classified.selected_policy.clone(),
+                classified.matched_rule.clone(),
+            )
         }
     } else {
         let stream = dial_bootstrap_direct(
@@ -680,11 +861,15 @@ async fn fetch_once(
                 timeout: opts.timeout,
                 ..crate::runtime::outbound::DialOptions::default()
             },
-            resolved_addresses,
+            classified.resolved_addresses.clone(),
             resource_kind,
         )
         .await?;
-        (stream, "DIRECT".to_string(), "BOOTSTRAP".to_string())
+        (
+            stream,
+            classified.selected_policy.clone(),
+            classified.matched_rule.clone(),
+        )
     };
 
     let final_node = stream
@@ -814,6 +999,261 @@ async fn fetch_once(
         headers,
         body,
     })
+}
+
+fn lan_fetch_addresses(host: &str, resolved: &[IpAddr]) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = resolved
+        .iter()
+        .copied()
+        .filter(|ip| is_macos_lan_fetch_address(*ip))
+        .collect();
+    if addresses.is_empty()
+        && let Ok(ip) = host.parse::<IpAddr>()
+        && is_macos_lan_fetch_address(ip)
+    {
+        addresses.push(ip);
+    }
+    addresses
+}
+
+fn is_macos_lan_fetch_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => is_macos_lan_fetch_v4(address),
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_macos_lan_fetch_v4(mapped);
+            }
+            let first = address.segments()[0];
+            address.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+fn is_macos_lan_fetch_v4(address: Ipv4Addr) -> bool {
+    if address.octets() == [169, 254, 169, 254] {
+        return false;
+    }
+    address.is_loopback()
+        || address.is_private()
+        || address.is_link_local()
+        || (address.octets()[0] == 100 && address.octets()[1] & 0xc0 == 64)
+}
+
+/// macOS Local Network privacy can reject ad-hoc signed processes with
+/// `EHOSTUNREACH` while `/usr/bin/curl` is still allowed. Only DIRECT
+/// fetches are retried so a selected proxy policy is never bypassed.
+fn lan_curl_fallback_enabled(uses_direct: bool, lan_addresses: &[IpAddr]) -> bool {
+    uses_direct && !lan_addresses.is_empty() && macos_lan_curl_runtime_enabled()
+}
+
+fn macos_lan_curl_runtime_enabled() -> bool {
+    #[cfg(test)]
+    if MACOS_LAN_CURL_TEST_HOOKS.with(|hooks| hooks.borrow().treat_as_macos) {
+        return true;
+    }
+    cfg!(target_os = "macos")
+}
+
+fn system_curl_program() -> PathBuf {
+    #[cfg(test)]
+    if let Some(program) = MACOS_LAN_CURL_TEST_HOOKS.with(|hooks| hooks.borrow().program.clone()) {
+        return program;
+    }
+    PathBuf::from(MACOS_SYSTEM_CURL)
+}
+
+#[cfg(test)]
+fn macos_lan_curl_test_fail_native() -> bool {
+    MACOS_LAN_CURL_TEST_HOOKS.with(|hooks| hooks.borrow().fail_native)
+}
+
+fn macos_system_curl_args(
+    url: &reqwest::Url,
+    opts: &RemoteCacheOptions,
+    lan_addresses: &[IpAddr],
+    ipv4_only: bool,
+    header_path: &Path,
+    body_path: &Path,
+) -> Vec<String> {
+    let timeout = format!("{:.3}", opts.timeout.as_secs_f64().max(0.001));
+    let mut args = vec![
+        "-q".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--globoff".into(),
+        "--proto".into(),
+        "=http,https".into(),
+        "--http1.1".into(),
+        "--max-redirs".into(),
+        "0".into(),
+        "--noproxy".into(),
+        "*".into(),
+        "--proxy".into(),
+        String::new(),
+        "--user-agent".into(),
+        opts.user_agent.clone(),
+        "--header".into(),
+        "Accept: text/plain, application/octet-stream, */*".into(),
+        "--header".into(),
+        "Accept-Encoding: gzip".into(),
+        "--max-filesize".into(),
+        opts.max_bytes.to_string(),
+        "--max-time".into(),
+        timeout.clone(),
+        "--connect-timeout".into(),
+        timeout,
+        "--dump-header".into(),
+        header_path.display().to_string(),
+        "--output".into(),
+        body_path.display().to_string(),
+    ];
+    if ipv4_only {
+        args.push("--ipv4".into());
+    }
+    if let Some(host) = url.host_str()
+        && host.parse::<IpAddr>().is_err()
+        && let Some(port) = url.port_or_known_default()
+    {
+        for ip in lan_addresses {
+            if ipv4_only && ip.is_ipv6() {
+                continue;
+            }
+            args.push("--resolve".into());
+            args.push(format!("{host}:{port}:{ip}"));
+        }
+    }
+    args.push("--url".into());
+    args.push(url.as_str().to_string());
+    args
+}
+
+fn parse_curl_status_line(line: &str) -> Option<StatusCode> {
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    StatusCode::from_u16(parts.next()?.parse().ok()?).ok()
+}
+
+fn parse_curl_dump_headers(raw: &str) -> Result<(StatusCode, hyper::HeaderMap)> {
+    let mut status = None;
+    let mut headers = hyper::HeaderMap::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(code) = parse_curl_status_line(line) {
+            status = Some(code);
+            headers.clear();
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(name) = hyper::header::HeaderName::from_bytes(name.trim().as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = hyper::header::HeaderValue::from_str(value.trim()) else {
+            continue;
+        };
+        headers.append(name, value);
+    }
+    let status = status.context("system curl returned no HTTP status")?;
+    Ok((status, headers))
+}
+
+async fn fetch_via_system_curl(
+    url: &reqwest::Url,
+    safe_url: &str,
+    resource_kind: &str,
+    opts: &RemoteCacheOptions,
+    lan_addresses: &[IpAddr],
+    ipv4_only: bool,
+) -> Result<PolicyHttpResponse> {
+    let program = system_curl_program();
+    let workdir = std::env::temp_dir().join(format!(
+        "spike-macos-curl-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    tokio::fs::create_dir_all(&workdir)
+        .await
+        .context("create system curl scratch directory")?;
+    let header_path = workdir.join("headers");
+    let body_path = workdir.join("body");
+    let args = macos_system_curl_args(
+        url,
+        opts,
+        lan_addresses,
+        ipv4_only,
+        &header_path,
+        &body_path,
+    );
+    let output = tokio::process::Command::new(&program)
+        .args(&args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env_remove("all_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .output()
+        .await;
+    let result = async {
+        let output = output.with_context(|| {
+            format!(
+                "spawn system curl ({}) for {resource_kind} {safe_url}",
+                program.display()
+            )
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if stderr.is_empty() {
+                bail!("system curl failed with {} for {safe_url}", output.status);
+            }
+            bail!("system curl failed for {safe_url}: {stderr}");
+        }
+        let header_raw = tokio::fs::read_to_string(&header_path)
+            .await
+            .unwrap_or_default();
+        let (status, headers) = parse_curl_dump_headers(&header_raw)?;
+        if is_follow_redirect(status) {
+            return Ok(PolicyHttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            });
+        }
+        if headers
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > opts.max_bytes as u64)
+        {
+            bail!("{safe_url} response exceeds {} bytes", opts.max_bytes);
+        }
+        let body = tokio::fs::read(&body_path).await.unwrap_or_default();
+        if body.len() > opts.max_bytes {
+            bail!("{safe_url} response exceeds {} bytes", opts.max_bytes);
+        }
+        Ok(PolicyHttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&workdir).await;
+    result
 }
 
 /// True when routing a policy-path fetch through `policy_name` would depend on
@@ -1586,5 +2026,250 @@ mod tests {
         let mut different = key.clone();
         different.max_bytes += 1;
         assert!(!Arc::ptr_eq(&first, &remote_fetch_flight(&different)));
+    }
+
+    struct MacosLanCurlGuard;
+
+    impl Drop for MacosLanCurlGuard {
+        fn drop(&mut self) {
+            MACOS_LAN_CURL_TEST_HOOKS
+                .with(|hooks| *hooks.borrow_mut() = MacosLanCurlTestHooks::default());
+        }
+    }
+
+    fn enable_macos_lan_curl_test(
+        program: Option<PathBuf>,
+        fail_native: bool,
+    ) -> MacosLanCurlGuard {
+        MACOS_LAN_CURL_TEST_HOOKS.with(|hooks| {
+            *hooks.borrow_mut() = MacosLanCurlTestHooks {
+                treat_as_macos: true,
+                fail_native,
+                program,
+            };
+        });
+        MacosLanCurlGuard
+    }
+
+    fn write_fake_curl(dir: &Path, body: &str, marker: &Path) -> PathBuf {
+        let path = dir.join("fake-curl");
+        let script = format!(
+            r#"#!/bin/sh
+printf invoked > '{marker}'
+header=""
+output=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dump-header) header=$2; shift 2 ;;
+    --output) output=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$header" ] && printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len}\r\n\r\n' > "$header"
+[ -n "$output" ] && printf '%s' '{body}' > "$output"
+"#,
+            marker = marker.display(),
+            len = body.len(),
+            body = body
+        );
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn lan_curl_fallback_is_macos_direct_and_private_only() {
+        let lan: IpAddr = "10.0.0.10".parse().unwrap();
+        let public: IpAddr = "203.0.113.10".parse().unwrap();
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+        let cgnat: IpAddr = "100.64.1.2".parse().unwrap();
+
+        assert!(is_macos_lan_fetch_address(lan));
+        assert!(is_macos_lan_fetch_address("127.0.0.1".parse().unwrap()));
+        assert!(is_macos_lan_fetch_address(cgnat));
+        assert!(is_macos_lan_fetch_address("fd00::1".parse().unwrap()));
+        assert!(!is_macos_lan_fetch_address(public));
+        assert!(!is_macos_lan_fetch_address(metadata));
+
+        assert!(macos_lan_curl_fallback_eligible(true, true, &[lan]));
+        assert!(!macos_lan_curl_fallback_eligible(false, true, &[lan]));
+        assert!(!macos_lan_curl_fallback_eligible(true, false, &[lan]));
+        assert!(!macos_lan_curl_fallback_eligible(true, true, &[public]));
+        assert!(!macos_lan_curl_fallback_eligible(true, true, &[metadata]));
+        assert!(macos_lan_curl_fallback_eligible(true, true, &[cgnat]));
+    }
+
+    fn macos_lan_curl_fallback_eligible(
+        is_macos: bool,
+        uses_direct: bool,
+        addresses: &[IpAddr],
+    ) -> bool {
+        is_macos && uses_direct && addresses.iter().copied().any(is_macos_lan_fetch_address)
+    }
+
+    #[test]
+    fn system_curl_args_disable_proxy_and_pin_lan_resolve() {
+        let url = reqwest::Url::parse("https://provider.example.test/list?token=secret").unwrap();
+        let opts = RemoteCacheOptions {
+            user_agent: "spike-test".into(),
+            timeout: Duration::from_millis(1500),
+            max_bytes: 4096,
+            ..Default::default()
+        };
+        let args = macos_system_curl_args(
+            &url,
+            &opts,
+            &["10.0.0.10".parse().unwrap()],
+            true,
+            Path::new("/tmp/headers"),
+            Path::new("/tmp/body"),
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--noproxy", "*"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--proxy" && pair[1].is_empty())
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair == ["--resolve", "provider.example.test:443:10.0.0.10"] })
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--url", url.as_str()]));
+        assert!(args.contains(&"--ipv4".to_string()));
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("token=secret") && arg != url.as_str())
+        );
+    }
+
+    #[test]
+    fn curl_dump_headers_parse_last_http_block() {
+        let (status, headers) = parse_curl_dump_headers(
+            "HTTP/1.1 301 Moved\r\nLocation: /old\r\n\r\nHTTP/2 200\r\nContent-Type: text/plain\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(hyper::header::CONTENT_TYPE).unwrap(),
+            "text/plain"
+        );
+        assert!(headers.get(hyper::header::LOCATION).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn macos_lan_direct_fetch_retries_with_system_curl() {
+        let dir = temp_dir("macos-curl-ok");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("invoked");
+        let fake = write_fake_curl(&dir, "via-curl", &marker);
+        let _guard = enable_macos_lan_curl_test(Some(fake), true);
+        let url = "http://127.0.0.1:9/list";
+        let opts = RemoteCacheOptions {
+            cache_dir: dir.join("cache"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let (text, _) = load_text(url, Path::new("."), "test", Duration::ZERO, &opts)
+            .await
+            .unwrap();
+        assert_eq!(text, "via-curl");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "invoked");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn macos_lan_proxy_fetch_does_not_retry_with_system_curl() {
+        let dir = temp_dir("macos-curl-no-bypass");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("invoked");
+        let fake = write_fake_curl(&dir, "via-curl", &marker);
+        let _guard = enable_macos_lan_curl_test(Some(fake), true);
+        let profile = crate::profile::parse_str(
+            "[Proxy]\nDead Proxy = http, 127.0.0.1, 9\n[Rule]\nFINAL,Dead Proxy\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: dir.join("cache"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+
+        load_text_with_policy(
+            "http://127.0.0.1:9/provider",
+            Path::new("."),
+            "test",
+            "test",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(!marker.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_system_curl_fetches_loopback_http() {
+        if !Path::new(MACOS_SYSTEM_CURL).is_file() {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfrom-curl",
+                )
+                .await
+                .unwrap();
+        });
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/provider")).unwrap();
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("macos-real-curl"),
+            cache_writes: false,
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let response = fetch_via_system_curl(
+            &url,
+            "http://127.0.0.1/REDACTED",
+            "test",
+            &opts,
+            &["127.0.0.1".parse().unwrap()],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body, b"from-curl");
+        server.await.unwrap();
     }
 }
