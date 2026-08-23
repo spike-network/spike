@@ -138,6 +138,7 @@ impl SpikeProcess {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn standard_proxy_chain_endurance() {
     let network = DockerNetwork::start("standard-proxy-endurance", false).unwrap();
+    let udp_echo = UdpEcho::start().await;
     let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -153,6 +154,7 @@ async fn standard_proxy_chain_endurance() {
     )
     .unwrap();
     let foundation_port = reserve_tcp_port();
+    let socks_host_port = reserve_tcp_port();
     let mut proxy = DockerService::start(
         DockerServiceSpec::new(
             "standard-proxy-endurance-server",
@@ -161,7 +163,8 @@ async fn standard_proxy_chain_endurance() {
         .network(&network)
         .publish_host(PublishedPort::tcp(8080), "127.0.0.1", foundation_port)
         .publish(PublishedPort::tcp(8443))
-        .publish(PublishedPort::tcp(1081))
+        .publish_host(PublishedPort::tcp(1081), "127.0.0.1", socks_host_port)
+        .publish_host(PublishedPort::udp(1081), "127.0.0.1", socks_host_port)
         .command([
             "-L",
             "http://spike:interop-password@:8080",
@@ -175,7 +178,8 @@ async fn standard_proxy_chain_endurance() {
     for port in [8080, 8443, 1081] {
         proxy.wait_for_tcp(port, Duration::from_secs(20)).unwrap();
     }
-    let process = SpikeProcess::start_profile(write_chain_profile(foundation_port)).await;
+    let process =
+        SpikeProcess::start_profile(write_chain_profile(foundation_port, socks_host_port)).await;
 
     let (mut live, head) = connect_response(process.port, "origin.test", 80).await;
     assert_status(&head, 200, ProxyKind::Https, "three-hop idle tunnel");
@@ -203,6 +207,23 @@ async fn standard_proxy_chain_endurance() {
             });
         }
         while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        let mut udp_operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency.min(8) {
+            let socks_port = process.socks_port;
+            let echo_port = udp_echo.port;
+            udp_operations.spawn(async move {
+                assert_udp_round_trip(
+                    socks_port,
+                    echo_port,
+                    &format!("SOCKS5-TLS endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = udp_operations.join_next().await {
             result.unwrap();
         }
         schedule.complete_iteration();
@@ -237,6 +258,7 @@ async fn standard_proxy_chain_endurance() {
         proxy_log.contains("gogost/gost:3.2.6@sha256:"),
         "{proxy_log}"
     );
+    drop(udp_echo);
     origin.stop().unwrap();
     network.stop().unwrap();
 }
@@ -618,7 +640,7 @@ fn write_profile(
     path
 }
 
-fn write_chain_profile(foundation_port: u16) -> PathBuf {
+fn write_chain_profile(foundation_port: u16, socks_host_port: u16) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "spike-interop-standard-chain-{}-{}.conf",
         std::process::id(),
@@ -636,7 +658,9 @@ fn write_chain_profile(foundation_port: u16) -> PathBuf {
              Foundation = http, 127.0.0.1, {foundation_port}, {USERNAME}, {PASSWORD}\n\
              Middle = socks5-tls, 127.0.0.1, 1081, {USERNAME}, {PASSWORD}, sni=localhost, skip-cert-verify=true, underlying-proxy=Foundation\n\
              Exit = https, 127.0.0.1, 8443, {USERNAME}, {PASSWORD}, sni=localhost, skip-cert-verify=true, underlying-proxy=Middle\n\
+             UdpReference = socks5-tls, 127.0.0.1, {socks_host_port}, {USERNAME}, {PASSWORD}, sni=localhost, skip-cert-verify=true, udp-relay=true\n\
              [Rule]\n\
+             PROTOCOL,UDP,UdpReference\n\
              FINAL,Exit\n"
         ),
     )
