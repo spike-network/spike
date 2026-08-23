@@ -3414,8 +3414,14 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doh3_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
+                let guard = self
+                    .doh3_pool
+                    .invalidate_on_drop(lookup_key.clone(), Arc::clone(&cell));
                 match doh3_exchange(&session.sender, &url, query).await {
-                    Ok(response) => return Ok(response),
+                    Ok(response) => {
+                        guard.disarm();
+                        return Ok(response);
+                    }
                     Err(error) => {
                         debug!(%error, "pooled DoH3 outbound exchange failed; redialing");
                     }
@@ -3468,14 +3474,18 @@ impl DnsResolver {
                     .get_or_try_init(key.clone(), &connect)
                     .await?
             };
+            let guard = self
+                .doh3_pool
+                .invalidate_on_drop(key.clone(), Arc::clone(&cell));
             match doh3_exchange(&session.sender, url, query).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    guard.disarm();
+                    return Ok(response);
+                }
                 Err(error) if attempt == 0 => {
                     debug!(%error, "DoH3 exchange failed; replacing session once");
-                    self.doh3_pool.remove_if(&key, &cell);
                 }
                 Err(error) => {
-                    self.doh3_pool.remove_if(&key, &cell);
                     return Err(error);
                 }
             }
@@ -3573,8 +3583,14 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doq_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
+                let guard = self
+                    .doq_pool
+                    .invalidate_on_drop(lookup_key.clone(), Arc::clone(&cell));
                 match doq_exchange(&session.connection, query).await {
-                    Ok(response) => return Ok(response),
+                    Ok(response) => {
+                        guard.disarm();
+                        return Ok(response);
+                    }
                     Err(error) => {
                         debug!(%error, "pooled DoQ outbound exchange failed; redialing");
                     }
@@ -3624,14 +3640,18 @@ impl DnsResolver {
                 }
                 self.doq_pool.get_or_try_init(key.clone(), &connect).await?
             };
+            let guard = self
+                .doq_pool
+                .invalidate_on_drop(key.clone(), Arc::clone(&cell));
             match doq_exchange(&session.connection, query).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    guard.disarm();
+                    return Ok(response);
+                }
                 Err(error) if attempt == 0 => {
                     debug!(%error, "DoQ exchange failed; replacing session once");
-                    self.doq_pool.remove_if(&key, &cell);
                 }
                 Err(error) => {
-                    self.doq_pool.remove_if(&key, &cell);
                     return Err(error);
                 }
             }

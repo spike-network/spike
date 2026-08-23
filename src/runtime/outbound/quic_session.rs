@@ -8,6 +8,36 @@ use tokio::sync::OnceCell;
 
 pub(crate) type SessionCell<V> = Arc<OnceCell<Arc<V>>>;
 
+pub(crate) struct SessionInvalidationGuard<'a, K, V>
+where
+    K: Clone + Eq + Hash,
+{
+    cache: &'a SessionCache<K, V>,
+    key: K,
+    cell: SessionCell<V>,
+    armed: bool,
+}
+
+impl<K, V> SessionInvalidationGuard<'_, K, V>
+where
+    K: Clone + Eq + Hash,
+{
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<K, V> Drop for SessionInvalidationGuard<'_, K, V>
+where
+    K: Clone + Eq + Hash,
+{
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.remove_if(&self.key, &self.cell);
+        }
+    }
+}
+
 pub(crate) struct SessionCache<K, V> {
     capacity: usize,
     entries: Mutex<HashMap<K, SessionCell<V>>>,
@@ -66,6 +96,19 @@ where
             .is_some_and(|current| Arc::ptr_eq(current, expected))
         {
             entries.remove(key);
+        }
+    }
+
+    pub(crate) fn invalidate_on_drop(
+        &self,
+        key: K,
+        cell: SessionCell<V>,
+    ) -> SessionInvalidationGuard<'_, K, V> {
+        SessionInvalidationGuard {
+            cache: self,
+            key,
+            cell,
+            armed: true,
         }
     }
 
@@ -139,6 +182,24 @@ mod tests {
             .unwrap();
         assert_eq!(cache.len(), 2);
         cache.retain(|key| *key == 3);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalidation_guard_removes_only_an_unfinished_session() {
+        let cache = SessionCache::<u8, usize>::new(2);
+        let (cell, _) = cache
+            .get_or_try_init(1, || async { Ok::<_, ()>(Arc::new(1)) })
+            .await
+            .unwrap();
+        drop(cache.invalidate_on_drop(1, cell));
+        assert_eq!(cache.len(), 0);
+
+        let (cell, _) = cache
+            .get_or_try_init(1, || async { Ok::<_, ()>(Arc::new(2)) })
+            .await
+            .unwrap();
+        cache.invalidate_on_drop(1, cell).disarm();
         assert_eq!(cache.len(), 1);
     }
 }
