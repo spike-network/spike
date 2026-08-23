@@ -23,6 +23,7 @@ const CONCURRENT_TUNNELS: usize = 9;
 const OFFICIAL_ENDPOINT_VERSION: &str = "1.0.33";
 const CHAINED_H3_TUNNELS: usize = 8;
 const CHAINED_H3_PAYLOAD_BYTES: usize = 256 * 1024;
+const BOUNDED_ECHO_PORT: u16 = 8;
 
 struct SpikeProcess {
     child: Child,
@@ -672,7 +673,13 @@ async fn trust_tunnel_http3_datagram_underlying_interoperates() {
     for index in 0..CHAINED_H3_TUNNELS {
         let spike_port = spike.http_port;
         tunnels.spawn(async move {
-            assert_h3_large_echo_round_trip(spike_port, CONTAINER_ECHO_NAME, 7, index).await;
+            assert_h3_large_echo_round_trip(
+                spike_port,
+                CONTAINER_ECHO_NAME,
+                BOUNDED_ECHO_PORT,
+                index,
+            )
+            .await;
         });
     }
     while let Some(result) = tunnels.join_next().await {
@@ -680,8 +687,13 @@ async fn trust_tunnel_http3_datagram_underlying_interoperates() {
     }
 
     endpoint.restart();
-    assert_h3_large_echo_round_trip(spike.http_port, CONTAINER_ECHO_NAME, 7, CHAINED_H3_TUNNELS)
-        .await;
+    assert_h3_large_echo_round_trip(
+        spike.http_port,
+        CONTAINER_ECHO_NAME,
+        BOUNDED_ECHO_PORT,
+        CHAINED_H3_TUNNELS,
+    )
+    .await;
 
     let wrong_auth = SpikeProcess::start_h3_configured(
         TRUST_TUNNEL_HOST,
@@ -966,7 +978,7 @@ async fn trust_tunnel_h3_endurance() {
                 assert_h3_large_echo_round_trip(
                     http_port,
                     CONTAINER_ECHO_NAME,
-                    7,
+                    BOUNDED_ECHO_PORT,
                     iteration * concurrency + operation,
                 )
                 .await;
@@ -998,7 +1010,7 @@ async fn trust_tunnel_h3_endurance() {
             assert_h3_large_echo_round_trip(
                 process.http_port,
                 CONTAINER_ECHO_NAME,
-                7,
+                BOUNDED_ECHO_PORT,
                 schedule.iteration() * concurrency + restarts,
             )
             .await;
@@ -1109,7 +1121,16 @@ fn start_container_echo(network: &DockerNetwork) -> DockerService {
         )
         .network(network)
         .network_alias(CONTAINER_ECHO_NAME)
-        .command(["/bin/sh", "-c", "exec busybox nc -lk -p 7 -e /bin/cat"]),
+        .command([
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf '#!/bin/sh\nexec head -c {CHAINED_H3_PAYLOAD_BYTES}\n' \
+                 > /tmp/spike-bounded-echo; chmod +x /tmp/spike-bounded-echo; \
+                 busybox nc -lk -p {BOUNDED_ECHO_PORT} -e /tmp/spike-bounded-echo & \
+                 exec busybox nc -lk -p 7 -e /bin/cat"
+            ),
+        ]),
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(200));
@@ -1302,7 +1323,7 @@ fn assert_official_h3_log(log: &str, target_port: u16) {
 }
 
 fn assert_chained_h3_log(log: &str) {
-    let target = format!("destination: HostName((\"{CONTAINER_ECHO_NAME}\", 7))");
+    let target = format!("destination: HostName((\"{CONTAINER_ECHO_NAME}\", {BOUNDED_ECHO_PORT}))");
     let successful = log
         .lines()
         .filter(|line| line.contains("Successfully connected") && line.contains(&target))
@@ -1394,6 +1415,15 @@ async fn assert_h3_large_echo_round_trip(
         .unwrap_or_else(|_| panic!("chained H3 tunnel {index}: large echo timed out"))
         .unwrap();
     assert_eq!(echoed, payload, "chained H3 tunnel {index}");
+    let mut trailing = [0_u8; 1];
+    let trailing = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut trailing))
+        .await
+        .unwrap_or_else(|_| panic!("chained H3 tunnel {index}: remote EOF timed out"))
+        .unwrap();
+    assert_eq!(
+        trailing, 0,
+        "chained H3 tunnel {index}: unexpected trailing data"
+    );
 }
 
 async fn assert_echo_round_trip(stream: &mut TcpStream, payload: &[u8], case: &str) {
