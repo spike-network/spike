@@ -1944,6 +1944,14 @@ impl SsAead2017Udp {
                 c.encrypt(&nonce, plain.as_slice())
                     .map_err(|_| anyhow::anyhow!("ss udp seal"))?
             }
+            SsMethod::Aes192Gcm => {
+                let c = aes_gcm::AesGcm::<aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
+                    &subkey,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.encrypt(&nonce, plain.as_slice())
+                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
+            }
             SsMethod::Aes256Gcm => {
                 let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1985,6 +1993,14 @@ impl SsAead2017Udp {
             SsMethod::Aes128Gcm => {
                 let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                c.decrypt(&nonce, ct)
+                    .map_err(|_| anyhow::anyhow!("ss udp open"))?
+            }
+            SsMethod::Aes192Gcm => {
+                let c = aes_gcm::AesGcm::<aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
+                    &subkey,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
                 c.decrypt(&nonce, ct)
                     .map_err(|_| anyhow::anyhow!("ss udp open"))?
             }
@@ -2700,15 +2716,21 @@ mod tests {
     }
 
     #[test]
-    fn aead2017_udp_roundtrip_local() {
-        let method = SsMethod::Aes128Gcm;
-        let pw = "secret";
-        let udp = SsAead2017Udp::new(method, pw);
-        let wire = udp.seal("8.8.8.8", 53, b"hi").unwrap();
-        let (h, p, data) = udp.open(&wire).unwrap();
-        assert_eq!(h, "8.8.8.8");
-        assert_eq!(p, 53);
-        assert_eq!(data, b"hi");
+    fn aead2017_udp_roundtrips_all_methods() {
+        for method in [
+            SsMethod::Aes128Gcm,
+            SsMethod::Aes192Gcm,
+            SsMethod::Aes256Gcm,
+            SsMethod::Chacha20IetfPoly1305,
+            SsMethod::XChacha20IetfPoly1305,
+        ] {
+            let udp = SsAead2017Udp::new(method, "secret");
+            let wire = udp.seal("8.8.8.8", 53, b"hi").unwrap();
+            let (host, port, data) = udp.open(&wire).unwrap();
+            assert_eq!(host, "8.8.8.8", "{method:?}");
+            assert_eq!(port, 53, "{method:?}");
+            assert_eq!(data, b"hi", "{method:?}");
+        }
     }
 }
 
