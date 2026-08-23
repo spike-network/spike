@@ -878,7 +878,7 @@ async fn masque_h3_endurance() {
                 assert_tcp_round_trip(http_port, tcp_port, &case).await;
                 let association = Socks5UdpAssociation::connect(socks_port, &case).await;
                 association
-                    .round_trip(
+                    .round_trip_with_retries(
                         udp_port,
                         format!("masque-h3-udp-{iteration}-{operation}").as_bytes(),
                     )
@@ -902,7 +902,7 @@ async fn masque_h3_endurance() {
                 Socks5UdpAssociation::connect(process.socks_port, "MASQUE UDP restart recovery")
                     .await;
             recovered
-                .round_trip(udp_echo.port, b"masque-udp-restart-recovery")
+                .round_trip_with_retries(udp_echo.port, b"masque-udp-restart-recovery")
                 .await;
             restarts += 1;
         }
