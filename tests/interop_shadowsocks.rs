@@ -21,16 +21,11 @@ struct CipherCase {
     port: u16,
 }
 
-const CIPHERS: [CipherCase; 7] = [
+const CIPHERS: [CipherCase; 6] = [
     CipherCase {
         method: "aes-128-gcm",
         password: "interop-password",
         port: 8388,
-    },
-    CipherCase {
-        method: "aes-192-gcm",
-        password: "interop-password",
-        port: 8408,
     },
     CipherCase {
         method: "aes-256-gcm",
@@ -107,7 +102,12 @@ const LEGACY_RUST_CIPHERS: [CipherCase; 9] = [
     },
 ];
 
-const LEGACY_LIBEV_CIPHERS: [CipherCase; 2] = [
+const LIBEV_CIPHERS: [CipherCase; 3] = [
+    CipherCase {
+        method: "aes-192-gcm",
+        password: "interop-password",
+        port: 8408,
+    },
     CipherCase {
         method: "salsa20",
         password: "interop-password",
@@ -320,8 +320,8 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     .unwrap();
     singbox.wait_for_tcp(8394, Duration::from_secs(20)).unwrap();
 
-    let legacy_libev = LEGACY_LIBEV_CIPHERS.map(|case| {
-        let service = start_legacy_libev(&network, case);
+    let libev = LIBEV_CIPHERS.map(|case| {
+        let service = start_libev(&network, case);
         service
             .wait_for_tcp(case.port, Duration::from_secs(20))
             .unwrap();
@@ -378,7 +378,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
         assert_udp_round_trip(udp_spike.socks_port, udp_echo.port, case.method).await;
     }
 
-    for (case, service) in LEGACY_LIBEV_CIPHERS.into_iter().zip(&legacy_libev) {
+    for (case, service) in LIBEV_CIPHERS.into_iter().zip(&libev) {
         let server_port = service.host_port(PublishedPort::tcp(case.port)).unwrap();
         let spike = SpikeProcess::start(case, server_port, None).await;
         assert_tcp_round_trip(spike.http_port, case.method).await;
@@ -467,7 +467,7 @@ async fn shadowsocks_2017_2022_and_simple_obfs_interoperate() {
     );
     let shadowsocks_log = std::fs::read_to_string(shadowsocks.stop().unwrap()).unwrap();
     assert!(shadowsocks_log.contains("ssserver-rust:v1.24.0@sha256:"));
-    for service in legacy_libev {
+    for service in libev {
         let log = std::fs::read_to_string(service.stop().unwrap()).unwrap();
         assert!(
             log.contains("shadowsocks/shadowsocks-libev:v3.3.5@sha256:"),
@@ -701,7 +701,7 @@ fn start_simple_obfs(network: &DockerNetwork, mode: &str, port: u16) -> DockerSe
     .unwrap()
 }
 
-fn start_legacy_libev(network: &DockerNetwork, case: CipherCase) -> DockerService {
+fn start_libev(network: &DockerNetwork, case: CipherCase) -> DockerService {
     DockerService::start(
         DockerServiceSpec::new(
             format!("shadowsocks-libev-{}", case.method),
