@@ -77,12 +77,12 @@ readonly cases=(
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_endurance|tcp,udp,restart,netem"
     "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_endurance|tcp,udp,restart,netem"
     "anytls|anytls|interop-anytls|interop_anytls|anytls_mux_uot_endurance|tcp,udp,mux,slow-consumer,restart"
-    "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_interoperates|udp"
-    "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_interoperates|tcp,long-connection"
-    "doh|dns|interop-dns|interop_dns|doh_reference_server_interoperates|tcp"
-    "dot|dns|interop-dns|interop_dns|dot_reference_server_interoperates|tcp"
-    "doq|dns|interop-dns|interop_dns|doq_reference_server_interoperates|udp"
-    "doh3|dns|interop-dns|interop_dns|doh3_reference_server_interoperates|udp"
+    "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_endurance|udp,concurrency,restart,netem"
+    "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_endurance|tcp,long-connection,concurrency,restart"
+    "doh|dns|interop-dns|interop_dns|doh_reference_server_endurance|tcp,mux,concurrency,restart"
+    "dot|dns|interop-dns|interop_dns|dot_reference_server_endurance|tcp,long-connection,concurrency,restart"
+    "doq|dns|interop-dns|interop_dns|doq_reference_server_endurance|udp,mux,concurrency,restart,netem"
+    "doh3|dns|interop-dns|interop_dns|doh3_reference_server_endurance|udp,mux,concurrency,restart,netem"
 )
 
 usage() {

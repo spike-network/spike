@@ -3,7 +3,7 @@
 #[path = "support/interop.rs"]
 mod interop;
 
-use interop::{DockerService, DockerServiceSpec, PublishedPort};
+use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -140,7 +140,13 @@ impl TestFiles {
         }
     }
 
-    fn write_profile(&self, transport: DedicatedDnsTransport, endpoint: &str, dns_port: u16) {
+    fn write_profile(
+        &self,
+        transport: DedicatedDnsTransport,
+        endpoint: &str,
+        dns_port: u16,
+        always_real_ip: &str,
+    ) {
         std::fs::write(
             &self.profile,
             format!(
@@ -151,7 +157,7 @@ impl TestFiles {
                  {}\n\
                  encrypted-dns-skip-cert-verification = true\n\
                  read-etc-hosts = false\n\
-                 always-real-ip = {ANSWER_NAME}\n\
+                 always-real-ip = {always_real_ip}\n\
                  [Rule]\n\
                  FINAL,DIRECT\n",
                 transport.profile_setting(endpoint),
@@ -176,7 +182,7 @@ struct SpikeProcess {
 
 impl SpikeProcess {
     async fn start(profile: &std::path::Path, dns_address: SocketAddr) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args(["run", "--file"])
             .arg(profile)
             .stdin(Stdio::null())
@@ -241,6 +247,42 @@ async fn dns_over_tcp_reference_server_interoperates() {
     reference_server_interoperates(DedicatedDnsTransport::PlainTcp).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn dns_over_udp_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::PlainUdp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn dns_over_tcp_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::PlainTcp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn doh_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::Doh).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn dot_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::Dot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn doq_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::Doq).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Docker; run only through the opt-in endurance runner"]
+async fn doh3_reference_server_endurance() {
+    reference_server_endures(DedicatedDnsTransport::Doh3).await;
+}
+
 async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
     let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
         .await
@@ -284,6 +326,7 @@ async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
         transport,
         &transport.endpoint(endpoint_address.port()),
         dns_port,
+        ANSWER_NAME,
     );
     let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
     let _spike = SpikeProcess::start(&files.profile, dns_address).await;
@@ -306,6 +349,146 @@ async fn reference_server_interoperates(transport: DedicatedDnsTransport) {
     assert!(log.contains("adguard/dnsproxy:v0.83.2@sha256:"), "{log}");
 }
 
+async fn reference_server_endures(transport: DedicatedDnsTransport) {
+    let origin = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
+        .await
+        .unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    let origin_task = tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        loop {
+            let Ok((length, peer)) = origin.recv_from(&mut packet).await else {
+                return;
+            };
+            let response = a_response(&packet[..length], ANSWER_ADDRESS);
+            if origin.send_to(&response, peer).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let dns_port = reserve_dns_port();
+    let reference_port = reserve_dns_port();
+    let files = TestFiles::new();
+    let network =
+        DockerNetwork::start(&format!("dns-{}-endurance", transport.label()), false).unwrap();
+    let mut service = DockerService::start(
+        DockerServiceSpec::new(
+            format!("{}-endurance-reference", transport.label()),
+            interop::reference_image("dnsproxy").unwrap(),
+        )
+        .network(&network)
+        .publish_host(
+            transport.published_port(),
+            Ipv4Addr::LOCALHOST.to_string(),
+            reference_port,
+        )
+        .extra_host("origin.example.test", network.host_gateway().unwrap())
+        .mount_read_only(&files.certificate, "/config/server.crt")
+        .mount_read_only(&files.key, "/config/server.key")
+        .command(transport.server_command(origin_port)),
+    )
+    .unwrap();
+    let endpoint_address = wait_for_reference(&service, transport);
+
+    files.write_profile(
+        transport,
+        &transport.endpoint(endpoint_address.port()),
+        dns_port,
+        &format!("*.{ANSWER_NAME}"),
+    );
+    let dns_address = SocketAddr::from((Ipv4Addr::LOCALHOST, dns_port));
+    let spike = SpikeProcess::start(&files.profile, dns_address).await;
+    let concurrency = interop::soak_concurrency();
+    assert!(
+        concurrency <= usize::from(u16::MAX),
+        "DNS endurance concurrency exceeds the transaction ID space"
+    );
+    let restart_every = interop::soak_restart_every();
+    let mut schedule = interop::SoakSchedule::start().await;
+    let mut restarts = 0usize;
+
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let name = format!("query-{iteration}-{operation}.{ANSWER_NAME}");
+            let transaction_id = u16::try_from(operation + 1).unwrap();
+            operations.spawn(async move {
+                assert_dns_round_trip_with_retries(dns_address, &name, transaction_id).await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+        schedule.complete_iteration();
+
+        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
+            service.restart().unwrap();
+            let restarted_address = wait_for_reference(&service, transport);
+            assert_eq!(
+                restarted_address.port(),
+                endpoint_address.port(),
+                "{} reference restart changed its published port",
+                transport.label()
+            );
+            let recovery_name = format!("recovery-{restarts}.{ANSWER_NAME}");
+            assert_dns_round_trip_with_retries(dns_address, &recovery_name, u16::MAX).await;
+            restarts += 1;
+        }
+        schedule.begin_measurement_if_ready().await;
+    }
+
+    let iterations = schedule.iteration();
+    assert!(restarts > 0 || iterations <= restart_every);
+    schedule.finish().await;
+    drop(spike);
+    origin_task.abort();
+    let log = std::fs::read_to_string(service.stop().unwrap()).unwrap();
+    assert!(log.contains("adguard/dnsproxy:v0.83.2@sha256:"), "{log}");
+}
+
+fn wait_for_reference(service: &DockerService, transport: DedicatedDnsTransport) -> SocketAddr {
+    match transport {
+        DedicatedDnsTransport::PlainTcp
+        | DedicatedDnsTransport::Doh
+        | DedicatedDnsTransport::Dot => service
+            .wait_for_tcp(transport.port(), Duration::from_secs(30))
+            .unwrap(),
+        DedicatedDnsTransport::PlainUdp
+        | DedicatedDnsTransport::Doh3
+        | DedicatedDnsTransport::Doq => service
+            .wait_for_udp(transport.port(), Duration::from_secs(30))
+            .unwrap(),
+    }
+}
+
+async fn assert_dns_round_trip_with_retries(
+    dns_address: SocketAddr,
+    name: &str,
+    transaction_id: u16,
+) {
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let request = query_with_id(name, transaction_id);
+    let mut response = [0u8; 4096];
+    let mut last_response = None;
+    for _ in 0..3 {
+        client.send_to(&request, dns_address).await.unwrap();
+        if let Ok(Ok((length, peer))) =
+            tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut response)).await
+        {
+            assert_eq!(peer, dns_address);
+            if length >= 4 && response[length - 4..length] == ANSWER_ADDRESS.octets() {
+                return;
+            }
+            last_response = Some(response[..length].to_vec());
+        }
+    }
+    panic!(
+        "Spike did not return the expected DNS answer for {name} after retries; last packet={last_response:02x?}"
+    );
+}
+
 fn reserve_dns_port() -> u16 {
     let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = tcp.local_addr().unwrap().port();
@@ -316,7 +499,12 @@ fn reserve_dns_port() -> u16 {
 }
 
 fn query(name: &str) -> Vec<u8> {
-    let mut query = vec![0x51, 0x92, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    query_with_id(name, 0x5192)
+}
+
+fn query_with_id(name: &str, transaction_id: u16) -> Vec<u8> {
+    let mut query = transaction_id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
     for label in name.split('.') {
         query.push(label.len() as u8);
         query.extend_from_slice(label.as_bytes());
