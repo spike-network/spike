@@ -17,7 +17,7 @@ use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
     Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,
 };
-use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpConn};
+use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpLease};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
 use crate::runtime::router::classify_udp_protocol;
@@ -2648,7 +2648,16 @@ async fn run_outbound_session(
                 server_cert_verify_name,
                 port_hopping,
             };
-            session_tuic(reply_sink, cfg, underlying, opts, rx, idle_timeout).await
+            session_tuic(
+                reply_sink,
+                cfg,
+                underlying,
+                reuse_scope,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
         }
         Outbound::Snell {
             server,
@@ -4636,13 +4645,16 @@ async fn session_tuic(
     reply_sink: UdpReplySink,
     cfg: TuicConfig,
     underlying: Option<PolicyDatagram>,
+    reuse_scope: String,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut conn = match underlying {
-        Some(underlying) => TuicUdpConn::connect_over_policy(&cfg, opts, underlying).await?,
-        None => TuicUdpConn::connect(&cfg, opts).await?,
+        Some(underlying) => {
+            TuicUdpLease::connect_over_policy(&cfg, opts, &reuse_scope, underlying).await?
+        }
+        None => TuicUdpLease::connect(&cfg, opts, &reuse_scope).await?,
     };
     loop {
         tokio::select! {
@@ -4668,6 +4680,7 @@ async fn session_tuic(
             }
         }
     }
+    conn.release();
     Ok(())
 }
 
