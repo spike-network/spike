@@ -1033,8 +1033,10 @@ impl DockerService {
     }
 
     pub fn stop(mut self) -> Result<PathBuf> {
+        let stop_result = self.stop_container();
         let log_result = self.capture_logs();
         let remove_result = self.remove_container();
+        stop_result?;
         log_result?;
         remove_result?;
         Ok(self.log_path.clone())
@@ -1115,6 +1117,14 @@ impl DockerService {
             .with_context(|| format!("write interop log {}", self.log_path.display()))?;
         self.logs_captured = true;
         Ok(())
+    }
+
+    fn stop_container(&self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        let output = docker_output(["stop", "--time", "10", self.container_id.as_str()])?;
+        ensure_command_success("docker stop", &output)
     }
 
     fn remove_container(&mut self) -> Result<()> {
