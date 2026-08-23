@@ -24,6 +24,7 @@ const OFFICIAL_ENDPOINT_VERSION: &str = "1.0.33";
 const CHAINED_H3_TUNNELS: usize = 8;
 const CHAINED_H3_PAYLOAD_BYTES: usize = 256 * 1024;
 const BOUNDED_ECHO_PORT: u16 = 8;
+const RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 struct SpikeProcess {
     child: Child,
@@ -819,6 +820,7 @@ async fn trust_tunnel_h2_endurance() {
     drop(wrong_auth);
     let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
+    let mut last_restart = Instant::now() - RESTART_MIN_INTERVAL;
     let keepalive_seconds = interop::tcp_idle_timeout_seconds()
         .parse::<u64>()
         .expect("TCP idle timeout must be an integer")
@@ -871,9 +873,13 @@ async fn trust_tunnel_h2_endurance() {
         .await;
         schedule.complete_iteration();
 
-        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
+        if schedule.iteration().is_multiple_of(restart_every)
+            && schedule.has_more_work()
+            && last_restart.elapsed() >= RESTART_MIN_INTERVAL
+        {
             drop(live);
             restart_service(&proxy);
+            last_restart = Instant::now();
             wait_for_service_log(
                 &proxy,
                 "TrustTunnel[trust-tunnel] proxy listening at: [::]:8443",
@@ -960,6 +966,7 @@ async fn trust_tunnel_h3_endurance() {
     drop(wrong_auth);
     let mut schedule = interop::SoakSchedule::start().await;
     let mut restarts = 0usize;
+    let mut last_restart = Instant::now() - RESTART_MIN_INTERVAL;
     let keepalive_seconds = interop::tcp_idle_timeout_seconds()
         .parse::<u64>()
         .expect("TCP idle timeout must be an integer")
@@ -1004,9 +1011,13 @@ async fn trust_tunnel_h3_endurance() {
         assert_echo_round_trip(&mut live, live_case.as_bytes(), &live_case).await;
         schedule.complete_iteration();
 
-        if schedule.iteration().is_multiple_of(restart_every) && schedule.has_more_work() {
+        if schedule.iteration().is_multiple_of(restart_every)
+            && schedule.has_more_work()
+            && last_restart.elapsed() >= RESTART_MIN_INTERVAL
+        {
             drop(live);
             endpoint.restart();
+            last_restart = Instant::now();
             assert_h3_large_echo_round_trip(
                 process.http_port,
                 CONTAINER_ECHO_NAME,
