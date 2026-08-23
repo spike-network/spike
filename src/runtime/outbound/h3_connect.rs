@@ -22,7 +22,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -91,6 +91,8 @@ pub(crate) struct H3Session {
     datagram_driver: tokio::task::JoinHandle<()>,
     datagram_flows: DatagramFlows,
     dead: Arc<AtomicBool>,
+    retiring: AtomicBool,
+    users: AtomicUsize,
     streams: Arc<Semaphore>,
     headers: Vec<ProxyHeader>,
     authorization: Option<http::HeaderValue>,
@@ -99,6 +101,7 @@ pub(crate) struct H3Session {
 
 impl Drop for H3Session {
     fn drop(&mut self) {
+        self.retire("session dropped");
         self.driver.abort();
         self.datagram_driver.abort();
     }
@@ -472,6 +475,12 @@ impl H3SessionPool {
     }
 
     async fn remove(&self, target: &Arc<H3Session>) {
+        // A failed pooled request can have concurrent users holding the same
+        // Arc. Removing only the cache entry leaves Quinn's endpoint alive
+        // until its idle timeout, so every reference restart can accumulate a
+        // new generation of UDP sockets. Close the invalid transport first;
+        // all concurrent users then fail promptly and rebuild from the pool.
+        target.retire_when_idle();
         self.sessions
             .lock()
             .await
@@ -572,6 +581,8 @@ impl H3Session {
             datagram_driver,
             datagram_flows,
             dead,
+            retiring: AtomicBool::new(false),
+            users: AtomicUsize::new(0),
             streams: Arc::new(Semaphore::new(if config.max_streams == 0 {
                 DEFAULT_MAX_STREAMS
             } else {
@@ -590,7 +601,9 @@ impl H3Session {
     }
 
     fn alive(&self) -> bool {
-        !self.dead.load(Ordering::Acquire) && self.connection.close_reason().is_none()
+        !self.dead.load(Ordering::Acquire)
+            && !self.retiring.load(Ordering::Acquire)
+            && self.connection.close_reason().is_none()
     }
 
     async fn open_stream(
@@ -600,6 +613,7 @@ impl H3Session {
         timeout: Duration,
     ) -> Result<H3ConnectStream> {
         self.apply_request_headers(&mut request)?;
+        let session = H3SessionLease::acquire(Arc::clone(self))?;
         let mut sender = self.sender.clone();
         let mut request_stream =
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
@@ -621,11 +635,7 @@ impl H3Session {
             return Err(ConnectStatusError(response.status()).into());
         }
         self.activate_port_hopping();
-        Ok(H3ConnectStream::new(
-            request_stream,
-            permit,
-            Arc::clone(self),
-        ))
+        Ok(H3ConnectStream::new(request_stream, permit, session))
     }
 
     async fn open_connect_udp(
@@ -635,6 +645,7 @@ impl H3Session {
         timeout: Duration,
     ) -> Result<H3ConnectUdp> {
         self.apply_request_headers(&mut request)?;
+        let session = H3SessionLease::acquire(Arc::clone(self))?;
         let mut sender = self.sender.clone();
         let mut request_stream =
             match tokio::time::timeout(timeout, sender.send_request(request)).await {
@@ -693,7 +704,7 @@ impl H3Session {
         Ok(H3ConnectUdp {
             guard: Arc::new(H3DatagramFlow {
                 quarter_stream_id,
-                session: Arc::clone(self),
+                session,
                 _permit: permit,
                 control_task,
             }),
@@ -724,9 +735,33 @@ impl H3Session {
     }
 
     fn retire(&self, reason: &'static str) {
+        self.retiring.store(true, Ordering::Release);
         self.dead.store(true, Ordering::Release);
         self.connection
             .close(quinn::VarInt::from_u32(0x10c), reason.as_bytes());
+    }
+
+    fn retire_when_idle(&self) {
+        self.retiring.store(true, Ordering::Release);
+        if self.users.load(Ordering::Acquire) == 0 {
+            self.connection.close(
+                quinn::VarInt::from_u32(0x10c),
+                b"pooled HTTP/3 session invalidated",
+            );
+        }
+    }
+
+    fn release_user(&self) {
+        let previous = self.users.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "HTTP/3 session user count underflow");
+        if previous == 1
+            && (self.retiring.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire))
+        {
+            self.connection.close(
+                quinn::VarInt::from_u32(0x10c),
+                b"retired HTTP/3 session became idle",
+            );
+        }
     }
 
     async fn wait_for_datagram_support(&self, timeout: Duration) -> Result<()> {
@@ -801,7 +836,7 @@ fn spawn_datagram_driver(
 
 struct H3DatagramFlow {
     quarter_stream_id: u64,
-    session: Arc<H3Session>,
+    session: H3SessionLease,
     _permit: OwnedSemaphorePermit,
     control_task: tokio::task::JoinHandle<()>,
 }
@@ -989,11 +1024,11 @@ pub(crate) struct H3ConnectStream {
     shutdown_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_complete: bool,
     _permit: OwnedSemaphorePermit,
-    _session: Arc<H3Session>,
+    _session: H3SessionLease,
 }
 
 impl H3ConnectStream {
-    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: Arc<H3Session>) -> Self {
+    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
         let (mut send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
         let (write_tx, mut write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let write_task = tokio::spawn(async move {
@@ -1057,6 +1092,43 @@ impl H3ConnectStream {
             _permit: permit,
             _session: session,
         }
+    }
+}
+
+struct H3SessionLease {
+    session: Arc<H3Session>,
+}
+
+impl H3SessionLease {
+    fn acquire(session: Arc<H3Session>) -> Result<Self> {
+        if !session.alive() {
+            anyhow::bail!("HTTP/3 session retired before request registration");
+        }
+        session.users.fetch_add(1, Ordering::AcqRel);
+        if !session.alive() {
+            session.release_user();
+            anyhow::bail!("HTTP/3 session retired during request registration");
+        }
+        Ok(Self { session })
+    }
+
+    #[cfg(test)]
+    fn session(&self) -> &Arc<H3Session> {
+        &self.session
+    }
+}
+
+impl std::ops::Deref for H3SessionLease {
+    type Target = H3Session;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl Drop for H3SessionLease {
+    fn drop(&mut self) {
+        self.session.release_user();
     }
 }
 
@@ -1392,6 +1464,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_session_closes_transport_with_concurrent_owner() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (connected_tx, connected_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let incoming = endpoint.accept().await.expect("client did not connect");
+                let connection = incoming.await.expect("QUIC handshake failed");
+                let connection_guard = connection.clone();
+                let _h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                        .await
+                        .unwrap();
+                connected_tx.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), connection_guard.closed())
+                    .await
+                    .expect("retired HTTP/3 transport stayed open");
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 2,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let session = Arc::new(
+                H3Session::connect(
+                    &config,
+                    crate::runtime::outbound::DialOptions::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            connected_rx.await.unwrap();
+
+            let concurrent_owner = Arc::clone(&session);
+            let pool = H3SessionPool::default();
+            pool.sessions.lock().await.push_back(session);
+            pool.remove(&concurrent_owner).await;
+
+            server.await.unwrap();
+            drop(concurrent_owner);
+        })
+        .await
+        .expect("HTTP/3 retirement test timed out");
+    }
+
+    #[tokio::test]
     async fn rebuilds_h3_session_after_request_transport_failure() {
         tokio::time::timeout(Duration::from_secs(8), async {
             let endpoint = test_endpoint();
@@ -1627,6 +1758,9 @@ mod tests {
                     .unwrap();
 
                 established_task.await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), first_guard.closed())
+                    .await
+                    .expect("retired HTTP/3 session stayed open after its last stream");
                 (
                     endpoint,
                     first_guard,
@@ -1678,6 +1812,7 @@ mod tests {
             let mut echoed = Vec::new();
             established.read_to_end(&mut echoed).await.unwrap();
             assert_eq!(echoed, b"still-alive");
+            drop(established);
             drop(replacement);
             server.await.unwrap();
         })
@@ -1916,7 +2051,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let session = Arc::clone(&dns_tunnel.guard.session);
+            let session = Arc::clone(dns_tunnel.guard.session.session());
             assert_eq!(session.streams.available_permits(), DEFAULT_MAX_STREAMS - 2);
             assert_eq!(session.datagram_flows.read().unwrap().len(), 2);
             let (dns_writer, mut dns_reader) = dns_tunnel.split();
