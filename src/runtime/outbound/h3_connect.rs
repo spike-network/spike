@@ -98,6 +98,7 @@ pub(crate) struct H3Session {
     retiring: AtomicBool,
     users: AtomicUsize,
     usage_epoch: AtomicU64,
+    pool_generation: AtomicU64,
     surplus_reap_scheduled: AtomicBool,
     streams: Arc<Semaphore>,
     stream_capacity: usize,
@@ -118,6 +119,7 @@ impl Drop for H3Session {
 struct H3SessionPool {
     sessions: AsyncMutex<VecDeque<Arc<H3Session>>>,
     creation: AsyncMutex<()>,
+    generation: AtomicU64,
 }
 
 static SESSION_CACHE: OnceLock<SessionCache<H3SessionKey, H3SessionPool>> = OnceLock::new();
@@ -310,7 +312,7 @@ impl H3SessionPool {
                 Err(error)
             }
             Err(error) => {
-                self.remove(&session).await;
+                self.invalidate_transport_generation(&session).await;
                 let (replacement, permit, reused) = self
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
@@ -335,7 +337,7 @@ impl H3SessionPool {
                 };
                 if policy_transport {
                     if !replacement.alive() {
-                        self.remove(&replacement).await;
+                        self.invalidate_transport_generation(&replacement).await;
                         return Err(replacement_error)
                             .with_context(|| format!("HTTP/3 replacement after: {error:#}"));
                     }
@@ -355,9 +357,9 @@ impl H3SessionPool {
                     {
                         Ok(stream) => Ok(stream),
                         Err(retry_error) => {
-                            if retry_error.downcast_ref::<ConnectStatusError>().is_none()
-                                || !replacement.alive()
-                            {
+                            if retry_error.downcast_ref::<ConnectStatusError>().is_none() {
+                                self.invalidate_transport_generation(&replacement).await;
+                            } else if !replacement.alive() {
                                 self.remove(&replacement).await;
                             }
                             Err(retry_error).with_context(|| {
@@ -369,7 +371,7 @@ impl H3SessionPool {
                     };
                 }
 
-                self.remove(&replacement).await;
+                self.invalidate_transport_generation(&replacement).await;
                 let mut no_datagram = None;
                 let (retry_session, retry_permit, _) = self
                     .reserve_or_connect(config, opts, &mut no_datagram, false)
@@ -391,9 +393,9 @@ impl H3SessionPool {
                 {
                     Ok(stream) => Ok(stream),
                     Err(retry_error) => {
-                        if retry_error.downcast_ref::<ConnectStatusError>().is_none()
-                            || !retry_session.alive()
-                        {
+                        if retry_error.downcast_ref::<ConnectStatusError>().is_none() {
+                            self.invalidate_transport_generation(&retry_session).await;
+                        } else if !retry_session.alive() {
                             self.remove(&retry_session).await;
                         }
                         Err(retry_error).with_context(|| {
@@ -433,15 +435,35 @@ impl H3SessionPool {
                 Err(error)
             }
             Err(error) => {
-                self.remove(&session).await;
+                self.invalidate_transport_generation(&session).await;
                 let (replacement, permit, reused) = self
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
-                replacement
+                match replacement
                     .open_connect_udp(retry_request, permit, open_timeout, Arc::downgrade(self))
                     .await
-                    .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))
+                {
+                    Ok(flow) => Ok(flow),
+                    Err(replacement_error)
+                        if replacement_error
+                            .downcast_ref::<ConnectStatusError>()
+                            .is_some() =>
+                    {
+                        if !replacement.alive() {
+                            self.remove(&replacement).await;
+                        }
+                        Err(replacement_error).with_context(|| {
+                            format!("HTTP/3 CONNECT-UDP replacement after: {error:#}")
+                        })
+                    }
+                    Err(replacement_error) => {
+                        self.invalidate_transport_generation(&replacement).await;
+                        Err(replacement_error).with_context(|| {
+                            format!("HTTP/3 CONNECT-UDP replacement after: {error:#}")
+                        })
+                    }
+                }
             }
         }
     }
@@ -466,8 +488,10 @@ impl H3SessionPool {
             anyhow::bail!("HTTP/3 policy transport needs a fresh underlying datagram");
         }
 
+        let generation = self.generation.load(Ordering::Acquire);
         let session =
             Arc::new(H3Session::connect(config, opts, datagram.take(), policy_transport).await?);
+        session.pool_generation.store(generation, Ordering::Release);
         let permit = Arc::clone(&session.streams)
             .try_acquire_owned()
             .context("reserve new HTTP/3 stream capacity")?;
@@ -505,6 +529,44 @@ impl H3SessionPool {
             .lock()
             .await
             .retain(|session| !Arc::ptr_eq(session, target));
+    }
+
+    async fn invalidate_transport_generation(&self, failed: &Arc<H3Session>) {
+        let failed_generation = failed.pool_generation.load(Ordering::Acquire);
+        let stale = {
+            let _creation = self.creation.lock().await;
+            if self
+                .generation
+                .compare_exchange(
+                    failed_generation,
+                    failed_generation.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                failed.retire_when_idle();
+                return;
+            }
+
+            let mut sessions = self.sessions.lock().await;
+            let mut retained = VecDeque::with_capacity(sessions.len());
+            let mut stale = Vec::new();
+            while let Some(session) = sessions.pop_front() {
+                if session.pool_generation.load(Ordering::Acquire) == failed_generation {
+                    stale.push(session);
+                } else {
+                    retained.push_back(session);
+                }
+            }
+            *sessions = retained;
+            stale
+        };
+
+        for session in stale {
+            session.retire_when_idle();
+        }
+        failed.retire_when_idle();
     }
 
     fn schedule_surplus_reap(self: &Arc<Self>, session: Arc<H3Session>, usage_epoch: u64) {
@@ -658,6 +720,7 @@ impl H3Session {
             retiring: AtomicBool::new(false),
             users: AtomicUsize::new(0),
             usage_epoch: AtomicU64::new(0),
+            pool_generation: AtomicU64::new(0),
             surplus_reap_scheduled: AtomicBool::new(false),
             streams: Arc::new(Semaphore::new(stream_capacity)),
             stream_capacity,
@@ -1608,6 +1671,90 @@ mod tests {
         })
         .await
         .expect("HTTP/3 retirement test timed out");
+    }
+
+    #[tokio::test]
+    async fn invalidating_transport_generation_retires_pooled_siblings() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut connections = Vec::new();
+                let mut h3_connections = Vec::new();
+                for _ in 0..2 {
+                    let incoming = endpoint.accept().await.expect("client did not connect");
+                    let connection = incoming.await.expect("QUIC handshake failed");
+                    connections.push(connection.clone());
+                    h3_connections.push(
+                        h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(
+                            connection,
+                        ))
+                        .await
+                        .unwrap(),
+                    );
+                }
+                ready_tx.send(()).unwrap();
+                for connection in &connections {
+                    tokio::time::timeout(Duration::from_secs(2), connection.closed())
+                        .await
+                        .expect("invalidated HTTP/3 sibling stayed open");
+                }
+                (endpoint, h3_connections)
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 2,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let first = Arc::new(
+                H3Session::connect(
+                    &config,
+                    crate::runtime::outbound::DialOptions::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            let second = Arc::new(
+                H3Session::connect(
+                    &config,
+                    crate::runtime::outbound::DialOptions::default(),
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            ready_rx.await.unwrap();
+
+            let pool = H3SessionPool::default();
+            pool.sessions
+                .lock()
+                .await
+                .extend([Arc::clone(&first), Arc::clone(&second)]);
+            pool.invalidate_transport_generation(&first).await;
+
+            assert_eq!(pool.generation.load(Ordering::Acquire), 1);
+            assert!(pool.sessions.lock().await.is_empty());
+            assert!(!first.alive());
+            assert!(!second.alive());
+            server.await.unwrap();
+        })
+        .await
+        .expect("HTTP/3 generation invalidation test timed out");
     }
 
     #[tokio::test]
