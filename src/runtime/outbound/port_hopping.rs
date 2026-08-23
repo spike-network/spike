@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -66,10 +66,16 @@ impl PortHoppingConfig {
     }
 
     pub(crate) fn schedule(&self) -> PortHoppingSchedule {
+        let schedule = self.paused_schedule();
+        schedule.activate();
+        schedule
+    }
+
+    pub(crate) fn paused_schedule(&self) -> PortHoppingSchedule {
         PortHoppingSchedule {
             ports: Arc::clone(&self.ports),
             interval: self.interval,
-            started: Instant::now(),
+            activated_at: Arc::new(OnceLock::new()),
             initial_index: rand::rng().random_range(0..self.ports.len()),
         }
     }
@@ -100,13 +106,22 @@ fn parse_port(value: &str) -> Result<u16> {
 pub(crate) struct PortHoppingSchedule {
     ports: Arc<[u16]>,
     interval: Duration,
-    started: Instant,
+    activated_at: Arc<OnceLock<Instant>>,
     initial_index: usize,
 }
 
 impl PortHoppingSchedule {
+    pub(crate) fn activate(&self) {
+        let _ = self.activated_at.set(Instant::now());
+    }
+
     pub(crate) fn current_port(&self) -> u16 {
-        self.port_at(self.started.elapsed())
+        self.port_at(
+            self.activated_at
+                .get()
+                .map(Instant::elapsed)
+                .unwrap_or(Duration::ZERO),
+        )
     }
 
     fn port_at(&self, elapsed: Duration) -> u16 {
@@ -229,11 +244,24 @@ mod tests {
         let schedule = PortHoppingSchedule {
             ports: Arc::clone(&config.ports),
             interval: config.interval,
-            started: Instant::now(),
+            activated_at: Arc::new(OnceLock::new()),
             initial_index: 1,
         };
         assert_eq!(schedule.port_at(Duration::ZERO), 2000);
         assert_eq!(schedule.port_at(Duration::from_secs(10)), 3000);
         assert_eq!(schedule.port_at(Duration::from_secs(20)), 1000);
+    }
+
+    #[test]
+    fn paused_schedule_keeps_its_initial_port_until_activation() {
+        let config = PortHoppingConfig::parse("1000;2000", Some("1")).unwrap();
+        let schedule = config.paused_schedule();
+        let initial = schedule.current_port();
+        assert_eq!(schedule.current_port(), initial);
+        assert!(schedule.activated_at.get().is_none());
+
+        schedule.activate();
+        assert!(schedule.activated_at.get().is_some());
+        assert_eq!(schedule.current_port(), initial);
     }
 }

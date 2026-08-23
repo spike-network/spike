@@ -5,7 +5,7 @@
 //! driver lifecycle, bounded session reuse, and a byte-stream adapter for an
 //! accepted CONNECT response body.
 
-use crate::runtime::outbound::port_hopping::PortHoppingConfig;
+use crate::runtime::outbound::port_hopping::{PortHoppingConfig, PortHoppingSchedule};
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
@@ -94,6 +94,7 @@ pub(crate) struct H3Session {
     streams: Arc<Semaphore>,
     headers: Vec<ProxyHeader>,
     authorization: Option<http::HeaderValue>,
+    port_hopping: Option<PortHoppingSchedule>,
 }
 
 impl Drop for H3Session {
@@ -281,6 +282,7 @@ impl H3SessionPool {
         policy_transport: bool,
     ) -> Result<H3ConnectStream> {
         let retry_request = clone_request(&request)?;
+        let retry_on_replacement = clone_request(&request)?;
         let mut datagram = datagram;
         let (session, permit, reused) = self
             .reserve_or_connect(config, opts, &mut datagram, policy_transport)
@@ -300,10 +302,84 @@ impl H3SessionPool {
                     .reserve_or_connect(config, opts, &mut datagram, policy_transport)
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
-                replacement
+                let replacement_error = match replacement
                     .open_stream(retry_request, permit, open_timeout)
                     .await
-                    .with_context(|| format!("HTTP/3 replacement after: {error:#}"))
+                {
+                    Ok(stream) => return Ok(stream),
+                    Err(replacement_error)
+                        if replacement_error
+                            .downcast_ref::<ConnectStatusError>()
+                            .is_some() =>
+                    {
+                        if !replacement.alive() {
+                            self.remove(&replacement).await;
+                        }
+                        return Err(replacement_error)
+                            .with_context(|| format!("HTTP/3 replacement after: {error:#}"));
+                    }
+                    Err(replacement_error) => replacement_error,
+                };
+                if policy_transport {
+                    if !replacement.alive() {
+                        self.remove(&replacement).await;
+                        return Err(replacement_error)
+                            .with_context(|| format!("HTTP/3 replacement after: {error:#}"));
+                    }
+
+                    let retry_permit = Arc::clone(&replacement.streams)
+                        .try_acquire_owned()
+                        .context("reserve HTTP/3 replacement request retry capacity")?;
+                    let retry_timeout = session_open_timeout(opts.timeout, true);
+                    return match replacement
+                        .open_stream(retry_on_replacement, retry_permit, retry_timeout)
+                        .await
+                    {
+                        Ok(stream) => Ok(stream),
+                        Err(retry_error) => {
+                            if retry_error.downcast_ref::<ConnectStatusError>().is_none()
+                                || !replacement.alive()
+                            {
+                                self.remove(&replacement).await;
+                            }
+                            Err(retry_error).with_context(|| {
+                                format!(
+                                    "HTTP/3 replacement request retry after: {error:#}; replacement failed: {replacement_error:#}"
+                                )
+                            })
+                        }
+                    };
+                }
+
+                self.remove(&replacement).await;
+                let mut no_datagram = None;
+                let (retry_session, retry_permit, _) = self
+                    .reserve_or_connect(config, opts, &mut no_datagram, false)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "HTTP/3 second replacement after: {error:#}; replacement failed: {replacement_error:#}"
+                        )
+                    })?;
+                let retry_timeout = session_open_timeout(opts.timeout, true);
+                match retry_session
+                    .open_stream(retry_on_replacement, retry_permit, retry_timeout)
+                    .await
+                {
+                    Ok(stream) => Ok(stream),
+                    Err(retry_error) => {
+                        if retry_error.downcast_ref::<ConnectStatusError>().is_none()
+                            || !retry_session.alive()
+                        {
+                            self.remove(&retry_session).await;
+                        }
+                        Err(retry_error).with_context(|| {
+                            format!(
+                                "HTTP/3 second replacement request after: {error:#}; replacement failed: {replacement_error:#}"
+                            )
+                        })
+                    }
+                }
             }
         }
     }
@@ -443,7 +519,7 @@ impl H3Session {
         let hopping = config
             .port_hopping
             .as_ref()
-            .map(PortHoppingConfig::schedule);
+            .map(PortHoppingConfig::paused_schedule);
         let port = hopping
             .as_ref()
             .map(|schedule| schedule.current_port())
@@ -460,7 +536,7 @@ impl H3Session {
                 PolicyUdpSocket::new(datagram, config.server.clone(), peer);
             socket
         });
-        let mut endpoint = make_endpoint(socket, peer, hopping, opts)?;
+        let mut endpoint = make_endpoint(socket, peer, hopping.clone(), opts)?;
         endpoint.set_default_client_config(make_client_config(
             config,
             disable_sni,
@@ -509,6 +585,7 @@ impl H3Session {
                 http::HeaderValue::from_str(&format!("Basic {encoded}"))
                     .expect("base64 credentials always form a valid header")
             }),
+            port_hopping: hopping,
         })
     }
 
@@ -543,6 +620,7 @@ impl H3Session {
         if !response.status().is_success() {
             return Err(ConnectStatusError(response.status()).into());
         }
+        self.activate_port_hopping();
         Ok(H3ConnectStream::new(
             request_stream,
             permit,
@@ -594,6 +672,7 @@ impl H3Session {
             self.remove_datagram_flow(quarter_stream_id);
             return Err(error);
         }
+        self.activate_port_hopping();
         let control_task = tokio::spawn(async move {
             loop {
                 match request_stream.recv_data().await {
@@ -636,6 +715,12 @@ impl H3Session {
             request.headers_mut().insert(name, value);
         }
         Ok(())
+    }
+
+    fn activate_port_hopping(&self) {
+        if let Some(schedule) = &self.port_hopping {
+            schedule.activate();
+        }
     }
 
     fn retire(&self, reason: &'static str) {
@@ -1472,6 +1557,132 @@ mod tests {
         })
         .await
         .expect("pooled HTTP/3 timeout isolation test timed out");
+    }
+
+    #[tokio::test]
+    async fn fresh_session_request_timeout_redials_direct_transport() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let endpoint = test_endpoint();
+            let address = endpoint.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let first = endpoint
+                    .accept()
+                    .await
+                    .expect("first client did not connect")
+                    .await
+                    .expect("first QUIC handshake failed");
+                let first_guard = first.clone();
+                let mut first_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(first))
+                        .await
+                        .unwrap();
+                let resolver = first_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing first CONNECT request");
+                let _ = resolver.resolve_request().await.unwrap();
+                first_guard.close(0_u32.into(), b"replace transport");
+                drop(first_h3);
+
+                let replacement = endpoint
+                    .accept()
+                    .await
+                    .expect("replacement client did not connect")
+                    .await
+                    .expect("replacement QUIC handshake failed");
+                let replacement_guard = replacement.clone();
+                let mut replacement_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(replacement))
+                        .await
+                        .unwrap();
+                let resolver = replacement_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing slow replacement CONNECT request");
+                let (_, slow) = resolver.resolve_request().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                drop(slow);
+                drop(replacement_h3);
+
+                let retry = endpoint
+                    .accept()
+                    .await
+                    .expect("retry client did not connect")
+                    .await
+                    .expect("retry QUIC handshake failed");
+                let retry_guard = retry.clone();
+                let mut retry_h3: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(retry))
+                        .await
+                        .unwrap();
+                let resolver = retry_h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .expect("missing second replacement CONNECT request");
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                stream
+                    .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                    .await
+                    .unwrap();
+                let mut received = Vec::new();
+                while let Some(mut data) = stream.recv_data().await.unwrap() {
+                    while data.has_remaining() {
+                        let chunk = data.chunk();
+                        received.extend_from_slice(chunk);
+                        let length = chunk.len();
+                        data.advance(length);
+                    }
+                }
+                stream.send_data(Bytes::from(received)).await.unwrap();
+                stream.finish().await.unwrap();
+                (
+                    endpoint,
+                    first_guard,
+                    replacement_guard,
+                    retry_guard,
+                    retry_h3,
+                )
+            });
+
+            let config = H3ConnectConfig {
+                server: "127.0.0.1".into(),
+                port: address.port(),
+                username: None,
+                password: None,
+                sni: Some("proxy.example.test".into()),
+                skip_cert_verify: true,
+                server_cert_fingerprint_sha256: None,
+                client_identity: None,
+                server_cert_verify_name: None,
+                headers: None,
+                max_streams: 1,
+                alpn: Vec::new(),
+                port_hopping: None,
+            };
+            let opts = crate::runtime::outbound::DialOptions {
+                timeout: Duration::from_millis(300),
+                ..crate::runtime::outbound::DialOptions::default()
+            };
+            let mut stream = open_stream(
+                &config,
+                "h3-fresh-request-retry-test",
+                tcp_connect_request("target.example.test", 443, None).unwrap(),
+                opts,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"replacement-retry").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            stream.read_to_end(&mut echoed).await.unwrap();
+            assert_eq!(echoed, b"replacement-retry");
+            server.await.unwrap();
+        })
+        .await
+        .expect("fresh HTTP/3 redial test timed out");
     }
 
     #[tokio::test]
