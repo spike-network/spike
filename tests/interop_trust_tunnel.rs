@@ -25,6 +25,7 @@ const CHAINED_H3_TUNNELS: usize = 8;
 const CHAINED_H3_PAYLOAD_BYTES: usize = 256 * 1024;
 const BOUNDED_ECHO_PORT: u16 = 8;
 const RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const QUALIFICATION_LISTENER_TIMEOUT_SECS: u64 = 7_200;
 
 struct SpikeProcess {
     child: Child,
@@ -204,6 +205,7 @@ impl OfficialEndpoint {
                 "listen_address = \"127.0.0.1:{port}\"\n\
                  ipv6_available = false\n\
                  allow_private_network_connections = true\n\
+                 client_listener_timeout_secs = {QUALIFICATION_LISTENER_TIMEOUT_SECS}\n\
                  credentials_file = {}\n\
                  [listen_protocols.quic]\n",
                 toml_string(&credentials)
@@ -304,6 +306,7 @@ impl ContainerEndpoint {
             "listen_address = \"0.0.0.0:8443\"\n\
              ipv6_available = false\n\
              allow_private_network_connections = true\n\
+             client_listener_timeout_secs = {QUALIFICATION_LISTENER_TIMEOUT_SECS}\n\
              credentials_file = \"/etc/trust-tunnel/credentials.toml\"\n\
              [listen_protocols.quic]\n",
         )
