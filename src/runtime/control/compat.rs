@@ -286,7 +286,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("reject-drop", CapabilityStatus::Active),
     registered("reject-no-drop", CapabilityStatus::Active),
     registered("reject-tinygif", CapabilityStatus::Active),
-    registered("external", CapabilityStatus::Partial),
+    registered("external", CapabilityStatus::Active),
 ];
 
 const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
@@ -1396,7 +1396,11 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "2017/2022 and legacy TCP/UDP, obfuscation, plugins, chaining, recovery, and endurance paths are qualified",
         ),
-        "trust-tunnel" | "external" => classified(
+        "external" => classified(
+            CapabilityStatus::Active,
+            "supervised TCP/UDP, restart recovery, conflict rejection, process-group cleanup, and endurance paths are qualified",
+        ),
+        "trust-tunnel" => classified(
             CapabilityStatus::Partial,
             "runtime dialer exists with documented protocol and parameter limits",
         ),
