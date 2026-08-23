@@ -55,8 +55,8 @@ readonly case_header=$'suite\tfamily\tfeature\ttest_target\texact_test\tworkload
 # suite|family|feature|test target|exact test name|workloads
 # Protocol-specific endurance tests replace these reference cases one at a time.
 readonly cases=(
-    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|standard_proxy_chain_endurance|tcp,concurrency,long-connection,restart,three-hop-chain"
-    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_chain_endurance|tcp,concurrency,long-connection,restart,three-hop-chain"
+    "standard-proxy|standard-proxy|interop-standard-proxy|interop_standard_proxy|standard_proxy_chain_endurance|tcp,udp,concurrency,long-connection,restart,three-hop-chain"
+    "shadowsocks|shadowsocks|interop-shadowsocks|interop_shadowsocks|shadowsocks_chain_endurance|tcp,udp,concurrency,long-connection,restart,three-hop-chain"
     "shadow-tls|shadow-tls|interop-shadow-tls|interop_shadow_tls|shadow_tls_chain_endurance|tcp,concurrency,long-connection,restart,chained"
     "ssh|ssh|interop-ssh|interop_ssh|ssh_channel_endurance|tcp,multi-channel,long-connection,idle,restart,chained"
     "wireguard|wireguard|interop-wireguard|interop_wireguard|wireguard_l3_endurance|tcp,udp,dns,multi-peer,fragmentation,endpoint-refresh,chained"
