@@ -170,10 +170,10 @@ pub fn parse_secret(raw: &str) -> Result<[u8; 16]> {
         bail!("MTProto Fake-TLS secrets (ee…) are not supported (matches Surge)");
     }
     let hex = if let Some(rest) = s.strip_prefix("dd") {
-        if rest.len() < 32 {
+        if rest.len() != 32 {
             bail!("MTProto dd-secret needs 32 hex chars after dd");
         }
-        &rest[..32]
+        rest
     } else if s.len() == 32 {
         s.as_str()
     } else {
@@ -1417,6 +1417,12 @@ mod tests {
         assert_eq!(plain[15], 0xef);
         let dd = parse_secret("dd0123456789abcdef0123456789abcdef").unwrap();
         assert_eq!(dd, plain);
+    }
+
+    #[test]
+    fn reject_dd_secret_with_trailing_data() {
+        let err = parse_secret("dd0123456789abcdef0123456789abcdef00").unwrap_err();
+        assert!(err.to_string().contains("needs 32 hex chars"));
     }
 
     #[test]
