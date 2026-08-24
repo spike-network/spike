@@ -1293,7 +1293,7 @@ pub async fn handle_connection(
                     &policy_name,
                     &host,
                     port,
-                    ResolvedAddresses::resolved([target.ip()]),
+                    ResolvedAddresses::selected_endpoint(target.ip()),
                     Some(Arc::clone(&dns)),
                     None,
                 )

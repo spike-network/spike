@@ -482,7 +482,10 @@ pub(crate) enum ResolvedAddresses {
     #[default]
     Unresolved,
     Deferred(Arc<DnsResolver>),
-    Resolved(Arc<[std::net::IpAddr]>),
+    Resolved {
+        addresses: Arc<[std::net::IpAddr]>,
+        allow_selected_ipv6: bool,
+    },
 }
 
 impl std::fmt::Debug for ResolvedAddresses {
@@ -490,7 +493,7 @@ impl std::fmt::Debug for ResolvedAddresses {
         match self {
             Self::Unresolved => formatter.write_str("Unresolved"),
             Self::Deferred(_) => formatter.write_str("Deferred(..)"),
-            Self::Resolved(addresses) => {
+            Self::Resolved { addresses, .. } => {
                 formatter.debug_tuple("Resolved").field(addresses).finish()
             }
         }
@@ -499,15 +502,25 @@ impl std::fmt::Debug for ResolvedAddresses {
 
 impl ResolvedAddresses {
     pub(crate) fn resolved(addresses: impl IntoIterator<Item = std::net::IpAddr>) -> Self {
-        Self::Resolved(
-            interleave_families_limited(
+        Self::Resolved {
+            addresses: interleave_families_limited(
                 addresses,
                 std::net::IpAddr::is_ipv6,
                 MAX_TCP_DIAL_CANDIDATES,
                 MAX_RESOLVED_ADDRESSES,
             )
             .into(),
-        )
+            allow_selected_ipv6: false,
+        }
+    }
+
+    /// Preserve an endpoint family already selected by an upper-layer
+    /// protocol while retaining an explicit leaf `ip-version` restriction.
+    pub(crate) fn selected_endpoint(address: std::net::IpAddr) -> Self {
+        Self::Resolved {
+            addresses: Arc::from([address]),
+            allow_selected_ipv6: address.is_ipv6(),
+        }
     }
 
     pub(crate) fn deferred(resolver: Arc<DnsResolver>) -> Self {
@@ -521,7 +534,7 @@ impl ResolvedAddresses {
     pub(crate) fn addresses(&self) -> Option<&[std::net::IpAddr]> {
         match self {
             Self::Unresolved | Self::Deferred(_) => None,
-            Self::Resolved(addresses) => Some(addresses),
+            Self::Resolved { addresses, .. } => Some(addresses),
         }
     }
 }
@@ -553,23 +566,29 @@ async fn tcp_connect_inner(
     opts: DialOptions,
     resolved: ResolvedAddresses,
 ) -> Result<TcpStream> {
-    let authoritative = match resolved {
-        ResolvedAddresses::Unresolved => None,
+    let (authoritative, allow_selected_ipv6) = match resolved {
+        ResolvedAddresses::Unresolved => (None, false),
         ResolvedAddresses::Deferred(resolver) => {
             if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
-                Some(
-                    crate::runtime::dns::resolve_system_on_interface(
-                        host,
-                        opts.ipv6_enabled(),
-                        binding,
-                    )
-                    .await?,
+                (
+                    Some(
+                        crate::runtime::dns::resolve_system_on_interface(
+                            host,
+                            opts.ipv6_enabled(),
+                            binding,
+                        )
+                        .await?,
+                    ),
+                    false,
                 )
             } else {
-                Some(resolver.resolve(host).await)
+                (Some(resolver.resolve(host).await), false)
             }
         }
-        ResolvedAddresses::Resolved(addresses) => Some(addresses.to_vec()),
+        ResolvedAddresses::Resolved {
+            addresses,
+            allow_selected_ipv6,
+        } => (Some(addresses.to_vec()), allow_selected_ipv6),
     };
     let candidates = match authoritative {
         None => resolve_addresses(host, port, opts).await?,
@@ -577,7 +596,10 @@ async fn tcp_connect_inner(
             let candidates = order_dial_candidates(
                 addresses
                     .into_iter()
-                    .filter(|ip| opts.ip_version.allows(*ip, opts.ipv6))
+                    .filter(|ip| {
+                        opts.ip_version
+                            .allows(*ip, opts.ipv6 || allow_selected_ipv6)
+                    })
                     .map(|ip| SocketAddr::new(ip, port)),
                 opts.ip_version,
             );
@@ -2741,6 +2763,37 @@ mod parse_tests {
         )
         .await
         .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn selected_ipv6_endpoint_bypasses_only_the_global_family_gate() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let selected = "::1".parse().unwrap();
+
+        let stream = tcp_connect_with_addresses(
+            "::1",
+            port,
+            DialOptions::default(),
+            ResolvedAddresses::selected_endpoint(selected),
+        )
+        .await
+        .unwrap();
+        assert!(stream.peer_addr().unwrap().ip().is_ipv6());
+        accept.await.unwrap();
+
+        let error = tcp_connect_with_addresses(
+            "::1",
+            port,
+            DialOptions::default().with_ip_version(IpVersion::V4Only),
+            ResolvedAddresses::selected_endpoint(selected),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no usable addresses"));
     }
 
     #[tokio::test]
