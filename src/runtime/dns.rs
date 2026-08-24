@@ -2842,16 +2842,11 @@ impl DnsResolver {
             } else if !self.cfg.use_system_resolvers {
                 record_dns_step(&mut steps, true, "system", "unconfigured", started);
             } else {
-                match tokio::net::lookup_host((host, 0)).await {
-                    Ok(addresses) => {
+                match query_system_addresses(host, self.cfg.ipv6).await {
+                    Ok(found) => {
                         upstream_failed = false;
-                        for address in addresses {
-                            let ip = address.ip();
-                            if !self.cfg.ipv6 && ip.is_ipv6() {
-                                continue;
-                            }
-                            ips.push(ip);
-                        }
+                        ips = found.ips;
+                        ttl = found.ttl;
                         if !ips.is_empty() {
                             source = "system";
                         }
@@ -7332,6 +7327,15 @@ mod tests {
             ..Default::default()
         });
         assert!(!resolver.resolve("localhost").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn system_address_lookup_is_bounded_and_deduplicated() {
+        let answer = query_system_addresses("localhost", true).await.unwrap();
+        assert!(!answer.ips.is_empty());
+        for (index, address) in answer.ips.iter().enumerate() {
+            assert!(!answer.ips[..index].contains(address));
+        }
     }
 
     #[tokio::test]
