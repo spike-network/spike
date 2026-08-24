@@ -831,6 +831,7 @@ fn render_nft_script(
         "    }".into(),
         "    chain output {".into(),
         "        type route hook output priority mangle; policy accept;".into(),
+        format!("        meta l4proto tcp socket transparent 1 return comment \"{owner}:exclude-transparent-tcp\""),
         format!("        meta skuid {effective_uid} return comment \"{owner}:exclude-owner-uid\""),
     ]);
     render_safe_destination_returns(&mut lines, owner, "output", ipv6.is_some());
@@ -1164,6 +1165,25 @@ mod tests {
         assert!(!script.contains(
             "burst 20 packets log prefix \"spike gateway interface \" level warn counter return"
         ));
+    }
+
+    #[test]
+    fn output_bypasses_transparent_tcp_before_owner_matching() {
+        let source = profile("");
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig::default(),
+            &gateway,
+            1000,
+        );
+        let script = &report.plan.unwrap().nftables.script;
+        let transparent = script
+            .find("meta l4proto tcp socket transparent 1 return")
+            .unwrap();
+        let owner = script.find("meta skuid 1000 return").unwrap();
+        assert!(transparent < owner);
     }
 
     #[test]
