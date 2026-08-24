@@ -334,14 +334,15 @@ impl SoakSchedule {
                 .unwrap_or(self.iterations < self.configured_iterations)
     }
 
-    pub async fn begin_measurement_if_ready(&mut self) {
-        if !self.measurement_started
+    pub async fn begin_measurement_if_ready(&mut self) -> bool {
+        let measurement_ready = !self.measurement_started
             && self
                 .warmup_deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+        if measurement_ready {
             self.begin_measurement().await;
         }
+        measurement_ready
     }
 
     async fn begin_measurement(&mut self) {

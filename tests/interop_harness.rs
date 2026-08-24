@@ -60,7 +60,8 @@ async fn soak_schedule_supports_iterations_and_timed_measurement() {
     assert!(timed.should_run());
     timed.complete_iteration();
     assert!(timed.has_more_work());
-    timed.begin_measurement_if_ready().await;
+    assert!(timed.begin_measurement_if_ready().await);
+    assert!(!timed.begin_measurement_if_ready().await);
     assert!(!timed.should_run());
     timed.finish().await;
 }

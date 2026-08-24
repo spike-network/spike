@@ -901,7 +901,17 @@ async fn trust_tunnel_h2_endurance() {
                 .await;
             restarts += 1;
         }
-        schedule.begin_measurement_if_ready().await;
+        if schedule.begin_measurement_if_ready().await {
+            drop(live);
+            live = open_connect(process.http_port).await;
+            let head = read_http_head(&mut live).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_origin_keepalive_round_trip(
+                &mut live,
+                "h2 endurance live after resource baseline",
+            )
+            .await;
+        }
     }
     let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
@@ -1039,7 +1049,18 @@ async fn trust_tunnel_h3_endurance() {
             .await;
             restarts += 1;
         }
-        schedule.begin_measurement_if_ready().await;
+        if schedule.begin_measurement_if_ready().await {
+            drop(live);
+            live = open_target_connect_to(process.http_port, CONTAINER_ECHO_NAME, 7).await;
+            let head = read_http_head(&mut live).await;
+            assert!(head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"));
+            assert_echo_round_trip(
+                &mut live,
+                b"h3-live-after-baseline",
+                "h3 live after resource baseline",
+            )
+            .await;
+        }
     }
     let iterations = schedule.iteration();
     assert!(restarts > 0 || iterations <= restart_every);
