@@ -35,6 +35,7 @@ interop-snell = ["interop-tests"]
 interop-trust-tunnel = ["interop-tests"]
 interop-masque = ["interop-tests"]
 interop-dns = ["interop-tests"]
+interop-mtproto = ["interop-tests"]
 
 [dependencies]
 anyhow = "1"

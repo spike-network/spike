@@ -80,6 +80,7 @@ readonly cases=(
     "tuic-v4|tuic|interop-tuic|interop_tuic|tuic_v4_endurance|tcp,udp,restart,netem"
     "tuic-v5|tuic|interop-tuic|interop_tuic|tuic_v5_endurance|tcp,udp,restart,netem"
     "anytls|anytls|interop-anytls|interop_anytls|anytls_mux_uot_endurance|tcp,udp,mux,slow-consumer,restart"
+    "mtproto|mtproto|interop-mtproto|interop_mtproto|mtproto_inbound_endurance|abridged,intermediate,randomized-intermediate,ipv4,ipv6,auth,concurrency,long-connection,reconnect"
     "dns-udp|dns|interop-dns|interop_dns|dns_over_udp_reference_server_endurance|udp,concurrency,restart,netem"
     "dns-tcp|dns|interop-dns|interop_dns|dns_over_tcp_reference_server_endurance|tcp,long-connection,concurrency,restart"
     "doh|dns|interop-dns|interop_dns|doh_reference_server_endurance|tcp,mux,concurrency,restart"
@@ -693,6 +694,11 @@ run_case() (
     if [[ -n "${prebuilt_dir}" ]]; then
         export SPIKE_INTEROP_SPIKE_BINARY="${prebuilt_dir}/spike"
         export SPIKE_INTEROP_MANIFEST_DIR="${prebuilt_dir}"
+        if [[ -d "${prebuilt_dir}/testdata/interop/telethon-reference/telethon" ]]; then
+            export SPIKE_INTEROP_TELETHON_ROOT="${prebuilt_dir}/testdata/interop/telethon-reference"
+        else
+            unset SPIKE_INTEROP_TELETHON_ROOT
+        fi
         if [[ -x "${prebuilt_dir}/testdata/interop/bin/h2-connect-udp-reference" ]]; then
             export SPIKE_INTEROP_H2_CONNECT_UDP_REFERENCE="${prebuilt_dir}/testdata/interop/bin/h2-connect-udp-reference"
         else

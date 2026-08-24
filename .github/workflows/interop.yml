@@ -1011,3 +1011,45 @@ jobs:
           path: target/interop-logs/dns
           if-no-files-found: warn
           retention-days: 7
+
+  mtproto:
+    name: MTProto inbound codecs/auth/failover/reconnect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto
+      SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+
+      - name: Select Rust toolchain
+        run: rustup default 1.97.1
+
+      - name: Install fixed MTProto reference client
+        run: >-
+          python3 -m pip install --disable-pip-version-check --require-hashes
+          --target "${SPIKE_INTEROP_TELETHON_ROOT}"
+          --requirement testdata/interop/mtproto-requirements.txt
+
+      - name: Validate MTProto suite without listener startup
+        run: cargo test --features interop-mtproto --test interop_mtproto
+
+      - name: Run MTProto reference suite
+        run: >-
+          cargo test --features interop-mtproto --test interop_mtproto
+          mtproto_reference_client_interoperates
+          -- --ignored --exact --nocapture
+
+      - name: Upload MTProto logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-mtproto-logs
+          path: target/interop-logs/mtproto
+          if-no-files-found: warn
+          retention-days: 7
