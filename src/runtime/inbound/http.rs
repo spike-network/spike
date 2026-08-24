@@ -1626,16 +1626,54 @@ where
     // transfers to grow to the larger throughput-oriented buffer.
     let mut buf = vec![0u8; INITIAL_RELAY_BUFFER_SIZE];
     loop {
-        let n = read.read(&mut buf).await?;
+        let n = read
+            .read(&mut buf)
+            .await
+            .map_err(|error| relay_io_error("read", error))?;
         if n == 0 {
             break;
         }
-        write.write_all(&buf[..n]).await?;
+        write
+            .write_all(&buf[..n])
+            .await
+            .map_err(|error| relay_io_error("write", error))?;
         if n == buf.len() && buf.len() < MAX_RELAY_BUFFER_SIZE {
             buf.resize((buf.len() * 2).min(MAX_RELAY_BUFFER_SIZE), 0);
         }
     }
-    write.shutdown().await
+    write
+        .shutdown()
+        .await
+        .map_err(|error| relay_io_error("shutdown", error))
+}
+
+fn relay_io_error(stage: &'static str, error: std::io::Error) -> std::io::Error {
+    let kind = error.kind();
+    std::io::Error::new(
+        kind,
+        RelayIoStageError {
+            stage,
+            source: error,
+        },
+    )
+}
+
+#[derive(Debug)]
+struct RelayIoStageError {
+    stage: &'static str,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for RelayIoStageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} failed: {}", self.stage, self.source)
+    }
+}
+
+impl std::error::Error for RelayIoStageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 pub async fn relay<A, B>(a: A, b: B) -> Result<()>
@@ -4213,6 +4251,7 @@ mod tests {
     async fn relay_propagates_io_errors() {
         let error = relay(FailingStream, FailingStream).await.unwrap_err();
         assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
+        assert!(format!("{error:#}").contains("read failed"));
         assert!(format!("{error:#}").contains("synthetic read failure"));
     }
 
