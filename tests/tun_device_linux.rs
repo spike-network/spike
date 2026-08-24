@@ -82,10 +82,15 @@ impl RuntimeChild {
         Self(Some(child))
     }
 
-    fn wait_for_link(&mut self, name: &str) {
+    fn wait_for_link_state(&mut self, name: &str, expected: &LinkState) -> LinkState {
+        let mut last_state = None;
         for _ in 0..200 {
             if link_exists(name) {
-                return;
+                let state = link_state(name);
+                if &state == expected {
+                    return state;
+                }
+                last_state = Some(state);
             }
             if let Some(status) = self.0.as_mut().unwrap().try_wait().unwrap() {
                 let mut stderr = String::new();
@@ -101,7 +106,9 @@ impl RuntimeChild {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("Spike did not create TUN link {name}");
+        panic!(
+            "Spike did not finish configuring TUN link {name}: expected {expected:?}, last observed {last_state:?}"
+        );
     }
 
     fn terminate_and_wait(mut self) -> Output {
@@ -270,16 +277,13 @@ fn privileged_tun_device_lifecycle() {
     let routes_before_create = route_snapshot();
     let runtime_root = TempRoot::new();
     let mut runtime = RuntimeChild::spawn(&runtime_root, &name);
-    runtime.wait_for_link(&name);
-    assert_eq!(
-        link_state(&name),
-        LinkState {
-            mtu: 1420,
-            up: true,
-            ipv4_addresses: vec!["198.19.253.1/30".into()],
-            ipv6_addresses: vec!["fd00:6152:1::1/64".into()],
-        }
-    );
+    let expected = LinkState {
+        mtu: 1420,
+        up: true,
+        ipv4_addresses: vec!["198.19.253.1/30".into()],
+        ipv6_addresses: vec!["fd00:6152:1::1/64".into()],
+    };
+    assert_eq!(runtime.wait_for_link_state(&name, &expected), expected);
     let output = runtime.terminate_and_wait();
     assert!(
         output.status.success(),
