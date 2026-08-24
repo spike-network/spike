@@ -1037,6 +1037,83 @@ struct ObfuscatedStream<S> {
     pending_off: usize,
 }
 
+#[derive(Default)]
+struct RemoteEndpointHealth {
+    received_data: AtomicBool,
+    failed_before_data: AtomicBool,
+}
+
+impl RemoteEndpointHealth {
+    fn observe_data(&self) {
+        self.received_data.store(true, Ordering::Relaxed);
+    }
+
+    fn observe_failure(&self) {
+        if !self.received_data.load(Ordering::Relaxed) {
+            self.failed_before_data.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn failed_before_data(&self) -> bool {
+        self.failed_before_data.load(Ordering::Relaxed)
+    }
+}
+
+struct RemoteEndpointStream<S> {
+    inner: S,
+    health: Arc<RemoteEndpointHealth>,
+}
+
+impl<S> RemoteEndpointStream<S> {
+    fn new(inner: S, health: Arc<RemoteEndpointHealth>) -> Self {
+        Self { inner, health }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for RemoteEndpointStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let had_capacity = buf.remaining() > 0;
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.health.observe_data();
+                } else if had_capacity {
+                    self.health.observe_failure();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.health.observe_failure();
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for RemoteEndpointStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 impl<S> ObfuscatedStream<S> {
     fn new(inner: S, decrypt: AesCtr, encrypt: AesCtr) -> Self {
         Self {
@@ -1285,6 +1362,7 @@ pub async fn handle_connection(
         ..
     } = hs;
 
+    let remote_health = Arc::new(RemoteEndpointHealth::default());
     let result = connection
         .run(async {
             // One incoming TCP → one outgoing DC TCP (Surge §11); no pooling.
@@ -1340,27 +1418,21 @@ pub async fn handle_connection(
             let _ = remote.flush().await;
 
             let client_side = ObfuscatedStream::new(client, client_decrypt, client_encrypt);
-            let remote_side = ObfuscatedStream::new(remote, tg_decrypt, tg_encrypt);
+            let remote_side = ObfuscatedStream::new(
+                RemoteEndpointStream::new(remote, Arc::clone(&remote_health)),
+                tg_decrypt,
+                tg_encrypt,
+            );
 
             let client_side = inbound::ActivityStream::new(client_side, activity.clone());
             let remote_side = inbound::ActivityStream::remote(remote_side, activity);
 
-            let relay_result = inbound::enforce_idle_timeout(
+            inbound::enforce_idle_timeout(
                 inbound::relay(client_side, remote_side),
                 activity_receiver,
                 tcp_idle_timeout,
             )
-            .await;
-
-            // §5.7: closes before any data from DC → mark failed for next connection.
-            if relay_result.is_err() {
-                // Best-effort: if no download bytes were recorded, mark.
-                // Activity marker tracks download on client writes (DC→client).
-                // We cannot easily read marker here without plumbing; mark only
-                // on dial/handshake errors above. Leave relay errors unmarked
-                // unless we detect zero download — checked via connection log later.
-            }
-            relay_result
+            .await
         })
         .await;
 
@@ -1373,16 +1445,15 @@ pub async fn handle_connection(
         return Ok(());
     }
 
-    // If the session ended without any download bytes, treat as failed endpoint
-    // (Surge: closes before returning any data).
     let rejected = result
         .as_ref()
         .err()
         .and_then(crate::runtime::reject::policy_from_error)
         .is_some();
-    if result.is_err() && !rejected {
-        // connection activity is still available via conn_log finish path;
-        // mark conservatively on any hard error after dial succeeded.
+    // A DC that closes or fails before returning its first byte is unhealthy.
+    // Client-side resets, cancellation, and errors after useful data do not
+    // identify an endpoint failure and must not perturb the next selection.
+    if remote_health.failed_before_data() && !rejected {
         runtime.mark_endpoint_failed(signed_dc, target);
     }
 
@@ -1438,6 +1509,34 @@ mod tests {
         let hs = accept_client_handshake(&wire, &secret).expect("auth");
         assert_eq!(hs.proto, ProtoTag::Secure);
         assert_eq!(hs.dc_idx, 2);
+    }
+
+    #[tokio::test]
+    async fn remote_endpoint_eof_before_data_is_unhealthy() {
+        let (stream, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let health = Arc::new(RemoteEndpointHealth::default());
+        let mut observed = RemoteEndpointStream::new(stream, Arc::clone(&health));
+        let mut byte = [0_u8; 1];
+
+        assert_eq!(observed.read(&mut byte).await.unwrap(), 0);
+        assert!(health.failed_before_data());
+    }
+
+    #[tokio::test]
+    async fn remote_endpoint_error_after_data_stays_healthy() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let health = Arc::new(RemoteEndpointHealth::default());
+        let mut observed = RemoteEndpointStream::new(stream, Arc::clone(&health));
+        peer.write_all(b"response").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut response = [0_u8; 8];
+        observed.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"response");
+        let mut byte = [0_u8; 1];
+        assert_eq!(observed.read(&mut byte).await.unwrap(), 0);
+        assert!(!health.failed_before_data());
     }
 
     #[test]
