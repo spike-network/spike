@@ -2,6 +2,7 @@
 
 use crate::profile::{Entry, ParseOptions, Profile, ValidateOptions, parse_str, validate};
 use crate::runtime::ProxyAuth;
+use crate::runtime::capture::gateway::parse_reverse_path_filter_mode;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use crate::runtime::control::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
@@ -1245,6 +1246,10 @@ fn check_linux(
                 "linux.ipv6-forward",
                 "IPv6 forwarding is only checked on Linux",
             ),
+            (
+                "linux.rp-filter",
+                "IPv4 reverse-path filtering is only checked on Linux",
+            ),
         ] {
             checks.push(DoctorCheck::new(
                 id,
@@ -1281,6 +1286,7 @@ fn check_linux(
     );
     check_ip_forward(gateway, checks);
     check_ipv6_forward(ipv6_gateway, checks);
+    check_reverse_path_filter(gateway, checks);
 }
 
 fn check_tun(gateway: bool, checks: &mut Vec<DoctorCheck>) {
@@ -1519,6 +1525,81 @@ fn check_ipv6_forward(required: bool, checks: &mut Vec<DoctorCheck>) {
             ]),
         ),
     }
+}
+
+fn check_reverse_path_filter(gateway: bool, checks: &mut Vec<DoctorCheck>) {
+    let all_path = "/proc/sys/net/ipv4/conf/all/rp_filter";
+    let default_path = "/proc/sys/net/ipv4/conf/default/rp_filter";
+    let all = match std::fs::read_to_string(all_path) {
+        Ok(value) => value,
+        Err(error) => {
+            checks.push(reverse_path_filter_read_error(gateway, all_path, error));
+            return;
+        }
+    };
+    let default = match std::fs::read_to_string(default_path) {
+        Ok(value) => value,
+        Err(error) => {
+            checks.push(reverse_path_filter_read_error(gateway, default_path, error));
+            return;
+        }
+    };
+    checks.push(reverse_path_filter_check(gateway, &all, &default));
+}
+
+fn reverse_path_filter_check(gateway: bool, all: &str, default: &str) -> DoctorCheck {
+    let all = parse_reverse_path_filter_mode(all, "net.ipv4.conf.all.rp_filter");
+    let default = parse_reverse_path_filter_mode(default, "net.ipv4.conf.default.rp_filter");
+    match (all, default) {
+        (Ok(all), Ok(default)) if all != 1 && default != 1 => DoctorCheck::new(
+            "linux.rp-filter",
+            "linux",
+            DoctorStatus::Pass,
+            "IPv4 reverse-path filtering permits asymmetric TUN gateway replies",
+        )
+        .details([format!("all={all}"), format!("default={default}")]),
+        (Ok(all), Ok(default)) => DoctorCheck::new(
+            "linux.rp-filter",
+            "linux",
+            gateway_status(gateway),
+            "strict IPv4 reverse-path filtering can drop TUN gateway replies",
+        )
+        .details([format!("all={all}"), format!("default={default}")])
+        .remediation(reverse_path_filter_remediation()),
+        (all, default) => DoctorCheck::new(
+            "linux.rp-filter",
+            "linux",
+            gateway_status(gateway),
+            "IPv4 reverse-path filtering mode is invalid",
+        )
+        .details(
+            [all.err(), default.err()]
+                .into_iter()
+                .flatten()
+                .map(|error| error.to_string()),
+        )
+        .remediation(reverse_path_filter_remediation()),
+    }
+}
+
+fn reverse_path_filter_read_error(gateway: bool, path: &str, error: std::io::Error) -> DoctorCheck {
+    DoctorCheck::new(
+        "linux.rp-filter",
+        "linux",
+        gateway_status(gateway),
+        "IPv4 reverse-path filtering state could not be read",
+    )
+    .details([format!("{path}: {error}")])
+    .remediation(reverse_path_filter_remediation())
+}
+
+fn reverse_path_filter_remediation() -> Vec<String> {
+    vec![
+        "sudo sysctl -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0"
+            .into(),
+        "persist non-strict rp_filter values (0 or 2) in /etc/sysctl.d/90-spike.conf for IPv4 TUN gateway deployments"
+            .into(),
+    ]
 }
 
 fn gateway_status(required: bool) -> DoctorStatus {
@@ -1787,10 +1868,22 @@ mod tests {
     }
 
     #[test]
+    fn gateway_mode_rejects_strict_reverse_path_filtering() {
+        let strict = reverse_path_filter_check(true, "1\n", "0\n");
+        assert_eq!(strict.id, "linux.rp-filter");
+        assert_eq!(strict.status, DoctorStatus::Fail);
+        assert!(!strict.remediation.is_empty());
+
+        let loose = reverse_path_filter_check(true, "0\n", "2\n");
+        assert_eq!(loose.status, DoctorStatus::Pass);
+    }
+
+    #[test]
     fn all_concerns_have_remediation() {
         let mut checks = vec![check_platform(false)];
         check_ip_forward(false, &mut checks);
         check_ipv6_forward(false, &mut checks);
+        check_reverse_path_filter(false, &mut checks);
         for check in checks {
             if matches!(check.status, DoctorStatus::Warning | DoctorStatus::Fail) {
                 assert!(!check.remediation.is_empty(), "{}", check.id);

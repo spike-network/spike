@@ -110,6 +110,7 @@ fn doctor_json_has_stable_checks_and_actionable_concerns() {
         "linux.ip-command",
         "linux.nft-command",
         "linux.ip-forward",
+        "linux.rp-filter",
     ] {
         assert!(ids.contains(&expected), "missing doctor check {expected}");
     }

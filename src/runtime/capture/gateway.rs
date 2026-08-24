@@ -299,6 +299,9 @@ impl GatewayRuntimePolicy {
                 .any(|prefix| matches!(prefix.address(), IpAddr::V6(_)))
                 && ipv6_capture_enabled;
             check_forwarding(needs_ipv4, needs_ipv6)?;
+            if needs_ipv4 && let Some(tun) = config.tun.as_ref() {
+                check_tun_reverse_path_filter(tun)?;
+            }
         }
         let mut local_ips = addresses
             .into_iter()
@@ -398,6 +401,60 @@ fn check_forwarding(ipv4: bool, ipv6: bool) -> Result<()> {
         let _ = (ipv4, ipv6);
         bail!("gateway forwarding is supported only on Linux")
     }
+}
+
+fn check_tun_reverse_path_filter(tun: &TunDeviceConfig) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let all_path = "/proc/sys/net/ipv4/conf/all/rp_filter";
+        let all = std::fs::read_to_string(all_path).with_context(|| format!("read {all_path}"))?;
+        ensure_reverse_path_filter_compatible(&all, "net.ipv4.conf.all.rp_filter")?;
+
+        let interface_path = std::path::PathBuf::from("/proc/sys/net/ipv4/conf")
+            .join(&tun.name)
+            .join("rp_filter");
+        let (path, sysctl) = if interface_path.exists() {
+            (
+                interface_path,
+                format!("net.ipv4.conf.{}.rp_filter", tun.name),
+            )
+        } else {
+            (
+                "/proc/sys/net/ipv4/conf/default/rp_filter".into(),
+                "net.ipv4.conf.default.rp_filter".into(),
+            )
+        };
+        let value =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        ensure_reverse_path_filter_compatible(&value, &sysctl)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tun;
+        bail!("TUN gateway reverse-path filtering is supported only on Linux")
+    }
+}
+
+pub(crate) fn parse_reverse_path_filter_mode(value: &str, sysctl: &str) -> Result<u8> {
+    let mode = value
+        .trim()
+        .parse::<u8>()
+        .with_context(|| format!("parse {sysctl}"))?;
+    ensure!(
+        mode <= 2,
+        "{sysctl} has unsupported reverse-path filtering mode {mode}"
+    );
+    Ok(mode)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_reverse_path_filter_compatible(value: &str, sysctl: &str) -> Result<()> {
+    let mode = parse_reverse_path_filter_mode(value, sysctl)?;
+    ensure!(
+        mode != 1,
+        "strict reverse-path filtering can drop asymmetric TUN gateway replies; set {sysctl}=0 or 2 before enabling IPv4 TUN gateway clients"
+    );
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -790,6 +847,21 @@ mod tests {
             let error = ensure_forwarding_enabled(value, "net.ipv4.ip_forward").unwrap_err();
             assert!(error.to_string().contains("net.ipv4.ip_forward=1"));
         }
+    }
+
+    #[test]
+    fn reverse_path_filter_allows_off_or_loose_but_rejects_strict() {
+        for value in ["0\n", "2\n"] {
+            ensure_reverse_path_filter_compatible(value, "net.ipv4.conf.all.rp_filter").unwrap();
+        }
+        let strict = ensure_reverse_path_filter_compatible("1\n", "net.ipv4.conf.all.rp_filter")
+            .unwrap_err();
+        assert!(
+            strict
+                .to_string()
+                .contains("set net.ipv4.conf.all.rp_filter=0 or 2")
+        );
+        assert!(parse_reverse_path_filter_mode("3\n", "net.ipv4.conf.all.rp_filter").is_err());
     }
 
     #[test]
