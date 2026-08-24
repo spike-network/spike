@@ -283,6 +283,32 @@ mod tests {
     }
 
     #[test]
+    fn compatibility_content_rejections_never_auto_drop() {
+        let tracker = RejectTracker::default();
+        for policy in [
+            RejectPolicy::Image,
+            RejectPolicy::Dictionary,
+            RejectPolicy::Array,
+            RejectPolicy::Video,
+            RejectPolicy::NoVideo,
+        ] {
+            for _ in 0..200 {
+                assert_eq!(
+                    tracker.decide(policy, "content.example.test"),
+                    RejectDecision::Respond(policy)
+                );
+            }
+        }
+        assert!(
+            tracker
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn old_samples_expire_from_the_upgrade_window() {
         let tracker = RejectTracker::default();
         let start = Instant::now();
