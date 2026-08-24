@@ -2,6 +2,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/spike_binary.rs"]
+mod test_binary;
+
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{
@@ -160,7 +163,7 @@ impl RuntimeChild {
         mode: &str,
         gateway_interface: &str,
     ) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(test_binary::spike_binary())
             .arg("--cache-dir")
             .arg(root.cache())
             .arg("--state-dir")
@@ -225,14 +228,14 @@ impl RuntimeChild {
     }
 
     fn reload(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_spike"))
+        Command::new(test_binary::spike_binary())
             .args(["reload", "--url", &self.base_url])
             .output()
             .unwrap()
     }
 
     fn assert_gateway_mac_metadata(&self, expected_mac: &str) {
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let output = Command::new(test_binary::spike_binary())
             .args(["connections", "--url", &self.base_url])
             .output()
             .unwrap();
@@ -314,7 +317,7 @@ struct KernelPlan {
 
 impl KernelPlan {
     fn compile(root: &TempRoot, port: u16, gateway_interface: &str) -> Self {
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let output = Command::new(test_binary::spike_binary())
             .arg("--cache-dir")
             .arg(root.cache())
             .arg("--state-dir")

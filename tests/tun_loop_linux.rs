@@ -2,6 +2,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/spike_binary.rs"]
+mod test_binary;
+
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
@@ -111,7 +114,7 @@ impl RuntimeChild {
     ) -> Self {
         let mixed_port = reserve_port();
         let api_port = reserve_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(test_binary::spike_binary())
             .arg("--cache-dir")
             .arg(root.0.join("cache"))
             .arg("--state-dir")
@@ -191,7 +194,7 @@ impl RuntimeChild {
     fn control_json(&self, command: &[&str]) -> Value {
         let mut arguments = command.to_vec();
         arguments.extend_from_slice(&["--url", &self.base_url, "--json"]);
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let output = Command::new(test_binary::spike_binary())
             .args(arguments)
             .output()
             .unwrap();
@@ -206,7 +209,7 @@ impl RuntimeChild {
     }
 
     fn reload(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_spike"))
+        Command::new(test_binary::spike_binary())
             .args(["reload", "--url", &self.base_url])
             .output()
             .unwrap()
@@ -642,7 +645,7 @@ fn assert_peer_v6_uses_main_route(peer: Ipv6Addr, interface: &str) {
 }
 
 fn query_dns(runtime: &RuntimeChild) {
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let output = Command::new(test_binary::spike_binary())
         .args([
             "dns",
             "query",

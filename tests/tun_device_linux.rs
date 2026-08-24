@@ -2,6 +2,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/spike_binary.rs"]
+mod test_binary;
+
 use serde_json::Value;
 use spike_core::runtime::{TunDevice, TunDeviceConfig};
 use std::fs;
@@ -52,7 +55,7 @@ struct RuntimeChild(Option<Child>);
 
 impl RuntimeChild {
     fn spawn(root: &TempRoot, name: &str) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(test_binary::spike_binary())
             .arg("--cache-dir")
             .arg(root.0.join("cache"))
             .arg("--state-dir")

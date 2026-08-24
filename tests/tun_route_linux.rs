@@ -2,6 +2,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/spike_binary.rs"]
+mod test_binary;
+
 use serde_json::Value;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -81,7 +84,7 @@ struct RuntimeChild {
 
 impl RuntimeChild {
     fn spawn(root: &TempRoot, name: &str, api_port: u16, table: u32, priority: u32) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(test_binary::spike_binary())
             .arg("--cache-dir")
             .arg(root.0.join("cache"))
             .arg("--state-dir")
@@ -144,7 +147,7 @@ impl RuntimeChild {
     }
 
     fn revision(&self) -> u64 {
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let output = Command::new(test_binary::spike_binary())
             .args(["status", "--url", &self.base_url, "--json"])
             .output()
             .unwrap();
@@ -160,7 +163,7 @@ impl RuntimeChild {
     }
 
     fn reload(&self) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_spike"))
+        Command::new(test_binary::spike_binary())
             .args(["reload", "--url", &self.base_url])
             .output()
             .unwrap()

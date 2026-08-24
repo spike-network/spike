@@ -304,6 +304,22 @@ fn bundled_endurance_uses_runtime_spike_binary() {
 }
 
 #[test]
+fn privileged_linux_tests_use_runtime_spike_binary() {
+    for source in [
+        include_str!("tun_device_linux.rs"),
+        include_str!("tun_tcp_linux.rs"),
+        include_str!("tun_udp_linux.rs"),
+        include_str!("tun_dns_linux.rs"),
+        include_str!("tun_route_linux.rs"),
+        include_str!("tun_loop_linux.rs"),
+        include_str!("tproxy_linux.rs"),
+    ] {
+        assert!(source.contains("test_binary::spike_binary()"));
+        assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));
+    }
+}
+
+#[test]
 fn direct_udp_endurance_uses_duration_schedule_and_session_churn() {
     let body = async_test_body(STANDARD_PROXY_TESTS, "direct_udp_endurance");
     for value in [
