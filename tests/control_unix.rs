@@ -27,6 +27,15 @@ impl TestRoot {
         &self.0
     }
 
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command
+            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("XDG_RUNTIME_DIR", self.0.join("runtime"));
+        command
+    }
+
     fn profile(&self, api: Option<(u16, &str)>) -> PathBuf {
         let path = self.0.join("profile.conf");
         let api = api
@@ -148,10 +157,6 @@ fn spike_output(args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Run `spike status` against a socket/URL, retrying while the API is still
-/// starting up: the Unix listener is published (bind) before the accept loop
-/// is ready, so a successful connect does not guarantee the API answers;
-/// CI machines under load widen that window.
 /// The Unix listener is published (bind) before the accept loop is ready,
 /// so a successful connect does not guarantee the API answers; CI machines
 /// under load widen that window.
@@ -203,7 +208,7 @@ fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
     let mixed_port = reserve_port();
     let profile = root.profile(Some((api_port, "control-secret")));
     let socket = root.path().join("api.sock");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    let mut command = root.command();
     command.args([
         "run",
         "--file",
@@ -316,7 +321,7 @@ fn bare_socket_flags_resolve_through_xdg_runtime_dir() {
     let profile = root.profile(None);
     let mixed_port = reserve_port();
     let socket = xdg.join("spike/control.sock");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    let mut command = root.command();
     command.env("XDG_RUNTIME_DIR", &xdg).args([
         "run",
         "--file",
@@ -358,7 +363,7 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
     let profile = root.profile(None);
     let stale = root.path().join("stale.sock");
     drop(UnixListener::bind(&stale).unwrap());
-    let mut stale_command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    let mut stale_command = root.command();
     stale_command.args([
         "run",
         "--file",
@@ -375,7 +380,8 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
 
     let active = root.path().join("active.sock");
     let active_listener = UnixListener::bind(&active).unwrap();
-    let active_child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let mut active_command = root.command();
+    let active_child = active_command
         .args([
             "run",
             "--file",
@@ -402,7 +408,8 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
 
     let regular = root.path().join("regular.sock");
     std::fs::write(&regular, "operator-owned").unwrap();
-    let regular_child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let mut regular_command = root.command();
+    let regular_child = regular_command
         .args([
             "run",
             "--file",
@@ -432,7 +439,8 @@ fn later_startup_failure_removes_only_the_owned_socket() {
     let socket = root.path().join("api.sock");
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = occupied.local_addr().unwrap().port();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let mut command = root.command();
+    let child = command
         .args([
             "run",
             "--file",
