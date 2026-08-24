@@ -309,6 +309,26 @@ fn direct_udp_endurance_uses_duration_schedule_and_session_churn() {
 }
 
 #[test]
+fn explicit_inbound_endurance_covers_protocol_dispatch_and_authentication() {
+    let body = async_test_body(STANDARD_PROXY_TESTS, "explicit_proxy_inbound_endurance");
+    for value in [
+        "interop::SoakSchedule::start().await",
+        "schedule.should_run()",
+        "schedule.begin_measurement_if_ready().await",
+        "schedule.finish().await",
+        "assert_authenticated_http_echo",
+        "assert_absolute_http_round_trip",
+        "assert_socks5_tcp_round_trip",
+        "assert_udp_round_trip_with_credentials",
+        "assert_socks5_auth_rejected",
+        "process.mixed_port",
+    ] {
+        assert!(body.contains(value), "missing {value}");
+    }
+    assert!(HARNESS.contains("explicit_proxy_inbound_endurance"));
+}
+
+#[test]
 fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
     let body = async_test_body(include_str!("interop_ssh.rs"), "ssh_channel_endurance");
     for value in [

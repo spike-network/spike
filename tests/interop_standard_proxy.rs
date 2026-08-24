@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const USERNAME: &str = "spike";
 const PASSWORD: &str = "interop-password";
@@ -65,6 +65,84 @@ struct SpikeProcess {
     profile: PathBuf,
     port: u16,
     socks_port: u16,
+}
+
+struct InboundSpike {
+    child: Child,
+    profile: PathBuf,
+    http_port: u16,
+    socks_port: u16,
+    mixed_port: u16,
+}
+
+impl InboundSpike {
+    async fn start() -> Self {
+        let profile = write_direct_profile();
+        let http_port = reserve_tcp_port();
+        let socks_port = reserve_tcp_port();
+        let mixed_port = reserve_tcp_port();
+        let proxy_auth = format!("{USERNAME}:{PASSWORD}");
+        let child = Command::new(interop::spike_binary())
+            .args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--http-port",
+                &http_port.to_string(),
+                "--socks-port",
+                &socks_port.to_string(),
+                "--mixed-port",
+                &mixed_port.to_string(),
+                "--proxy-auth",
+                &proxy_auth,
+                "--tcp-idle-timeout",
+                &interop::tcp_idle_timeout_seconds(),
+                "--no-profile-watch",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = Self {
+            child,
+            profile,
+            http_port,
+            socks_port,
+            mixed_port,
+        };
+        process.wait_until_ready().await;
+        process
+    }
+
+    async fn wait_until_ready(&mut self) {
+        for port in [self.http_port, self.socks_port, self.mixed_port] {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            for _ in 0..200 {
+                if TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    panic!("Spike exited before inbound listener startup: {status}");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                TcpStream::connect(address).await.is_ok(),
+                "Spike inbound listener on {address} did not become ready"
+            );
+        }
+    }
+}
+
+impl Drop for InboundSpike {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.profile);
+    }
 }
 
 impl SpikeProcess {
@@ -168,6 +246,136 @@ async fn direct_udp_endurance() {
     schedule.finish().await;
     drop(process);
     drop(echo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Linux; run only through the opt-in endurance runner"]
+async fn explicit_proxy_inbound_endurance() {
+    let tcp_echo = TcpEcho::start().await;
+    let http_origin = HttpOrigin::start().await;
+    let udp_echo = UdpEcho::start().await;
+    let process = InboundSpike::start().await;
+
+    let (_, unauthenticated) =
+        connect_response(process.http_port, "127.0.0.1", tcp_echo.port).await;
+    assert_status(
+        &unauthenticated,
+        407,
+        ProxyKind::Http,
+        "HTTP authentication rejection",
+    );
+    let (_, wrong_password) = connect_response_with_credentials(
+        process.mixed_port,
+        "127.0.0.1",
+        tcp_echo.port,
+        Some((USERNAME, WRONG_PASSWORD)),
+    )
+    .await;
+    assert_status(
+        &wrong_password,
+        407,
+        ProxyKind::Http,
+        "mixed HTTP authentication rejection",
+    );
+    assert_socks5_auth_rejected(process.socks_port, "SOCKS5 authentication rejection").await;
+
+    let mut live = open_authenticated_http_connect(
+        process.mixed_port,
+        tcp_echo.port,
+        "mixed live tunnel before workload",
+    )
+    .await;
+    assert_inbound_echo(
+        &mut live,
+        b"mixed-live-before",
+        "mixed live tunnel before workload",
+    )
+    .await;
+
+    let concurrency = interop::soak_concurrency();
+    let mut schedule = interop::SoakSchedule::start().await;
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
+        let mut tcp_operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let http_port = process.http_port;
+            let socks_port = process.socks_port;
+            let mixed_port = process.mixed_port;
+            let tcp_echo_port = tcp_echo.port;
+            tcp_operations.spawn(async move {
+                let case = format!("explicit inbound {iteration}/{operation}");
+                match operation % 4 {
+                    0 => assert_authenticated_http_echo(http_port, tcp_echo_port, &case).await,
+                    1 => assert_socks5_tcp_round_trip(socks_port, tcp_echo_port, &case).await,
+                    2 => assert_authenticated_http_echo(mixed_port, tcp_echo_port, &case).await,
+                    _ => assert_socks5_tcp_round_trip(mixed_port, tcp_echo_port, &case).await,
+                }
+            });
+        }
+        while let Some(result) = tcp_operations.join_next().await {
+            result.unwrap();
+        }
+
+        assert_absolute_http_round_trip(
+            process.http_port,
+            http_origin.port,
+            "HTTP absolute-form inbound",
+        )
+        .await;
+        assert_absolute_http_round_trip(
+            process.mixed_port,
+            http_origin.port,
+            "mixed absolute-form inbound",
+        )
+        .await;
+
+        let mut udp_operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency.min(8) {
+            let listener_port = if operation.is_multiple_of(2) {
+                process.socks_port
+            } else {
+                process.mixed_port
+            };
+            let echo_port = udp_echo.port;
+            udp_operations.spawn(async move {
+                assert_udp_round_trip_with_credentials(
+                    listener_port,
+                    echo_port,
+                    &format!("explicit inbound UDP {iteration}/{operation}"),
+                    Some((USERNAME, PASSWORD)),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = udp_operations.join_next().await {
+            result.unwrap();
+        }
+
+        assert_inbound_echo(
+            &mut live,
+            format!("mixed-live-{iteration}").as_bytes(),
+            "mixed live tunnel during workload",
+        )
+        .await;
+        schedule.complete_iteration();
+        if schedule.begin_measurement_if_ready().await {
+            drop(live);
+            live = open_authenticated_http_connect(
+                process.mixed_port,
+                tcp_echo.port,
+                "mixed live tunnel after resource baseline",
+            )
+            .await;
+        }
+    }
+
+    assert!(schedule.iteration() > 0);
+    schedule.finish().await;
+    drop(live);
+    drop(process);
+    drop(udp_echo);
+    drop(http_origin);
+    drop(tcp_echo);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -433,6 +641,105 @@ impl Drop for SpikeProcess {
 struct UdpEcho {
     port: u16,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct TcpEcho {
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TcpEcho {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else {
+                            break;
+                        };
+                        clients.spawn(async move {
+                            let mut buffer = [0u8; 16 * 1024];
+                            loop {
+                                let read = stream.read(&mut buffer).await?;
+                                if read == 0 {
+                                    break;
+                                }
+                                stream.write_all(&buffer[..read]).await?;
+                            }
+                            std::io::Result::Ok(())
+                        });
+                    }
+                    Some(result) = clients.join_next(), if !clients.is_empty() => {
+                        result.unwrap().unwrap();
+                    }
+                }
+            }
+        });
+        Self { port, task }
+    }
+}
+
+impl Drop for TcpEcho {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct HttpOrigin {
+    port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HttpOrigin {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else {
+                            break;
+                        };
+                        clients.spawn(async move {
+                            let head = read_http_head(&mut stream).await;
+                            let request = String::from_utf8_lossy(&head);
+                            let valid = request.starts_with("GET /inbound HTTP/1.1\r\n")
+                                && !request.to_ascii_lowercase().contains("proxy-authorization:");
+                            if valid {
+                                stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ninbound-ok\n",
+                                    )
+                                    .await?;
+                            } else {
+                                stream
+                                    .write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                                    )
+                                    .await?;
+                            }
+                            std::io::Result::Ok(())
+                        });
+                    }
+                    Some(result) = clients.join_next(), if !clients.is_empty() => {
+                        result.unwrap().unwrap();
+                    }
+                }
+            }
+        });
+        Self { port, task }
+    }
+}
+
+impl Drop for HttpOrigin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl UdpEcho {
@@ -789,6 +1096,15 @@ async fn assert_connect_status(
 }
 
 async fn connect_response(spike_port: u16, target: &str, target_port: u16) -> (TcpStream, Vec<u8>) {
+    connect_response_with_credentials(spike_port, target, target_port, None).await
+}
+
+async fn connect_response_with_credentials(
+    spike_port: u16,
+    target: &str,
+    target_port: u16,
+    credentials: Option<(&str, &str)>,
+) -> (TcpStream, Vec<u8>) {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, spike_port));
     let mut stream = TcpStream::connect(address).await.unwrap();
     let authority = if target.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -796,8 +1112,16 @@ async fn connect_response(spike_port: u16, target: &str, target_port: u16) -> (T
     } else {
         format!("{target}:{target_port}")
     };
+    let authorization = credentials.map_or_else(String::new, |(username, password)| {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+        format!("Proxy-Authorization: Basic {encoded}\r\n")
+    });
     stream
-        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .write_all(
+            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
 
@@ -820,13 +1144,19 @@ async fn connect_response(spike_port: u16, target: &str, target_port: u16) -> (T
 }
 
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
+    assert_udp_round_trip_with_credentials(spike_port, echo_port, case, None).await;
+}
+
+async fn assert_udp_round_trip_with_credentials(
+    spike_port: u16,
+    echo_port: u16,
+    case: &str,
+    credentials: Option<(&str, &str)>,
+) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
         .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00], "{case}: SOCKS5 greeting");
+    authenticate_socks5(&mut control, credentials, case).await;
 
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let client_port = client.local_addr().unwrap().port();
@@ -856,6 +1186,155 @@ async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
         payload,
         "{case}: UDP payload"
     );
+}
+
+async fn open_authenticated_http_connect(spike_port: u16, echo_port: u16, case: &str) -> TcpStream {
+    let (stream, head) = connect_response_with_credentials(
+        spike_port,
+        "127.0.0.1",
+        echo_port,
+        Some((USERNAME, PASSWORD)),
+    )
+    .await;
+    assert_status(&head, 200, ProxyKind::Http, case);
+    stream
+}
+
+async fn assert_authenticated_http_echo(spike_port: u16, echo_port: u16, case: &str) {
+    let mut stream = open_authenticated_http_connect(spike_port, echo_port, case).await;
+    assert_inbound_echo(&mut stream, case.as_bytes(), case).await;
+}
+
+async fn assert_inbound_echo(stream: &mut TcpStream, payload: &[u8], case: &str) {
+    stream
+        .write_all(payload)
+        .await
+        .unwrap_or_else(|error| panic!("{case}: write failed: {error}"));
+    let mut echoed = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: echo timed out"))
+        .unwrap_or_else(|error| panic!("{case}: echo read failed: {error}"));
+    assert_eq!(echoed, payload, "{case}");
+}
+
+async fn assert_absolute_http_round_trip(spike_port: u16, origin_port: u16, case: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{USERNAME}:{PASSWORD}"));
+    stream
+        .write_all(
+            format!(
+                "GET http://127.0.0.1:{origin_port}/inbound HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{origin_port}\r\n\
+                 Proxy-Authorization: Basic {encoded}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: response timed out"))
+        .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n") && response.ends_with(b"inbound-ok\n"),
+        "{case}: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+async fn assert_socks5_tcp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    authenticate_socks5(&mut stream, Some((USERNAME, PASSWORD)), case).await;
+    let target = b"127.0.0.1";
+    let mut request = vec![0x05, 0x01, 0x00, 0x03, target.len() as u8];
+    request.extend_from_slice(target);
+    request.extend_from_slice(&echo_port.to_be_bytes());
+    stream.write_all(&request).await.unwrap();
+    read_socks5_reply(&mut stream, case).await;
+    assert_inbound_echo(&mut stream, case.as_bytes(), case).await;
+}
+
+async fn authenticate_socks5(
+    control: &mut TcpStream,
+    credentials: Option<(&str, &str)>,
+    case: &str,
+) {
+    let method = if credentials.is_some() { 0x02 } else { 0x00 };
+    control.write_all(&[0x05, 0x01, method]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [0x05, method], "{case}: SOCKS5 greeting");
+    if let Some((username, password)) = credentials {
+        let mut authentication = vec![0x01, username.len() as u8];
+        authentication.extend_from_slice(username.as_bytes());
+        authentication.push(password.len() as u8);
+        authentication.extend_from_slice(password.as_bytes());
+        control.write_all(&authentication).await.unwrap();
+        let mut response = [0u8; 2];
+        control.read_exact(&mut response).await.unwrap();
+        assert_eq!(response, [0x01, 0x00], "{case}: SOCKS5 authentication");
+    }
+}
+
+async fn assert_socks5_auth_rejected(spike_port: u16, case: &str) {
+    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
+        .await
+        .unwrap();
+    control.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    control.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [0x05, 0x02], "{case}: SOCKS5 greeting");
+    let mut authentication = vec![0x01, USERNAME.len() as u8];
+    authentication.extend_from_slice(USERNAME.as_bytes());
+    authentication.push(WRONG_PASSWORD.len() as u8);
+    authentication.extend_from_slice(WRONG_PASSWORD.as_bytes());
+    control.write_all(&authentication).await.unwrap();
+    let mut response = [0u8; 2];
+    control.read_exact(&mut response).await.unwrap();
+    assert_eq!(response[0], 0x01, "{case}: SOCKS5 auth version");
+    assert_ne!(response[1], 0x00, "{case}: wrong password was accepted");
+}
+
+async fn read_socks5_reply(control: &mut TcpStream, case: &str) {
+    let mut head = [0u8; 4];
+    control.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[..3], [0x05, 0x00, 0x00], "{case}: SOCKS5 CONNECT");
+    let remaining = match head[3] {
+        0x01 => 6,
+        0x04 => 18,
+        0x03 => {
+            let mut length = [0u8; 1];
+            control.read_exact(&mut length).await.unwrap();
+            length[0] as usize + 2
+        }
+        address_type => panic!("{case}: unexpected SOCKS5 address type {address_type}"),
+    };
+    let mut address_and_port = vec![0u8; remaining];
+    control.read_exact(&mut address_and_port).await.unwrap();
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    loop {
+        assert!(head.len() <= 16 * 1024, "HTTP request head is too large");
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut byte))
+            .await
+            .expect("HTTP request head timed out")
+            .unwrap();
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return head;
+        }
+    }
 }
 
 async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {
