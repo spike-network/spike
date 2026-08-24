@@ -365,9 +365,9 @@ async def touch_marker(name: str, settle_seconds: int):
     marker = os.environ.get(name)
     if not marker:
         return
+    Path(marker).touch()
     if settle_seconds:
         await asyncio.sleep(settle_seconds)
-    Path(marker).touch()
 
 
 async def endurance(spike: str):
