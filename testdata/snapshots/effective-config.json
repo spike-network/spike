@@ -83,7 +83,7 @@
     {
       "name": "Http",
       "type": "http",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "proxy.example",
       "port": 8080,
       "authentication": "configured",
@@ -96,7 +96,7 @@
     {
       "name": "SS",
       "type": "ss",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "ss.example",
       "port": 8388,
       "authentication": "configured",
@@ -108,7 +108,7 @@
     {
       "name": "Shell",
       "type": "ssh",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "shell.example",
       "port": 22,
       "authentication": "configured",
@@ -120,7 +120,7 @@
     {
       "name": "Snell",
       "type": "snell",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "snell.example",
       "port": 443,
       "authentication": "configured",
@@ -132,7 +132,7 @@
     {
       "name": "Tuic",
       "type": "tuic",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "tuic.example",
       "port": 443,
       "authentication": "configured",
@@ -143,7 +143,7 @@
     {
       "name": "VMess",
       "type": "vmess",
-      "runtime_status": "partial",
+      "runtime_status": "active",
       "server": "vmess.example",
       "port": 443,
       "authentication": "configured",
