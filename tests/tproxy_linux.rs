@@ -200,18 +200,37 @@ impl RuntimeChild {
             child: Some(child),
             base_url: format!("http://127.0.0.1:{api_port}"),
         };
-        runtime.wait_for_api(api_port);
+        runtime.wait_for_ready(api_port);
         runtime
     }
 
-    fn wait_for_api(&mut self, port: u16) {
+    fn wait_for_ready(&mut self, port: u16) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return;
+            if let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut response = String::new();
+                if stream
+                    .write_all(
+                        b"GET /spike/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .is_ok()
+                    && stream.read_to_string(&mut response).is_ok()
+                    && response.starts_with("HTTP/1.1 200")
+                {
+                    return;
+                }
             }
-            self.assert_running("control API startup");
-            assert!(Instant::now() < deadline, "Spike control API did not start");
+            self.assert_running("runtime readiness");
+            assert!(
+                Instant::now() < deadline,
+                "Spike runtime did not become ready"
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
     }

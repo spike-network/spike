@@ -372,7 +372,19 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let addrs = plan.data_addrs();
     let mtproto_listener_count = snap.mtproto.is_some() as usize;
     let port_forwarding_listener_count = snap.port_forwarding.len();
-    let expected_capture_tasks = if transparent_capture { 2 } else { 0 };
+    let expected_capture_tasks = if opts.tun.is_some() {
+        // One TCP task and one UDP task share the TUN device.
+        2
+    } else if opts.tproxy.is_some() {
+        // TPROXY owns one TCP accept task and one UDP runtime per family.
+        if tproxy_plan.as_ref().is_some_and(|plan| plan.ipv6_enabled) {
+            4
+        } else {
+            2
+        }
+    } else {
+        0
+    };
     let readiness = RuntimeReadiness::new(
         addrs.len() + mtproto_listener_count + port_forwarding_listener_count,
         expected_capture_tasks,
