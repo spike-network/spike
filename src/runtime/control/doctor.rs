@@ -814,25 +814,27 @@ fn check_dns_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
     let mut remediation = Vec::new();
     let mut details = Vec::new();
     for address in addresses {
-        match UdpSocket::bind(address) {
+        let tcp_address = match UdpSocket::bind(address) {
             Ok(socket) => {
                 let local = socket.local_addr().unwrap_or(*address);
                 details.push(format!("dns udp://{local}"));
                 held_udp.push(socket);
-                match TcpListener::bind(local) {
-                    Ok(listener) => {
-                        details.push(format!("dns tcp://{local}"));
-                        held_tcp.push(listener);
-                    }
-                    Err(error) => {
-                        failures.push(format!("dns tcp://{local}: {error}"));
-                        remediation.extend(port_remediation(local, error.kind(), "tcp"));
-                    }
-                }
+                local
             }
             Err(error) => {
                 failures.push(format!("dns udp://{address}: {error}"));
                 remediation.extend(port_remediation(*address, error.kind(), "udp"));
+                *address
+            }
+        };
+        match TcpListener::bind(tcp_address) {
+            Ok(listener) => {
+                details.push(format!("dns tcp://{tcp_address}"));
+                held_tcp.push(listener);
+            }
+            Err(error) => {
+                failures.push(format!("dns tcp://{tcp_address}: {error}"));
+                remediation.extend(port_remediation(tcp_address, error.kind(), "tcp"));
             }
         }
     }
