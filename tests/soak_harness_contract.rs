@@ -166,6 +166,17 @@ fn soak_harness_exposes_required_endurance_controls() {
 }
 
 #[test]
+fn netem_controller_tolerates_disappearing_owned_networks() {
+    let (_, suffix) = HARNESS.split_once("netem_controller() {").unwrap();
+    let (body, _) = suffix.split_once("\n}\n\ncleanup_netem() {").unwrap();
+
+    assert_eq!(body.matches("docker network inspect").count(), 1);
+    assert!(body.contains("network_metadata"));
+    assert!(body.contains("2>/dev/null"));
+    assert!(body.contains("IFS='|' read -r actual_run_id driver bridge_id"));
+}
+
+#[test]
 fn soak_harness_stops_after_a_failed_round() {
     assert!(HARNESS.contains("round_has_failures()"));
     assert!(

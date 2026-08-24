@@ -541,6 +541,7 @@ netem_controller() {
     local error_file="$3"
     local stop_file="$4"
     local network_id
+    local network_metadata
     local actual_run_id
     local driver
     local bridge_id
@@ -551,14 +552,19 @@ netem_controller() {
     while [[ ! -e "${stop_file}" ]]; do
         while IFS= read -r network_id; do
             [[ -n "${network_id}" ]] || continue
-            actual_run_id="$(docker network inspect --format '{{ index .Labels "org.spike.interop.run" }}' "${network_id}")"
+            if ! network_metadata="$(
+                docker network inspect --format \
+                    '{{ index .Labels "org.spike.interop.run" }}|{{.Driver}}|{{.Id}}' \
+                    "${network_id}" 2>/dev/null
+            )"; then
+                continue
+            fi
+            IFS='|' read -r actual_run_id driver bridge_id <<<"${network_metadata}"
             if [[ "${actual_run_id}" != "${run_id}" ]]; then
                 printf 'network %s changed ownership to %q\n' "${network_id}" "${actual_run_id}" >>"${error_file}"
                 continue
             fi
-            driver="$(docker network inspect --format '{{.Driver}}' "${network_id}")"
             [[ "${driver}" == "bridge" ]] || continue
-            bridge_id="$(docker network inspect --format '{{.Id}}' "${network_id}")"
             interface="br-${bridge_id:0:12}"
             if grep -Fqx "${interface}" "${applied_file}"; then
                 continue
