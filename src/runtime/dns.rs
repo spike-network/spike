@@ -7108,7 +7108,9 @@ mod tests {
             },
         )
         .unwrap();
-        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, true, None));
+        let mut config = DnsConfig::from_profile(&profile, false, true, None);
+        config.use_system_resolvers = false;
+        let resolver = DnsResolver::new(config);
 
         assert_eq!(
             resolver.resolve("exact.example").await,
@@ -7732,6 +7734,7 @@ mod tests {
         let resolver = DnsResolver::new(DnsConfig {
             read_etc_hosts: false,
             failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+            use_system_resolvers: false,
             ..Default::default()
         });
 
@@ -7773,6 +7776,7 @@ mod tests {
             servers: vec![normal_address],
             failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
             read_etc_hosts: false,
+            use_system_resolvers: false,
             ..Default::default()
         });
 
