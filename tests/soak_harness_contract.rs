@@ -340,6 +340,27 @@ fn explicit_inbound_endurance_covers_protocol_dispatch_and_authentication() {
 }
 
 #[test]
+fn dns_hijack_endurance_covers_dual_stack_fakes_and_persistence() {
+    let body = async_test_body(
+        include_str!("interop_dns.rs"),
+        "dns_hijack_listener_endurance",
+    );
+    for value in [
+        "interop::SoakSchedule::start().await",
+        "schedule.should_run()",
+        "schedule.begin_measurement_if_ready().await",
+        "schedule.finish().await",
+        "assert_hijack_listener_operation",
+        "persistent_ipv4",
+        "persistent_ipv6",
+        "assert_eq!(persisted_after, persisted_before)",
+    ] {
+        assert!(body.contains(value), "missing {value}");
+    }
+    assert!(HARNESS.contains("dns_hijack_listener_endurance"));
+}
+
+#[test]
 fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
     let body = async_test_body(include_str!("interop_ssh.rs"), "ssh_channel_endurance");
     for value in [
