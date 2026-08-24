@@ -277,7 +277,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("tuic-v5", CapabilityStatus::Active),
     registered("hysteria2", CapabilityStatus::Active),
     registered("anytls", CapabilityStatus::Active),
-    registered("trust-tunnel", CapabilityStatus::Partial),
+    registered("trust-tunnel", CapabilityStatus::Active),
     registered("ssh", CapabilityStatus::Active),
     registered("wireguard", CapabilityStatus::Active),
     registered("tailscale", CapabilityStatus::Active),
@@ -1401,8 +1401,8 @@ fn proxy_type_classification(name: &str) -> Classification {
             "supervised TCP/UDP, restart recovery, conflict rejection, process-group cleanup, and endurance paths are qualified",
         ),
         "trust-tunnel" => classified(
-            CapabilityStatus::Partial,
-            "runtime dialer exists with documented protocol and parameter limits",
+            CapabilityStatus::Active,
+            "HTTP/2 and HTTP/3 authentication, capacity, direct and chained transports, restart recovery, and endurance paths are qualified",
         ),
         _ if lookup_proxy_type(name).is_some() => {
             classified(CapabilityStatus::Unsupported, MISSING_REGISTRY_ENTRY)
@@ -2506,7 +2506,7 @@ enabled = true
             CapabilityCategory::ProxyType,
             "https",
             "Mtls",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_subject_finding_status(
             &findings,

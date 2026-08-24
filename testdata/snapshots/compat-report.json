@@ -4,8 +4,8 @@
   "parsed": true,
   "summary": {
     "total": 26,
-    "active": 10,
-    "partial": 10,
+    "active": 12,
+    "partial": 8,
     "parse_only": 3,
     "unsupported": 3
   },
@@ -106,8 +106,8 @@
     {
       "category": "proxy-type",
       "name": "http",
-      "status": "partial",
-      "reason": "runtime dialer exists with documented protocol and parameter limits",
+      "status": "active",
+      "reason": "TCP, authentication, TLS, chaining, UDP relay, idle lifecycle, recovery, and endurance paths are qualified",
       "subject": "Upstream",
       "source": "<string>",
       "line": 10
@@ -115,8 +115,8 @@
     {
       "category": "proxy-type",
       "name": "ssh",
-      "status": "partial",
-      "reason": "runtime dialer exists with documented protocol and parameter limits",
+      "status": "active",
+      "reason": "multiplexed channels, password and key authentication, host pinning, chaining, idle lifecycle, recovery, and endurance paths are qualified",
       "subject": "Shell",
       "source": "<string>",
       "line": 11
