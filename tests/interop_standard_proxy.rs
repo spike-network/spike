@@ -214,6 +214,56 @@ impl SpikeProcess {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires Linux; run only through the opt-in endurance runner"]
+async fn system_resolver_fallback_endurance() {
+    let echo = TcpEcho::start().await;
+    let process = SpikeProcess::start_profile(write_system_resolver_profile()).await;
+    let mut live = open_system_resolver_tunnel(
+        process.port,
+        echo.port,
+        "system resolver live tunnel before workload",
+    )
+    .await;
+    let concurrency = interop::soak_concurrency();
+    let mut schedule = interop::SoakSchedule::start().await;
+
+    while schedule.should_run() {
+        let iteration = schedule.iteration();
+        let mut operations = tokio::task::JoinSet::new();
+        for operation in 0..concurrency {
+            let spike_port = process.port;
+            let echo_port = echo.port;
+            operations.spawn(async move {
+                open_system_resolver_tunnel(
+                    spike_port,
+                    echo_port,
+                    &format!("system resolver endurance {iteration}/{operation}"),
+                )
+                .await;
+            });
+        }
+        while let Some(result) = operations.join_next().await {
+            result.unwrap();
+        }
+
+        assert_inbound_echo(
+            &mut live,
+            format!("system-live-{iteration}").as_bytes(),
+            "system resolver live tunnel during workload",
+        )
+        .await;
+        schedule.complete_iteration();
+        schedule.begin_measurement_if_ready().await;
+    }
+
+    assert!(schedule.iteration() > 0);
+    schedule.finish().await;
+    drop(live);
+    drop(process);
+    drop(echo);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires Linux; run only through the opt-in endurance runner"]
 async fn direct_udp_endurance() {
     let echo = UdpEcho::start().await;
     let process = SpikeProcess::start_profile(write_direct_profile()).await;
@@ -1049,6 +1099,35 @@ fn write_direct_profile() -> PathBuf {
     )
     .unwrap();
     path
+}
+
+fn write_system_resolver_profile() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "spike-interop-system-resolver-{}-{}.conf",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(
+        &path,
+        "[General]\n\
+         loglevel = error\n\
+         dns-server = system\n\
+         read-etc-hosts = false\n\
+         [Rule]\n\
+         FINAL,DIRECT\n",
+    )
+    .unwrap();
+    path
+}
+
+async fn open_system_resolver_tunnel(spike_port: u16, target_port: u16, case: &str) -> TcpStream {
+    let (mut stream, head) = connect_response(spike_port, "localhost", target_port).await;
+    assert_status(&head, 200, ProxyKind::Http, case);
+    assert_inbound_echo(&mut stream, case.as_bytes(), case).await;
+    stream
 }
 
 async fn assert_tcp_round_trip(
