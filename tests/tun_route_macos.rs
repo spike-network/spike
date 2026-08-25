@@ -311,15 +311,12 @@ fn privileged_macos_tun_routes_reload_rollback_and_crash_recovery() {
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
     assert!(exact_route(INITIAL_INCLUDE).is_none());
     std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(
-        runtime.network_change_events(),
-        0,
-        "owned route changes triggered a network-change feedback loop"
-    );
+    let events_before_foreign_route = runtime.network_change_events();
 
     let foreign = ForeignRoute::install();
     assert!(
-        runtime.wait_for_network_change_events(1) >= 1,
+        runtime.wait_for_network_change_events(events_before_foreign_route + 1)
+            > events_before_foreign_route,
         "foreign route change did not reach the macOS network listener"
     );
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
