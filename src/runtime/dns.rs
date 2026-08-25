@@ -2564,63 +2564,73 @@ impl DnsResolver {
                 u64,
                 tokio::sync::OwnedSemaphorePermit,
             ),
-            Join(InflightSlot),
+            Join(InflightSlot, u64),
         }
-        let existing = self
-            .inflight
-            .lock()
-            .await
-            .get(host)
-            .map(|entry| entry.slot.clone());
-        let role = if let Some(slot) = existing {
-            Role::Join(slot)
-        } else {
-            let permit = Arc::clone(&self.inflight_permits)
-                .acquire_owned()
+
+        'retry: loop {
+            let existing = self
+                .inflight
+                .lock()
                 .await
-                .expect("DNS inflight semaphore remains open");
-            let mut inflight = self.inflight.lock().await;
-            if let Some(entry) = inflight.get(host) {
-                Role::Join(entry.slot.clone())
+                .get(host)
+                .map(|entry| (entry.slot.clone(), entry.id));
+            let role = if let Some((slot, id)) = existing {
+                Role::Join(slot, id)
             } else {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                let id = self.flight_ids.fetch_add(1, Ordering::Relaxed) + 1;
-                inflight.insert(host.to_string(), InflightEntry { slot: receiver, id });
-                Role::Lead(sender, id, permit)
-            }
-        };
-        match role {
-            Role::Lead(sender, id, _permit) => {
-                // Cancellation path only: if the leading future is dropped
-                // mid-chain the guard removes the stale entry (id-checked so
-                // it never evicts a successor flight). On completion the
-                // removal below is synchronous and the guard is disarmed.
-                let mut cleanup = Some(InflightCleanup {
-                    inflight: Arc::clone(&self.inflight),
-                    host: host.to_string(),
-                    id,
-                });
-                let outcome = self.run_upstream_chain(host).await;
-                {
-                    let mut inflight = self.inflight.lock().await;
-                    if inflight.get(host).is_some_and(|entry| entry.id == id) {
-                        inflight.remove(host);
+                let permit = Arc::clone(&self.inflight_permits)
+                    .acquire_owned()
+                    .await
+                    .expect("DNS inflight semaphore remains open");
+                let mut inflight = self.inflight.lock().await;
+                if let Some(entry) = inflight.get(host) {
+                    Role::Join(entry.slot.clone(), entry.id)
+                } else {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let id = self.flight_ids.fetch_add(1, Ordering::Relaxed) + 1;
+                    inflight.insert(host.to_string(), InflightEntry { slot: receiver, id });
+                    Role::Lead(sender, id, permit)
+                }
+            };
+            match role {
+                Role::Lead(sender, id, _permit) => {
+                    // Cancellation path only: if the leading future is dropped
+                    // mid-chain the guard removes the stale entry (id-checked so
+                    // it never evicts a successor flight). On completion the
+                    // removal below is synchronous and the guard is disarmed.
+                    let mut cleanup = Some(InflightCleanup {
+                        inflight: Arc::clone(&self.inflight),
+                        host: host.to_string(),
+                        id,
+                    });
+                    let outcome = self.run_upstream_chain(host).await;
+                    {
+                        let mut inflight = self.inflight.lock().await;
+                        if inflight.get(host).is_some_and(|entry| entry.id == id) {
+                            inflight.remove(host);
+                        }
                     }
+                    cleanup.take();
+                    let _ = sender.send(Some(Arc::clone(&outcome)));
+                    return (outcome, false);
                 }
-                cleanup.take();
-                let _ = sender.send(Some(Arc::clone(&outcome)));
-                (outcome, false)
+                Role::Join(mut receiver, id) => loop {
+                    if let Some(outcome) = receiver.borrow_and_update().clone() {
+                        return (outcome, true);
+                    }
+                    // A leader dropped without publishing (e.g. resolver
+                    // shutdown or panic). Remove only that stale generation,
+                    // then retry normal admission and leader election so this
+                    // recovery path cannot bypass the distinct-flight limit.
+                    if receiver.changed().await.is_err() {
+                        let mut inflight = self.inflight.lock().await;
+                        if inflight.get(host).is_some_and(|entry| entry.id == id) {
+                            inflight.remove(host);
+                        }
+                        drop(inflight);
+                        continue 'retry;
+                    }
+                },
             }
-            Role::Join(mut receiver) => loop {
-                if let Some(outcome) = receiver.borrow_and_update().clone() {
-                    return (outcome, true);
-                }
-                // A leader dropped without publishing (e.g. resolver shutdown
-                // or panic): resolve locally instead of waiting forever.
-                if receiver.changed().await.is_err() {
-                    return (self.run_upstream_chain(host).await, false);
-                }
-            },
         }
     }
 
@@ -9649,6 +9659,48 @@ mod tests {
         assert!(resolver.inflight.lock().await.is_empty());
         drop(resolver);
         drop(dns);
+    }
+
+    #[tokio::test]
+    async fn closed_singleflight_joiner_retries_under_flight_limit() {
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        resolver.inflight.lock().await.insert(
+            "closed-flight.test".into(),
+            InflightEntry {
+                slot: receiver,
+                id: 11,
+            },
+        );
+        drop(sender);
+
+        let permits = Arc::clone(&resolver.inflight_permits)
+            .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
+            .await
+            .unwrap();
+        let task_resolver = Arc::clone(&resolver);
+        let task = tokio::spawn(async move {
+            task_resolver
+                .resolve_upstream_singleflight("closed-flight.test")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !task.is_finished(),
+            "a joiner recovering from a closed flight must reacquire a permit"
+        );
+        assert!(resolver.inflight.lock().await.is_empty());
+
+        drop(permits);
+        let (_, joined) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("recovered flight should finish after admission")
+            .unwrap();
+        assert!(!joined);
     }
 
     #[tokio::test]
