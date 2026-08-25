@@ -151,6 +151,21 @@ impl RuntimeChild {
         status["network_change"]["events_total"].as_u64().unwrap()
     }
 
+    fn wait_for_network_change_events(&self, minimum: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = self.network_change_events();
+            if events >= minimum {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "network-change event count did not reach {minimum}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn signal(&self, signal: libc::c_int) {
         let child = self.child.as_ref().unwrap();
         let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
@@ -293,9 +308,8 @@ fn privileged_macos_tun_routes_reload_rollback_and_crash_recovery() {
     );
 
     let foreign = ForeignRoute::install();
-    std::thread::sleep(Duration::from_secs(4));
     assert!(
-        runtime.network_change_events() >= 1,
+        runtime.wait_for_network_change_events(1) >= 1,
         "foreign route change did not reach the macOS network listener"
     );
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
