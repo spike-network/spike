@@ -5,6 +5,8 @@ use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::Result;
 #[cfg(any(target_os = "linux", test))]
 use anyhow::{Context, ensure};
+#[cfg(any(target_os = "linux", test))]
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
@@ -238,6 +240,38 @@ impl fmt::Display for TunIpv6Address {
     }
 }
 
+/// Platform framing used around the IP packets exchanged with a TUN queue.
+///
+/// Linux exposes bare IPv4/IPv6 packets. Other platforms may add a link header;
+/// keeping that translation here lets the userspace TCP/UDP driver remain
+/// platform independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
+pub(crate) enum TunPacketFraming {
+    RawIp,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl TunPacketFraming {
+    pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
+        match self {
+            Self::RawIp => mtu.saturating_add(64),
+        }
+    }
+
+    pub(crate) fn decode(self, frame: &[u8]) -> std::io::Result<&[u8]> {
+        match self {
+            Self::RawIp => Ok(frame),
+        }
+    }
+
+    pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
+        match self {
+            Self::RawIp => Ok(Cow::Borrowed(packet)),
+        }
+    }
+}
+
 /// An attached TUN queue. A newly created interface is non-persistent and the
 /// kernel removes it, together with its implicit address routes, when this
 /// value (or the process) releases the file descriptor.
@@ -307,6 +341,16 @@ impl TunDevice {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn packet_framing(&self) -> TunPacketFraming {
+        TunPacketFraming::RawIp
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn platform_name(&self) -> &'static str {
+        "Linux"
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn enable_nonblocking_io(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -324,7 +368,7 @@ impl TunDevice {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn read_packet(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+    pub(crate) fn read_frame(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
         // SAFETY: the mutable slice is valid for `buffer.len()` bytes, and the
@@ -339,13 +383,12 @@ impl TunDevice {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn write_packet(&self, packet: &[u8]) -> std::io::Result<usize> {
+    pub(crate) fn write_frame(&self, frame: &[u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
         // SAFETY: the immutable slice is valid for `packet.len()` bytes, and
         // the descriptor remains owned by `self` for the duration of the call.
-        let written =
-            unsafe { libc::write(self.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+        let written = unsafe { libc::write(self.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
         if written < 0 {
             Err(std::io::Error::last_os_error())
         } else {
@@ -868,6 +911,16 @@ mod tests {
             "198.18.0.1/15".parse::<TunIpv4Address>().unwrap(),
             TunDeviceConfig::default().ipv4_address
         );
+    }
+
+    #[test]
+    fn raw_ip_framing_preserves_packets_without_copying() {
+        let framing = TunPacketFraming::RawIp;
+        let packet = [0x45, 0, 0, 20];
+
+        assert_eq!(framing.read_buffer_len(1500), 1564);
+        assert_eq!(framing.decode(&packet).unwrap(), packet);
+        assert!(matches!(framing.encode(&packet).unwrap(), Cow::Borrowed(_)));
     }
 
     #[test]

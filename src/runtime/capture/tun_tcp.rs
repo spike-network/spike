@@ -838,7 +838,6 @@ impl TunIcmpPacket {
     }
 }
 
-#[cfg(target_os = "linux")]
 struct DriverChannels {
     accepted: mpsc::UnboundedSender<TunAcceptedConnection>,
     udp_incoming: mpsc::Sender<TunUdpDatagram>,
@@ -886,7 +885,7 @@ impl TunTcpRuntime {
             )?;
             let task = tokio::spawn(async move {
                 let _readiness_guard = readiness_guard;
-                run_linux_driver(
+                run_tun_driver(
                     device,
                     shared,
                     semaphore,
@@ -938,7 +937,7 @@ impl TunTcpRuntime {
     pub(crate) fn take_udp_io(&mut self) -> Result<TunUdpIo> {
         self.udp_io
             .take()
-            .context("Linux TUN UDP I/O was already attached")
+            .context("TUN UDP I/O was already attached")
     }
 
     pub(crate) async fn stop_accepting(&mut self) -> Result<()> {
@@ -2443,141 +2442,154 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
     Ok((accepted, delay))
 }
 
-#[cfg(target_os = "linux")]
-fn enqueue_linux_packet(
-    shared: &Arc<SharedStack>,
-    semaphore: &Arc<Semaphore>,
-    udp_tx: &mpsc::Sender<TunUdpDatagram>,
-    icmp_tx: &mpsc::Sender<TunIcmpPacket>,
-    ipv4_fragments: &mut Ipv4FragmentReassembler,
-    ipv6_fragments: &mut Ipv6FragmentReassembler,
+struct TunPacketIngress<'a> {
+    shared: &'a Arc<SharedStack>,
+    semaphore: &'a Arc<Semaphore>,
+    udp_tx: &'a mpsc::Sender<TunUdpDatagram>,
+    icmp_tx: &'a mpsc::Sender<TunIcmpPacket>,
+    ipv4_fragments: &'a mut Ipv4FragmentReassembler,
+    ipv6_fragments: &'a mut Ipv6FragmentReassembler,
     accepting: bool,
-    packet: Vec<u8>,
-) -> Result<()> {
-    let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
-        match ipv4_fragments.push(packet, Instant::now()) {
-            Ok(Some(packet)) => packet,
-            Ok(None) => return Ok(()),
+}
+
+impl TunPacketIngress<'_> {
+    fn enqueue(self, packet: Vec<u8>) -> Result<()> {
+        let Self {
+            shared,
+            semaphore,
+            udp_tx,
+            icmp_tx,
+            ipv4_fragments,
+            ipv6_fragments,
+            accepting,
+        } = self;
+        let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
+            match ipv4_fragments.push(packet, Instant::now()) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return Ok(()),
+                Err(reason) => {
+                    tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+                    return Ok(());
+                }
+            }
+        } else if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            match ipv6_fragments.push(packet, Instant::now()) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => return Ok(()),
+                Err(reason) => {
+                    tracing::debug!(reason, "dropping malformed TUN IPv6 fragment");
+                    return Ok(());
+                }
+            }
+        } else {
+            packet
+        };
+        let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            parse_ipv6_icmp_packet(&packet)
+        } else {
+            parse_ipv4_icmp_packet(&packet)
+        };
+        match parsed_icmp {
+            Ok(Some(icmp)) => {
+                if accepting {
+                    match icmp_tx.try_send(icmp) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(packet)) => {
+                            tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because the bounded ingress queue is full");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::debug!(
+                                "dropping TUN ICMP packet because the forwarder stopped"
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
             Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+                tracing::debug!(reason, "dropping malformed TUN ICMP packet");
                 return Ok(());
             }
         }
-    } else if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-        match ipv6_fragments.push(packet, Instant::now()) {
-            Ok(Some(packet)) => packet,
-            Ok(None) => return Ok(()),
+        let parsed_udp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            parse_ipv6_udp_packet(&packet)
+        } else {
+            parse_ipv4_udp_packet(&packet)
+        };
+        match parsed_udp {
+            Ok(Some(datagram)) => {
+                if accepting {
+                    match udp_tx.try_send(datagram) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(datagram)) => {
+                            tracing::debug!(
+                                source = %datagram.flow.source,
+                                destination = %datagram.flow.destination,
+                                "dropping TUN UDP datagram because the bounded ingress queue is full"
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::debug!("dropping TUN UDP datagram because the relay stopped");
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
             Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN IPv6 fragment");
+                tracing::debug!(reason, "dropping malformed TUN UDP packet");
                 return Ok(());
             }
         }
-    } else {
-        packet
-    };
-    let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-        parse_ipv6_icmp_packet(&packet)
-    } else {
-        parse_ipv4_icmp_packet(&packet)
-    };
-    match parsed_icmp {
-        Ok(Some(icmp)) => {
-            if accepting {
-                match icmp_tx.try_send(icmp) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(packet)) => {
-                        tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because the bounded ingress queue is full");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        tracing::debug!("dropping TUN ICMP packet because the forwarder stopped");
-                    }
-                }
-            }
-            return Ok(());
-        }
-        Ok(None) => {}
-        Err(reason) => {
-            tracing::debug!(reason, "dropping malformed TUN ICMP packet");
-            return Ok(());
-        }
-    }
-    let parsed_udp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-        parse_ipv6_udp_packet(&packet)
-    } else {
-        parse_ipv4_udp_packet(&packet)
-    };
-    match parsed_udp {
-        Ok(Some(datagram)) => {
-            if accepting {
-                match udp_tx.try_send(datagram) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(datagram)) => {
-                        tracing::debug!(
-                            source = %datagram.flow.source,
-                            destination = %datagram.flow.destination,
-                            "dropping TUN UDP datagram because the bounded ingress queue is full"
-                        );
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        tracing::debug!("dropping TUN UDP datagram because the relay stopped");
-                    }
-                }
-            }
-            return Ok(());
-        }
-        Ok(None) => {}
-        Err(reason) => {
-            tracing::debug!(reason, "dropping malformed TUN UDP packet");
-            return Ok(());
-        }
-    }
-    let parsed_tcp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-        parse_ipv6_tcp_packet(&packet)
-    } else {
-        parse_ipv4_tcp_packet(&packet)
-    };
-    let parsed = match parsed_tcp {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => return Ok(()),
-        Err(reason) => {
-            tracing::debug!(reason, "dropping malformed TUN packet");
-            return Ok(());
-        }
-    };
-    let mut state = shared.lock()?;
-    if parsed.initial_syn && !state.flows.contains_key(&parsed.flow) {
-        if !accepting {
-            return Ok(());
-        }
-        let permit = match Arc::clone(semaphore).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                tracing::warn!(
-                    source = %parsed.flow.source,
-                    destination = %parsed.flow.destination,
-                    "connection limit reached, dropping TUN TCP SYN"
-                );
+        let parsed_tcp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            parse_ipv6_tcp_packet(&packet)
+        } else {
+            parse_ipv4_tcp_packet(&packet)
+        };
+        let parsed = match parsed_tcp {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                tracing::debug!(reason, "dropping malformed TUN packet");
                 return Ok(());
             }
         };
-        if let Err(error) = state.add_listener(parsed.flow, permit) {
-            tracing::debug!(
-                source = %parsed.flow.source,
-                destination = %parsed.flow.destination,
-                error = %error,
-                "dropping unaddressable TUN TCP SYN"
-            );
-            return Ok(());
+        let mut state = shared.lock()?;
+        if parsed.initial_syn && !state.flows.contains_key(&parsed.flow) {
+            if !accepting {
+                return Ok(());
+            }
+            let permit = match Arc::clone(semaphore).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(
+                        source = %parsed.flow.source,
+                        destination = %parsed.flow.destination,
+                        "connection limit reached, dropping TUN TCP SYN"
+                    );
+                    return Ok(());
+                }
+            };
+            if let Err(error) = state.add_listener(parsed.flow, permit) {
+                tracing::debug!(
+                    source = %parsed.flow.source,
+                    destination = %parsed.flow.destination,
+                    error = %error,
+                    "dropping unaddressable TUN TCP SYN"
+                );
+                return Ok(());
+            }
         }
+        if state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE {
+            state.device.rx.push_back(packet);
+        }
+        Ok(())
     }
-    if state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE {
-        state.device.rx.push_back(packet);
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-async fn run_linux_driver(
+async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
     semaphore: Arc<Semaphore>,
@@ -2588,7 +2600,10 @@ async fn run_linux_driver(
     use tokio::io::unix::AsyncFd;
 
     let interface_name = device.name().to_string();
-    let device = AsyncFd::new(device).context("register Linux TUN queue with Tokio")?;
+    let platform = device.platform_name();
+    let framing = device.packet_framing();
+    let device = AsyncFd::new(device)
+        .with_context(|| format!("register {platform} TUN queue with Tokio"))?;
     let DriverChannels {
         accepted: accepted_tx,
         udp_incoming: udp_tx,
@@ -2596,14 +2611,14 @@ async fn run_linux_driver(
         icmp_incoming: icmp_tx,
         mut commands,
     } = channels;
-    let mut read_buffer = vec![0; mtu.saturating_add(64)];
+    let mut read_buffer = vec![0; framing.read_buffer_len(mtu)];
     let mut accepting = true;
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
     let mut ipv4_fragments = Ipv4FragmentReassembler::default();
     let mut ipv6_fragments = Ipv6FragmentReassembler::default();
-    tracing::info!(interface = %interface_name, "Linux TUN forwarding started");
+    tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
     loop {
         let now = Instant::now();
         ipv4_fragments.prune_expired(now);
@@ -2674,9 +2689,10 @@ async fn run_linux_driver(
             }
             readiness = device.writable(), if outbound.is_some() => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
-                let mut readiness = readiness.context("wait to write Linux TUN packet")?;
-                match readiness.try_io(|inner| inner.get_ref().write_packet(&packet)) {
-                    Ok(Ok(written)) if written == packet.len() => {
+                let frame = framing.encode(&packet).context("encode TUN packet frame")?;
+                let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
+                match readiness.try_io(|inner| inner.get_ref().write_frame(&frame)) {
+                    Ok(Ok(written)) if written == frame.len() => {
                         let class = egress_class.expect("writable branch requires a packet class");
                         match class {
                             TunEgressClass::Tcp => {
@@ -2689,10 +2705,10 @@ async fn run_linux_driver(
                         egress_scheduler.record_sent(class);
                     }
                     Ok(Ok(written)) => bail!(
-                        "short Linux TUN packet write: wrote {written} of {} bytes",
-                        packet.len()
+                        "short {platform} TUN frame write: wrote {written} of {} bytes",
+                        frame.len()
                     ),
-                    Ok(Err(error)) => return Err(error).context("write Linux TUN packet"),
+                    Ok(Err(error)) => return Err(error).with_context(|| format!("write {platform} TUN packet")),
                     Err(_) => {}
                 }
             }
@@ -2704,22 +2720,25 @@ async fn run_linux_driver(
                 }
             }
             readiness = device.readable(), if can_read => {
-                let mut readiness = readiness.context("wait for Linux TUN packet")?;
-                match readiness.try_io(|inner| inner.get_ref().read_packet(&mut read_buffer)) {
-                    Ok(Ok(0)) => bail!("Linux TUN queue returned an empty read"),
+                let mut readiness = readiness.with_context(|| format!("wait for {platform} TUN packet"))?;
+                match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
+                    Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
                     Ok(Ok(read)) => {
-                        enqueue_linux_packet(
-                            &shared,
-                            &semaphore,
-                            &udp_tx,
-                            &icmp_tx,
-                            &mut ipv4_fragments,
-                            &mut ipv6_fragments,
+                        let packet = framing
+                            .decode(&read_buffer[..read])
+                            .context("decode TUN packet frame")?;
+                        TunPacketIngress {
+                            shared: &shared,
+                            semaphore: &semaphore,
+                            udp_tx: &udp_tx,
+                            icmp_tx: &icmp_tx,
+                            ipv4_fragments: &mut ipv4_fragments,
+                            ipv6_fragments: &mut ipv6_fragments,
                             accepting,
-                            read_buffer[..read].to_vec(),
-                        )?;
+                        }
+                        .enqueue(packet.to_vec())?;
                     }
-                    Ok(Err(error)) => return Err(error).context("read Linux TUN packet"),
+                    Ok(Err(error)) => return Err(error).with_context(|| format!("read {platform} TUN packet")),
                     Err(_) => {}
                 }
             }
@@ -2727,7 +2746,7 @@ async fn run_linux_driver(
             _ = tokio::time::sleep(delay) => {}
         }
     }
-    tracing::info!(interface = %interface_name, "Linux TUN forwarding stopped");
+    tracing::info!(interface = %interface_name, platform, "TUN forwarding stopped");
     Ok(())
 }
 
