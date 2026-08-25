@@ -5,8 +5,8 @@ use crate::runtime::control::events::RuntimeEventLog;
 use anyhow::{Result, bail};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
 
@@ -396,6 +396,9 @@ pub(crate) struct TrackedConnection {
     id: u64,
     cancellation: watch::Receiver<ConnectionCancellation>,
     activity: ConnectionActivityMarker,
+    finished: Arc<AtomicBool>,
+    log: Weak<ConnectionLog>,
+    drop_cleanup_armed: bool,
 }
 
 impl TrackedConnection {
@@ -409,6 +412,10 @@ impl TrackedConnection {
 
     pub(crate) fn activity_marker(&self) -> ConnectionActivityMarker {
         self.activity.clone()
+    }
+
+    pub(crate) fn delegate_drop_cleanup(&mut self) {
+        self.drop_cleanup_armed = false;
     }
 
     pub(crate) async fn run<F, T>(&mut self, operation: F) -> Result<T>
@@ -428,6 +435,30 @@ impl TrackedConnection {
                 }
             }
         }
+    }
+}
+
+impl Drop for TrackedConnection {
+    fn drop(&mut self) {
+        if !self.drop_cleanup_armed || self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(log) = self.log.upgrade() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let id = self.id;
+        runtime.spawn(async move {
+            log.finish_inner(
+                id,
+                false,
+                Some("connection handler dropped before explicit finish".to_string()),
+                Some("abandoned".to_string()),
+            )
+            .await;
+        });
     }
 }
 
@@ -494,6 +525,7 @@ struct LiveConn {
     cancellation: watch::Sender<ConnectionCancellation>,
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
+    finished: Arc<AtomicBool>,
     process: Option<crate::runtime::ControlProcessMetadata>,
     client: Option<crate::runtime::ControlClientMetadata>,
 }
@@ -586,7 +618,7 @@ impl ConnectionLog {
     }
 
     pub async fn start(
-        &self,
+        self: &Arc<Self>,
         peer: String,
         host: String,
         port: u16,
@@ -600,6 +632,7 @@ impl ConnectionLog {
             .unwrap_or(0);
         let (cancellation, receiver) = watch::channel(ConnectionCancellation::None);
         let activity = ConnectionActivityMarker::new(Arc::clone(&self.runtime_metrics));
+        let finished = Arc::new(AtomicBool::new(false));
         let mut state = self.state.write().await;
         state.live.insert(
             id,
@@ -620,6 +653,7 @@ impl ConnectionLog {
                 cancellation,
                 cancellation_reason: ConnectionCancellation::None,
                 activity: activity.clone(),
+                finished: Arc::clone(&finished),
                 process: None,
                 client: None,
             },
@@ -645,6 +679,9 @@ impl ConnectionLog {
             id,
             cancellation: receiver,
             activity,
+            finished,
+            log: Arc::downgrade(self),
+            drop_cleanup_armed: true,
         }
     }
 
@@ -717,6 +754,7 @@ impl ConnectionLog {
     ) {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.remove(&id) {
+            connection.finished.store(true, Ordering::Release);
             let (ok, error, end_reason) = match connection.cancellation_reason {
                 ConnectionCancellation::None => (ok, error, end_reason),
                 ConnectionCancellation::Control => (
@@ -1065,6 +1103,48 @@ mod auth_tests {
         );
         assert!(chain.contains("snell v6 reuse dial"), "{chain}");
         assert!(chain.contains("Remote EOF"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn tracked_connection_drop_finishes_abandoned_once() {
+        let log = ConnectionLog::new(16);
+        let abandoned = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "test",
+            )
+            .await;
+        drop(abandoned);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while log.metrics().await.live != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop cleanup should remove the abandoned connection");
+
+        let completed = log
+            .start(
+                "127.0.0.1:1001".into(),
+                "example.test".into(),
+                80,
+                "DIRECT".into(),
+                "test",
+            )
+            .await;
+        log.finish(completed.id(), true, None).await;
+        drop(completed);
+        tokio::task::yield_now().await;
+
+        let metrics = log.metrics().await;
+        assert_eq!(metrics.live, 0);
+        assert_eq!(metrics.started_total, 2);
+        assert_eq!(metrics.finished_total, 2);
+        assert_eq!(metrics.succeeded_total, 1);
+        assert_eq!(metrics.failed_total, 1);
     }
 
     #[tokio::test]

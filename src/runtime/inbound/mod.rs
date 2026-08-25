@@ -252,7 +252,7 @@ impl InboundCtx {
 
     pub(crate) async fn start_connection(
         &self,
-        conn_log: &ConnectionLog,
+        conn_log: &Arc<ConnectionLog>,
         peer: String,
         host: String,
         port: u16,

@@ -1594,6 +1594,7 @@ pub(crate) async fn open_udp_session(
     let cid = connection.id();
     conn_log.set_process_metadata(cid, log.process).await;
     conn_log.set_client_metadata(cid, log.client).await;
+    connection.delegate_drop_cleanup();
     let task_conn_log = Arc::clone(&conn_log);
     let activity = connection.activity_marker();
     let span = tracing::error_span!(
@@ -5060,7 +5061,7 @@ mod tests {
     async fn tracked_stuck_session_handle(
         conn_log: &Arc<ConnectionLog>,
     ) -> (UdpSessionHandle, oneshot::Receiver<()>, u64) {
-        let connection = conn_log
+        let mut connection = conn_log
             .start(
                 "127.0.0.1:40000".into(),
                 "example.com".into(),
@@ -5076,6 +5077,7 @@ mod tests {
             id,
             outcome: Arc::new(Mutex::new(None)),
         });
+        connection.delegate_drop_cleanup();
         (handle, dropped, id)
     }
     async fn cached_route_for_test(
