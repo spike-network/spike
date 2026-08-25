@@ -39,7 +39,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use std::mem::size_of;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::{Duration, Instant, timeout_at};
 
     const DEBOUNCE: Duration = Duration::from_secs(3);
     let raw = unsafe {
@@ -72,10 +72,14 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
 
     loop {
         wait_for_path_change(&fd, &mut buffer).await?;
-        while timeout(DEBOUNCE, wait_for_path_change(&fd, &mut buffer))
-            .await
-            .is_ok()
-        {}
+        let deadline = Instant::now() + DEBOUNCE;
+        loop {
+            match timeout_at(deadline, wait_for_path_change(&fd, &mut buffer)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error).context("receive netlink route change"),
+                Err(_) => break,
+            }
+        }
         crate::runtime::network::invalidate();
         plane.handle_network_change("netlink").await;
     }
@@ -222,7 +226,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::{Duration, Instant, timeout_at};
 
     const DEBOUNCE: Duration = Duration::from_secs(3);
     let raw = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
@@ -240,10 +244,14 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
 
     loop {
         wait_for_macos_path_change(&fd, &mut buffer).await?;
-        while timeout(DEBOUNCE, wait_for_macos_path_change(&fd, &mut buffer))
-            .await
-            .is_ok()
-        {}
+        let deadline = Instant::now() + DEBOUNCE;
+        loop {
+            match timeout_at(deadline, wait_for_macos_path_change(&fd, &mut buffer)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error).context("receive macOS route change"),
+                Err(_) => break,
+            }
+        }
         crate::runtime::network::invalidate();
         plane.handle_network_change("route-socket").await;
     }
