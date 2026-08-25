@@ -3903,6 +3903,9 @@ async fn load_snapshot_at_revision(
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
+            interface: options
+                .gateway_config
+                .and_then(GatewayRuntimeConfig::outbound_interface),
             ..Default::default()
         },
         Arc::clone(options.runtime_metrics),

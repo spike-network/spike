@@ -242,6 +242,14 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
             candidates.push((metric, fields[9].to_string(), IpAddr::V6(gateway)));
         }
     }
+    #[cfg(target_os = "macos")]
+    for (metric, family) in [(0, "-inet"), (1, "-inet6")] {
+        if let Some((gateway, interface)) = macos_default_route(family)
+            && let Some(gateway) = gateway
+        {
+            candidates.push((metric, interface, gateway));
+        }
+    }
     candidates.sort_by_key(|(metric, interface, _)| (*metric, interface.clone()));
     let interface = candidates
         .first()
@@ -251,6 +259,54 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
         .map(|(_, _, router)| router)
         .collect();
     (routers, interface)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn default_route_interface() -> anyhow::Result<String> {
+    let ipv4 = macos_default_route("-inet").map(|(_, interface)| interface);
+    let ipv6 = macos_default_route("-inet6").map(|(_, interface)| interface);
+    if let (Some(ipv4), Some(ipv6)) = (&ipv4, &ipv6) {
+        anyhow::ensure!(
+            ipv4 == ipv6,
+            "macOS IPv4 and IPv6 default routes use different interfaces ({ipv4} and {ipv6})"
+        );
+    }
+    ipv4.or(ipv6)
+        .ok_or_else(|| anyhow::anyhow!("macOS has no usable IPv4 or IPv6 default-route interface"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_default_route(family: &str) -> Option<(Option<IpAddr>, String)> {
+    use anyhow::Context as _;
+
+    let output = std::process::Command::new("/sbin/route")
+        .env("LC_ALL", "C")
+        .args(["-n", "get", family, "default"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let field = |name: &str| {
+        output.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix(name)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+    };
+    let interface = field("interface:")?.to_string();
+    let gateway = field("gateway:").and_then(|value| {
+        value
+            .split('%')
+            .next()
+            .context("gateway value is empty")
+            .ok()?
+            .parse()
+            .ok()
+    });
+    Some((gateway, interface))
 }
 
 fn decode_ipv6_hex(value: &str) -> Result<[u8; 16], ()> {

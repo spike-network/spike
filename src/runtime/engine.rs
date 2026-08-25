@@ -231,6 +231,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     );
     // Initial load (also sets up tracing)
     let stores = control::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
+    let capture_outbound_interface = capture_outbound_interface(opts.routes.is_some())?;
     let gateway_config = transparent_capture.then(|| {
         GatewayRuntimeConfig::new(
             opts.gateway.clone(),
@@ -240,6 +241,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             }),
         )
         .with_tun(opts.tun.clone())
+        .with_outbound_interface(capture_outbound_interface)
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
     let snap = control::load_snapshot(
@@ -933,6 +935,31 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     route_rollback?;
     tproxy_rollback?;
     Ok(())
+}
+
+fn capture_outbound_interface(
+    auto_route: bool,
+) -> Result<Option<crate::runtime::outbound::InterfaceBinding>> {
+    #[cfg(target_os = "macos")]
+    {
+        if !auto_route {
+            return Ok(None);
+        }
+        let interface = crate::runtime::network::default_route_interface()
+            .context("detect physical interface before enabling macOS TUN auto-route")?;
+        ensure!(
+            !interface.starts_with("utun"),
+            "macOS default route already uses {interface}; refusing recursive TUN auto-route"
+        );
+        crate::runtime::outbound::InterfaceBinding::new(&interface, false, true)
+            .map(Some)
+            .context("configure macOS TUN outbound interface binding")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = auto_route;
+        Ok(None)
+    }
 }
 
 fn compile_runtime_tproxy_plan(

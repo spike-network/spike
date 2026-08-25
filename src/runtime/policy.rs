@@ -190,7 +190,7 @@ impl LeafPolicy {
         &self,
         base: crate::runtime::outbound::DialOptions,
     ) -> crate::runtime::outbound::DialOptions {
-        base.with_interface(self.interface)
+        base.with_interface(self.interface.or(base.interface))
             .with_ip_version(self.ip_version)
             .with_tcp_settings(self.tfo, self.tos)
             .with_ecn(self.ecn)
@@ -2639,17 +2639,22 @@ mod tests {
     #[test]
     fn leaf_socket_settings_apply_only_to_its_physical_dial() {
         let outer = leaf_from_proxy_body(
-            "http, proxy.example.test, 8080, underlying-proxy=Entry, tfo=true, tos=16",
+            "http, proxy.example.test, 8080, underlying-proxy=Entry, interface=en1, tfo=true, tos=16",
         )
         .unwrap();
         let entry = leaf_from_proxy_body("direct, tfo=false, tos=32").unwrap();
-        let base = crate::runtime::outbound::DialOptions::default();
+        let capture_interface =
+            crate::runtime::outbound::InterfaceBinding::new("en0", false, true).unwrap();
+        let base = crate::runtime::outbound::DialOptions::default()
+            .with_interface(Some(capture_interface));
         let outer_options = outer.physical_dial_options(base);
         let entry_options = entry.physical_dial_options(base);
         assert!(outer_options.tfo);
         assert_eq!(outer_options.tos, Some(16));
+        assert_eq!(outer_options.interface.unwrap().name(), "en1");
         assert!(!entry_options.tfo);
         assert_eq!(entry_options.tos, Some(32));
+        assert_eq!(entry_options.interface, Some(capture_interface));
     }
 
     #[test]

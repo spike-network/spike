@@ -40,6 +40,7 @@ pub(crate) struct GatewayRuntimeConfig {
     policy: GatewayConfig,
     trusted_local_ips: Vec<IpAddr>,
     tun: Option<TunDeviceConfig>,
+    outbound_interface: Option<crate::runtime::outbound::InterfaceBinding>,
 }
 
 impl GatewayRuntimeConfig {
@@ -51,12 +52,25 @@ impl GatewayRuntimeConfig {
             policy,
             trusted_local_ips: trusted_local_ips.into_iter().collect(),
             tun: None,
+            outbound_interface: None,
         }
     }
 
     pub(crate) fn with_tun(mut self, tun: Option<TunDeviceConfig>) -> Self {
         self.tun = tun;
         self
+    }
+
+    pub(crate) fn with_outbound_interface(
+        mut self,
+        interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    ) -> Self {
+        self.outbound_interface = interface;
+        self
+    }
+
+    pub(crate) fn outbound_interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {
+        self.outbound_interface
     }
 }
 
