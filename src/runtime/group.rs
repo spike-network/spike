@@ -2589,7 +2589,7 @@ impl PolicyEngine {
                     false
                 }
             }
-            GroupKind::Fallback => false,
+            GroupKind::Fallback => self.finalize_fallback_probe_health(group).await,
             GroupKind::Smart => {
                 if let Some(winner) = {
                     let state = self.state.read().await;
@@ -2605,6 +2605,53 @@ impl PolicyEngine {
             }
             _ => false,
         }
+    }
+
+    /// Reapply the completed probe batch after concurrent live dials have had
+    /// a chance to update health. The explicit batch is authoritative at its
+    /// completion point; later dials may still recover a member normally.
+    async fn finalize_fallback_probe_health(&self, group: &GroupDef) -> bool {
+        let mut state = self.state.write().await;
+        let selected = |state: &GroupRuntimeState| {
+            group
+                .members
+                .iter()
+                .find(|member| group_member_is_available(group, state, member))
+                .cloned()
+                .or_else(|| group.members.first().cloned())
+                .or_else(|| group.default_member.clone())
+        };
+        let previous = selected(&state);
+        let override_active = state.selected.contains_key(&group.name);
+        let checked_at = Instant::now();
+
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            let key = health_key(&group.name, member);
+            let Some(snapshot) = state
+                .health
+                .get(&key)
+                .and_then(|health| health.last_probe.clone())
+            else {
+                continue;
+            };
+            let health = state.health.entry(key).or_default();
+            health.alive = snapshot.ok;
+            health.checked_at = Some(checked_at);
+            if snapshot.ok {
+                health.fail_streak = 0;
+                health.rtt_ms = snapshot.latency_ms;
+            } else {
+                health.fail_streak = health.fail_streak.max(1);
+            }
+        }
+
+        let current = selected(&state);
+        let active_changed = !override_active && previous != current;
+        drop(state);
+        if active_changed {
+            self.bump_policy_generation(&group.name);
+        }
+        active_changed
     }
 
     /// Synthesize health for group-typed members from each nested group's
@@ -10860,6 +10907,62 @@ B = select, DIRECT, REJECT
         assert_ne!(engine.policy_generation("Outer").unwrap(), outer);
         assert_ne!(engine.policy_generation("A").unwrap(), a);
         assert_eq!(engine.policy_generation("B").unwrap(), b);
+    }
+
+    #[tokio::test]
+    async fn fallback_full_test_reapplies_probe_batch_after_live_dial_health() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = http, 127.0.0.1, 10001\n\
+             B = http, 127.0.0.1, 10002\n\
+             [Proxy Group]\n\
+             Home = fallback, A, B\n",
+        );
+        let group = engine.table().find_group("Home").unwrap().clone();
+
+        engine.mark_dead("Home", "A").await;
+        engine
+            .record_probe_snapshot(
+                &group,
+                "A",
+                GroupProbeSnapshot {
+                    ok: false,
+                    latency_ms: Some(500),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        // A live dial completes while the remaining members are still being
+        // probed and would otherwise make the failed first member win again.
+        engine.mark_alive("Home", "A", None).await;
+        engine.mark_alive("Home", "B", Some(8)).await;
+        engine
+            .record_probe_snapshot(
+                &group,
+                "B",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(8),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
+
+        engine.finalize_group_test(&group).await;
+
+        assert_eq!(engine.current_selection("Home").await.as_deref(), Some("B"));
+        let state = engine.state.read().await;
+        assert!(!state.health[&health_key("Home", "A")].alive);
+        assert!(state.health[&health_key("Home", "B")].alive);
+        drop(state);
+
+        engine.select_member("Home", "A").await.unwrap();
+        engine.mark_alive("Home", "A", None).await;
+        engine.finalize_group_test(&group).await;
+        assert_eq!(engine.current_override("Home").await.as_deref(), Some("A"));
+        assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
+        assert!(!engine.state.read().await.health[&health_key("Home", "A")].alive);
     }
 
     #[tokio::test]
