@@ -234,6 +234,22 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
         return Err(io::Error::last_os_error()).context("open macOS route socket");
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let receive_buffer_bytes: libc::c_int = 256 * 1024;
+    if unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const receive_buffer_bytes).cast(),
+            std::mem::size_of_val(&receive_buffer_bytes) as libc::socklen_t,
+        )
+    } < 0
+    {
+        tracing::warn!(
+            error = %io::Error::last_os_error(),
+            "failed to enlarge macOS route socket receive buffer"
+        );
+    }
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
         || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
     {
@@ -282,21 +298,35 @@ async fn wait_for_macos_path_change(
 
 #[cfg(target_os = "macos")]
 fn recv_macos_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<bool> {
-    let received = unsafe {
-        libc::recv(
-            fd,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if received >= 0 {
-        Ok(macos_batch_changes_outbound_path(
-            &buffer[..received as usize],
-        ))
-    } else {
-        Err(std::io::Error::last_os_error())
+    const MAX_BATCHES: usize = 256;
+
+    let mut changed = false;
+    for _ in 0..MAX_BATCHES {
+        let received = unsafe {
+            libc::recv(
+                fd,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if received > 0 {
+            changed |= macos_batch_changes_outbound_path(&buffer[..received as usize]);
+            continue;
+        }
+        if received == 0 {
+            return Ok(changed);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(changed);
+        }
+        if error.raw_os_error() == Some(libc::ENOBUFS) {
+            return Ok(true);
+        }
+        return Err(error);
     }
+    Ok(changed)
 }
 
 #[cfg(target_os = "macos")]
