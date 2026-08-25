@@ -293,8 +293,16 @@ impl Drop for ResolverServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            join_server_thread(thread);
         }
+    }
+}
+
+fn join_server_thread(thread: JoinHandle<()>) {
+    match thread.join() {
+        Ok(()) => {}
+        Err(_) if std::thread::panicking() => {}
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -321,6 +329,7 @@ impl TcpEchoServer {
                     }
                     Err(error) => panic!("TCP echo accept failed: {error}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -341,7 +350,7 @@ impl Drop for TcpEchoServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            join_server_thread(thread);
         }
     }
 }
@@ -388,7 +397,7 @@ impl Drop for UdpEchoServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            join_server_thread(thread);
         }
     }
 }
