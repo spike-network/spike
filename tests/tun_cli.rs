@@ -1,4 +1,4 @@
-//! Non-privileged CLI contracts for Linux TUN device options.
+//! Non-privileged CLI contracts for cross-platform TUN device options.
 
 use std::fs;
 use std::path::PathBuf;

@@ -1,11 +1,11 @@
-//! Linux TUN device creation and process-bound lifecycle management.
+//! Platform TUN device creation and process-bound lifecycle management.
 
 use crate::profile::Profile;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::Result;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use anyhow::{Context, ensure};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -24,6 +24,30 @@ pub struct TunDeviceConfig {
     pub mtu: u32,
     pub ipv4_address: TunIpv4Address,
     pub ipv6_address: Option<TunIpv6Address>,
+}
+
+#[cfg(test)]
+mod packet_framing_tests {
+    use super::*;
+
+    #[test]
+    fn utun_framing_round_trips_ipv4_and_ipv6_packets() {
+        for packet in [vec![0x45, 0, 0, 20], vec![0x60, 0, 0, 0]] {
+            let frame = TunPacketFraming::Utun.encode(&packet).unwrap();
+            assert_eq!(TunPacketFraming::Utun.decode(&frame).unwrap(), packet);
+        }
+    }
+
+    #[test]
+    fn utun_framing_rejects_truncated_and_mismatched_frames() {
+        let error = TunPacketFraming::Utun.decode(&[0, 0, 0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut frame = (libc::AF_INET as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&[0x60, 0, 0, 0]);
+        let error = TunPacketFraming::Utun.decode(&frame).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 }
 
 impl Default for TunDeviceConfig {
@@ -117,7 +141,24 @@ fn host_has_usable_ipv6(tun_name: &str) -> bool {
             })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn host_has_usable_ipv6(tun_name: &str) -> bool {
+    let Ok(output) = std::process::Command::new("/sbin/route")
+        .env("LC_ALL", "C")
+        .args(["-n", "get", "-inet6", "default"])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.trim()
+                .strip_prefix("interface:")
+                .is_some_and(|name| name.trim() != tun_name)
+        })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn host_has_usable_ipv6(_tun_name: &str) -> bool {
     false
 }
@@ -158,7 +199,7 @@ impl TunIpv4Address {
         self.prefix
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn netmask(self) -> Ipv4Addr {
         Ipv4Addr::from(prefix_mask(self.prefix))
     }
@@ -246,29 +287,81 @@ impl fmt::Display for TunIpv6Address {
 /// keeping that translation here lets the userspace TCP/UDP driver remain
 /// platform independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) enum TunPacketFraming {
+    #[cfg(any(target_os = "linux", test))]
     RawIp,
+    #[cfg(any(target_os = "macos", test))]
+    Utun,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl TunPacketFraming {
     pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
         match self {
+            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => mtu.saturating_add(64),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Utun => mtu.saturating_add(68),
         }
     }
 
     pub(crate) fn decode(self, frame: &[u8]) -> std::io::Result<&[u8]> {
         match self {
+            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => Ok(frame),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Utun => {
+                let family = frame.get(..4).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "utun frame is shorter than its address-family header",
+                    )
+                })?;
+                let family = u32::from_be_bytes(family.try_into().expect("four-byte slice"));
+                let packet = &frame[4..];
+                let expected = packet_family(packet)?;
+                if family != expected {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "utun address family {family} does not match packet family {expected}"
+                        ),
+                    ));
+                }
+                Ok(packet)
+            }
         }
     }
 
     pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
         match self {
+            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => Ok(Cow::Borrowed(packet)),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Utun => {
+                let mut frame = Vec::with_capacity(packet.len().saturating_add(4));
+                frame.extend_from_slice(&packet_family(packet)?.to_be_bytes());
+                frame.extend_from_slice(packet);
+                Ok(Cow::Owned(frame))
+            }
         }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn packet_family(packet: &[u8]) -> std::io::Result<u32> {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => Ok(libc::AF_INET as u32),
+        Some(6) => Ok(libc::AF_INET6 as u32),
+        Some(version) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported IP version {version} in TUN packet"),
+        )),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty TUN packet",
+        )),
     }
 }
 
@@ -278,9 +371,9 @@ impl TunPacketFraming {
 #[derive(Debug)]
 pub struct TunDevice {
     config: TunDeviceConfig,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     file: std::fs::File,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     created: bool,
 }
 
@@ -312,11 +405,34 @@ impl TunDevice {
                 created,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let mut config = config;
+            let (file, actual_name) = macos::open_utun(&config.name)?;
+            config.name = actual_name;
+            let link = macos::MacosLinkOps;
+            prepare_link(&link, &config, true).with_context(|| {
+                format!("configure newly created TUN interface {}", config.name)
+            })?;
+            tracing::info!(
+                interface = %config.name,
+                mtu = config.mtu,
+                ipv4_address = %config.ipv4_address,
+                ipv6_address = config.ipv6_address.map(|address| address.to_string()),
+                created = true,
+                "macOS TUN device ready"
+            );
+            Ok(Self {
+                config,
+                file,
+                created: true,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = config;
             Err(anyhow::anyhow!(
-                "TUN device lifecycle is supported only on Linux"
+                "TUN device lifecycle is supported only on Linux and macOS"
             ))
         }
     }
@@ -330,11 +446,11 @@ impl TunDevice {
     }
 
     pub fn created(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.created
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             false
         }
@@ -350,7 +466,17 @@ impl TunDevice {
         "Linux"
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    pub(crate) fn packet_framing(&self) -> TunPacketFraming {
+        TunPacketFraming::Utun
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn platform_name(&self) -> &'static str {
+        "macOS"
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn enable_nonblocking_io(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -367,7 +493,7 @@ impl TunDevice {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn read_frame(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
@@ -382,7 +508,7 @@ impl TunDevice {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn write_frame(&self, frame: &[u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
@@ -399,23 +525,24 @@ impl TunDevice {
 
 impl Drop for TunDevice {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         tracing::info!(
             interface = %self.config.name,
             created = self.created,
-            "releasing Linux TUN device"
+            platform = self.platform_name(),
+            "releasing TUN device"
         );
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl std::os::fd::AsRawFd for TunDevice {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         std::os::fd::AsRawFd::as_raw_fd(&self.file)
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkSnapshot {
     mtu: u32,
@@ -424,7 +551,7 @@ struct LinkSnapshot {
     ipv6_addresses: Vec<TunIpv6Address>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 trait LinkOps {
     fn snapshot(&self, name: &str) -> Result<LinkSnapshot>;
     fn set_mtu(&self, name: &str, mtu: u32) -> Result<()>;
@@ -433,7 +560,7 @@ trait LinkOps {
     fn set_up(&self, name: &str) -> Result<()>;
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn prepare_link(ops: &impl LinkOps, config: &TunDeviceConfig, created: bool) -> Result<()> {
     if created {
         ops.set_mtu(&config.name, config.mtu)
@@ -495,6 +622,335 @@ fn prefix_mask(prefix: u8) -> u32 {
         0
     } else {
         u32::MAX << (32 - prefix)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::ffi::CStr;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::process::Command;
+
+    const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
+    const MAX_KCTL_NAME: usize = 96;
+
+    #[repr(C)]
+    struct CtlInfo {
+        ctl_id: u32,
+        ctl_name: [libc::c_char; MAX_KCTL_NAME],
+    }
+
+    pub(super) struct MacosLinkOps;
+
+    impl LinkOps for MacosLinkOps {
+        fn snapshot(&self, name: &str) -> Result<LinkSnapshot> {
+            let socket = control_socket()?;
+            let mut request = named_ifreq(name);
+            ioctl_ifreq(
+                socket.as_raw_fd(),
+                libc::SIOCGIFMTU as libc::c_ulong,
+                &mut request,
+            )
+            .with_context(|| format!("SIOCGIFMTU {name}"))?;
+            let mtu = unsafe { request.ifr_ifru.ifru_mtu } as u32;
+            ioctl_ifreq(
+                socket.as_raw_fd(),
+                libc::SIOCGIFFLAGS as libc::c_ulong,
+                &mut request,
+            )
+            .with_context(|| format!("SIOCGIFFLAGS {name}"))?;
+            let flags = unsafe { request.ifr_ifru.ifru_flags };
+            let (mut ipv4_addresses, mut ipv6_addresses) = interface_addresses(name)?;
+            ipv4_addresses.sort_unstable();
+            ipv4_addresses.dedup();
+            ipv6_addresses.sort_unstable();
+            ipv6_addresses.dedup();
+            Ok(LinkSnapshot {
+                mtu,
+                up: flags & libc::IFF_UP as libc::c_short != 0,
+                ipv4_addresses,
+                ipv6_addresses,
+            })
+        }
+
+        fn set_mtu(&self, name: &str, mtu: u32) -> Result<()> {
+            let socket = control_socket()?;
+            let mut request = named_ifreq(name);
+            request.ifr_ifru.ifru_mtu = mtu as libc::c_int;
+            ioctl_ifreq(
+                socket.as_raw_fd(),
+                libc::SIOCSIFMTU as libc::c_ulong,
+                &mut request,
+            )
+            .with_context(|| format!("SIOCSIFMTU {name} {mtu}"))
+        }
+
+        fn set_ipv4_address(&self, name: &str, address: TunIpv4Address) -> Result<()> {
+            let address_text = address.address().to_string();
+            let mask = address.netmask();
+            let destination =
+                Ipv4Addr::from((u32::from(address.address()) & u32::from(mask)) | !u32::from(mask))
+                    .to_string();
+            let mask = mask.to_string();
+            let output = Command::new("/sbin/ifconfig")
+                .env("LC_ALL", "C")
+                .args([name, "inet", &address_text, &destination, "netmask", &mask])
+                .output()
+                .with_context(|| format!("run ifconfig for IPv4 address on {name}"))?;
+            ensure_command_success(
+                output,
+                &format!("configure IPv4 address {address} on {name}"),
+            )
+        }
+
+        fn set_ipv6_address(&self, name: &str, address: TunIpv6Address) -> Result<()> {
+            let address_text = address.address().to_string();
+            let prefix = address.prefix().to_string();
+            let output = Command::new("/sbin/ifconfig")
+                .env("LC_ALL", "C")
+                .args([name, "inet6", &address_text, "prefixlen", &prefix])
+                .output()
+                .with_context(|| format!("run ifconfig for IPv6 address on {name}"))?;
+            ensure_command_success(
+                output,
+                &format!("configure IPv6 address {address} on {name}"),
+            )
+        }
+
+        fn set_up(&self, name: &str) -> Result<()> {
+            let socket = control_socket()?;
+            let mut request = named_ifreq(name);
+            ioctl_ifreq(
+                socket.as_raw_fd(),
+                libc::SIOCGIFFLAGS as libc::c_ulong,
+                &mut request,
+            )
+            .with_context(|| format!("SIOCGIFFLAGS {name}"))?;
+            let flags = unsafe { request.ifr_ifru.ifru_flags };
+            request.ifr_ifru.ifru_flags = flags | libc::IFF_UP as libc::c_short;
+            ioctl_ifreq(
+                socket.as_raw_fd(),
+                libc::SIOCSIFFLAGS as libc::c_ulong,
+                &mut request,
+            )
+            .with_context(|| format!("SIOCSIFFLAGS {name} UP"))
+        }
+    }
+
+    pub(super) fn open_utun(requested_name: &str) -> Result<(std::fs::File, String)> {
+        let unit = requested_unit(requested_name)?;
+        let descriptor =
+            unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
+        if descriptor < 0 {
+            return Err(io::Error::last_os_error()).context("open utun control socket");
+        }
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        if unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error()).context("mark utun descriptor close-on-exec");
+        }
+
+        let mut info = CtlInfo {
+            ctl_id: 0,
+            ctl_name: [0; MAX_KCTL_NAME],
+        };
+        for (target, source) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.bytes()) {
+            *target = source as libc::c_char;
+        }
+        if unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::CTLIOCGINFO, &mut info) } < 0 {
+            return Err(io::Error::last_os_error()).context("resolve utun kernel control");
+        }
+
+        let address = libc::sockaddr_ctl {
+            sc_len: std::mem::size_of::<libc::sockaddr_ctl>() as libc::c_uchar,
+            sc_family: libc::AF_SYSTEM as libc::c_uchar,
+            ss_sysaddr: libc::AF_SYS_CONTROL as u16,
+            sc_id: info.ctl_id,
+            sc_unit: unit,
+            sc_reserved: [0; 5],
+        };
+        if unsafe {
+            libc::connect(
+                descriptor.as_raw_fd(),
+                (&raw const address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                if unit == 0 {
+                    "connect an automatically allocated utun interface".to_string()
+                } else {
+                    format!("connect requested utun unit {unit}")
+                }
+            });
+        }
+
+        let mut actual_name = [0 as libc::c_char; libc::IFNAMSIZ];
+        let mut name_length = actual_name.len() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                descriptor.as_raw_fd(),
+                libc::SYSPROTO_CONTROL,
+                libc::UTUN_OPT_IFNAME,
+                actual_name.as_mut_ptr().cast(),
+                &mut name_length,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error()).context("read allocated utun interface name");
+        }
+        let actual_name = unsafe { CStr::from_ptr(actual_name.as_ptr()) }
+            .to_str()
+            .context("kernel returned non-UTF-8 utun interface name")?
+            .to_string();
+        ensure!(
+            actual_name.starts_with("utun"),
+            "kernel returned unexpected TUN interface name {actual_name}"
+        );
+        Ok((std::fs::File::from(descriptor), actual_name))
+    }
+
+    fn requested_unit(name: &str) -> Result<u32> {
+        if name == DEFAULT_TUN_NAME {
+            return Ok(0);
+        }
+        let suffix = name.strip_prefix("utun").ok_or_else(|| {
+            anyhow::anyhow!(
+                "macOS TUN name must be {DEFAULT_TUN_NAME} for automatic allocation or utunN"
+            )
+        })?;
+        ensure!(
+            !suffix.is_empty(),
+            "macOS TUN name must end in a unit number"
+        );
+        suffix
+            .parse::<u32>()
+            .context("parse requested macOS utun unit")?
+            .checked_add(1)
+            .context("requested macOS utun unit is too large")
+    }
+
+    fn control_socket() -> Result<OwnedFd> {
+        let descriptor = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if descriptor < 0 {
+            return Err(io::Error::last_os_error()).context("open network control socket");
+        }
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        if unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error())
+                .context("mark network control socket close-on-exec");
+        }
+        Ok(descriptor)
+    }
+
+    fn named_ifreq(name: &str) -> libc::ifreq {
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (target, source) in request.ifr_name.iter_mut().zip(name.bytes()) {
+            *target = source as libc::c_char;
+        }
+        request
+    }
+
+    fn ioctl_ifreq(
+        descriptor: libc::c_int,
+        operation: libc::c_ulong,
+        request: &mut libc::ifreq,
+    ) -> io::Result<()> {
+        if unsafe { libc::ioctl(descriptor, operation, request) } < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn interface_addresses(name: &str) -> Result<(Vec<TunIpv4Address>, Vec<TunIpv6Address>)> {
+        let mut head = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(io::Error::last_os_error()).context("getifaddrs");
+        }
+        let addresses = IfAddrs(head);
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        let mut current = addresses.0;
+        while !current.is_null() {
+            let entry = unsafe { &*current };
+            let matches_name = !entry.ifa_name.is_null()
+                && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes();
+            if matches_name && !entry.ifa_addr.is_null() && !entry.ifa_netmask.is_null() {
+                match unsafe { (*entry.ifa_addr).sa_family as libc::c_int } {
+                    libc::AF_INET => {
+                        let address = unsafe { &*(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
+                        let netmask = unsafe { &*(entry.ifa_netmask.cast::<libc::sockaddr_in>()) };
+                        let address = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+                        let mask = u32::from(Ipv4Addr::from(netmask.sin_addr.s_addr.to_ne_bytes()));
+                        let prefix = contiguous_prefix(mask)
+                            .with_context(|| format!("non-contiguous netmask on {name}"))?;
+                        ipv4.push(
+                            TunIpv4Address::new(address, prefix)
+                                .map_err(anyhow::Error::msg)
+                                .with_context(|| {
+                                    format!("invalid IPv4 address reported for {name}")
+                                })?,
+                        );
+                    }
+                    libc::AF_INET6 => {
+                        let address = unsafe { &*(entry.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                        let netmask = unsafe { &*(entry.ifa_netmask.cast::<libc::sockaddr_in6>()) };
+                        let address = Ipv6Addr::from(address.sin6_addr.s6_addr);
+                        let mask = u128::from_be_bytes(netmask.sin6_addr.s6_addr);
+                        let prefix = contiguous_ipv6_prefix(mask)
+                            .with_context(|| format!("non-contiguous IPv6 netmask on {name}"))?;
+                        ipv6.push(
+                            TunIpv6Address::new(address, prefix)
+                                .map_err(anyhow::Error::msg)
+                                .with_context(|| {
+                                    format!("invalid IPv6 address reported for {name}")
+                                })?,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            current = entry.ifa_next;
+        }
+        Ok((ipv4, ipv6))
+    }
+
+    struct IfAddrs(*mut libc::ifaddrs);
+
+    impl Drop for IfAddrs {
+        fn drop(&mut self) {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+
+    fn contiguous_prefix(mask: u32) -> Result<u8> {
+        let prefix = mask.leading_ones() as u8;
+        ensure!(mask == prefix_mask(prefix), "netmask is not contiguous");
+        Ok(prefix)
+    }
+
+    fn contiguous_ipv6_prefix(mask: u128) -> Result<u8> {
+        let prefix = mask.leading_ones() as u8;
+        let expected = if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        };
+        ensure!(mask == expected, "IPv6 netmask is not contiguous");
+        Ok(prefix)
+    }
+
+    fn ensure_command_success(output: std::process::Output, context: &str) -> Result<()> {
+        ensure!(
+            output.status.success(),
+            "{context} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]).trim()
+        );
+        Ok(())
     }
 }
 

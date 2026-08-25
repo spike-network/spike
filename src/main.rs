@@ -388,10 +388,10 @@ struct RunArgs {
         hide_env_values = true
     )]
     proxy_auth: Option<ProxyAuth>,
-    /// Create or attach a Linux TUN device
+    /// Create a TUN device (Linux or macOS)
     #[arg(long, env = "SPIKE_TUN")]
     tun: bool,
-    /// TUN interface name (default: spike0)
+    /// TUN interface name (Linux default: spike0; macOS: spike0 auto-allocates utunN)
     #[arg(long, value_name = "NAME", requires = "tun", env = "SPIKE_TUN_NAME")]
     tun_name: Option<String>,
     /// TUN MTU (default: 1500)

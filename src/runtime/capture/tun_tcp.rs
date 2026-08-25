@@ -864,11 +864,11 @@ impl TunTcpRuntime {
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         readiness_guard: RuntimeComponentGuard,
     ) -> Result<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             device
                 .enable_nonblocking_io()
-                .context("put Linux TUN queue in nonblocking mode")?;
+                .context("put TUN queue in nonblocking mode")?;
             let config = device.config().clone();
             let shared = Arc::new(SharedStack::new(&config)?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
@@ -876,13 +876,22 @@ impl TunTcpRuntime {
             let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (icmp_tx, icmp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (commands, command_rx) = mpsc::unbounded_channel();
-            let icmp_runtime = TunIcmpRuntime::start(
+            #[cfg(target_os = "linux")]
+            let icmp_runtime = Some(TunIcmpRuntime::start(
                 icmp_rx,
                 packet_tx.clone(),
                 Arc::clone(&state),
                 config.mtu as usize,
                 config.ipv6_address.is_some(),
-            )?;
+            )?);
+            #[cfg(target_os = "macos")]
+            let icmp_runtime = {
+                drop(icmp_rx);
+                tracing::warn!(
+                    "ICMP forwarding is not supported by the macOS TUN backend; ICMP packets will be dropped"
+                );
+                None
+            };
             let task = tokio::spawn(async move {
                 let _readiness_guard = readiness_guard;
                 run_tun_driver(
@@ -911,16 +920,16 @@ impl TunTcpRuntime {
                         next_ipv4_id: Arc::new(AtomicU16::new(rand::random())),
                     },
                 }),
-                icmp_runtime: Some(icmp_runtime),
+                icmp_runtime,
                 commands,
                 task,
                 accepting: true,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (device, semaphore, state, readiness_guard);
-            bail!("TUN forwarding is supported only on Linux")
+            bail!("TUN forwarding is supported only on Linux and macOS")
         }
     }
 
@@ -2588,7 +2597,7 @@ impl TunPacketIngress<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
