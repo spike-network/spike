@@ -131,6 +131,22 @@ struct LinuxTproxyCleanup {
     manager: Option<Arc<StdMutex<LinuxTproxyManager>>>,
 }
 
+fn lock_for_rollback<'a, T>(
+    manager: &'a StdMutex<T>,
+    resource: &str,
+) -> std::sync::MutexGuard<'a, T> {
+    match manager.lock() {
+        Ok(manager) => manager,
+        Err(poisoned) => {
+            error!(
+                resource,
+                "Linux cleanup manager lock is poisoned; continuing best-effort rollback"
+            );
+            poisoned.into_inner()
+        }
+    }
+}
+
 impl LinuxTproxyCleanup {
     fn new(manager: Option<Arc<StdMutex<LinuxTproxyManager>>>) -> Self {
         Self { manager }
@@ -140,10 +156,7 @@ impl LinuxTproxyCleanup {
         let Some(manager) = self.manager.as_ref() else {
             return Ok(());
         };
-        manager
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
-            .rollback()?;
+        lock_for_rollback(manager, "TPROXY").rollback()?;
         self.manager = None;
         Ok(())
     }
@@ -154,13 +167,8 @@ impl Drop for LinuxTproxyCleanup {
         let Some(manager) = self.manager.take() else {
             return;
         };
-        match manager.lock() {
-            Ok(mut manager) => {
-                if let Err(error) = manager.rollback() {
-                    error!(error = %error, "best-effort Linux TPROXY rollback failed");
-                }
-            }
-            Err(_) => error!("best-effort Linux TPROXY rollback skipped: manager lock is poisoned"),
+        if let Err(error) = lock_for_rollback(&manager, "TPROXY").rollback() {
+            error!(error = %error, "best-effort Linux TPROXY rollback failed");
         }
     }
 }
@@ -174,10 +182,7 @@ impl LinuxRouteCleanup {
         let Some(manager) = self.manager.as_ref() else {
             return Ok(());
         };
-        manager
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
-            .rollback()?;
+        lock_for_rollback(manager, "route").rollback()?;
         self.manager = None;
         Ok(())
     }
@@ -188,13 +193,8 @@ impl Drop for LinuxRouteCleanup {
         let Some(manager) = self.manager.take() else {
             return;
         };
-        match manager.lock() {
-            Ok(mut manager) => {
-                if let Err(error) = manager.rollback() {
-                    error!(error = %error, "best-effort Linux route rollback failed");
-                }
-            }
-            Err(_) => error!("best-effort Linux route rollback skipped: manager lock is poisoned"),
+        if let Err(error) = lock_for_rollback(&manager, "route").rollback() {
+            error!(error = %error, "best-effort Linux route rollback failed");
         }
     }
 }
@@ -1901,6 +1901,23 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn rollback_lock_recovers_poisoned_manager_state() {
+        let manager = Arc::new(StdMutex::new(0usize));
+        let poison_target = Arc::clone(&manager);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = poison_target.lock().unwrap();
+                panic!("poison rollback test mutex");
+            })
+            .join()
+            .is_err()
+        );
+
+        *lock_for_rollback(&manager, "test") += 1;
+        assert_eq!(*lock_for_rollback(&manager, "test"), 1);
+    }
 
     struct DropFlag(Arc<AtomicBool>);
 
