@@ -1,8 +1,8 @@
 //! Compile a profile into a runnable proxy engine and serve listeners.
 
 use crate::runtime::capture::gateway::GatewayRuntimeConfig;
-use crate::runtime::capture::linux_route::LinuxRouteManager;
 use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
+use crate::runtime::capture::route_manager::TunRouteManager;
 use crate::runtime::capture::tproxy::{TproxyListeners, TproxyPlanReport, current_effective_uid};
 use crate::runtime::capture::tproxy_udp::TproxyUdpRuntime;
 use crate::runtime::capture::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
@@ -67,9 +67,9 @@ pub struct RunOptions {
     pub directories: RuntimeDirectories,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
-    /// Optional Linux TUN interface and IPv4 TCP/UDP forwarding loop.
+    /// Optional TUN interface and TCP/UDP forwarding loop.
     pub tun: Option<TunDeviceConfig>,
-    /// Optional transactional Linux policy-route lifecycle for the TUN.
+    /// Optional transactional platform route lifecycle for the TUN.
     pub routes: Option<LinuxRouteConfig>,
     /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
     pub tproxy: Option<TproxyConfig>,
@@ -123,8 +123,8 @@ impl ShutdownSignal {
     }
 }
 
-struct LinuxRouteCleanup {
-    manager: Option<Arc<StdMutex<LinuxRouteManager>>>,
+struct TunRouteCleanup {
+    manager: Option<Arc<StdMutex<TunRouteManager>>>,
 }
 
 struct LinuxTproxyCleanup {
@@ -173,8 +173,8 @@ impl Drop for LinuxTproxyCleanup {
     }
 }
 
-impl LinuxRouteCleanup {
-    fn new(manager: Option<Arc<StdMutex<LinuxRouteManager>>>) -> Self {
+impl TunRouteCleanup {
+    fn new(manager: Option<Arc<StdMutex<TunRouteManager>>>) -> Self {
         Self { manager }
     }
 
@@ -188,13 +188,13 @@ impl LinuxRouteCleanup {
     }
 }
 
-impl Drop for LinuxRouteCleanup {
+impl Drop for TunRouteCleanup {
     fn drop(&mut self) {
         let Some(manager) = self.manager.take() else {
             return;
         };
         if let Err(error) = lock_for_rollback(&manager, "route").rollback() {
-            error!(error = %error, "best-effort Linux route rollback failed");
+            error!(error = %error, "best-effort TUN route rollback failed");
         }
     }
 }
@@ -232,6 +232,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     // Initial load (also sets up tracing)
     let stores = control::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
     let capture_outbound_interface = capture_outbound_interface(opts.routes.is_some())?;
+    let capture_outbound_interface_name = capture_outbound_interface
+        .as_ref()
+        .map(|interface| interface.name().to_string());
     let gateway_config = transparent_capture.then(|| {
         GatewayRuntimeConfig::new(
             opts.gateway.clone(),
@@ -396,20 +399,20 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     snap.engine.attach_connection_log(Arc::clone(&conn_log));
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
-    let mut tun_runtime = opts
-        .tun
-        .clone()
-        .map(TunDevice::open)
-        .transpose()?
-        .map(|device| {
-            TunTcpRuntime::start(
+    let (mut tun_runtime, active_tun_config) = match opts.tun.clone() {
+        Some(config) => {
+            let device = TunDevice::open(config)?;
+            let active_config = device.config().clone();
+            let runtime = TunTcpRuntime::start(
                 device,
                 Arc::clone(&conn_sem),
                 Arc::clone(&state),
                 readiness.capture_guard(),
-            )
-        })
-        .transpose()?;
+            )?;
+            (Some(runtime), Some(active_config))
+        }
+        None => (None, None),
+    };
     let mut tun_udp_runtime = match tun_runtime.as_mut() {
         Some(runtime) => Some(TunUdpRuntime::start(
             runtime.take_udp_io()?,
@@ -449,8 +452,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         }
         None => (Vec::new(), Vec::new()),
     };
-    let linux_routes = match (opts.routes, opts.tun.clone()) {
-        (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(LinuxRouteManager::activate(
+    let tun_routes = match (opts.routes, active_tun_config) {
+        (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(TunRouteManager::activate(
             &opts.profile,
             &opts.directories.state_dir,
             &state.load().profile,
@@ -460,13 +463,14 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 .load()
                 .gateway
                 .as_ref()
-                .context("Linux TUN auto-route lost its gateway policy")?
+                .context("TUN auto-route lost its gateway policy")?
                 .plan(),
+            capture_outbound_interface_name.as_deref(),
         )?))),
         (Some(_), None) => anyhow::bail!("TUN auto-route requires --tun"),
         (None, _) => None,
     };
-    let mut linux_route_cleanup = LinuxRouteCleanup::new(linux_routes.clone());
+    let mut tun_route_cleanup = TunRouteCleanup::new(tun_routes.clone());
     let linux_tproxy = match opts.tproxy {
         Some(config) if config.mode == TproxyMode::Managed => {
             Some(Arc::new(StdMutex::new(LinuxTproxyManager::activate(
@@ -505,7 +509,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         opts.directories.clone(),
         stores,
         Arc::clone(&events),
-        TransparentControl::new(linux_routes, linux_tproxy, gateway_config, reload_config),
+        TransparentControl::new(tun_routes, linux_tproxy, gateway_config, reload_config),
         Arc::clone(&readiness),
         live_listeners,
         log_filter,
@@ -761,7 +765,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             }
             accepted = receive_tun_connection(&mut tun_runtime) => {
                 let Some(accepted) = accepted else {
-                    anyhow::bail!("Linux TUN driver stopped unexpectedly");
+                    anyhow::bail!("TUN driver stopped unexpectedly");
                 };
                 track_tun_connection(
                     &mut connection_tasks,
@@ -811,7 +815,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         grace_seconds = shutdown_grace.as_secs_f64(),
         "shutdown signal received; stopping listeners"
     );
-    let route_rollback = linux_route_cleanup.rollback();
+    let route_rollback = tun_route_cleanup.rollback();
     // Remove capture hooks before closing transparent listeners so new flows
     // are never diverted to a port that Spike no longer accepts.
     let tproxy_rollback = linux_tproxy_cleanup.rollback();
@@ -949,7 +953,7 @@ fn capture_outbound_interface(
             .context("detect physical interface before enabling macOS TUN auto-route")?;
         ensure!(
             !interface.starts_with("utun"),
-            "macOS default route already uses {interface}; refusing recursive TUN auto-route"
+            "physical interface is a utun"
         );
         crate::runtime::outbound::InterfaceBinding::new(&interface, false, true)
             .map(Some)

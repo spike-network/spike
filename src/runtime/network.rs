@@ -265,28 +265,78 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
 pub(crate) fn default_route_interface() -> anyhow::Result<String> {
     let ipv4 = macos_default_route("-inet").map(|(_, interface)| interface);
     let ipv6 = macos_default_route("-inet6").map(|(_, interface)| interface);
-    if let (Some(ipv4), Some(ipv6)) = (&ipv4, &ipv6) {
-        anyhow::ensure!(
-            ipv4 == ipv6,
-            "macOS IPv4 and IPv6 default routes use different interfaces ({ipv4} and {ipv6})"
-        );
+    let direct = [ipv4.as_deref(), ipv6.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|interface| !interface.starts_with("utun"))
+        .collect::<std::collections::BTreeSet<_>>();
+    anyhow::ensure!(
+        direct.len() <= 1,
+        "macOS IPv4 and IPv6 default routes use different physical interfaces ({})",
+        direct.iter().copied().collect::<Vec<_>>().join(" and ")
+    );
+    if let Some(interface) = direct.into_iter().next() {
+        return Ok(interface.to_string());
     }
-    ipv4.or(ipv6)
-        .ok_or_else(|| anyhow::anyhow!("macOS has no usable IPv4 or IPv6 default-route interface"))
+
+    let reachable = macos_reachable_interfaces()?;
+    for family in ["-inet", "-inet6"] {
+        for interface in &reachable {
+            if !interface.starts_with("utun") && macos_route_query(family, Some(interface)).is_ok()
+            {
+                return Ok(interface.clone());
+            }
+        }
+    }
+    anyhow::bail!("macOS has no reachable physical default-route interface")
 }
 
 #[cfg(target_os = "macos")]
 fn macos_default_route(family: &str) -> Option<(Option<IpAddr>, String)> {
-    use anyhow::Context as _;
+    macos_route_query(family, None).ok()
+}
 
-    let output = std::process::Command::new("/sbin/route")
-        .env("LC_ALL", "C")
-        .args(["-n", "get", family, "default"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_scoped_default_route(
+    family: &str,
+    interface: &str,
+) -> anyhow::Result<(Option<IpAddr>, String)> {
+    anyhow::ensure!(
+        matches!(family, "-inet" | "-inet6"),
+        "invalid macOS route family"
+    );
+    anyhow::ensure!(
+        !interface.is_empty()
+            && !interface.starts_with('-')
+            && interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+        "invalid macOS route interface"
+    );
+    macos_route_query(family, Some(interface))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_route_query(
+    family: &str,
+    interface: Option<&str>,
+) -> anyhow::Result<(Option<IpAddr>, String)> {
+    use anyhow::{Context as _, ensure};
+
+    let mut command = std::process::Command::new("/sbin/route");
+    command.env("LC_ALL", "C").args(["-n", "get", family]);
+    if let Some(interface) = interface {
+        command.args(["-ifscope", interface]);
     }
+    let output = command
+        .arg("default")
+        .output()
+        .context("query macOS default route")?;
+    ensure!(
+        output.status.success(),
+        "query macOS default route failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     let output = String::from_utf8_lossy(&output.stdout);
     let field = |name: &str| {
         output.lines().find_map(|line| {
@@ -296,7 +346,9 @@ fn macos_default_route(family: &str) -> Option<(Option<IpAddr>, String)> {
                 .filter(|value| !value.is_empty())
         })
     };
-    let interface = field("interface:")?.to_string();
+    let interface = field("interface:")
+        .context("macOS default route has no interface")?
+        .to_string();
     let gateway = field("gateway:").and_then(|value| {
         value
             .split('%')
@@ -306,7 +358,45 @@ fn macos_default_route(family: &str) -> Option<(Option<IpAddr>, String)> {
             .parse()
             .ok()
     });
-    Some((gateway, interface))
+    Ok((gateway, interface))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_reachable_interfaces() -> anyhow::Result<Vec<String>> {
+    use anyhow::{Context as _, ensure};
+
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .env("LC_ALL", "C")
+        .arg("--nwi")
+        .output()
+        .context("query macOS reachable interfaces")?;
+    ensure!(
+        output.status.success(),
+        "query macOS reachable interfaces failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut interfaces = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((name, detail)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if detail.trim_start().starts_with("flags")
+            && name != "REACH"
+            && !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && !interfaces.iter().any(|existing| existing == name)
+        {
+            interfaces.push(name.to_string());
+        }
+    }
+    ensure!(
+        !interfaces.is_empty(),
+        "macOS reachability did not report any interfaces"
+    );
+    Ok(interfaces)
 }
 
 fn decode_ipv6_hex(value: &str) -> Result<[u8; 16], ()> {

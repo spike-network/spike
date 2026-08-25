@@ -415,10 +415,10 @@ struct RunArgs {
         hide_env_values = true
     )]
     tun_ipv6_address: Option<TunIpv6Address>,
-    /// Transactionally install the capture plan in a dedicated Linux route table
+    /// Transactionally install the platform TUN route plan
     #[arg(long, requires = "tun", env = "SPIKE_TUN_AUTO_ROUTE")]
     tun_auto_route: bool,
-    /// Dedicated Linux route table used by --tun-auto-route
+    /// Dedicated route table used by --tun-auto-route (Linux only)
     #[arg(
         long,
         value_name = "TABLE",
@@ -426,7 +426,7 @@ struct RunArgs {
         env = "SPIKE_TUN_ROUTE_TABLE"
     )]
     tun_route_table: Option<u32>,
-    /// First Linux policy-rule priority used by --tun-auto-route
+    /// First policy-rule priority used by --tun-auto-route (Linux only)
     #[arg(
         long,
         value_name = "PRIORITY",

@@ -11,8 +11,8 @@ pub(crate) mod tls;
 
 use crate::profile::ParseOptions;
 use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
-use crate::runtime::capture::linux_route::LinuxRouteManager;
 use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
+use crate::runtime::capture::route_manager::TunRouteManager;
 use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::control::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
 use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
@@ -107,7 +107,7 @@ pub(crate) struct SelectionWarning {
 }
 
 pub(crate) struct TransparentControl {
-    routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+    routes: Option<Arc<StdMutex<TunRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
     gateway_config: Option<GatewayRuntimeConfig>,
     reload_config: ReloadRuntimeConfig,
@@ -246,7 +246,7 @@ impl ReloadRuntimeConfig {
 
 impl TransparentControl {
     pub(crate) fn new(
-        routes: Option<Arc<StdMutex<LinuxRouteManager>>>,
+        routes: Option<Arc<StdMutex<TunRouteManager>>>,
         tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
         gateway_config: Option<GatewayRuntimeConfig>,
         reload_config: ReloadRuntimeConfig,
@@ -1832,12 +1832,12 @@ impl ControlPlane {
         if let Some(routes) = &self.transparent.routes {
             let gateway = candidate_gateway
                 .as_ref()
-                .context("Linux route reload lost its gateway policy")?;
+                .context("TUN route reload lost its gateway policy")?;
             routes
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))?
+                .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
                 .reconcile(&snap.profile, gateway.plan())
-                .context("apply reloaded Linux route plan")?;
+                .context("apply reloaded TUN route plan")?;
             routes_applied = true;
         }
         let mut tproxy_applied = false;
@@ -1982,9 +1982,9 @@ impl ControlPlane {
         if routes_applied && let Some(routes) = &self.transparent.routes {
             let result = routes
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Linux route manager lock is poisoned"))
+                .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))
                 .and_then(|mut manager| manager.reconcile(&current.profile, gateway.plan()))
-                .context("restore previous Linux route plan");
+                .context("restore previous TUN route plan");
             if let Err(error) = result {
                 errors.push(error);
             }
