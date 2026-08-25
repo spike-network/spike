@@ -194,22 +194,32 @@ impl RuntimeChild {
 
 impl Drop for RuntimeChild {
     fn drop(&mut self) {
-        let Some(child) = self.child.as_mut() else {
+        let Some(mut child) = self.child.take() else {
             return;
         };
         let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => break,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                _ => break,
+                _ => {
+                    let _ = child.kill();
+                    break;
+                }
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Ok(output) = child.wait_with_output()
+            && std::thread::panicking()
+        {
+            eprintln!(
+                "Spike output during test failure: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 
