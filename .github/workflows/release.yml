@@ -148,7 +148,10 @@ jobs:
           archive="dist/spike-v${RELEASE_VERSION}-${RUST_TARGET}.tar.gz"
           package="spike-v${RELEASE_VERSION}-${RUST_TARGET}"
           test -s "${archive}"
-          tar --list --gzip --file "${archive}" | grep -F "${package}/spike" > /dev/null
+          archive_entries="$(tar --list --gzip --file "${archive}")"
+          for required in spike README.md README.zh-CN.md VERSION docs/release.md; do
+            grep -Fx "${package}/${required}" <<< "${archive_entries}" > /dev/null
+          done
           tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${RUST_TARGET}" > /dev/null
 
       - name: Upload immutable build artifact
@@ -181,7 +184,10 @@ jobs:
       - name: Validate release set and write SHA-256 checksums
         shell: bash
         env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+          SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.source_date_epoch }}
         run: |
           archives=(
             "spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
@@ -196,6 +202,48 @@ jobs:
             cd dist || exit
             sha256sum "${archives[@]}" > SHA256SUMS
             sha256sum --check SHA256SUMS
+
+            x86_sha="$(sha256sum "${archives[0]}" | cut -d ' ' -f1)"
+            arm_sha="$(sha256sum "${archives[1]}" | cut -d ' ' -f1)"
+            jq -n \
+              --arg tag "${RELEASE_TAG}" \
+              --arg version "${RELEASE_VERSION}" \
+              --arg commit "${RELEASE_COMMIT}" \
+              --arg source_date_epoch "${SOURCE_DATE_EPOCH}" \
+              --arg x86_file "${archives[0]}" \
+              --arg x86_sha "${x86_sha}" \
+              --arg arm_file "${archives[1]}" \
+              --arg arm_sha "${arm_sha}" \
+              '{
+                schema_version: 1,
+                tag: $tag,
+                version: $version,
+                commit: $commit,
+                source_date_epoch: ($source_date_epoch | tonumber),
+                artifacts: [
+                  {
+                    target: "x86_64-unknown-linux-musl",
+                    filename: $x86_file,
+                    sha256: $x86_sha
+                  },
+                  {
+                    target: "aarch64-unknown-linux-musl",
+                    filename: $arm_file,
+                    sha256: $arm_sha
+                  }
+                ]
+              }' > RELEASE-MANIFEST.json
+            jq -e \
+              --arg tag "${RELEASE_TAG}" \
+              --arg version "${RELEASE_VERSION}" \
+              --arg commit "${RELEASE_COMMIT}" \
+              '.schema_version == 1
+                and .tag == $tag
+                and .version == $version
+                and .commit == $commit
+                and (.artifacts | length == 2)
+                and all(.artifacts[]; (.sha256 | test("^[0-9a-f]{64}$")))' \
+              RELEASE-MANIFEST.json > /dev/null
           )
 
       - name: Publish only after every asset is complete
@@ -226,6 +274,7 @@ jobs:
             "dist/spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
             "dist/spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl.tar.gz"
             "dist/SHA256SUMS"
+            "dist/RELEASE-MANIFEST.json"
           )
 
           gh release create "${tag}" "${flags[@]}" "${assets[@]}"
@@ -235,4 +284,5 @@ jobs:
           {
             printf 'Published release %s with:\n\n' "${tag}"
             cat dist/SHA256SUMS
+            printf '\nManifest: `RELEASE-MANIFEST.json`\n'
           } >> "${GITHUB_STEP_SUMMARY}"

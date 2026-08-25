@@ -58,6 +58,9 @@ fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     assert!(WORKFLOW.contains("pattern: release-*"));
     assert!(WORKFLOW.contains("merge-multiple: true"));
     assert!(WORKFLOW.contains("sha256sum \"${archives[@]}\" > SHA256SUMS"));
+    assert!(WORKFLOW.contains("RELEASE-MANIFEST.json"));
+    assert!(WORKFLOW.contains("schema_version: 1"));
+    assert!(WORKFLOW.contains("and all(.artifacts[]; (.sha256 | test"));
     assert!(WORKFLOW.contains("gh release create \"${tag}\" \"${flags[@]}\" \"${assets[@]}\""));
     assert!(WORKFLOW.contains("--verify-tag --draft --generate-notes"));
     assert!(WORKFLOW.contains("gh release edit \"${tag}\" --draft=false"));
@@ -71,6 +74,7 @@ fn packager_emits_deterministic_self_describing_archives() {
         "SOURCE_DATE_EPOCH",
         "refusing to overwrite",
         "VERSION",
+        "README.zh-CN.md",
         "docs/surge-compatibility.md",
         "docs/protocol-maturity.md",
         "docs/linux-capture.md",

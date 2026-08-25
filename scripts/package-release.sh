@@ -74,7 +74,10 @@ archive_tmp="${release_tmp}/${archive_name}"
 
 install -d -m 0755 "${package_dir}/docs" "${package_dir}/systemd"
 install -m 0755 "${binary_path}" "${package_dir}/spike"
-install -m 0644 "${project_root}/README.md" "${package_dir}/README.md"
+install -m 0644 \
+  "${project_root}/README.md" \
+  "${project_root}/README.zh-CN.md" \
+  "${package_dir}/"
 install -m 0644 \
   "${project_root}/docs/surge-compatibility.md" \
   "${project_root}/docs/protocol-maturity.md" \
