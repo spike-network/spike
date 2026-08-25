@@ -9,13 +9,16 @@ use bytes::{Buf, BufMut, BytesMut};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_PAYLOAD: usize = 0x3FFF;
 const MAX_PAYLOAD_2022: usize = 0xFFFF;
 const TAG_LEN: usize = 16;
 const LEN_SIZE: usize = 2;
+const SS2022_UDP_TIMESTAMP_TOLERANCE_SECS: u64 = 30;
+const SS2022_UDP_SERVER_SESSION_CAPACITY: usize = 16;
+const SS2022_UDP_SERVER_SESSION_RETENTION: Duration = Duration::from_secs(61);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SsMethod {
@@ -1562,6 +1565,49 @@ pub(crate) fn parse_addr(buf: &[u8]) -> Result<(String, u16, usize)> {
 
 // --- SS2022 UDP (SIP022) ---
 
+#[derive(Default)]
+struct Ss2022UdpReplayWindow {
+    highest_packet_id: Option<u64>,
+    seen: u64,
+}
+
+impl Ss2022UdpReplayWindow {
+    fn accept(&mut self, packet_id: u64) -> bool {
+        let Some(highest) = self.highest_packet_id else {
+            self.highest_packet_id = Some(packet_id);
+            self.seen = 1;
+            return true;
+        };
+        if packet_id > highest {
+            let shift = packet_id - highest;
+            self.seen = if shift >= u64::BITS as u64 {
+                1
+            } else {
+                (self.seen << shift) | 1
+            };
+            self.highest_packet_id = Some(packet_id);
+            return true;
+        }
+
+        let distance = highest - packet_id;
+        if distance >= u64::BITS as u64 {
+            return false;
+        }
+        let bit = 1u64 << distance;
+        if self.seen & bit != 0 {
+            return false;
+        }
+        self.seen |= bit;
+        true
+    }
+}
+
+struct Ss2022UdpServerSession {
+    session_id: [u8; 8],
+    replay: Ss2022UdpReplayWindow,
+    last_seen: Instant,
+}
+
 /// Client-side SS2022 UDP session (one session_id, incrementing packet_id).
 pub struct Ss2022UdpSession {
     method: SsMethod,
@@ -1582,6 +1628,7 @@ pub struct Ss2022UdpSession {
     /// when the server's session_id changes (e.g. server restart).
     open_cipher: Option<Ss2022UdpCipher>,
     open_server_sid: [u8; 8],
+    server_sessions: Vec<Ss2022UdpServerSession>,
 }
 
 impl Ss2022UdpSession {
@@ -1621,6 +1668,7 @@ impl Ss2022UdpSession {
             seal_cipher,
             open_cipher: None,
             open_server_sid: [0u8; 8],
+            server_sessions: Vec::new(),
         })
     }
 
@@ -1694,6 +1742,7 @@ impl Ss2022UdpSession {
         enc_sep.copy_from_slice(&packet[..16]);
         let sep = self.response_sep_cipher.decrypt_block(&enc_sep);
         let server_sid: [u8; 8] = sep[..8].try_into().unwrap();
+        let packet_id = u64::from_be_bytes(sep[8..].try_into().unwrap());
         if self.open_cipher.is_none() || server_sid != self.open_server_sid {
             let subkey = blake3_session_subkey(&self.psk, &server_sid);
             self.open_cipher = Some(Ss2022UdpCipher::new(self.method, &subkey)?);
@@ -1706,23 +1755,7 @@ impl Ss2022UdpSession {
             .as_mut()
             .unwrap()
             .open(&nonce, &packet[16..])?;
-        // type(1) ts(8) client_session_id(8) pad_len(2) pad addr payload
-        if body.len() < 1 + 8 + 8 + 2 {
-            bail!("ss2022 udp body short");
-        }
-        if body[0] != 1 {
-            bail!("ss2022 udp unexpected type {}", body[0]);
-        }
-        let mut off = 1 + 8 + 8;
-        let pad_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
-        off += 2;
-        if body.len() < off + pad_len {
-            bail!("ss2022 udp pad truncated");
-        }
-        off += pad_len;
-        let (host, port, n) = parse_addr(&body[off..])?;
-        off += n;
-        Ok((host, port, body[off..].to_vec()))
+        self.open_response_body(server_sid, packet_id, &body)
     }
 
     fn seal_chacha(&mut self, host: &str, port: u16, payload: &[u8], ts: u64) -> Result<Vec<u8>> {
@@ -1763,20 +1796,76 @@ impl Ss2022UdpSession {
         if body.len() < 8 + 8 + 1 + 8 + 8 + 2 {
             bail!("ss2022 xchacha body short");
         }
-        let mut off = 8 + 8;
-        if body[off] != 1 {
-            bail!("ss2022 xchacha bad type");
+        let server_sid = body[..8].try_into().unwrap();
+        let packet_id = u64::from_be_bytes(body[8..16].try_into().unwrap());
+        self.open_response_body(server_sid, packet_id, &body[16..])
+    }
+
+    fn open_response_body(
+        &mut self,
+        server_sid: [u8; 8],
+        packet_id: u64,
+        body: &[u8],
+    ) -> Result<(String, u16, Vec<u8>)> {
+        // type(1) ts(8) client_session_id(8) pad_len(2) pad addr payload
+        if body.len() < 1 + 8 + 8 + 2 {
+            bail!("ss2022 udp body short");
         }
-        off += 1 + 8 + 8;
+        if body[0] != 1 {
+            bail!("ss2022 udp unexpected type {}", body[0]);
+        }
+        let timestamp = u64::from_be_bytes(body[1..9].try_into().unwrap());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        if now.abs_diff(timestamp) > SS2022_UDP_TIMESTAMP_TOLERANCE_SECS {
+            bail!("ss2022 udp timestamp outside tolerance");
+        }
+        if body[9..17] != self.session_id {
+            bail!("ss2022 udp client session mismatch");
+        }
+
+        let mut off = 1 + 8 + 8;
         let pad_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
         off += 2;
         if body.len() < off + pad_len {
-            bail!("ss2022 xchacha pad");
+            bail!("ss2022 udp pad truncated");
         }
         off += pad_len;
         let (host, port, n) = parse_addr(&body[off..])?;
         off += n;
+        self.accept_server_packet(server_sid, packet_id)?;
         Ok((host, port, body[off..].to_vec()))
+    }
+
+    fn accept_server_packet(&mut self, session_id: [u8; 8], packet_id: u64) -> Result<()> {
+        let now = Instant::now();
+        self.server_sessions.retain(|session| {
+            now.duration_since(session.last_seen) <= SS2022_UDP_SERVER_SESSION_RETENTION
+        });
+        if let Some(session) = self
+            .server_sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+        {
+            if !session.replay.accept(packet_id) {
+                bail!("ss2022 udp replayed or stale packet");
+            }
+            session.last_seen = now;
+            return Ok(());
+        }
+        if self.server_sessions.len() >= SS2022_UDP_SERVER_SESSION_CAPACITY {
+            bail!("ss2022 udp server session limit exceeded");
+        }
+        let mut replay = Ss2022UdpReplayWindow::default();
+        debug_assert!(replay.accept(packet_id));
+        self.server_sessions.push(Ss2022UdpServerSession {
+            session_id,
+            replay,
+            last_seen: now,
+        });
+        Ok(())
     }
 }
 
@@ -2686,7 +2775,11 @@ mod tests {
             sep[8..].copy_from_slice(&pid.to_be_bytes());
             let mut body = Vec::new();
             body.push(1u8); // server
-            body.extend_from_slice(&0u64.to_be_bytes()); // ts
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            body.extend_from_slice(&timestamp.to_be_bytes());
             body.extend_from_slice(&client_sid);
             body.extend_from_slice(&0u16.to_be_bytes()); // no padding
             body.extend_from_slice(&encode_addr("9.9.9.9", 53).unwrap());
@@ -2713,6 +2806,136 @@ mod tests {
         let (h, _, _) = client.open(&make_server_packet(sid_b, 0)).unwrap();
         assert_eq!(h, "9.9.9.9");
         assert_eq!(client.open_server_sid, sid_b);
+    }
+
+    #[test]
+    fn ss2022_udp_validates_response_metadata_before_replay_commit() {
+        let mut client =
+            Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+        let psk = client.psk.clone();
+        let client_sid = client.session_id;
+        let ecb = AesEcb::new(&psk).unwrap();
+        let make_server_packet =
+            |server_sid: [u8; 8], pid: u64, timestamp: u64, response_sid: [u8; 8], tail: &[u8]| {
+                let subkey = blake3_session_subkey(&psk, &server_sid);
+                let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Aes128Gcm, &subkey).unwrap();
+                let mut sep = [0u8; 16];
+                sep[..8].copy_from_slice(&server_sid);
+                sep[8..].copy_from_slice(&pid.to_be_bytes());
+                let mut body = Vec::new();
+                body.push(1u8);
+                body.extend_from_slice(&timestamp.to_be_bytes());
+                body.extend_from_slice(&response_sid);
+                body.extend_from_slice(tail);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sep[4..16]);
+                let mut packet = ecb.encrypt_block(&sep).to_vec();
+                packet.extend_from_slice(&cipher.seal(&nonce, &body).unwrap());
+                packet
+            };
+        let mut valid_tail = 0u16.to_be_bytes().to_vec();
+        valid_tail.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+        valid_tail.extend_from_slice(b"pong");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let sid_a = [7u8; 8];
+
+        let packet = make_server_packet(sid_a, 0, now, client_sid, &valid_tail);
+        client.open(&packet).unwrap();
+        assert!(client.open(&packet).is_err(), "duplicate packet must fail");
+        client
+            .open(&make_server_packet(sid_a, 2, now, client_sid, &valid_tail))
+            .unwrap();
+        client
+            .open(&make_server_packet(sid_a, 1, now, client_sid, &valid_tail))
+            .unwrap();
+        assert!(
+            client
+                .open(&make_server_packet(sid_a, 1, now, client_sid, &valid_tail))
+                .is_err(),
+            "an out-of-order packet must still be accepted only once"
+        );
+
+        let sid_b = [9u8; 8];
+        assert!(
+            client
+                .open(&make_server_packet(
+                    sid_b,
+                    0,
+                    now.saturating_sub(SS2022_UDP_TIMESTAMP_TOLERANCE_SECS + 1),
+                    client_sid,
+                    &valid_tail,
+                ))
+                .is_err(),
+            "stale timestamps must fail"
+        );
+        assert!(
+            client
+                .open(&make_server_packet(sid_b, 1, now, [0x44; 8], &valid_tail))
+                .is_err(),
+            "responses for another client session must fail"
+        );
+
+        let malformed_tail = 4u16.to_be_bytes();
+        assert!(
+            client
+                .open(&make_server_packet(
+                    sid_b,
+                    2,
+                    now,
+                    client_sid,
+                    &malformed_tail,
+                ))
+                .is_err()
+        );
+        client
+            .open(&make_server_packet(sid_b, 2, now, client_sid, &valid_tail))
+            .expect("a malformed packet must not consume its replay id");
+    }
+
+    #[test]
+    fn ss2022_udp_chacha_response_uses_the_same_replay_validation() {
+        let mut client = Ss2022UdpSession::new(
+            SsMethod::Blake3Chacha20Poly1305,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .unwrap();
+        let psk = client.psk.clone();
+        let client_sid = client.session_id;
+        let server_sid = [3u8; 8];
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Chacha20Poly1305, &psk).unwrap();
+        let mut nonce = [0u8; 24];
+        nonce[..8].copy_from_slice(&server_sid);
+        let mut body = Vec::new();
+        body.extend_from_slice(&server_sid);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.push(1u8);
+        body.extend_from_slice(&timestamp.to_be_bytes());
+        body.extend_from_slice(&client_sid);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+        body.extend_from_slice(b"pong");
+        let mut packet = nonce.to_vec();
+        packet.extend_from_slice(&cipher.seal(&nonce, &body).unwrap());
+
+        client.open(&packet).unwrap();
+        assert!(client.open(&packet).is_err());
+    }
+
+    #[test]
+    fn ss2022_udp_replay_window_bounds_out_of_order_packets() {
+        let mut replay = Ss2022UdpReplayWindow::default();
+        assert!(replay.accept(64));
+        assert!(replay.accept(1));
+        assert!(!replay.accept(1));
+        assert!(!replay.accept(0));
+        assert!(replay.accept(65));
     }
 
     #[test]
