@@ -1123,8 +1123,8 @@ struct VmessStream {
     resp_header: u8,
     packet_mode: bool,
     read_state: ReadState,
-    write_count: u16,
-    read_count: u16,
+    write_count: u32,
+    read_count: u32,
     read_buf: Vec<u8>,
     read_pos: usize,
     read_waker: Option<std::task::Waker>,
@@ -1139,19 +1139,29 @@ struct VmessStream {
 
 impl VmessStream {
     fn aead_nonce(count: u16, iv: &[u8; 16]) -> [u8; 12] {
-        let mut n = [0u8; 12];
-        n[0..2].copy_from_slice(&count.to_be_bytes());
-        n[2..12].copy_from_slice(&iv[2..12]);
-        n
+        let mut nonce = [0u8; 12];
+        nonce[..2].copy_from_slice(&count.to_be_bytes());
+        nonce[2..].copy_from_slice(&iv[2..12]);
+        nonce
+    }
+
+    fn checked_aead_nonce(count: u32, iv: &[u8; 16]) -> io::Result<[u8; 12]> {
+        let wire_count = u16::try_from(count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vmess AEAD nonce counter exhausted",
+            )
+        })?;
+        Ok(Self::aead_nonce(wire_count, iv))
     }
 
     fn encode_frame(&mut self, data: &[u8], kind: PendingFrameKind) -> io::Result<PendingFrame> {
-        let nonce = Self::aead_nonce(self.write_count, &self.req_iv);
+        let nonce = Self::checked_aead_nonce(self.write_count, &self.req_iv)?;
         let ct = self
             .write_aead
             .encrypt(&nonce, data)
             .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?;
-        self.write_count = self.write_count.wrapping_add(1);
+        self.write_count += 1;
         let mut wire = Vec::with_capacity(2 + ct.len());
         wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
         wire.extend_from_slice(&ct);
@@ -1388,12 +1398,12 @@ impl VmessStream {
                     match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
                         Poll::Ready(Ok(())) if *filled < buf.len() => {}
                         Poll::Ready(Ok(())) => {
-                            let nonce = Self::aead_nonce(self.read_count, &self.resp_iv);
+                            let nonce = Self::checked_aead_nonce(self.read_count, &self.resp_iv)?;
                             let pt = self
                                 .read_aead
                                 .decrypt(&nonce, buf.as_ref())
                                 .map_err(|e| io::Error::other(format!("vmess open: {e}")))?;
-                            self.read_count = self.read_count.wrapping_add(1);
+                            self.read_count += 1;
                             self.read_state = if pt.is_empty() {
                                 ReadState::Eof
                             } else {
@@ -1766,6 +1776,16 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
+
+    #[test]
+    fn aead_nonce_counter_rejects_wraparound() {
+        let iv = [0x5a; 16];
+        let last = VmessStream::checked_aead_nonce(u16::MAX as u32, &iv).unwrap();
+        assert_eq!(&last[..2], &u16::MAX.to_be_bytes());
+
+        let error = VmessStream::checked_aead_nonce(u16::MAX as u32 + 1, &iv).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[derive(Clone)]
     enum WriteAction {
