@@ -420,6 +420,16 @@ impl RouteOps for SystemRouteOps {
                 );
                 continue;
             }
+            if let Some(previous) = currently_owned.iter().find(|previous| {
+                previous.family == route.family && previous.destination == route.destination
+            }) {
+                ensure!(
+                    self.is_owned(previous)?,
+                    "managed macOS route `{}` lost its ownership marker or next hop",
+                    previous.destination
+                );
+                continue;
+            }
             ensure!(
                 find_exact_route(route.family, &route.destination)?.is_none(),
                 "macOS route `{}` already exists and is not owned by this instance",
@@ -635,14 +645,34 @@ impl MacosRouteManager {
     }
 
     pub(crate) fn reconcile(&mut self, profile: &Profile, gateway: &GatewayPlan) -> Result<()> {
+        let physical_interface = self.physical_interface.clone();
+        self.reconcile_with_physical(profile, gateway, &physical_interface)
+    }
+
+    pub(crate) fn rebind(
+        &mut self,
+        profile: &Profile,
+        gateway: &GatewayPlan,
+        physical_interface: &str,
+    ) -> Result<()> {
+        self.reconcile_with_physical(profile, gateway, physical_interface)
+    }
+
+    fn reconcile_with_physical(
+        &mut self,
+        profile: &Profile,
+        gateway: &GatewayPlan,
+        physical_interface: &str,
+    ) -> Result<()> {
         let desired = ManagedRoutePlan::compile(
             profile,
             &self.tun,
             self.config,
             gateway,
-            &self.physical_interface,
+            physical_interface,
         )?;
         if self.current.as_ref() == Some(&desired) {
+            self.physical_interface = physical_interface.to_string();
             return Ok(());
         }
         let current = self
@@ -705,10 +735,12 @@ impl MacosRouteManager {
         self.write_journal(&desired.routes)?;
         info!(
             interface = %self.tun.name,
+            physical_interface,
             routes = desired.routes.len(),
             "macOS TUN route plan reconciled"
         );
         self.current = Some(desired);
+        self.physical_interface = physical_interface.to_string();
         Ok(())
     }
 

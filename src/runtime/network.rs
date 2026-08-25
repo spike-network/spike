@@ -128,7 +128,7 @@ pub(crate) fn current() -> NetworkSnapshot {
     snapshot
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn invalidate() {
     if let Some(cache) = NETWORK_CACHE.get() {
         *cache

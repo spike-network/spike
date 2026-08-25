@@ -31,7 +31,7 @@ use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, Selecti
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::throughput_tasks::ThroughputTaskManager;
 use anyhow::{Context, Result, bail, ensure};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
 use axum::http::Method;
@@ -109,7 +109,7 @@ pub(crate) struct SelectionWarning {
 pub(crate) struct TransparentControl {
     routes: Option<Arc<StdMutex<TunRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
-    gateway_config: Option<GatewayRuntimeConfig>,
+    gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
     reload_config: ReloadRuntimeConfig,
 }
 
@@ -254,9 +254,13 @@ impl TransparentControl {
         Self {
             routes,
             tproxy,
-            gateway_config,
+            gateway_config: ArcSwapOption::from(gateway_config.map(Arc::new)),
             reload_config,
         }
+    }
+
+    fn gateway_config(&self) -> Option<Arc<GatewayRuntimeConfig>> {
+        self.gateway_config.load_full()
     }
 }
 
@@ -392,9 +396,17 @@ impl ControlPlane {
         self.stores.load_full()
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) async fn handle_network_change(&self, source: &str) {
+        #[cfg(target_os = "macos")]
+        let capture_refresh = match self.refresh_capture_network().await {
+            Ok(refresh) => refresh,
+            Err(error) => {
+                warn!(error = %error, "macOS capture path refresh failed; retaining previous physical binding");
+                None
+            }
+        };
         let snap = self.state.load_full();
         let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
         snap.engine.invalidate_network_state().await;
@@ -406,15 +418,35 @@ impl ControlPlane {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some((changed_at, source.to_string()));
-        self.events.publish(
-            "network.changed",
-            serde_json::json!({
-                "revision": snap.revision,
-                "source": source,
-                "events_total": events_total,
-                "dns_cache_entries_removed": dns_cache_entries_removed,
-            }),
-        );
+        let event = serde_json::json!({
+            "revision": snap.revision,
+            "source": source,
+            "events_total": events_total,
+            "dns_cache_entries_removed": dns_cache_entries_removed,
+        });
+        #[cfg(target_os = "macos")]
+        let event = {
+            let mut event = event;
+            if let Some(object) = event.as_object_mut() {
+                object.insert(
+                    "capture_interface".into(),
+                    capture_refresh
+                        .as_ref()
+                        .map(|(_, next, _)| serde_json::Value::String(next.clone()))
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                object.insert(
+                    "capture_interface_changed".into(),
+                    serde_json::Value::Bool(
+                        capture_refresh
+                            .as_ref()
+                            .is_some_and(|(_, _, changed)| *changed),
+                    ),
+                );
+            }
+            event
+        };
+        self.events.publish("network.changed", event);
         let scripts = Arc::clone(&snap.scripts);
         tokio::spawn(async move {
             scripts
@@ -427,6 +459,55 @@ impl ControlPlane {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    async fn refresh_capture_network(&self) -> Result<Option<(String, String, bool)>> {
+        let Some(routes) = &self.transparent.routes else {
+            return Ok(None);
+        };
+        let next_name = crate::runtime::network::default_route_interface()
+            .context("detect physical interface after macOS network change")?;
+        let next_binding = crate::runtime::outbound::InterfaceBinding::new(&next_name, false, true)
+            .context("configure macOS TUN outbound interface binding")?;
+
+        let _reload_guard = self.reload_lock.lock().await;
+        let _device_guard = self.device_lock.lock().await;
+        let current_config = self
+            .transparent
+            .gateway_config()
+            .context("macOS TUN network refresh lost its gateway config")?;
+        let previous_binding = current_config
+            .outbound_interface()
+            .context("macOS TUN network refresh lost its physical binding")?;
+        let previous_name = previous_binding.name().to_string();
+        let current = self.state.load_full();
+        let gateway = current
+            .gateway
+            .as_ref()
+            .context("macOS TUN network refresh lost its gateway policy")?;
+        routes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
+            .rebind(&current.profile, gateway.plan(), &next_name)
+            .context("rebind macOS TUN route plan")?;
+
+        current.engine.update_capture_interface(Some(next_binding));
+        self.transparent.gateway_config.store(Some(Arc::new(
+            current_config
+                .as_ref()
+                .clone()
+                .with_outbound_interface(Some(next_binding)),
+        )));
+        let changed = previous_binding != next_binding;
+        if changed {
+            info!(
+                previous_interface = %previous_name,
+                interface = %next_name,
+                "macOS TUN physical path rebound"
+            );
+        }
+        Ok(Some((previous_name, next_name, changed)))
+    }
+
     pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
         let last = self
             .last_network_change
@@ -434,7 +515,7 @@ impl ControlPlane {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         crate::runtime::ControlNetworkChange {
-            supported: cfg!(target_os = "linux"),
+            supported: cfg!(any(target_os = "linux", target_os = "macos")),
             events_total: self.network_change_events.load(Ordering::Relaxed),
             last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
             last_source: last.map(|(_, source)| source),
@@ -1305,6 +1386,7 @@ impl ControlPlane {
         let runtime_metrics = self.conn_log.runtime_metrics();
         let profile_path = self.active_profile_path();
         let stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
         let candidate = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
@@ -1315,7 +1397,7 @@ impl ControlPlane {
             &stores.device,
             &self.directories,
             SnapshotLoadOptions {
-                gateway_config: self.transparent.gateway_config.as_ref(),
+                gateway_config: gateway_config.as_deref(),
                 listener_security: Some(&self.transparent.reload_config.active_listener_security),
                 candidate_listener_security: Some(
                     &self.transparent.reload_config.candidate_listener_security,
@@ -1743,6 +1825,7 @@ impl ControlPlane {
         let runtime_metrics = self.conn_log.runtime_metrics();
         let profile_path = self.active_profile_path();
         let current_stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
         let candidate_stores = if current_stores.profile == profile_path {
             current_stores
         } else {
@@ -1758,7 +1841,7 @@ impl ControlPlane {
             &candidate_stores.device,
             &self.directories,
             SnapshotLoadOptions {
-                gateway_config: self.transparent.gateway_config.as_ref(),
+                gateway_config: gateway_config.as_deref(),
                 listener_security: Some(&self.transparent.reload_config.active_listener_security),
                 candidate_listener_security: Some(
                     &self.transparent.reload_config.candidate_listener_security,
@@ -2004,6 +2087,7 @@ impl ControlPlane {
             .context("runtime revision exhausted")?;
         let runtime_metrics = self.conn_log.runtime_metrics();
         let stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
         let candidate = load_snapshot_at_revision(
             profile_path,
             Vec::new(),
@@ -2014,7 +2098,7 @@ impl ControlPlane {
             &stores.device,
             &self.directories,
             SnapshotLoadOptions {
-                gateway_config: self.transparent.gateway_config.as_ref(),
+                gateway_config: gateway_config.as_deref(),
                 listener_security: Some(&self.transparent.reload_config.active_listener_security),
                 candidate_listener_security: Some(
                     &self.transparent.reload_config.candidate_listener_security,

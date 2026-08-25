@@ -216,10 +216,162 @@ fn default_interface_indices() -> HashSet<u32> {
         .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::{Duration, timeout};
+
+    const DEBOUNCE: Duration = Duration::from_secs(3);
+    let raw = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error()).context("open macOS route socket");
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error()).context("configure macOS route socket");
+    }
+    let fd = AsyncFd::new(fd).context("register macOS route socket")?;
+    let mut buffer = [0_u8; 16 * 1024];
+
+    loop {
+        wait_for_macos_path_change(&fd, &mut buffer).await?;
+        while timeout(DEBOUNCE, wait_for_macos_path_change(&fd, &mut buffer))
+            .await
+            .is_ok()
+        {}
+        crate::runtime::network::invalidate();
+        plane.handle_network_change("route-socket").await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn wait_for_macos_path_change(
+    fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    buffer: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        let mut ready = fd.readable().await?;
+        match recv_macos_events(fd.get_ref().as_raw_fd(), buffer) {
+            Ok(true) => {
+                ready.clear_ready();
+                return Ok(());
+            }
+            Ok(false) => ready.clear_ready(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                ready.clear_ready();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn recv_macos_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<bool> {
+    let received = unsafe {
+        libc::recv(
+            fd,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if received >= 0 {
+        Ok(macos_batch_changes_outbound_path(
+            &buffer[..received as usize],
+        ))
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_batch_changes_outbound_path(buffer: &[u8]) -> bool {
+    const MIN_HEADER: usize = 4;
+    const ROUTE_FLAGS_OFFSET: usize = 8;
+    const ROUTE_FLAGS_END: usize = ROUTE_FLAGS_OFFSET + std::mem::size_of::<i32>();
+
+    let mut offset = 0;
+    while buffer.len().saturating_sub(offset) >= MIN_HEADER {
+        let length = u16::from_ne_bytes([buffer[offset], buffer[offset + 1]]) as usize;
+        if length < MIN_HEADER || length > buffer.len() - offset {
+            break;
+        }
+        let message_type = buffer[offset + 3] as i32;
+        if matches!(
+            message_type,
+            libc::RTM_NEWADDR | libc::RTM_DELADDR | libc::RTM_IFINFO
+        ) {
+            return true;
+        }
+        if matches!(
+            message_type,
+            libc::RTM_ADD | libc::RTM_DELETE | libc::RTM_CHANGE
+        ) && length >= ROUTE_FLAGS_END
+        {
+            let flags = i32::from_ne_bytes(
+                buffer[offset + ROUTE_FLAGS_OFFSET..offset + ROUTE_FLAGS_END]
+                    .try_into()
+                    .expect("route flag slice has fixed length"),
+            );
+            if flags & (libc::RTF_PROTO1 | libc::RTF_WASCLONED) == 0 {
+                return true;
+            }
+        }
+        offset = offset.saturating_add(length);
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[allow(dead_code)]
 pub(crate) async fn run(_plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     std::future::pending().await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::macos_batch_changes_outbound_path;
+
+    #[test]
+    fn filters_owned_and_cloned_route_events() {
+        assert!(macos_batch_changes_outbound_path(&message(
+            libc::RTM_ADD,
+            0
+        )));
+        assert!(!macos_batch_changes_outbound_path(&message(
+            libc::RTM_ADD,
+            libc::RTF_PROTO1
+        )));
+        assert!(!macos_batch_changes_outbound_path(&message(
+            libc::RTM_DELETE,
+            libc::RTF_WASCLONED
+        )));
+        assert!(macos_batch_changes_outbound_path(&message(
+            libc::RTM_NEWADDR,
+            0
+        )));
+        assert!(!macos_batch_changes_outbound_path(&message(
+            libc::RTM_GET,
+            0
+        )));
+    }
+
+    fn message(message_type: i32, flags: i32) -> Vec<u8> {
+        let mut message = vec![0_u8; 12];
+        let length = message.len() as u16;
+        message[..2].copy_from_slice(&length.to_ne_bytes());
+        message[2] = libc::RTM_VERSION as u8;
+        message[3] = message_type as u8;
+        message[8..12].copy_from_slice(&flags.to_ne_bytes());
+        message
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

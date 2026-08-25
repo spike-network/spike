@@ -2130,7 +2130,7 @@ impl DnsResolver {
         })
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) async fn invalidate_network_state(&self) -> usize {
         let cache_entries_removed = {
             let mut cache = self.cache.write().await;
@@ -4261,7 +4261,7 @@ struct PlainTcpPool {
 }
 
 impl PlainTcpPool {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn clear(&self) {
         self.connections
             .lock()
@@ -4582,7 +4582,7 @@ struct DotPool {
 }
 
 impl DotPool {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn clear(&self) {
         self.connections
             .lock()
@@ -4664,7 +4664,7 @@ impl OutboundDnsConnPool {
         lock
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn clear(&self) {
         self.connections
             .lock()

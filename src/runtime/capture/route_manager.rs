@@ -70,6 +70,18 @@ impl TunRouteManager {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rebind(
+        &mut self,
+        profile: &Profile,
+        gateway: &GatewayPlan,
+        physical_interface: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Macos(manager) => manager.rebind(profile, gateway, physical_interface),
+        }
+    }
+
     pub(crate) fn rollback(&mut self) -> Result<()> {
         match self {
             #[cfg(target_os = "linux")]

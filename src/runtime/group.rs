@@ -18,6 +18,7 @@ use crate::runtime::stats::{
 use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
+use arc_swap::ArcSwapOption;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -916,6 +917,7 @@ pub struct PolicyEngine {
     sticky_clock: AtomicU64,
     sticky_eviction: StdMutex<StickyEvictionIndex>,
     dial_opts: outbound::DialOptions,
+    capture_interface: ArcSwapOption<outbound::InterfaceBinding>,
     udp_policy_not_supported_behaviour: UdpPolicyNotSupportedBehaviour,
     directories: crate::runtime::RuntimeDirectories,
     metrics: Arc<RuntimeMetrics>,
@@ -968,6 +970,8 @@ impl PolicyEngine {
         directories: crate::runtime::RuntimeDirectories,
     ) -> Arc<Self> {
         let udp_policy_not_supported_behaviour = table.udp_policy_not_supported_behaviour;
+        let capture_interface = dial_opts.interface.map(Arc::new);
+        let dial_opts = dial_opts.with_interface(None);
         let PolicyGenerationIndex {
             generations: policy_generations,
             group_dependents,
@@ -990,6 +994,7 @@ impl PolicyEngine {
             sticky_clock: AtomicU64::new(1),
             sticky_eviction: StdMutex::new(StickyEvictionIndex::default()),
             dial_opts,
+            capture_interface: ArcSwapOption::from(capture_interface),
             udp_policy_not_supported_behaviour,
             directories,
             metrics,
@@ -1634,7 +1639,7 @@ impl PolicyEngine {
                 scope,
                 Arc::clone(config),
                 &self.directories,
-                leaf.physical_dial_options(self.dial_opts),
+                leaf.physical_dial_options(self.dial_options()),
                 underlying_dial,
                 Some(route_sink),
                 self.tailscale_control_dial(policy),
@@ -1656,6 +1661,11 @@ impl PolicyEngine {
 
     pub(crate) fn dial_options(&self) -> outbound::DialOptions {
         self.dial_opts
+            .with_interface(self.capture_interface.load().as_deref().copied())
+    }
+
+    pub(crate) fn update_capture_interface(&self, interface: Option<outbound::InterfaceBinding>) {
+        self.capture_interface.store(interface.map(Arc::new));
     }
 
     pub(crate) fn runtime_directories(&self) -> &crate::runtime::RuntimeDirectories {
@@ -1684,7 +1694,7 @@ impl PolicyEngine {
 
     /// Invalidate decisions and long-lived transports tied to the previous
     /// network path while preserving explicit operator selections.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) async fn invalidate_network_state(&self) {
         let automatic_groups = self
             .table
@@ -3094,7 +3104,7 @@ impl PolicyEngine {
         mut chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
-        let leaf_dial_opts = leaf.physical_dial_options(self.dial_opts);
+        let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
         if !chain
             .last()
             .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
@@ -3606,7 +3616,7 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
-        let leaf_dial_opts = leaf.physical_dial_options(self.dial_opts);
+        let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
         let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
             .then(|| dial_context.proxy_target.map(|address| address.to_string()))
             .flatten();
@@ -5503,7 +5513,7 @@ impl PolicyEngine {
         crate::runtime::outbound::wireguard::native_probe_reused(
             scope,
             Arc::clone(&config),
-            leaf.physical_dial_options(self.dial_opts).ecn,
+            leaf.physical_dial_options(self.dial_options()).ecn,
             || async {
                 if let Some(underlying) = underlying.as_deref() {
                     let mut transports = Vec::with_capacity(config.peers().len());
@@ -5514,7 +5524,7 @@ impl PolicyEngine {
                             peer.endpoint_host(),
                             chain.clone(),
                             crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                            leaf.physical_dial_options(self.dial_opts),
+                            leaf.physical_dial_options(self.dial_options()),
                             probe_resolver.clone(),
                         )
                         .await
@@ -5589,7 +5599,7 @@ impl PolicyEngine {
             scope,
             Arc::clone(config),
             &self.directories,
-            leaf.physical_dial_options(self.dial_opts),
+            leaf.physical_dial_options(self.dial_options()),
             underlying_dial,
             self.tailscale_route_sink(policy, config),
             self.tailscale_control_dial(policy),
@@ -7197,6 +7207,36 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[test]
+    fn capture_interface_updates_without_overriding_leaf_binding() {
+        let profile = parse_str(
+            "[Proxy]\nBound = direct, interface=en2\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let initial = outbound::InterfaceBinding::new("en0", false, true).unwrap();
+        let engine = PolicyEngine::with_dial_opts(
+            PolicyTable::from_profile(&profile).unwrap(),
+            outbound::DialOptions::default().with_interface(Some(initial)),
+        );
+        assert_eq!(engine.dial_options().interface, Some(initial));
+
+        let updated = outbound::InterfaceBinding::new("en1", false, true).unwrap();
+        engine.update_capture_interface(Some(updated));
+        assert_eq!(engine.dial_options().interface, Some(updated));
+        let leaf = engine.table().find_leaf("Bound").unwrap();
+        assert_eq!(
+            leaf.physical_dial_options(engine.dial_options())
+                .interface
+                .unwrap()
+                .name(),
+            "en2"
+        );
     }
 
     #[tokio::test]

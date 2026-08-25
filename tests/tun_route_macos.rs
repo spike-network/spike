@@ -134,6 +134,23 @@ impl RuntimeChild {
             .unwrap()
     }
 
+    fn network_change_events(&self) -> u64 {
+        let output = Command::new(test_binary::spike_binary())
+            .args(["status", "--url", &self.base_url, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "status failed ({}): stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(status["network_change"]["supported"], true);
+        status["network_change"]["events_total"].as_u64().unwrap()
+    }
+
     fn signal(&self, signal: libc::c_int) {
         let child = self.child.as_ref().unwrap();
         let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
@@ -268,8 +285,20 @@ fn privileged_macos_tun_routes_reload_rollback_and_crash_recovery() {
     );
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
     assert!(exact_route(INITIAL_INCLUDE).is_none());
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        runtime.network_change_events(),
+        0,
+        "owned route changes triggered a network-change feedback loop"
+    );
 
     let foreign = ForeignRoute::install();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        runtime.network_change_events() >= 1,
+        "foreign route change did not reach the macOS network listener"
+    );
+    assert_plan(&interface, &physical, RELOADED_INCLUDE);
     root.write_profile(CONFLICT, EXCLUDE);
     let failed_reload = runtime.reload();
     assert!(

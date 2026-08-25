@@ -682,8 +682,12 @@ fn reserved_routes_present() -> bool {
         assert!(output.status.success(), "netstat route snapshot failed");
         String::from_utf8_lossy(&output.stdout)
             .lines()
-            .map(str::trim_start)
-            .any(|line| line.starts_with("198.18.") || line.starts_with("fd00:6152"))
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|destination| match family {
+                "inet" => matches!(destination, "198.18/15" | "198.18.0.0/15"),
+                "inet6" => destination == "fd00:6152::/64",
+                _ => false,
+            })
     })
 }
 
