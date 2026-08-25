@@ -43,11 +43,7 @@ fn main() {
     }
 
     println!("cargo:warning=rebuilding embedded spike-web SPA (ui/ changed)");
-    // Skip npm ci when node_modules is already present (Docker layers, local
-    // rebuilds): npm ci would wipe and reinstall a vendored dependency tree.
-    if !ui_dir.join("node_modules").exists() {
-        run(&ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
-    }
+    ensure_ui_dependencies(&ui_dir);
     run(&ui_dir, "npm", &["run", "build"]);
 
     let dist = ui_dir.join("dist");
@@ -135,6 +131,40 @@ fn short_commit_id(value: &str) -> Option<String> {
         return None;
     }
     Some(value[..value.len().min(8)].to_string())
+}
+
+/// Run a deterministic dependency install unless the last successful `npm ci`
+/// used the current manifest and lockfile. The stamp lives inside
+/// `node_modules`, so `npm ci` removes it before reinstalling and an interrupted
+/// install can never be mistaken for a complete tree.
+fn ensure_ui_dependencies(ui_dir: &Path) {
+    let node_modules = ui_dir.join("node_modules");
+    let stamp = node_modules.join(".spike-npm-ci-complete");
+    let fingerprint = ui_dependency_fingerprint(ui_dir);
+    let ready = node_modules.is_dir()
+        && std::fs::read_to_string(&stamp).ok().as_deref() == Some(fingerprint.as_str());
+    if ready {
+        return;
+    }
+
+    match std::fs::remove_file(&stamp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove stale UI dependency stamp: {error}"),
+    }
+    run(ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
+    std::fs::write(&stamp, fingerprint).expect("write UI dependency stamp");
+}
+
+fn ui_dependency_fingerprint(ui_dir: &Path) -> String {
+    let mut hasher = DefaultHasher::new();
+    for name in ["package.json", "package-lock.json"] {
+        name.hash(&mut hasher);
+        let data = std::fs::read(ui_dir.join(name))
+            .unwrap_or_else(|error| panic!("read ui/{name}: {error}"));
+        data.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
 }
 
 /// Content fingerprint of the `ui/` sources (skips `node_modules`/`dist`).
