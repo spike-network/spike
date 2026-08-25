@@ -65,19 +65,17 @@ impl TunUdpRuntime {
         let (acknowledge, acknowledged) = oneshot::channel();
         self.commands
             .send(ManagerCommand::StopAccepting(acknowledge))
-            .map_err(|_| anyhow::anyhow!("Linux TUN UDP manager stopped unexpectedly"))?;
+            .map_err(|_| anyhow::anyhow!("TUN UDP manager stopped unexpectedly"))?;
         acknowledged
             .await
-            .context("Linux TUN UDP manager stopped before quiescing sessions")?;
+            .context("TUN UDP manager stopped before quiescing sessions")?;
         self.accepting = false;
         Ok(())
     }
 
     pub(crate) async fn shutdown(self) -> Result<()> {
         let _ = self.commands.send(ManagerCommand::Shutdown);
-        self.task
-            .await
-            .context("join Linux TUN UDP manager task")??;
+        self.task.await.context("join TUN UDP manager task")??;
         Ok(())
     }
 }
@@ -186,7 +184,7 @@ async fn run_manager(
     let mut reapers = JoinSet::new();
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
     let mut accepting = true;
-    tracing::info!("Linux TUN UDP session manager started");
+    tracing::info!("TUN UDP session manager started");
 
     let outcome = loop {
         tokio::select! {
@@ -222,7 +220,7 @@ async fn run_manager(
             }
             datagram = incoming.recv(), if accepting => {
                 let Some(datagram) = datagram else {
-                    break Err(anyhow::anyhow!("Linux TUN UDP ingress stopped unexpectedly"));
+                    break Err(anyhow::anyhow!("TUN UDP ingress stopped unexpectedly"));
                 };
                 let snapshot = state.load_full();
                 let Some(gateway) = snapshot.gateway.as_ref() else {
@@ -342,7 +340,7 @@ async fn run_manager(
             tracing::debug!(error = %error, "TUN UDP session reaper failed during shutdown");
         }
     }
-    tracing::info!("Linux TUN UDP session manager stopped");
+    tracing::info!("TUN UDP session manager stopped");
     outcome
 }
 

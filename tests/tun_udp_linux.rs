@@ -480,7 +480,7 @@ fn privileged_tun_udp_datagram_dns_and_idle_recovery() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(logs.contains("Linux TUN forwarding started"));
-    assert!(logs.contains("Linux TUN UDP session manager started"));
-    assert!(logs.contains("Linux TUN UDP session manager stopped"));
+    assert!(logs.contains("TUN UDP session manager started"));
+    assert!(logs.contains("TUN UDP session manager stopped"));
     assert!(logs.contains("Linux TUN forwarding stopped"));
 }
