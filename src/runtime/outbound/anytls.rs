@@ -1140,7 +1140,8 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     // padding-md5 must match the client's current scheme so the server can
     // skip (or send) cmdUpdatePaddingScheme. Zeroes forced a scheme push on
     // every session and mis-advertised client behaviour.
-    let settings = format!("v=2\nclient=spike/0.1.0\npadding-md5={DEFAULT_PADDING_MD5}\n");
+    let version = env!("CARGO_PKG_VERSION");
+    let settings = format!("v=2\nclient=spike/{version}\npadding-md5={DEFAULT_PADDING_MD5}\n");
     let settings = settings.as_bytes();
     let mut hdr = [0u8; 7];
     hdr[0] = CMD_SETTINGS;
