@@ -1194,7 +1194,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "icmp-forwarding" => classified(
             CapabilityStatus::Active,
-            "forwards IPv4 and IPv6 echo requests captured by Linux TUN through family-specific direct ping sockets; ICMP does not traverse proxy policies",
+            "forwards IPv4 and IPv6 echo requests captured by Linux or macOS TUN through family-specific direct ping sockets; ICMP does not traverse proxy policies",
         ),
         "replica" => classified(
             CapabilityStatus::ParseOnly,
