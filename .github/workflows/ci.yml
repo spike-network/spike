@@ -313,6 +313,7 @@ jobs:
           ready_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.ready"
           refresh_file="${RUNNER_TEMP:?}/spike-loop-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.refresh"
           tproxy_ready_file="${RUNNER_TEMP:?}/spike-tproxy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.ready"
+          loop_test_binary="/tmp/spike-loop-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           tproxy_test_binary="/tmp/spike-tproxy-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [[ ! "${namespace}" =~ ^spike-tun-[0-9]+-[0-9]+$ ]]; then
             echo "unsafe namespace name: ${namespace}" >&2
@@ -320,6 +321,14 @@ jobs:
           fi
           if [[ ! "${tproxy_test_binary}" =~ ^/tmp/spike-tproxy-test-[0-9]+-[0-9]+$ ]]; then
             echo "unsafe TPROXY test path: ${tproxy_test_binary}" >&2
+            exit 1
+          fi
+          if [[ ! "${loop_test_binary}" =~ ^/tmp/spike-loop-test-[0-9]+-[0-9]+$ ]]; then
+            echo "unsafe loop test path: ${loop_test_binary}" >&2
+            exit 1
+          fi
+          if [[ -e "${loop_test_binary}" ]]; then
+            echo "loop test path already exists: ${loop_test_binary}" >&2
             exit 1
           fi
           if [[ -e "${tproxy_test_binary}" ]]; then
@@ -348,6 +357,9 @@ jobs:
               wait "${peer_pid}" || true
             fi
             rm -f "${ready_file}" "${refresh_file}" "${tproxy_ready_file}"
+            if [[ "${loop_test_binary}" =~ ^/tmp/spike-loop-test-[0-9]+-[0-9]+$ ]]; then
+              rm -f -- "${loop_test_binary}"
+            fi
             if [[ "${tproxy_test_binary}" =~ ^/tmp/spike-tproxy-test-[0-9]+-[0-9]+$ ]]; then
               rm -f -- "${tproxy_test_binary}"
             fi
@@ -371,6 +383,8 @@ jobs:
           }
           trap cleanup EXIT
           rm -f "${ready_file}" "${refresh_file}" "${tproxy_ready_file}"
+          install -m0755 "${LOOP_TEST_BINARY}" "${loop_test_binary}"
+          LOOP_TEST_BINARY="${loop_test_binary}"
           install -m0755 "${TPROXY_TEST_BINARY}" "${tproxy_test_binary}"
           TPROXY_TEST_BINARY="${tproxy_test_binary}"
           sudo ip netns add "${namespace}"
