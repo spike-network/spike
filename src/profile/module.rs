@@ -228,19 +228,37 @@ fn resolve_module_path(
             ),
         });
     }
-    let resolved = if path.is_absolute() {
-        base_dir.join(path.strip_prefix("/").unwrap_or(path))
+    let relative = if path.is_absolute() {
+        path.strip_prefix("/").unwrap_or(path)
     } else {
-        base_dir.join(path)
+        path
     };
+    let mut depth = 0usize;
+    let mut lexically_escapes = false;
+    for component in relative.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir if depth == 0 => {
+                lexically_escapes = true;
+                break;
+            }
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                lexically_escapes = true;
+                break;
+            }
+        }
+    }
+    let resolved = base_dir.join(relative);
     let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-    if resolved.is_file() && canonical.starts_with(base_canonical) {
+    if resolved.is_file() && !lexically_escapes && canonical.starts_with(base_canonical) {
         return Ok(resolved);
     }
     if let Some(installed) = installed_module_path(installed_dir, &reference.name) {
         return Ok(installed);
     }
-    if !canonical.starts_with(base_canonical) {
+    if lexically_escapes || !canonical.starts_with(base_canonical) {
         return Err(ParseError::At {
             file: reference.file_display(),
             line: reference.line,
