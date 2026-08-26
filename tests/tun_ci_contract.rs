@@ -25,6 +25,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "DEBIAN_FRONTEND=noninteractive",
         "NEEDRESTART_MODE=a",
         "apt-get install --yes nftables",
+        "cache-bin: \"false\"",
         "command -v nft",
         "sudo ip netns add",
         "sudo ip -n \"${namespace}\" link set lo up",
