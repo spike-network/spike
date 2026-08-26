@@ -59,6 +59,8 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "route add \"${gateway_peer_address%/*}\"",
         "net.ipv4.ip_forward=1",
         "net.ipv6.conf.all.forwarding=1",
+        "net.ipv4.conf.all.rp_filter=0",
+        "net.ipv4.conf.default.rp_filter=0",
         "net.ipv4.ping_group_range",
         "trap cleanup EXIT",
         "sudo ip netns delete",

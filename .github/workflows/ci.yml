@@ -377,6 +377,12 @@ jobs:
           peer_namespace_created=1
           sudo ip netns add "${gateway_namespace}"
           gateway_namespace_created=1
+          for candidate in "${namespace}" "${peer_namespace}" "${gateway_namespace}"; do
+            sudo ip netns exec "${candidate}" \
+              sysctl -q -w net.ipv4.conf.all.rp_filter=0
+            sudo ip netns exec "${candidate}" \
+              sysctl -q -w net.ipv4.conf.default.rp_filter=0
+          done
           sudo ip -n "${namespace}" link set lo up
           sudo ip -n "${peer_namespace}" link set lo up
           sudo ip -n "${gateway_namespace}" link set lo up
