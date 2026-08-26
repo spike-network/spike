@@ -561,7 +561,16 @@ fn recv_tproxy_udp_now(
     message.msg_iov = &raw mut iovec;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = std::mem::size_of_val(&control);
+    #[cfg(target_env = "musl")]
+    {
+        message.msg_controllen = std::mem::size_of_val(&control)
+            .try_into()
+            .expect("fixed transparent UDP control buffer fits socklen_t");
+    }
+    #[cfg(not(target_env = "musl"))]
+    {
+        message.msg_controllen = std::mem::size_of_val(&control);
+    }
 
     // SAFETY: message points to initialized writable buffers that remain live
     // for the duration of recvmsg; fd belongs to the registered UDP socket.
@@ -591,9 +600,10 @@ fn recv_tproxy_udp_now(
         while !header.is_null() {
             match ((*header).cmsg_level, (*header).cmsg_type) {
                 (libc::IPPROTO_IP, libc::IP_ORIGDSTADDR)
-                    if (*header).cmsg_len
-                        >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32)
-                            as usize =>
+                    if (*header).cmsg_len as u64
+                        >= u64::from(libc::CMSG_LEN(
+                            std::mem::size_of::<libc::sockaddr_in>() as u32
+                        )) =>
                 {
                     let address = libc::CMSG_DATA(header)
                         .cast::<libc::sockaddr_in>()
@@ -602,9 +612,10 @@ fn recv_tproxy_udp_now(
                     break;
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR)
-                    if (*header).cmsg_len
-                        >= libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as u32)
-                            as usize =>
+                    if (*header).cmsg_len as u64
+                        >= u64::from(libc::CMSG_LEN(
+                            std::mem::size_of::<libc::sockaddr_in6>() as u32
+                        )) =>
                 {
                     let address = libc::CMSG_DATA(header)
                         .cast::<libc::sockaddr_in6>()

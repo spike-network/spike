@@ -1138,7 +1138,7 @@ mod linux {
 
     fn ioctl_ifreq(
         descriptor: libc::c_int,
-        operation: libc::c_ulong,
+        operation: libc::Ioctl,
         request: &mut libc::ifreq,
     ) -> io::Result<()> {
         let result = unsafe { libc::ioctl(descriptor, operation, request) };
@@ -1152,7 +1152,7 @@ mod linux {
     fn set_sockaddr(
         descriptor: libc::c_int,
         name: &str,
-        operation: libc::c_ulong,
+        operation: libc::Ioctl,
         address: Ipv4Addr,
     ) -> io::Result<()> {
         let mut request = named_ifreq(name);
