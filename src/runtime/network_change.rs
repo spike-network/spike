@@ -3,8 +3,181 @@
 use crate::runtime::control::ControlPlane;
 use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashSet;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetworkPathFingerprint {
+    digest: blake3::Hash,
+    routes: usize,
+    addresses: usize,
+    interfaces: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl NetworkPathFingerprint {
+    fn from_records(
+        mut routes: Vec<Vec<u8>>,
+        mut addresses: Vec<Vec<u8>>,
+        interfaces: &HashSet<u32>,
+    ) -> Self {
+        routes.sort_unstable();
+        routes.dedup();
+        addresses.sort_unstable();
+        addresses.dedup();
+        let mut interface_records = interfaces
+            .iter()
+            .map(|index| index.to_ne_bytes().to_vec())
+            .collect::<Vec<_>>();
+        interface_records.sort_unstable();
+
+        let mut hasher = blake3::Hasher::new();
+        hash_path_records(&mut hasher, b"route", &routes);
+        hash_path_records(&mut hasher, b"address", &addresses);
+        hash_path_records(&mut hasher, b"interface", &interface_records);
+        Self {
+            digest: hasher.finalize(),
+            routes: routes.len(),
+            addresses: addresses.len(),
+            interfaces: interface_records.len(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hash_path_records(hasher: &mut blake3::Hasher, kind: &[u8], records: &[Vec<u8>]) {
+    hasher.update(&(kind.len() as u64).to_ne_bytes());
+    hasher.update(kind);
+    hasher.update(&(records.len() as u64).to_ne_bytes());
+    for record in records {
+        hasher.update(&(record.len() as u64).to_ne_bytes());
+        hasher.update(record);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn initial_path_fingerprint(source: &str) -> Option<NetworkPathFingerprint> {
+    match current_path_fingerprint() {
+        Ok(fingerprint) => {
+            tracing::debug!(
+                source,
+                fingerprint = %fingerprint.digest,
+                routes = fingerprint.routes,
+                addresses = fingerprint.addresses,
+                interfaces = fingerprint.interfaces,
+                "captured initial default network path fingerprint"
+            );
+            Some(fingerprint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                source,
+                %error,
+                "failed to capture initial default network path fingerprint; candidate notifications will fail safe"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn confirm_path_fingerprint_change(
+    previous: &mut Option<NetworkPathFingerprint>,
+    source: &str,
+) -> bool {
+    let next = match current_path_fingerprint() {
+        Ok(next) => next,
+        Err(error) => {
+            tracing::warn!(
+                source,
+                %error,
+                "failed to refresh default network path fingerprint; invalidating runtime state conservatively"
+            );
+            return true;
+        }
+    };
+    if previous.as_ref() == Some(&next) {
+        tracing::debug!(
+            source,
+            fingerprint = %next.digest,
+            routes = next.routes,
+            addresses = next.addresses,
+            interfaces = next.interfaces,
+            "suppressed duplicate network path notification"
+        );
+        return false;
+    }
+
+    let prior = previous
+        .as_ref()
+        .map(|fingerprint| fingerprint.digest.to_string())
+        .unwrap_or_else(|| "unavailable".into());
+    tracing::debug!(
+        source,
+        previous_fingerprint = prior,
+        fingerprint = %next.digest,
+        routes = next.routes,
+        addresses = next.addresses,
+        interfaces = next.interfaces,
+        "confirmed default network path fingerprint change"
+    );
+    *previous = Some(next);
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn interface_address_records(interfaces: &HashSet<u32>) -> std::io::Result<Vec<Vec<u8>>> {
+    use std::ffi::CStr;
+
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut records = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let address = unsafe { &*current };
+        if !address.ifa_name.is_null() && !address.ifa_addr.is_null() {
+            let name = unsafe { CStr::from_ptr(address.ifa_name) };
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            let family = unsafe { (*address.ifa_addr).sa_family as i32 };
+            if interfaces.contains(&index) && matches!(family, libc::AF_INET | libc::AF_INET6) {
+                let mut record = Vec::new();
+                record.extend_from_slice(&index.to_ne_bytes());
+                record.extend_from_slice(&family.to_ne_bytes());
+                let path_flags = address.ifa_flags
+                    & u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or_default();
+                record.extend_from_slice(&path_flags.to_ne_bytes());
+                match family {
+                    libc::AF_INET => {
+                        let socket = unsafe { &*address.ifa_addr.cast::<libc::sockaddr_in>() };
+                        record.extend_from_slice(&socket.sin_addr.s_addr.to_ne_bytes());
+                        if !address.ifa_netmask.is_null() {
+                            let mask = unsafe { &*address.ifa_netmask.cast::<libc::sockaddr_in>() };
+                            record.extend_from_slice(&mask.sin_addr.s_addr.to_ne_bytes());
+                        }
+                    }
+                    libc::AF_INET6 => {
+                        let socket = unsafe { &*address.ifa_addr.cast::<libc::sockaddr_in6>() };
+                        record.extend_from_slice(&socket.sin6_addr.s6_addr);
+                        record.extend_from_slice(&socket.sin6_scope_id.to_ne_bytes());
+                        if !address.ifa_netmask.is_null() {
+                            let mask =
+                                unsafe { &*address.ifa_netmask.cast::<libc::sockaddr_in6>() };
+                            record.extend_from_slice(&mask.sin6_addr.s6_addr);
+                        }
+                    }
+                    _ => unreachable!("address family was filtered"),
+                }
+                records.push(record);
+            }
+        }
+        current = address.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+    Ok(records)
+}
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -69,6 +242,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     }
     let fd = AsyncFd::new(fd).context("register route netlink socket")?;
     let mut buffer = [0_u8; 16 * 1024];
+    let mut path_fingerprint = initial_path_fingerprint("netlink");
 
     loop {
         wait_for_path_change(&fd, &mut buffer).await?;
@@ -80,9 +254,85 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
                 Err(_) => break,
             }
         }
+        if !confirm_path_fingerprint_change(&mut path_fingerprint, "netlink") {
+            continue;
+        }
         crate::runtime::network::invalidate();
         plane.handle_network_change("netlink").await;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerprint> {
+    let mut route_records = Vec::new();
+    let mut interfaces = HashSet::new();
+
+    let ipv4 = std::fs::read_to_string("/proc/net/route")?;
+    for line in ipv4.lines().skip(1) {
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() < 11
+            || fields[1] != "00000000"
+            || !u16::from_str_radix(fields[3], 16).is_ok_and(|flags| flags & 1 != 0)
+        {
+            continue;
+        }
+        let name = std::ffi::CString::new(fields[0]).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid route interface")
+        })?;
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index != 0 {
+            interfaces.insert(index);
+        }
+        route_records.push(
+            [
+                "ipv4", fields[0], fields[1], fields[2], fields[3], fields[6], fields[7],
+                fields[8], fields[9], fields[10],
+            ]
+            .join("\0")
+            .into_bytes(),
+        );
+    }
+
+    match std::fs::read_to_string("/proc/net/ipv6_route") {
+        Ok(ipv6) => {
+            for line in ipv6.lines() {
+                let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+                if fields.len() < 10
+                    || fields[0].bytes().any(|byte| byte != b'0')
+                    || fields[1] != "00"
+                {
+                    continue;
+                }
+                let name = std::ffi::CString::new(fields[9]).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid IPv6 route interface",
+                    )
+                })?;
+                let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+                if index != 0 {
+                    interfaces.insert(index);
+                }
+                route_records.push(
+                    [
+                        "ipv6", fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+                        fields[8], fields[9],
+                    ]
+                    .join("\0")
+                    .into_bytes(),
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let addresses = interface_address_records(&interfaces)?;
+    Ok(NetworkPathFingerprint::from_records(
+        route_records,
+        addresses,
+        &interfaces,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -257,6 +507,7 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     }
     let fd = AsyncFd::new(fd).context("register macOS route socket")?;
     let mut buffer = [0_u8; 16 * 1024];
+    let mut path_fingerprint = initial_path_fingerprint("route-socket");
 
     loop {
         let mut batch = wait_for_macos_path_change(&fd, &mut buffer).await?;
@@ -280,8 +531,11 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
             malformed_messages = batch.malformed_messages,
             overflowed = batch.overflowed,
             debounce_ms = DEBOUNCE.as_millis(),
-            "accepted macOS default-path change notifications"
+            "coalesced macOS network path candidate notifications"
         );
+        if !confirm_path_fingerprint_change(&mut path_fingerprint, "route-socket") {
+            continue;
+        }
         crate::runtime::network::invalidate();
         plane.handle_network_change("route-socket").await;
     }
@@ -434,16 +688,17 @@ fn macos_batch_changes_outbound_path(buffer: &[u8]) -> MacosRouteBatch {
                 }
             }
             libc::RTM_NEWADDR | libc::RTM_DELADDR => {
-                // Address notifications are noisy on macOS and do not identify
-                // whether the address belongs to the active default path. A
-                // usable path change also produces a default-route update.
+                // The fingerprint decides whether this address belongs to a
+                // current default interface and whether its value changed.
                 batch.address_messages = batch.address_messages.saturating_add(1);
+                batch.changed = true;
             }
             libc::RTM_IFINFO => {
-                // RTM_IFINFO includes link statistics churn. Treating every
-                // message as a path change continuously flushes DNS and pooled
-                // transports while ordinary traffic is flowing.
+                // RTM_IFINFO includes link statistics churn. Keep it as a
+                // candidate, then suppress it unless the default path's stable
+                // route/interface/address fingerprint changed.
                 batch.interface_messages = batch.interface_messages.saturating_add(1);
+                batch.changed = true;
             }
             _ => batch.other_messages = batch.other_messages.saturating_add(1),
         }
@@ -529,6 +784,125 @@ fn macos_sockaddr_mask_is_default(sockaddr: &[u8]) -> bool {
         .is_some_and(|mask| mask.iter().all(|byte| *byte == 0))
 }
 
+#[cfg(target_os = "macos")]
+fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerprint> {
+    const ROUTE_INDEX_OFFSET: usize = 4;
+    const ROUTE_INDEX_END: usize = ROUTE_INDEX_OFFSET + std::mem::size_of::<u16>();
+    const ROUTE_FLAGS_OFFSET: usize = 8;
+    const ROUTE_FLAGS_END: usize = ROUTE_FLAGS_OFFSET + std::mem::size_of::<i32>();
+
+    let dump = macos_route_dump()?;
+    let mut route_records = Vec::new();
+    let mut interfaces = HashSet::new();
+    let mut offset = 0usize;
+    while dump.len().saturating_sub(offset) >= 4 {
+        let length = u16::from_ne_bytes([dump[offset], dump[offset + 1]]) as usize;
+        if length < std::mem::size_of::<libc::rt_msghdr>() || length > dump.len() - offset {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed macOS route table dump",
+            ));
+        }
+        let message = &dump[offset..offset + length];
+        if macos_route_is_default(message) {
+            let index = u16::from_ne_bytes(
+                message[ROUTE_INDEX_OFFSET..ROUTE_INDEX_END]
+                    .try_into()
+                    .expect("route index slice has fixed length"),
+            );
+            let flags = i32::from_ne_bytes(
+                message[ROUTE_FLAGS_OFFSET..ROUTE_FLAGS_END]
+                    .try_into()
+                    .expect("route flag slice has fixed length"),
+            );
+            let addrs = i32::from_ne_bytes(
+                message[12..16]
+                    .try_into()
+                    .expect("route address slice has fixed length"),
+            );
+            let mut record = Vec::new();
+            record.extend_from_slice(&index.to_ne_bytes());
+            record.extend_from_slice(&flags.to_ne_bytes());
+            if let Some(destination) = macos_route_sockaddr(message, addrs, libc::RTAX_DST as usize)
+            {
+                record.extend_from_slice(destination);
+            }
+            if let Some(gateway) = macos_route_sockaddr(message, addrs, libc::RTAX_GATEWAY as usize)
+            {
+                record.extend_from_slice(gateway);
+            }
+            if let Some(netmask) = macos_route_sockaddr(message, addrs, libc::RTAX_NETMASK as usize)
+            {
+                record.extend_from_slice(netmask);
+            }
+            route_records.push(record);
+            if index != 0 {
+                interfaces.insert(u32::from(index));
+            }
+        }
+        offset = offset.saturating_add(length);
+    }
+
+    let addresses = interface_address_records(&interfaces)?;
+    Ok(NetworkPathFingerprint::from_records(
+        route_records,
+        addresses,
+        &interfaces,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_route_dump() -> std::io::Result<Vec<u8>> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_UNSPEC,
+        libc::NET_RT_DUMP,
+        0,
+    ];
+    for _ in 0..3 {
+        let mut length = 0usize;
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut dump = vec![0_u8; length.saturating_add(4096)];
+        let mut received = dump.len();
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                dump.as_mut_ptr().cast(),
+                &mut received,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0
+        {
+            dump.truncate(received);
+            return Ok(dump);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOMEM) {
+            return Err(error);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        "macOS route table changed while capturing a fingerprint",
+    ))
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[allow(dead_code)]
 pub(crate) async fn run(_plane: Arc<ControlPlane>) -> anyhow::Result<()> {
@@ -551,16 +925,16 @@ mod macos_tests {
             route_message(libc::RTM_DELETE, libc::RTF_WASCLONED, [0; 4], [0; 4]),
             route_message(libc::RTM_ADD, libc::RTF_HOST, [203, 0, 113, 7], [255; 4]),
             route_message(libc::RTM_CHANGE, 0, [10, 0, 0, 0], [255, 0, 0, 0]),
-            message(libc::RTM_NEWADDR, 0),
-            message(libc::RTM_IFINFO, 0),
             message(libc::RTM_GET, 0),
         ] {
             assert!(!macos_batch_changes_outbound_path(&ignored).changed);
         }
+        assert!(macos_batch_changes_outbound_path(&message(libc::RTM_NEWADDR, 0)).changed);
+        assert!(macos_batch_changes_outbound_path(&message(libc::RTM_IFINFO, 0)).changed);
     }
 
     #[test]
-    fn reports_ignored_notification_categories() {
+    fn reports_candidate_notification_categories() {
         let mut batch = message(libc::RTM_IFINFO, 0);
         batch.extend(message(libc::RTM_NEWADDR, 0));
         batch.extend(route_message(
@@ -571,7 +945,7 @@ mod macos_tests {
         ));
 
         let result = macos_batch_changes_outbound_path(&batch);
-        assert!(!result.changed);
+        assert!(result.changed);
         assert_eq!(result.messages, 3);
         assert_eq!(result.interface_messages, 1);
         assert_eq!(result.address_messages, 1);
@@ -624,6 +998,54 @@ mod macos_tests {
             ..netmask_offset + IPV4_ADDRESS_OFFSET + netmask.len()]
             .copy_from_slice(&netmask);
         message
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod fingerprint_tests {
+    use super::NetworkPathFingerprint;
+    use std::collections::HashSet;
+
+    #[test]
+    fn path_fingerprint_is_order_independent_and_deduplicated() {
+        let interfaces = HashSet::from([7, 11]);
+        let left = NetworkPathFingerprint::from_records(
+            vec![b"route-b".to_vec(), b"route-a".to_vec()],
+            vec![b"address-b".to_vec(), b"address-a".to_vec()],
+            &interfaces,
+        );
+        let right = NetworkPathFingerprint::from_records(
+            vec![
+                b"route-a".to_vec(),
+                b"route-b".to_vec(),
+                b"route-a".to_vec(),
+            ],
+            vec![b"address-a".to_vec(), b"address-b".to_vec()],
+            &interfaces,
+        );
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn path_fingerprint_changes_with_route_or_address_state() {
+        let interfaces = HashSet::from([7]);
+        let baseline = NetworkPathFingerprint::from_records(
+            vec![b"gateway-a".to_vec()],
+            vec![b"address-a".to_vec()],
+            &interfaces,
+        );
+        let route_changed = NetworkPathFingerprint::from_records(
+            vec![b"gateway-b".to_vec()],
+            vec![b"address-a".to_vec()],
+            &interfaces,
+        );
+        let address_changed = NetworkPathFingerprint::from_records(
+            vec![b"gateway-a".to_vec()],
+            vec![b"address-b".to_vec()],
+            &interfaces,
+        );
+        assert_ne!(baseline, route_changed);
+        assert_ne!(baseline, address_changed);
     }
 }
 
