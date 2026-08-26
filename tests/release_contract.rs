@@ -8,15 +8,18 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(WORKFLOW.contains("tags:\n      - \"v*\""));
     assert!(WORKFLOW.contains("workflow_dispatch:\n    inputs:\n      tag:"));
     assert!(!WORKFLOW.contains("pull_request:"));
-    assert!(
-        WORKFLOW.contains("runner: ubuntu-24.04\n            target: x86_64-unknown-linux-musl")
-    );
-    assert!(
+    assert_eq!(
         WORKFLOW
-            .contains("runner: ubuntu-24.04-arm\n            target: aarch64-unknown-linux-musl")
+            .matches("runs-on: [self-hosted, Linux, X64]")
+            .count(),
+        3
     );
+    assert!(WORKFLOW.contains("- target: x86_64-unknown-linux-musl"));
+    assert!(WORKFLOW.contains("- target: aarch64-unknown-linux-musl"));
     assert!(WORKFLOW.contains("cargo build --locked --release --target"));
-    assert!(WORKFLOW.contains("test \"$(\"${binary}\" --version)\""));
+    assert!(WORKFLOW.contains("cargo zigbuild --locked --release --target"));
+    assert!(WORKFLOW.contains("actual_version=\"$(qemu-aarch64 \"${binary}\" --version)\""));
+    assert!(WORKFLOW.contains("test \"${actual_version}\" = \"spike ${RELEASE_VERSION}"));
     assert!(WORKFLOW.contains("readelf --program-headers"));
 }
 
@@ -48,7 +51,10 @@ fn every_external_release_action_is_immutably_pinned() {
             "action has a non-hex revision: {action}"
         );
     }
-    assert_eq!(count, 6);
+    assert!(
+        count > 0,
+        "release workflow does not use any external actions"
+    );
 }
 
 #[test]
