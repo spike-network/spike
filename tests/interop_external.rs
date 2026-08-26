@@ -215,10 +215,7 @@ impl EchoServers {
             while let Ok((mut stream, _)) = tcp.accept().await {
                 tokio::spawn(async move {
                     let mut buffer = [0_u8; 4096];
-                    loop {
-                        let Ok(length) = stream.read(&mut buffer).await else {
-                            break;
-                        };
+                    while let Ok(length) = stream.read(&mut buffer).await {
                         if length == 0 || stream.write_all(&buffer[..length]).await.is_err() {
                             break;
                         }
