@@ -1018,7 +1018,6 @@ jobs:
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto
-      SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference
 
     steps:
       - name: Check out repository
@@ -1031,15 +1030,21 @@ jobs:
         run: rustup default 1.97.1
 
       - name: Install fixed MTProto reference client
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference
         run: >-
           python3 -m pip install --disable-pip-version-check --require-hashes
           --target "${SPIKE_INTEROP_TELETHON_ROOT}"
           --requirement testdata/interop/mtproto-requirements.txt
 
       - name: Validate MTProto suite without listener startup
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference
         run: cargo test --features interop-mtproto --test interop_mtproto
 
       - name: Run MTProto reference suite
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference
         run: >-
           cargo test --features interop-mtproto --test interop_mtproto
           mtproto_reference_client_interoperates
