@@ -624,12 +624,8 @@ fn approve_exit_routes(headscale: &DockerService, peer_name: &str) -> Result<()>
     for _ in 0..300 {
         node_id = headscale_nodes(headscale)?.iter().find_map(|node| {
             if !headscale_node_name(node).is_some_and(|name| name == peer_name)
-                || !headscale_node_routes(node, "available_routes")
-                    .iter()
-                    .any(|route| *route == "0.0.0.0/0")
-                || !headscale_node_routes(node, "available_routes")
-                    .iter()
-                    .any(|route| *route == "::/0")
+                || !headscale_node_routes(node, "available_routes").contains(&"0.0.0.0/0")
+                || !headscale_node_routes(node, "available_routes").contains(&"::/0")
             {
                 return None;
             }
