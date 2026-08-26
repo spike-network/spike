@@ -199,6 +199,12 @@ jobs:
       contents: write
 
     steps:
+      - name: Install GitHub CLI
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+            apt-get install --yes --no-install-recommends gh
+
       - name: Reset artifact staging directory
         run: |
           rm -rf dist

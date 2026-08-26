@@ -61,6 +61,7 @@ fn every_external_release_action_is_immutably_pinned() {
 fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     assert!(WORKFLOW.contains("fail-fast: false"));
     assert!(WORKFLOW.contains("needs:\n      - validate\n      - build"));
+    assert!(WORKFLOW.contains("apt-get install --yes --no-install-recommends gh"));
     assert!(WORKFLOW.contains("pattern: release-*"));
     assert!(WORKFLOW.contains("merge-multiple: true"));
     assert!(WORKFLOW.contains("sha256sum \"${archives[@]}\" > SHA256SUMS"));
