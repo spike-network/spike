@@ -1018,7 +1018,9 @@ fn open_icmp_socket(
     protocol: libc::c_int,
     description: &str,
 ) -> Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[cfg(target_os = "macos")]
+    use std::os::fd::AsRawFd;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
     #[cfg(target_os = "linux")]

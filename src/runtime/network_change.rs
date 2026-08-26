@@ -438,23 +438,23 @@ mod tests {
         default_interfaces.insert(7);
 
         assert!(batch_changes_outbound_path(
-            &route_message(libc::RTM_NEWROUTE as u16, 0),
+            &route_message(libc::RTM_NEWROUTE, 0),
             &default_interfaces,
         ));
         assert!(!batch_changes_outbound_path(
-            &route_message(libc::RTM_NEWROUTE as u16, 24),
+            &route_message(libc::RTM_NEWROUTE, 24),
             &default_interfaces,
         ));
         assert!(batch_changes_outbound_path(
-            &address_message(libc::RTM_NEWADDR as u16, 7),
+            &address_message(libc::RTM_NEWADDR, 7),
             &default_interfaces,
         ));
         assert!(!batch_changes_outbound_path(
-            &address_message(libc::RTM_NEWADDR as u16, 19),
+            &address_message(libc::RTM_NEWADDR, 19),
             &default_interfaces,
         ));
         assert!(!batch_changes_outbound_path(
-            &header_only_message(libc::RTM_NEWLINK as u16),
+            &header_only_message(libc::RTM_NEWLINK),
             &default_interfaces,
         ));
     }

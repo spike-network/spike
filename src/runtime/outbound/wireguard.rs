@@ -2957,7 +2957,14 @@ mod tests {
         message.msg_iov = &mut vector;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = std::mem::size_of_val(&control).try_into().unwrap();
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            message.msg_controllen = std::mem::size_of_val(&control);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        {
+            message.msg_controllen = std::mem::size_of_val(&control).try_into().unwrap();
+        }
         // SAFETY: the socket descriptor and msghdr remain valid for the call.
         let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
         assert!(

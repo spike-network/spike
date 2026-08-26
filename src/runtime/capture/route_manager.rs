@@ -31,19 +31,12 @@ impl TunRouteManager {
         #[cfg(target_os = "linux")]
         {
             let _ = physical_interface;
-            return LinuxRouteManager::activate(
-                profile_path,
-                state_root,
-                profile,
-                tun,
-                config,
-                gateway,
-            )
-            .map(Self::Linux);
+            LinuxRouteManager::activate(profile_path, state_root, profile, tun, config, gateway)
+                .map(Self::Linux)
         }
         #[cfg(target_os = "macos")]
         {
-            return super::macos_route::MacosRouteManager::activate(
+            super::macos_route::MacosRouteManager::activate(
                 profile_path,
                 state_root,
                 profile,
@@ -52,7 +45,7 @@ impl TunRouteManager {
                 gateway,
                 physical_interface.context("macOS TUN auto-route lost its physical interface")?,
             )
-            .map(Self::Macos);
+            .map(Self::Macos)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
