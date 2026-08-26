@@ -259,15 +259,29 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     let mut buffer = [0_u8; 16 * 1024];
 
     loop {
-        wait_for_macos_path_change(&fd, &mut buffer).await?;
+        let mut batch = wait_for_macos_path_change(&fd, &mut buffer).await?;
         let deadline = Instant::now() + DEBOUNCE;
         loop {
             match timeout_at(deadline, wait_for_macos_path_change(&fd, &mut buffer)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(next)) => batch.merge(next),
                 Ok(Err(error)) => return Err(error).context("receive macOS route change"),
                 Err(_) => break,
             }
         }
+        tracing::debug!(
+            messages = batch.messages,
+            default_routes = batch.default_route_messages,
+            ignored_routes = batch
+                .route_messages
+                .saturating_sub(batch.default_route_messages),
+            address_messages = batch.address_messages,
+            interface_messages = batch.interface_messages,
+            other_messages = batch.other_messages,
+            malformed_messages = batch.malformed_messages,
+            overflowed = batch.overflowed,
+            debounce_ms = DEBOUNCE.as_millis(),
+            "accepted macOS default-path change notifications"
+        );
         crate::runtime::network::invalidate();
         plane.handle_network_change("route-socket").await;
     }
@@ -277,17 +291,30 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
 async fn wait_for_macos_path_change(
     fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     buffer: &mut [u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<MacosRouteBatch> {
     use std::os::fd::AsRawFd;
 
     loop {
         let mut ready = fd.readable().await?;
         match recv_macos_events(fd.get_ref().as_raw_fd(), buffer) {
-            Ok(true) => {
+            Ok(batch) if batch.changed => {
                 ready.clear_ready();
-                return Ok(());
+                return Ok(batch);
             }
-            Ok(false) => ready.clear_ready(),
+            Ok(batch) => {
+                if batch.messages > 0 || batch.malformed_messages > 0 {
+                    tracing::debug!(
+                        messages = batch.messages,
+                        ignored_routes = batch.route_messages,
+                        address_messages = batch.address_messages,
+                        interface_messages = batch.interface_messages,
+                        other_messages = batch.other_messages,
+                        malformed_messages = batch.malformed_messages,
+                        "ignored macOS route notifications without a default-path change"
+                    );
+                }
+                ready.clear_ready();
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 ready.clear_ready();
             }
@@ -297,10 +324,13 @@ async fn wait_for_macos_path_change(
 }
 
 #[cfg(target_os = "macos")]
-fn recv_macos_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<bool> {
+fn recv_macos_events(
+    fd: std::os::fd::RawFd,
+    buffer: &mut [u8],
+) -> std::io::Result<MacosRouteBatch> {
     const MAX_BATCHES: usize = 256;
 
-    let mut changed = false;
+    let mut batch = MacosRouteBatch::default();
     for _ in 0..MAX_BATCHES {
         let received = unsafe {
             libc::recv(
@@ -311,60 +341,192 @@ fn recv_macos_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Resu
             )
         };
         if received > 0 {
-            changed |= macos_batch_changes_outbound_path(&buffer[..received as usize]);
+            batch.merge(macos_batch_changes_outbound_path(
+                &buffer[..received as usize],
+            ));
             continue;
         }
         if received == 0 {
-            return Ok(changed);
+            return Ok(batch);
         }
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(changed);
+            return Ok(batch);
         }
         if error.raw_os_error() == Some(libc::ENOBUFS) {
-            return Ok(true);
+            batch.changed = true;
+            batch.overflowed = true;
+            return Ok(batch);
         }
         return Err(error);
     }
-    Ok(changed)
+    Ok(batch)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_batch_changes_outbound_path(buffer: &[u8]) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MacosRouteBatch {
+    changed: bool,
+    messages: usize,
+    route_messages: usize,
+    default_route_messages: usize,
+    address_messages: usize,
+    interface_messages: usize,
+    other_messages: usize,
+    malformed_messages: usize,
+    overflowed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosRouteBatch {
+    fn merge(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.messages = self.messages.saturating_add(other.messages);
+        self.route_messages = self.route_messages.saturating_add(other.route_messages);
+        self.default_route_messages = self
+            .default_route_messages
+            .saturating_add(other.default_route_messages);
+        self.address_messages = self.address_messages.saturating_add(other.address_messages);
+        self.interface_messages = self
+            .interface_messages
+            .saturating_add(other.interface_messages);
+        self.other_messages = self.other_messages.saturating_add(other.other_messages);
+        self.malformed_messages = self
+            .malformed_messages
+            .saturating_add(other.malformed_messages);
+        self.overflowed |= other.overflowed;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_batch_changes_outbound_path(buffer: &[u8]) -> MacosRouteBatch {
     const MIN_HEADER: usize = 4;
     const ROUTE_FLAGS_OFFSET: usize = 8;
     const ROUTE_FLAGS_END: usize = ROUTE_FLAGS_OFFSET + std::mem::size_of::<i32>();
 
+    let mut batch = MacosRouteBatch::default();
     let mut offset = 0;
     while buffer.len().saturating_sub(offset) >= MIN_HEADER {
         let length = u16::from_ne_bytes([buffer[offset], buffer[offset + 1]]) as usize;
         if length < MIN_HEADER || length > buffer.len() - offset {
+            batch.malformed_messages = batch.malformed_messages.saturating_add(1);
             break;
         }
+        batch.messages = batch.messages.saturating_add(1);
         let message_type = buffer[offset + 3] as i32;
-        if matches!(
-            message_type,
-            libc::RTM_NEWADDR | libc::RTM_DELADDR | libc::RTM_IFINFO
-        ) {
-            return true;
-        }
-        if matches!(
-            message_type,
-            libc::RTM_ADD | libc::RTM_DELETE | libc::RTM_CHANGE
-        ) && length >= ROUTE_FLAGS_END
-        {
-            let flags = i32::from_ne_bytes(
-                buffer[offset + ROUTE_FLAGS_OFFSET..offset + ROUTE_FLAGS_END]
-                    .try_into()
-                    .expect("route flag slice has fixed length"),
-            );
-            if flags & (libc::RTF_PROTO1 | libc::RTF_WASCLONED) == 0 {
-                return true;
+        match message_type {
+            libc::RTM_ADD | libc::RTM_DELETE | libc::RTM_CHANGE => {
+                batch.route_messages = batch.route_messages.saturating_add(1);
+                if length >= ROUTE_FLAGS_END {
+                    let message = &buffer[offset..offset + length];
+                    let flags = i32::from_ne_bytes(
+                        message[ROUTE_FLAGS_OFFSET..ROUTE_FLAGS_END]
+                            .try_into()
+                            .expect("route flag slice has fixed length"),
+                    );
+                    if flags & (libc::RTF_PROTO1 | libc::RTF_WASCLONED | libc::RTF_HOST) == 0
+                        && macos_route_is_default(message)
+                    {
+                        batch.changed = true;
+                        batch.default_route_messages =
+                            batch.default_route_messages.saturating_add(1);
+                    }
+                }
             }
+            libc::RTM_NEWADDR | libc::RTM_DELADDR => {
+                // Address notifications are noisy on macOS and do not identify
+                // whether the address belongs to the active default path. A
+                // usable path change also produces a default-route update.
+                batch.address_messages = batch.address_messages.saturating_add(1);
+            }
+            libc::RTM_IFINFO => {
+                // RTM_IFINFO includes link statistics churn. Treating every
+                // message as a path change continuously flushes DNS and pooled
+                // transports while ordinary traffic is flowing.
+                batch.interface_messages = batch.interface_messages.saturating_add(1);
+            }
+            _ => batch.other_messages = batch.other_messages.saturating_add(1),
         }
         offset = offset.saturating_add(length);
     }
-    false
+    batch
+}
+
+#[cfg(target_os = "macos")]
+fn macos_route_is_default(message: &[u8]) -> bool {
+    const ROUTE_ADDRS_OFFSET: usize = 12;
+    const ROUTE_ADDRS_END: usize = ROUTE_ADDRS_OFFSET + std::mem::size_of::<i32>();
+
+    if message.len() < std::mem::size_of::<libc::rt_msghdr>() || message.len() < ROUTE_ADDRS_END {
+        return false;
+    }
+    let addrs = i32::from_ne_bytes(
+        message[ROUTE_ADDRS_OFFSET..ROUTE_ADDRS_END]
+            .try_into()
+            .expect("route address slice has fixed length"),
+    );
+    let Some(destination) = macos_route_sockaddr(message, addrs, libc::RTAX_DST as usize) else {
+        return false;
+    };
+    if !macos_sockaddr_is_unspecified(destination) {
+        return false;
+    }
+    macos_route_sockaddr(message, addrs, libc::RTAX_NETMASK as usize)
+        .is_none_or(macos_sockaddr_mask_is_default)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_route_sockaddr(message: &[u8], addrs: i32, wanted: usize) -> Option<&[u8]> {
+    let mut offset = std::mem::size_of::<libc::rt_msghdr>();
+    for index in 0..libc::RTAX_MAX as usize {
+        if addrs & (1_i32 << index) == 0 {
+            continue;
+        }
+        let declared = usize::from(*message.get(offset)?);
+        let occupied = macos_sockaddr_aligned_len(declared);
+        let end = offset.checked_add(occupied)?;
+        let sockaddr = message.get(offset..end)?;
+        if index == wanted {
+            return Some(sockaddr);
+        }
+        offset = end;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sockaddr_aligned_len(length: usize) -> usize {
+    let alignment = std::mem::size_of::<libc::c_long>();
+    if length == 0 {
+        alignment
+    } else {
+        length.saturating_add(alignment - 1) & !(alignment - 1)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sockaddr_is_unspecified(sockaddr: &[u8]) -> bool {
+    let declared = usize::from(sockaddr.first().copied().unwrap_or_default());
+    let family = i32::from(sockaddr.get(1).copied().unwrap_or_default());
+    let usable = declared.min(sockaddr.len());
+    match family {
+        libc::AF_INET if usable >= 8 => sockaddr[4..8].iter().all(|byte| *byte == 0),
+        libc::AF_INET6 if usable >= 24 => sockaddr[8..24].iter().all(|byte| *byte == 0),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sockaddr_mask_is_default(sockaddr: &[u8]) -> bool {
+    let declared = usize::from(sockaddr.first().copied().unwrap_or_default());
+    let usable = if declared == 0 {
+        sockaddr.len()
+    } else {
+        declared.min(sockaddr.len())
+    };
+    sockaddr
+        .get(2..usable)
+        .is_some_and(|mask| mask.iter().all(|byte| *byte == 0))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -378,27 +540,43 @@ mod macos_tests {
     use super::macos_batch_changes_outbound_path;
 
     #[test]
-    fn filters_owned_and_cloned_route_events() {
-        assert!(macos_batch_changes_outbound_path(&message(
+    fn accepts_only_default_route_changes() {
+        let default = route_message(libc::RTM_ADD, 0, [0; 4], [0; 4]);
+        let default_batch = macos_batch_changes_outbound_path(&default);
+        assert!(default_batch.changed);
+        assert_eq!(default_batch.default_route_messages, 1);
+
+        for ignored in [
+            route_message(libc::RTM_ADD, libc::RTF_PROTO1, [0; 4], [0; 4]),
+            route_message(libc::RTM_DELETE, libc::RTF_WASCLONED, [0; 4], [0; 4]),
+            route_message(libc::RTM_ADD, libc::RTF_HOST, [203, 0, 113, 7], [255; 4]),
+            route_message(libc::RTM_CHANGE, 0, [10, 0, 0, 0], [255, 0, 0, 0]),
+            message(libc::RTM_NEWADDR, 0),
+            message(libc::RTM_IFINFO, 0),
+            message(libc::RTM_GET, 0),
+        ] {
+            assert!(!macos_batch_changes_outbound_path(&ignored).changed);
+        }
+    }
+
+    #[test]
+    fn reports_ignored_notification_categories() {
+        let mut batch = message(libc::RTM_IFINFO, 0);
+        batch.extend(message(libc::RTM_NEWADDR, 0));
+        batch.extend(route_message(
             libc::RTM_ADD,
-            0
-        )));
-        assert!(!macos_batch_changes_outbound_path(&message(
-            libc::RTM_ADD,
-            libc::RTF_PROTO1
-        )));
-        assert!(!macos_batch_changes_outbound_path(&message(
-            libc::RTM_DELETE,
-            libc::RTF_WASCLONED
-        )));
-        assert!(macos_batch_changes_outbound_path(&message(
-            libc::RTM_NEWADDR,
-            0
-        )));
-        assert!(!macos_batch_changes_outbound_path(&message(
-            libc::RTM_GET,
-            0
-        )));
+            libc::RTF_HOST,
+            [203, 0, 113, 8],
+            [255; 4],
+        ));
+
+        let result = macos_batch_changes_outbound_path(&batch);
+        assert!(!result.changed);
+        assert_eq!(result.messages, 3);
+        assert_eq!(result.interface_messages, 1);
+        assert_eq!(result.address_messages, 1);
+        assert_eq!(result.route_messages, 1);
+        assert_eq!(result.default_route_messages, 0);
     }
 
     fn message(message_type: i32, flags: i32) -> Vec<u8> {
@@ -408,6 +586,43 @@ mod macos_tests {
         message[2] = libc::RTM_VERSION as u8;
         message[3] = message_type as u8;
         message[8..12].copy_from_slice(&flags.to_ne_bytes());
+        message
+    }
+
+    fn route_message(
+        message_type: i32,
+        flags: i32,
+        destination: [u8; 4],
+        netmask: [u8; 4],
+    ) -> Vec<u8> {
+        const ROUTE_ADDRS_OFFSET: usize = 12;
+        const IPV4_ADDRESS_OFFSET: usize = 4;
+
+        let header_length = std::mem::size_of::<libc::rt_msghdr>();
+        let sockaddr_length = std::mem::size_of::<libc::sockaddr_in>();
+        let aligned_length = super::macos_sockaddr_aligned_len(sockaddr_length);
+        let mut message = vec![0_u8; header_length + aligned_length * 2];
+        let length = message.len() as u16;
+        message[..2].copy_from_slice(&length.to_ne_bytes());
+        message[2] = libc::RTM_VERSION as u8;
+        message[3] = message_type as u8;
+        message[8..12].copy_from_slice(&flags.to_ne_bytes());
+        let addrs = libc::RTA_DST | libc::RTA_NETMASK;
+        message[ROUTE_ADDRS_OFFSET..ROUTE_ADDRS_OFFSET + 4].copy_from_slice(&addrs.to_ne_bytes());
+
+        let destination_offset = header_length;
+        message[destination_offset] = sockaddr_length as u8;
+        message[destination_offset + 1] = libc::AF_INET as u8;
+        message[destination_offset + IPV4_ADDRESS_OFFSET
+            ..destination_offset + IPV4_ADDRESS_OFFSET + destination.len()]
+            .copy_from_slice(&destination);
+
+        let netmask_offset = destination_offset + aligned_length;
+        message[netmask_offset] = sockaddr_length as u8;
+        message[netmask_offset + 1] = libc::AF_INET as u8;
+        message[netmask_offset + IPV4_ADDRESS_OFFSET
+            ..netmask_offset + IPV4_ADDRESS_OFFSET + netmask.len()]
+            .copy_from_slice(&netmask);
         message
     }
 }
