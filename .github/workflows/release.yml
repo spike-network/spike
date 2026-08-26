@@ -21,7 +21,7 @@ concurrency:
 jobs:
   validate:
     name: Validate release tag
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -89,10 +89,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+          - target: x86_64-unknown-linux-musl
+          - target: aarch64-unknown-linux-musl
     env:
       RUST_TARGET: ${{ matrix.target }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
@@ -109,7 +107,13 @@ jobs:
       - name: Install musl build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends binutils file musl-tools
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+            apt-get install --yes --no-install-recommends \
+              binutils \
+              binutils-aarch64-linux-gnu \
+              file \
+              musl-tools \
+              qemu-user
 
       - name: Install Rust target
         run: rustup toolchain install 1.97.1 --profile minimal --target "${RUST_TARGET}"
@@ -122,13 +126,34 @@ jobs:
         with:
           node-version: 26
 
+      - name: Install Zig for ARM64 cross-compilation
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild for ARM64 cross-compilation
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: cargo install --locked cargo-zigbuild --version 0.23.0
+
       - name: Build and verify static binary
         shell: bash
         run: |
-          cargo build --locked --release --target "${RUST_TARGET}"
+          if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
+            cargo zigbuild --locked --release --target "${RUST_TARGET}"
+          else
+            cargo build --locked --release --target "${RUST_TARGET}"
+          fi
+
           binary="target/${RUST_TARGET}/release/spike"
-          strip "${binary}"
-          test "$("${binary}" --version)" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
+          if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
+            aarch64-linux-gnu-strip "${binary}"
+            actual_version="$(qemu-aarch64 "${binary}" --version)"
+          else
+            strip "${binary}"
+            actual_version="$("${binary}" --version)"
+          fi
+          test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
           program_headers="$(readelf --program-headers "${binary}")"
           ! grep -F 'INTERP' <<< "${program_headers}" > /dev/null
           file "${binary}"
@@ -168,12 +193,17 @@ jobs:
     needs:
       - validate
       - build
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     permissions:
       contents: write
 
     steps:
+      - name: Reset artifact staging directory
+        run: |
+          rm -rf dist
+          mkdir -p dist
+
       - name: Download every successful target
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:

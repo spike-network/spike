@@ -13,7 +13,7 @@ concurrency:
 jobs:
   harness:
     name: Reference-server harness
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -73,7 +73,7 @@ jobs:
 
   shadowsocks:
     name: Shadowsocks modern/legacy
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -130,7 +130,7 @@ jobs:
 
   shadow-tls:
     name: ShadowTLS v2/v3 auth/TCP
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -181,7 +181,7 @@ jobs:
 
   ssh:
     name: SSH auth/pin/reuse/restart/idle/chain
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -232,7 +232,7 @@ jobs:
 
   wireguard:
     name: WireGuard TCP/UDP/DNS/auth/chain
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -283,7 +283,7 @@ jobs:
 
   tailscale:
     name: Tailscale TCP/UDP/MagicDNS/auth/restart
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -339,7 +339,7 @@ jobs:
 
   external:
     name: External process TCP/UDP/restart/shutdown
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -395,7 +395,7 @@ jobs:
 
   snell:
     name: Snell v1-v6 TCP/UDP/QPM/chain/reuse/modes/obfs/auth
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -455,7 +455,7 @@ jobs:
 
   h2-connect:
     name: HTTP/2 CONNECT and CONNECT-UDP reference suites
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -520,7 +520,7 @@ jobs:
 
   trust-tunnel:
     name: Trust Tunnel h2/h3/auth/cert/concurrency/rebuild/chaining
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -597,7 +597,7 @@ jobs:
 
   masque:
     name: MASQUE CONNECT TCP/UDP/auth/cert/hopping/recovery/chaining
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -674,7 +674,7 @@ jobs:
 
   trojan:
     name: Trojan TLS/UDP/WebSocket/concurrency/idle/recovery
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -726,7 +726,7 @@ jobs:
 
   vmess:
     name: VMess AEAD/legacy TCP/TLS/WebSocket/UDP/concurrency/idle/chaining/recovery/failures
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -778,7 +778,7 @@ jobs:
 
   hysteria2:
     name: Hysteria2 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -830,7 +830,7 @@ jobs:
 
   tuic:
     name: TUIC v4/v5 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -881,7 +881,7 @@ jobs:
 
   anytls:
     name: AnyTLS TLS/TCP/UDP/concurrency/idle/chaining/failures/rebuild
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -933,7 +933,7 @@ jobs:
 
   encrypted-dns:
     name: TCP/DoH/DoT/DoQ/DoH3 reference server
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -1014,7 +1014,7 @@ jobs:
 
   mtproto:
     name: MTProto inbound codecs/auth/failover/reconnect
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto

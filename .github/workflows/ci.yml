@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
 
     steps:
@@ -89,7 +89,7 @@ jobs:
 
   tun-device:
     name: Privileged Linux capture endurance
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
 
     steps:
@@ -105,7 +105,8 @@ jobs:
       - name: Install nftables for transparent capture tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes nftables
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+            apt-get install --yes nftables
 
       - name: Verify runner TUN prerequisites
         run: |
@@ -522,7 +523,7 @@ jobs:
 
   container:
     name: Non-root read-only container
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     env:
       SPIKE_CONTAINER_NAME: spike-ci-${{ github.run_id }}-${{ github.run_attempt }}
@@ -591,7 +592,7 @@ jobs:
 
   systemd:
     name: Hardened systemd service
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20
 
     steps:
