@@ -1138,9 +1138,16 @@ mod linux {
 
     fn ioctl_ifreq(
         descriptor: libc::c_int,
-        operation: libc::Ioctl,
+        operation: libc::c_ulong,
         request: &mut libc::ifreq,
     ) -> io::Result<()> {
+        #[cfg(target_env = "musl")]
+        let operation = libc::c_int::try_from(operation).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "network interface ioctl request exceeds musl c_int",
+            )
+        })?;
         let result = unsafe { libc::ioctl(descriptor, operation, request) };
         if result < 0 {
             Err(io::Error::last_os_error())
@@ -1152,7 +1159,7 @@ mod linux {
     fn set_sockaddr(
         descriptor: libc::c_int,
         name: &str,
-        operation: libc::Ioctl,
+        operation: libc::c_ulong,
         address: Ipv4Addr,
     ) -> io::Result<()> {
         let mut request = named_ifreq(name);
