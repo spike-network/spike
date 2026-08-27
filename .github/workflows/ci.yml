@@ -117,7 +117,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-            apt-get install --yes nftables
+            apt-get install --yes nftables iputils-ping
 
       - name: Verify runner TUN prerequisites
         run: |
@@ -125,6 +125,7 @@ jobs:
           command -v ip
           command -v jq
           command -v nft
+          command -v ping
 
       - name: Compile privileged test without running it in the host namespace
         id: compile
