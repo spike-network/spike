@@ -19,6 +19,7 @@ const PASSWORD: &str = "interop-password";
 const ANYTLS_PORT: u16 = 8443;
 const RELAY_PORT: u16 = 9443;
 const CONCURRENCY_RELAY_PORT: u16 = 9444;
+const UDP_ECHO_PORT: u16 = 7777;
 const CONCURRENT_TCP_STREAMS: usize = 32;
 const CONCURRENT_UDP_STREAMS: usize = 8;
 
@@ -109,35 +110,6 @@ impl SpikeProcess {
     }
 }
 
-struct UdpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl UdpEcho {
-    async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
-            .await
-            .unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 65_535];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-                if socket.send_to(&buffer[..length], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for UdpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 impl Drop for SpikeProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -151,7 +123,23 @@ impl Drop for SpikeProcess {
 async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     let network = DockerNetwork::start("anytls", false).unwrap();
     let root = interop::manifest_dir();
-    let echo = UdpEcho::start().await;
+    let udp_echo = DockerService::start(
+        DockerServiceSpec::new(
+            "anytls-udp-echo",
+            interop::reference_image("netshoot").unwrap(),
+        )
+        .network(&network)
+        .network_alias(UDP_ECHO_HOST)
+        .command([
+            "socat",
+            "UDP4-RECVFROM:7777,fork,reuseaddr",
+            "EXEC:/bin/cat",
+        ]),
+    )
+    .unwrap();
+    let udp_address = udp_echo
+        .network_address(&network, interop::IpFamily::Ipv4)
+        .unwrap();
 
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -221,12 +209,18 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
 
     let non_reuse = SpikeProcess::start_with_reuse(server_port, "false").await;
     assert_tcp_round_trip(non_reuse.http_port, "reuse=false").await;
-    assert_udp_round_trip(non_reuse.socks_port, echo.port, "reuse=false").await;
+    assert_udp_round_trip_to(
+        non_reuse.socks_port,
+        udp_address,
+        UDP_ECHO_PORT,
+        "reuse=false",
+    )
+    .await;
 
     let reused = SpikeProcess::start_with_reuse(server_port, "true").await;
     assert_tcp_round_trip(reused.http_port, "reuse=true first stream").await;
     assert_tcp_round_trip(reused.http_port, "reuse=true pooled stream").await;
-    assert_udp_round_trip(reused.socks_port, echo.port, "reuse=true").await;
+    assert_udp_round_trip_to(reused.socks_port, udp_address, UDP_ECHO_PORT, "reuse=true").await;
 
     let concurrent = SpikeProcess::start_with_reuse(concurrency_server_port, "true").await;
     let mut tcp_tasks = tokio::task::JoinSet::new();
@@ -247,11 +241,12 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     let mut udp_tasks = tokio::task::JoinSet::new();
     for index in 0..CONCURRENT_UDP_STREAMS {
         let socks_port = concurrent.socks_port;
-        let echo_port = echo.port;
+        let echo_address = udp_address;
         udp_tasks.spawn(async move {
-            assert_udp_round_trip(
+            assert_udp_round_trip_to(
                 socks_port,
-                echo_port,
+                echo_address,
+                UDP_ECHO_PORT,
                 &format!("concurrent AnyTLS UDP {index}"),
             )
             .await;
@@ -289,9 +284,10 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
     let underlying_port = underlying.host_port(PublishedPort::tcp(8080)).unwrap();
     let chained = SpikeProcess::start_chained(underlying_port).await;
     assert_tcp_round_trip(chained.http_port, "AnyTLS over HTTP underlying").await;
-    assert_udp_round_trip(
+    assert_udp_round_trip_to(
         chained.socks_port,
-        echo.port,
+        udp_address,
+        UDP_ECHO_PORT,
         "AnyTLS UoT over HTTP underlying",
     )
     .await;
@@ -334,6 +330,8 @@ async fn anytls_tls_reuse_tcp_and_udp_interoperate() {
         underlying_log.contains("gogost/gost:3.2.6@sha256:"),
         "{underlying_log}"
     );
+    let udp_echo_log = std::fs::read_to_string(udp_echo.stop().unwrap()).unwrap();
+    assert!(udp_echo_log.contains("nicolaka/netshoot:v0.14@sha256:"));
     let origin_log = std::fs::read_to_string(origin.stop().unwrap()).unwrap();
     assert_eq!(
         origin_log.matches("GET / HTTP/1.1").count(),
@@ -729,16 +727,6 @@ async fn assert_proxy_failure_to(spike_port: u16, target: &str, case: &str) {
             }
         }
     })
-    .await;
-}
-
-async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
-    assert_udp_round_trip_to(
-        spike_port,
-        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-        echo_port,
-        case,
-    )
     .await;
 }
 
