@@ -334,10 +334,7 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
                 root.join("testdata/interop/headscale-tailscale.yaml"),
                 "/etc/headscale/config.yaml",
             )
-            .mount_read_only(
-                root.join("testdata/interop/derp-tailscale.yaml"),
-                "/etc/headscale/derp-tailscale.yaml",
-            )
+            .mount_read_only(&files.derp_map, "/etc/headscale/derp-tailscale.yaml")
             .mount_read_write(&files.headscale_state, "/var/lib/headscale")
             .command(["serve"]),
     )
@@ -358,6 +355,8 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
             .environment("TS_STATE_DIR", "/var/lib/tailscale")
             .environment("TS_USERSPACE", "false")
             .environment("TS_DEBUG_FIREWALL_MODE", "nftables")
+            .environment("TS_DEBUG_ALWAYS_USE_DERP", "1")
+            .environment("TS_DEBUG_USE_DERP_HTTP", "1")
             .environment(
                 "TS_EXTRA_ARGS",
                 format!(
@@ -374,14 +373,14 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     let binaries = ExtractedBinaries::extract(&tailscale_image, &files.binaries).unwrap();
 
     let profile = files.profile("reference", &spike_key, control_port);
-    let spike = SpikeProcess::start(&profile, &files, &binaries, false).await;
+    let spike = SpikeProcess::start(&profile, &files, &binaries, true).await;
     assert_tcp_round_trip(spike.http_port, &peer_ip, "tailnet IPv4").await;
     assert_tcp_round_trip(spike.http_port, PEER_MAGIC_DNS, "MagicDNS").await;
     start_udp_echo_server(&peer, UDP_ECHO_PORT).unwrap();
     assert_udp_round_trip(spike.socks_port, &peer_ip, UDP_ECHO_PORT).await;
     drop(spike);
 
-    let restarted = SpikeProcess::start(&profile, &files, &binaries, false).await;
+    let restarted = SpikeProcess::start(&profile, &files, &binaries, true).await;
     assert_tcp_round_trip(restarted.http_port, &peer_ip, "persistent identity restart").await;
     drop(restarted);
 
