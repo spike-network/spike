@@ -37,7 +37,9 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
+        run: |
+          scripts/ci-ensure-rustup.sh
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
@@ -116,7 +118,9 @@ jobs:
               qemu-user
 
       - name: Install Rust target
-        run: rustup toolchain install 1.97.1 --profile minimal --target "${RUST_TARGET}"
+        run: |
+          scripts/ci-ensure-rustup.sh
+          rustup toolchain install 1.97.1 --profile minimal --target "${RUST_TARGET}"
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1

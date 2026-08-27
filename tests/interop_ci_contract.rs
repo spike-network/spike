@@ -9,3 +9,12 @@ fn interop_runs_only_when_manually_dispatched() {
     assert!(!WORKFLOW.contains("\n  pull_request:"));
     assert!(!WORKFLOW.contains("\n  workflow_run:"));
 }
+
+#[test]
+fn interop_bootstraps_rustup_before_toolchain_install() {
+    assert!(WORKFLOW.contains("scripts/ci-ensure-rustup.sh"));
+    assert_eq!(
+        WORKFLOW.matches("scripts/ci-ensure-rustup.sh").count(),
+        WORKFLOW.matches("rustup toolchain install").count()
+    );
+}

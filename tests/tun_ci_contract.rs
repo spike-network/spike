@@ -26,6 +26,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "NEEDRESTART_MODE=a",
         "apt-get install --yes nftables",
         "cache-bin: \"false\"",
+        "scripts/ci-ensure-rustup.sh",
         "command -v nft",
         "sudo ip netns add",
         "sudo ip -n \"${namespace}\" link set lo up",
