@@ -27,7 +27,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "apt-get install --yes nftables",
         "cache-bin: \"false\"",
         ". scripts/ci-ensure-rustup.sh",
-        "runs-on: [self-hosted, Linux, X64, neo]",
+        "runs-on: [self-hosted, Linux, X64, astra]",
         "command -v nft",
         "sudo ip netns add",
         "sudo ip -n \"${namespace}\" link set lo up",

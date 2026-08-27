@@ -93,7 +93,7 @@ jobs:
 
   tun-device:
     name: Privileged Linux capture endurance
-    runs-on: [self-hosted, Linux, X64, neo]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
 
     steps:
