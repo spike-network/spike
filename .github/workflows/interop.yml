@@ -25,9 +25,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -35,6 +32,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate pinned reference inventory
         run: cargo test --all-features --test interop_harness
@@ -90,9 +90,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -100,6 +97,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Shadowsocks suite without Docker startup
         run: cargo test --all-features --test interop_shadowsocks
@@ -152,9 +152,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -162,6 +159,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate ShadowTLS suite without Docker startup
         run: cargo test --all-features --test interop_shadow_tls
@@ -208,9 +208,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -218,6 +215,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate SSH suite without Docker startup
         run: cargo test --all-features --test interop_ssh
@@ -264,9 +264,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -274,6 +271,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate WireGuard suite without Docker startup
         run: cargo test --all-features --test interop_wireguard
@@ -320,9 +320,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Set up Node.js for the embedded web dashboard
         uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
         with:
@@ -335,6 +332,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install Go toolchain for the relay reference
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -400,9 +400,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Set up Node.js for the embedded web dashboard
         uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
         with:
@@ -415,6 +412,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate External suite without Docker startup
         run: cargo test --all-features --test interop_external
@@ -461,9 +461,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -471,6 +468,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Snell v1-v5 suite without Docker startup
         run: cargo test --all-features --test interop_snell
@@ -527,9 +527,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -537,6 +534,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -597,9 +597,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -607,6 +604,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Download official Trust Tunnel endpoint
         shell: bash
@@ -678,9 +678,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -688,6 +685,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -761,9 +761,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -771,6 +768,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Trojan suite without Docker startup
         run: cargo test --all-features --test interop_trojan
@@ -818,9 +818,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -828,6 +825,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate VMess suite without Docker startup
         run: cargo test --all-features --test interop_vmess
@@ -875,9 +875,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -885,6 +882,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Hysteria2 suite without Docker startup
         run: cargo test --all-features --test interop_hysteria2
@@ -932,9 +932,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -942,6 +939,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate TUIC suite without Docker startup
         run: cargo test --all-features --test interop_tuic
@@ -988,9 +988,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -998,6 +995,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate AnyTLS suite without Docker startup
         run: cargo test --all-features --test interop_anytls
@@ -1044,9 +1044,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -1054,6 +1051,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate dedicated-DNS suite without Docker startup
         run: cargo test --all-features --test interop_dns
@@ -1128,9 +1128,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Prepare shared Cargo target
-        uses: ./.github/actions/prepare-interop-cargo
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -1138,6 +1135,9 @@ jobs:
 
       - name: Select Rust toolchain
         run: rustup default 1.97.1
+
+      - name: Prepare shared Cargo target
+        uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install fixed MTProto reference client
         env:
