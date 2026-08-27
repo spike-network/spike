@@ -13,7 +13,7 @@ concurrency:
 jobs:
   harness:
     name: Reference-server harness
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -26,7 +26,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -75,7 +75,7 @@ jobs:
 
   shadowsocks:
     name: Shadowsocks modern/legacy
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -88,7 +88,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -134,7 +134,7 @@ jobs:
 
   shadow-tls:
     name: ShadowTLS v2/v3 auth/TCP
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -147,7 +147,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -187,7 +187,7 @@ jobs:
 
   ssh:
     name: SSH auth/pin/reuse/restart/idle/chain
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -200,7 +200,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -240,7 +240,7 @@ jobs:
 
   wireguard:
     name: WireGuard TCP/UDP/DNS/auth/chain
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -253,7 +253,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -293,7 +293,7 @@ jobs:
 
   tailscale:
     name: Tailscale TCP/UDP/MagicDNS/auth/restart
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -311,7 +311,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -351,7 +351,7 @@ jobs:
 
   external:
     name: External process TCP/UDP/restart/shutdown
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -369,7 +369,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -409,7 +409,7 @@ jobs:
 
   snell:
     name: Snell v1-v6 TCP/UDP/QPM/chain/reuse/modes/obfs/auth
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -422,7 +422,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -471,7 +471,7 @@ jobs:
 
   h2-connect:
     name: HTTP/2 CONNECT and CONNECT-UDP reference suites
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -485,7 +485,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -538,7 +538,7 @@ jobs:
 
   trust-tunnel:
     name: Trust Tunnel h2/h3/auth/cert/concurrency/rebuild/chaining
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -552,7 +552,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -617,7 +617,7 @@ jobs:
 
   masque:
     name: MASQUE CONNECT TCP/UDP/auth/cert/hopping/recovery/chaining
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -630,7 +630,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -696,7 +696,7 @@ jobs:
 
   trojan:
     name: Trojan TLS/UDP/WebSocket/concurrency/idle/recovery
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -710,7 +710,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -750,7 +750,7 @@ jobs:
 
   vmess:
     name: VMess AEAD/legacy TCP/TLS/WebSocket/UDP/concurrency/idle/chaining/recovery/failures
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -764,7 +764,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -804,7 +804,7 @@ jobs:
 
   hysteria2:
     name: Hysteria2 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -818,7 +818,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -858,7 +858,7 @@ jobs:
 
   tuic:
     name: TUIC v4/v5 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -872,7 +872,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -911,7 +911,7 @@ jobs:
 
   anytls:
     name: AnyTLS TLS/TCP/UDP/concurrency/idle/chaining/failures/rebuild
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -925,7 +925,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -965,7 +965,7 @@ jobs:
 
   encrypted-dns:
     name: TCP/DoH/DoT/DoQ/DoH3 reference server
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
@@ -978,7 +978,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain
@@ -1048,7 +1048,7 @@ jobs:
 
   mtproto:
     name: MTProto inbound codecs/auth/failover/reconnect
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, astra]
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto
@@ -1059,7 +1059,7 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          scripts/ci-ensure-rustup.sh
+          . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.97.1 --profile minimal
 
       - name: Select Rust toolchain

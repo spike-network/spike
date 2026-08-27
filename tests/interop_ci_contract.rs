@@ -12,9 +12,15 @@ fn interop_runs_only_when_manually_dispatched() {
 
 #[test]
 fn interop_bootstraps_rustup_before_toolchain_install() {
-    assert!(WORKFLOW.contains("scripts/ci-ensure-rustup.sh"));
+    assert!(WORKFLOW.contains(". scripts/ci-ensure-rustup.sh"));
     assert_eq!(
-        WORKFLOW.matches("scripts/ci-ensure-rustup.sh").count(),
+        WORKFLOW.matches(". scripts/ci-ensure-rustup.sh").count(),
         WORKFLOW.matches("rustup toolchain install").count()
+    );
+    assert_eq!(
+        WORKFLOW
+            .matches("runs-on: [self-hosted, Linux, X64, astra]")
+            .count(),
+        WORKFLOW.matches("runs-on:").count()
     );
 }

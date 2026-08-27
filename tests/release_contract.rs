@@ -11,15 +11,15 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(!WORKFLOW.contains("pull_request:"));
     assert_eq!(
         WORKFLOW
-            .matches("runs-on: [self-hosted, Linux, X64]")
+            .matches("runs-on: [self-hosted, Linux, X64, astra]")
             .count(),
         3
     );
     assert!(WORKFLOW.contains("- target: x86_64-unknown-linux-musl"));
     assert!(WORKFLOW.contains("- target: aarch64-unknown-linux-musl"));
-    assert!(WORKFLOW.contains("scripts/ci-ensure-rustup.sh"));
+    assert!(WORKFLOW.contains(". scripts/ci-ensure-rustup.sh"));
     assert_eq!(
-        WORKFLOW.matches("scripts/ci-ensure-rustup.sh").count(),
+        WORKFLOW.matches(". scripts/ci-ensure-rustup.sh").count(),
         WORKFLOW.matches("rustup toolchain install").count()
     );
     assert!(WORKFLOW.contains("cargo build --locked --release --target"));
@@ -36,6 +36,7 @@ fn ensure_rustup_bootstraps_missing_toolchains_for_self_hosted_runners() {
         "GITHUB_PATH",
         "command -v rustup",
         "https://sh.rustup.rs",
+        "RUSTUP_INIT_SKIP_PATH_CHECK=yes",
         "--default-toolchain none",
         "--no-modify-path",
     ] {
