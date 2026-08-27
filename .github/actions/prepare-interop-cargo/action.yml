@@ -1,0 +1,42 @@
+name: Prepare shared interop Cargo target
+description: Reuse bounded Cargo build artifacts across self-hosted interop jobs
+
+runs:
+  using: composite
+  steps:
+    - name: Configure shared target directory
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        cache_root="$(dirname "${GITHUB_WORKSPACE}")/.spike-cargo-target"
+        target_dir="${cache_root}/interop"
+        marker="${cache_root}/last-size-check"
+        run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        max_size_kib=$((12 * 1024 * 1024))
+        mkdir -p "${cache_root}"
+
+        (
+          flock 9
+          previous_run=""
+          if [[ -f "${marker}" ]]; then
+            previous_run="$(<"${marker}")"
+          fi
+          if [[ "${previous_run}" != "${run_key}" ]]; then
+            size_kib=0
+            if [[ -d "${target_dir}" ]]; then
+              size_kib="$(du -sk "${target_dir}" | awk '{print $1}')"
+            fi
+            if (( size_kib > max_size_kib )); then
+              echo "::notice::Pruning shared Cargo target (${size_kib} KiB)"
+              rm -rf "${target_dir}"
+            fi
+            printf '%s\n' "${run_key}" >"${marker}"
+          fi
+          mkdir -p "${target_dir}"
+        ) 9>"${cache_root}/prepare.lock"
+
+        {
+          printf 'CARGO_TARGET_DIR=%s\n' "${target_dir}"
+          printf 'CARGO_INCREMENTAL=0\n'
+        } >>"${GITHUB_ENV}"
