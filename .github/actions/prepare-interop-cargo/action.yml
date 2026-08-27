@@ -17,9 +17,11 @@ runs:
         mkdir -p "${cache_root}"
         export CARGO_TARGET_DIR="${target_dir}"
         export CARGO_INCREMENTAL=0
+        export SPIKE_BUILD_GIT_COMMIT="${GITHUB_SHA}"
         {
           printf 'CARGO_TARGET_DIR=%s\n' "${target_dir}"
           printf 'CARGO_INCREMENTAL=0\n'
+          printf 'SPIKE_BUILD_GIT_COMMIT=%s\n' "${GITHUB_SHA}"
         } >>"${GITHUB_ENV}"
 
         (

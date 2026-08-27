@@ -19,18 +19,15 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     emit_git_version(&root);
 
-    // Declared unconditionally so cargo keeps watching ui/ even on the
-    // up-to-date fast path; otherwise a later ui/ edit would not rerun this
-    // script and stale payloads would be embedded.
-    println!("cargo:rerun-if-changed=ui/");
-
     let ui_dir = root.join("ui");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui");
 
+    println!("cargo:rerun-if-changed=ui/package.json");
     if !ui_dir.join("package.json").exists() {
         println!("cargo:warning=ui/ sources missing; the web dashboard will not be embedded");
         return;
     }
+    watch_ui_sources(&ui_dir);
 
     let fingerprint = ui_fingerprint(&ui_dir);
     let manifest = out_dir.join("manifest.txt");
@@ -70,15 +67,17 @@ fn main() {
 /// file again.
 fn emit_git_version(root: &Path) {
     println!("cargo:rerun-if-env-changed=SPIKE_BUILD_GIT_COMMIT");
+    if let Some(commit) = std::env::var("SPIKE_BUILD_GIT_COMMIT")
+        .ok()
+        .and_then(|value| short_commit_id(&value))
+    {
+        println!("cargo:rustc-env=SPIKE_BUILD_GIT_REVISION={commit}");
+        return;
+    }
     watch_git_state(root);
 
     let commit = git_output(root, &["rev-parse", "--short=8", "HEAD"])
-        .and_then(|value| short_commit_id(&value))
-        .or_else(|| {
-            std::env::var("SPIKE_BUILD_GIT_COMMIT")
-                .ok()
-                .and_then(|value| short_commit_id(&value))
-        });
+        .and_then(|value| short_commit_id(&value));
     let revision = match commit {
         Some(commit) if git_is_dirty(root) => format!("{commit}-dirty"),
         Some(commit) => commit,
@@ -165,6 +164,22 @@ fn ui_dependency_fingerprint(ui_dir: &Path) -> String {
         data.hash(&mut hasher);
     }
     format!("{:016x}", hasher.finish())
+}
+
+/// Watch source entries without subscribing to generated `node_modules` and `dist` trees.
+fn watch_ui_sources(ui_dir: &Path) {
+    let mut entries: Vec<_> = match std::fs::read_dir(ui_dir) {
+        Ok(entries) => entries.filter_map(Result::ok).collect(),
+        Err(_) => return,
+    };
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" || name == ".git" {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", entry.path().display());
+    }
 }
 
 /// Content fingerprint of the `ui/` sources (skips `node_modules`/`dist`).
