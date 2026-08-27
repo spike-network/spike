@@ -1,4 +1,5 @@
 name: CI
+# Custom runner labels (astra, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   workflow_dispatch:
@@ -567,7 +568,7 @@ jobs:
       - name: Build pinned multi-stage image
         run: >-
           docker build
-          --build-arg REVISION=${GITHUB_SHA}
+          --build-arg REVISION="${GITHUB_SHA}"
           --tag spike:ci
           .
 
@@ -592,7 +593,7 @@ jobs:
       - name: Verify health and writable boundaries
         shell: bash
         run: |
-          for attempt in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             health="$(docker inspect --format '{{.State.Health.Status}}' "${SPIKE_CONTAINER_NAME}")"
             if [[ "${health}" == "healthy" ]]; then
               break
@@ -609,7 +610,10 @@ jobs:
           test "$(docker inspect --format '{{.State.Health.Status}}' "${SPIKE_CONTAINER_NAME}")" = "healthy"
           test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "${SPIKE_CONTAINER_NAME}")" = "true"
           test "$(docker exec "${SPIKE_CONTAINER_NAME}" id -u)" = "65532"
-          ! docker exec "${SPIKE_CONTAINER_NAME}" touch /tmp/spike-rootfs-write
+          if docker exec "${SPIKE_CONTAINER_NAME}" touch /tmp/spike-rootfs-write; then
+            echo "read-only rootfs unexpectedly allowed a write" >&2
+            exit 1
+          fi
           docker exec "${SPIKE_CONTAINER_NAME}" /bin/sh -ec '
             for directory in /var/cache/spike /var/lib/spike /run/spike; do
               probe="${directory}/.container-write-probe"
@@ -718,7 +722,10 @@ jobs:
           sudo systemctl is-active --quiet spike.service
 
           sudo systemctl stop spike.service
-          ! sudo systemctl is-active --quiet spike.service
+          if sudo systemctl is-active --quiet spike.service; then
+            echo "spike.service remained active after stop" >&2
+            exit 1
+          fi
           test ! -e /run/spike
           test -d /var/cache/spike
           test -d /var/lib/spike

@@ -1,0 +1,17 @@
+extends: default
+
+ignore: |
+  target/
+  ui/node_modules/
+  ui/dist/
+
+rules:
+  # GitHub Actions workflows pin action SHAs and embed long shell lines.
+  line-length: disable
+  # Workflow files conventionally omit the document start marker.
+  document-start: disable
+  # `on:` is a required GitHub Actions keyword, not a YAML truthy footgun.
+  truthy:
+    allowed-values: ["true", "false", "on", "off", "yes", "no"]
+  comments:
+    min-spaces-from-content: 1

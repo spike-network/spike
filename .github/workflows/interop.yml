@@ -1,4 +1,5 @@
 name: Interoperability
+# Custom runner labels (astra, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   workflow_dispatch:

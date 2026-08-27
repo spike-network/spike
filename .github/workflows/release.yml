@@ -1,4 +1,5 @@
 name: Release Linux artifacts
+# Custom runner labels (astra, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   push:
