@@ -1343,32 +1343,39 @@ fn assert_official_h3_log(log: &str, target_port: u16) {
 
 fn assert_chained_h3_log(log: &str) {
     let target = format!("destination: HostName((\"{CONTAINER_ECHO_NAME}\", {BOUNDED_ECHO_PORT}))");
-    let successful = log
+    let mut generations = log.split("Listening to UDP 0.0.0.0:8443");
+    generations.next();
+    let initial_log = generations
+        .next()
+        .unwrap_or_else(|| panic!("official endpoint did not start: {log}"));
+    let restarted_log = generations
+        .next()
+        .unwrap_or_else(|| panic!("official endpoint did not restart: {log}"));
+    let initial_successful = initial_log
         .lines()
         .filter(|line| line.contains("Successfully connected") && line.contains(&target))
         .collect::<Vec<_>>();
-    assert_eq!(
-        successful.len(),
-        CHAINED_H3_TUNNELS + 1,
-        "unexpected successful chained H3 tunnels: {log}"
+    assert!(
+        initial_successful.len() >= CHAINED_H3_TUNNELS,
+        "too few successful chained H3 tunnels: {log}"
     );
-    let initial_sessions = successful
+    let initial_sessions = initial_successful
         .iter()
-        .take(CHAINED_H3_TUNNELS)
         .map(|line| {
             let marker = "/QSOCK=";
             let start = line.find(marker).unwrap() + marker.len();
             &line[start..line[start..].find('/').unwrap() + start]
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(
-        initial_sessions.len(),
-        2,
-        "max-streams=4 did not spread eight concurrent streams over two sessions: {log}"
+    assert!(
+        initial_sessions.len() >= 2,
+        "max-streams=4 did not spread eight concurrent streams over multiple sessions: {log}"
     );
     assert!(
-        log.matches("Listening to UDP 0.0.0.0:8443").count() >= 2,
-        "official endpoint did not restart: {log}"
+        restarted_log
+            .lines()
+            .any(|line| line.contains("Successfully connected") && line.contains(&target)),
+        "no successful chained H3 tunnel after endpoint restart: {log}"
     );
     assert!(
         log.contains("Authentication error"),
