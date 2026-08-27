@@ -541,6 +541,7 @@ async fn trust_tunnel_auth_headers_and_session_reuse_interoperate() {
         String::from_utf8_lossy(&head)
     );
     assert_origin_round_trip(&mut recovered, "Trust Tunnel after server restart").await;
+    drop(recovered);
 
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..CONCURRENT_TUNNELS {

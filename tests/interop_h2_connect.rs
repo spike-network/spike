@@ -205,6 +205,7 @@ async fn h2_connect_tls_auth_headers_pool_and_limits_interoperate() {
         String::from_utf8_lossy(&head)
     );
     assert_origin_round_trip(&mut recovered, "h2 after server restart").await;
+    drop(recovered);
 
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..CONCURRENT_TUNNELS {
