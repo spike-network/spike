@@ -308,6 +308,23 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     let files = TestFiles::new();
     let root = interop::manifest_dir();
     let network = DockerNetwork::start("tailscale", false).unwrap();
+    let tailscale_image = interop::reference_image("tailscale").unwrap();
+    let derper_binary = std::env::var_os("SPIKE_INTEROP_TAILSCALE_DERPER")
+        .map(PathBuf::from)
+        .expect("SPIKE_INTEROP_TAILSCALE_DERPER must point to official derper v1.102.2");
+    let derper = DockerService::start(
+        DockerServiceSpec::new("tailscale-derper", tailscale_image.clone())
+            .network(&network)
+            .network_alias("derp.example.test")
+            .publish(PublishedPort::tcp(DERP_PORT))
+            .mount_read_only(&derper_binary, "/usr/local/bin/derper")
+            .command(["/usr/local/bin/derper", "--dev", "--stun=false"]),
+    )
+    .unwrap();
+    wait_for_derper(&derper).unwrap();
+    let derper_ip = ipv4_address(&derper, &network);
+    files.write_derp_map(derper_ip);
+
     let headscale = DockerService::start(
         DockerServiceSpec::new("headscale", interop::reference_image("headscale").unwrap())
             .network(&network)
@@ -333,7 +350,6 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     let peer_key = create_auth_key(&headscale, user_id).unwrap();
     let spike_key = create_auth_key(&headscale, user_id).unwrap();
 
-    let tailscale_image = interop::reference_image("tailscale").unwrap();
     let peer = DockerService::start(
         DockerServiceSpec::new("tailscale-peer", tailscale_image.clone())
             .network(&network)
@@ -341,6 +357,7 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
             .environment("TS_AUTHKEY", peer_key)
             .environment("TS_STATE_DIR", "/var/lib/tailscale")
             .environment("TS_USERSPACE", "false")
+            .environment("TS_DEBUG_FIREWALL_MODE", "nftables")
             .environment(
                 "TS_EXTRA_ARGS",
                 format!(
@@ -383,6 +400,7 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
         headscale_log.contains("headscale:0.28.0@sha256:"),
         "{headscale_log}"
     );
+    drop(derper);
     network.stop().unwrap();
 }
 
@@ -441,6 +459,7 @@ async fn tailscale_userspace_endurance() {
             .environment("TS_AUTHKEY", peer_key)
             .environment("TS_STATE_DIR", "/var/lib/tailscale")
             .environment("TS_USERSPACE", "false")
+            .environment("TS_DEBUG_FIREWALL_MODE", "nftables")
             .environment("TS_ROUTES", "0.0.0.0/0,::/0")
             .environment("TS_DEBUG_ALWAYS_USE_DERP", "1")
             .environment("TS_DEBUG_USE_DERP_HTTP", "1")

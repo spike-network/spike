@@ -318,6 +318,25 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.97.1
 
+      - name: Install Go toolchain for the relay reference
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version: "1.26.5"
+
+      - name: Build pinned relay reference
+        shell: bash
+        run: |
+          tool_dir="${RUNNER_TEMP}/tailscale-v1.102.2"
+          mkdir -p "${tool_dir}"
+          GOBIN="${tool_dir}" CGO_ENABLED=0 go install tailscale.com/cmd/derper@v1.102.2
+          build_info="$(go version -m "${tool_dir}/derper")"
+          if [[ "${build_info}" != *$'path\ttailscale.com/cmd/derper'* ]] ||
+             [[ "${build_info}" != *$'mod\ttailscale.com\tv1.102.2\th1:K0TJMOFv0F9aJDSjM/C2uVtrwnLn+ek22c42x61FXeA='* ]]; then
+            printf 'unexpected relay reference build provenance:\n%s\n' "${build_info}" >&2
+            exit 2
+          fi
+          printf 'SPIKE_INTEROP_TAILSCALE_DERPER=%s\n' "${tool_dir}/derper" >> "${GITHUB_ENV}"
+
       - name: Validate Tailscale suite without Docker startup
         run: cargo test --features interop-tailscale --test interop_tailscale
 
