@@ -1921,6 +1921,8 @@ impl PolicyEngine {
             .find(|configured| configured.eq_ignore_ascii_case(member))
             .cloned()
             .with_context(|| format!("`{member}` is not a member of group `{}`", group.name))?;
+        self.table
+            .validate_group_member_underlying(&group.name, &member)?;
         Ok((group.name.clone(), member))
     }
 
@@ -1986,7 +1988,12 @@ impl PolicyEngine {
             self.warn_cyclic_group_substitute(&cycle);
             return Some(CYCLIC_GROUP_SUBSTITUTE.into());
         }
-        if let Some(selected) = state.selected.get(&g.name).cloned() {
+        if let Some(selected) = state.selected.get(&g.name).cloned()
+            && self
+                .table
+                .validate_group_member_underlying(&g.name, &selected)
+                .is_ok()
+        {
             return Some(selected);
         }
         drop(state);
@@ -1994,23 +2001,45 @@ impl PolicyEngine {
             return self.fallback_order(g).await.into_iter().next();
         }
         let st = self.state.read().await;
+        let first_usable = || {
+            g.default_member
+                .iter()
+                .chain(&g.members)
+                .find(|member| {
+                    self.table
+                        .validate_group_member_underlying(&g.name, member)
+                        .is_ok()
+                })
+                .cloned()
+        };
         match g.kind {
-            GroupKind::Select | GroupKind::Other => g
-                .default_member
-                .clone()
-                .or_else(|| g.members.first().cloned()),
-            GroupKind::Subnet => subnet_group_member(g),
+            GroupKind::Select | GroupKind::Other => first_usable(),
+            GroupKind::Subnet => subnet_group_member(g).filter(|member| {
+                self.table
+                    .validate_group_member_underlying(&g.name, member)
+                    .is_ok()
+            }),
             GroupKind::UrlTest => st
                 .url_test_winner
                 .get(&g.name)
                 .cloned()
-                .or_else(|| g.members.first().cloned()),
+                .filter(|member| {
+                    self.table
+                        .validate_group_member_underlying(&g.name, member)
+                        .is_ok()
+                })
+                .or_else(first_usable),
             GroupKind::Smart => st
                 .smart_last_selected
                 .get(&g.name)
                 .cloned()
-                .or_else(|| g.members.first().cloned()),
-            _ => g.members.first().cloned(),
+                .filter(|member| {
+                    self.table
+                        .validate_group_member_underlying(&g.name, member)
+                        .is_ok()
+                })
+                .or_else(first_usable),
+            _ => first_usable(),
         }
     }
 
@@ -5041,22 +5070,33 @@ impl PolicyEngine {
 
     async fn pick_select_or_heuristic(&self, group: &GroupDef) -> Result<String> {
         let st = self.state.read().await;
-        if let Some(sel) = st.selected.get(&group.name) {
+        if let Some(sel) = st.selected.get(&group.name)
+            && self
+                .table
+                .validate_group_member_underlying(&group.name, sel)
+                .is_ok()
+        {
             return Ok(sel.clone());
         }
         drop(st);
         if group.kind == GroupKind::Subnet {
-            return subnet_group_member(group)
-                .with_context(|| format!("subnet group `{}` has no default", group.name));
-        }
-        if let Some(d) = &group.default_member {
-            return Ok(d.clone());
+            let member = subnet_group_member(group)
+                .with_context(|| format!("subnet group `{}` has no default", group.name))?;
+            self.table
+                .validate_group_member_underlying(&group.name, &member)?;
+            return Ok(member);
         }
         group
-            .members
-            .first()
+            .default_member
+            .iter()
+            .chain(&group.members)
+            .find(|member| {
+                self.table
+                    .validate_group_member_underlying(&group.name, member)
+                    .is_ok()
+            })
             .cloned()
-            .with_context(|| format!("policy group `{}` has no members", group.name))
+            .with_context(|| format!("policy group `{}` has no usable members", group.name))
     }
 
     async fn fallback_order(&self, group: &GroupDef) -> Vec<String> {
@@ -5068,6 +5108,13 @@ impl PolicyEngine {
         let mut alive = Vec::new();
         let mut dead = Vec::new();
         for m in &group.members {
+            if self
+                .table
+                .validate_group_member_underlying(&group.name, m)
+                .is_err()
+            {
+                continue;
+            }
             if group_member_is_available(group, &st, m) {
                 alive.push(m.clone());
             } else {
@@ -5604,6 +5651,16 @@ impl PolicyEngine {
         member: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
+        if let Err(error) = self
+            .table
+            .validate_group_member_underlying(&group.name, member)
+        {
+            self.mark_dead(&group.name, member).await;
+            self.fanout_probe_health(&group.name, member, false, None)
+                .await;
+            warn!(group = %group.name, %member, error = %error, "probe rejected invalid underlying chain");
+            return Err(error);
+        }
         let leaf = match self.resolve_probe_leaf(group, member) {
             Ok((_, leaf)) => leaf,
             Err(e) => {
@@ -8369,7 +8426,7 @@ C = select, Leaf, underlying-proxy=EntryA
     }
 
     #[test]
-    fn group_underlying_cycle_is_rejected_before_runtime() {
+    fn group_underlying_cycle_rejects_the_member_selection() {
         let profile = parse_str(
             r#"
 [Proxy]
@@ -8383,10 +8440,34 @@ G = select, Leaf, underlying-proxy=G
             },
         )
         .unwrap();
-        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let error = engine.canonical_selection("G", "Leaf").unwrap_err();
 
         assert!(
             format!("{error:#}").contains("G -> Leaf -> G"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_underlying_cycle_skips_invalid_default_member() {
+        let engine = engine_from_profile(
+            r#"
+[Proxy]
+Loop = http, loop.example.test, 8080, underlying-proxy=Relay
+Safe = direct
+[Proxy Group]
+Relay = select, Loop, Safe
+"#,
+        );
+
+        assert_eq!(
+            engine.current_selection("Relay").await.as_deref(),
+            Some("Safe")
+        );
+        let error = engine.select_member("Relay", "Loop").await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Relay -> Loop -> Relay"),
             "unexpected error: {error:#}"
         );
     }
@@ -10731,7 +10812,7 @@ FINAL,REJECT
     }
 
     #[test]
-    fn underlying_cycle_through_a_group_is_rejected_before_runtime() {
+    fn underlying_cycle_through_a_group_rejects_the_member_selection() {
         let profile = parse_str(
             r#"
 [Proxy]
@@ -10745,10 +10826,11 @@ G = select, A
             },
         )
         .unwrap();
-        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let error = engine.canonical_selection("G", "A").unwrap_err();
 
         assert!(
-            format!("{error:#}").contains("A -> G -> A"),
+            format!("{error:#}").contains("G -> A -> G"),
             "unexpected error: {error:#}"
         );
     }
