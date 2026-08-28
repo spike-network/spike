@@ -870,21 +870,36 @@ impl PolicyTable {
         } else if let Some(group) = self.find_group(&canonical) {
             let effective_underlying = inherited_underlying.or(group.underlying.as_deref());
             let mut members = HashSet::new();
-            group
+            let members = group
                 .members
                 .iter()
                 .chain(group.default_member.iter())
                 .filter(|member| members.insert(member.to_ascii_lowercase()))
-                .try_for_each(|member| {
-                    self.validate_underlying_path(
-                        member,
-                        effective_underlying,
-                        false,
-                        true,
-                        reject_member_cycles,
-                        path,
-                    )
-                })
+                .collect::<Vec<_>>();
+            let mut first_error = None;
+            let mut has_valid_member = members.is_empty();
+            for member in members {
+                match self.validate_underlying_path(
+                    member,
+                    effective_underlying,
+                    false,
+                    true,
+                    reject_member_cycles,
+                    path,
+                ) {
+                    Ok(()) => {
+                        has_valid_member = true;
+                        break;
+                    }
+                    Err(error) if first_error.is_none() => first_error = Some(error),
+                    Err(_) => {}
+                }
+            }
+            if has_valid_member {
+                Ok(())
+            } else {
+                Err(first_error.expect("non-empty policy group must produce a validation error"))
+            }
         } else {
             unreachable!("canonical policy must resolve to a leaf or group")
         };
@@ -2739,6 +2754,30 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("Relay -> Entry -> Relay"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn conditional_underlying_cycle_does_not_reject_safe_nested_group_route() {
+        let profile = parse_str(
+            "[Proxy]\nExit = snell, exit.example.test, 443, psk=mock-secret, version=5, underlying-proxy=Relay\nLoop = socks5, loop.example.test, 1080, underlying-proxy=Relay\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Loop, Entry\nDestination = select, Exit\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        table
+            .validate_group_member_underlying("Destination", "Exit")
+            .unwrap();
+        let error = table
+            .validate_group_member_underlying("Relay", "Loop")
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Relay -> Loop -> Relay"),
             "unexpected error: {error:#}"
         );
     }
