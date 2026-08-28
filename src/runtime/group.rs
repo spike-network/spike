@@ -8368,24 +8368,26 @@ C = select, Leaf, underlying-proxy=EntryA
         assert!(!state.health.contains_key(&health_key("B", "Leaf")));
     }
 
-    #[tokio::test]
-    async fn group_underlying_cycle_uses_failed_reject_substitute() {
-        let engine = engine_from_profile(
+    #[test]
+    fn group_underlying_cycle_is_rejected_before_runtime() {
+        let profile = parse_str(
             r#"
 [Proxy]
 Leaf = http, leaf.example.test, 8080
 [Proxy Group]
 G = select, Leaf, underlying-proxy=G
 "#,
-        );
-        let explanation = engine.explain_policy("G", "example.com", "TCP").await;
-        assert_eq!(explanation.policy_chain, ["G", "Leaf", "FAILED"]);
-        assert_eq!(explanation.underlying_chain, ["FAILED"]);
-        assert!(explanation.error.is_none());
-        assert_eq!(explanation.groups.last().unwrap().selected, "FAILED");
-        assert_eq!(
-            explanation.groups.last().unwrap().basis,
-            "cyclic_group_substitute"
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("G -> Leaf -> G"),
+            "unexpected error: {error:#}"
         );
     }
 
@@ -10609,22 +10611,24 @@ G = select, Leaf, underlying-proxy=Entry
         entry_task.abort();
     }
 
-    #[tokio::test]
-    async fn underlying_cycle_reports_the_full_path() {
-        let engine = engine_from_profile(
+    #[test]
+    fn underlying_cycle_is_rejected_with_the_full_path() {
+        let profile = parse_str(
             r#"
 [Proxy]
 A = http, 127.0.0.1, 1, underlying-proxy=B
 B = http, 127.0.0.1, 2, underlying-proxy=A
 "#,
-        );
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
 
-        let error = match engine.dial("A", "target.example", 443).await {
-            Ok(_) => panic!("cyclic proxy chain unexpectedly dialed"),
-            Err(error) => error,
-        };
         assert!(
-            format!("{error:#}").contains("policy chain cycle: A -> B -> A"),
+            format!("{error:#}").contains("policy underlying-proxy cycle detected: A -> B -> A"),
             "unexpected error: {error:#}"
         );
     }
@@ -10726,23 +10730,25 @@ FINAL,REJECT
         assert!(accepted.is_ok());
     }
 
-    #[tokio::test]
-    async fn underlying_cycle_through_a_group_uses_failed_reject_substitute() {
-        let engine = engine_from_profile(
+    #[test]
+    fn underlying_cycle_through_a_group_is_rejected_before_runtime() {
+        let profile = parse_str(
             r#"
 [Proxy]
 A = http, 127.0.0.1, 1, underlying-proxy=G
 [Proxy Group]
 G = select, A
 "#,
-        );
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
 
-        let error = match engine.dial("A", "target.example", 443).await {
-            Ok(_) => panic!("cyclic proxy chain unexpectedly dialed"),
-            Err(error) => error,
-        };
         assert!(
-            format!("{error:#}").contains("rejected by policy REJECT"),
+            format!("{error:#}").contains("A -> G -> A"),
             "unexpected error: {error:#}"
         );
     }

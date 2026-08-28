@@ -517,6 +517,7 @@ impl PolicyTable {
         table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
         table.validate_smart_group_constraints()?;
+        table.validate_underlying_chains()?;
         Ok(table)
     }
 
@@ -727,6 +728,7 @@ impl PolicyTable {
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups()?;
         self.validate_smart_group_constraints()?;
+        self.validate_underlying_chains()?;
 
         Ok(report)
     }
@@ -758,7 +760,97 @@ impl PolicyTable {
                 );
             }
         }
+        for (name, leaf) in &self.leaves {
+            if let Some(underlying) = leaf.underlying.as_deref()
+                && self.find_leaf(underlying).is_none()
+                && self.find_group(underlying).is_none()
+            {
+                bail!("proxy `{name}` references unknown underlying policy `{underlying}`");
+            }
+        }
         Ok(())
+    }
+
+    /// Reject cycles whose effective path traverses an underlying-proxy edge.
+    /// Pure group membership cycles retain their runtime REJECT substitution.
+    fn validate_underlying_chains(&self) -> Result<()> {
+        let mut roots = self
+            .leaves
+            .iter()
+            .filter(|(_, leaf)| leaf.underlying.is_some())
+            .map(|(name, _)| name.clone())
+            .chain(
+                self.groups
+                    .values()
+                    .filter(|group| group.underlying.is_some())
+                    .map(|group| group.name.clone()),
+            )
+            .collect::<Vec<_>>();
+        roots.sort_by_key(|name| name.to_ascii_lowercase());
+
+        for root in roots {
+            self.validate_underlying_path(&root, None, false, &mut Vec::new())?;
+        }
+        Ok(())
+    }
+
+    fn validate_underlying_path(
+        &self,
+        policy: &str,
+        inherited_underlying: Option<&str>,
+        via_underlying: bool,
+        path: &mut Vec<(String, bool)>,
+    ) -> Result<()> {
+        let canonical = self
+            .canonical_policy_name(policy)
+            .with_context(|| format!("unknown policy `{policy}` in underlying chain"))?;
+        if let Some(cycle_start) = path
+            .iter()
+            .position(|(visited, _)| visited.eq_ignore_ascii_case(&canonical))
+        {
+            let cycle_uses_underlying = via_underlying
+                || path[cycle_start.saturating_add(1)..]
+                    .iter()
+                    .any(|(_, edge_uses_underlying)| *edge_uses_underlying);
+            if cycle_uses_underlying {
+                let mut cycle = path[cycle_start..]
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                cycle.push(&canonical);
+                bail!(
+                    "policy underlying-proxy cycle detected: {}",
+                    cycle.join(" -> ")
+                );
+            }
+            return Ok(());
+        }
+
+        path.push((canonical.clone(), via_underlying));
+        let result = if let Some(leaf) = self.find_leaf(&canonical) {
+            if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
+                Ok(())
+            } else if let Some(underlying) = inherited_underlying.or(leaf.underlying.as_deref()) {
+                self.validate_underlying_path(underlying, None, true, path)
+            } else {
+                Ok(())
+            }
+        } else if let Some(group) = self.find_group(&canonical) {
+            let effective_underlying = inherited_underlying.or(group.underlying.as_deref());
+            let mut members = HashSet::new();
+            group
+                .members
+                .iter()
+                .chain(group.default_member.iter())
+                .filter(|member| members.insert(member.to_ascii_lowercase()))
+                .try_for_each(|member| {
+                    self.validate_underlying_path(member, effective_underlying, false, path)
+                })
+        } else {
+            unreachable!("canonical policy must resolve to a leaf or group")
+        };
+        path.pop();
+        result
     }
 
     fn validate_smart_group_constraints(&mut self) -> Result<()> {
@@ -2569,6 +2661,76 @@ mod tests {
                 "unexpected error for `{body}`: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_leaf_underlying_policy_is_rejected() {
+        let profile = parse_str(
+            "[Proxy]\nEntry = socks5, proxy.example.test, 1080, underlying-proxy=Missing\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("references unknown underlying policy `Missing`"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn leaf_underlying_cycle_through_group_member_is_rejected() {
+        let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080, underlying-proxy=Relay\nExit = socks5, exit.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, Exit\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(
+            error.to_string().contains("Entry -> Relay -> Entry"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn group_underlying_cycle_through_member_is_rejected() {
+        let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, underlying-proxy=Relay\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(
+            error.to_string().contains("Relay -> Entry -> Relay"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn underlying_validation_preserves_pure_group_cycle_contract() {
+        let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080, underlying-proxy=Outer\n[Proxy Group]\nOuter = select, First\nFirst = select, Second\nSecond = select, First\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(PolicyTable::from_profile(&profile).is_ok());
     }
 
     #[test]

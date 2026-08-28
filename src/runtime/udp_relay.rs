@@ -6706,30 +6706,26 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
         echo_task.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn datagram_underlying_reports_cycles() {
-        let engine = engine_from_profile(
+    #[test]
+    fn datagram_underlying_cycle_is_rejected_before_runtime() {
+        let profile = parse_str(
             r#"
 [Proxy]
 A = ss, 127.0.0.1, 10001, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=B
 B = ss, 127.0.0.1, 10002, encrypt-method=aes-128-gcm, password=x, udp-relay=true, underlying-proxy=A
 "#,
-        );
-        let error = open_policy_datagram(
-            &engine,
-            "A",
-            "origin.test",
-            Vec::new(),
-            Duration::from_secs(1),
-            engine.dial_options(),
-            None,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
         )
-        .await
-        .err()
-        .expect("cycle must fail");
-        let error = format!("{error:#}");
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
 
-        assert!(error.contains("A -> B -> A"), "{error}");
+        assert!(
+            format!("{error:#}").contains("A -> B -> A"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]
