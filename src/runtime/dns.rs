@@ -534,6 +534,19 @@ fn parse_hijack_config(raw: Option<&str>) -> HijackConfig {
     config
 }
 
+pub(crate) fn has_wildcard_hijack_binds(raw: Option<&str>, port: u16, ipv6_enabled: bool) -> bool {
+    let config = parse_hijack_config(raw);
+    let ipv4 = config
+        .binds
+        .iter()
+        .any(|bind| bind.is_ipv4() && bind.ip().is_unspecified() && bind.port() == port);
+    let ipv6 = config
+        .binds
+        .iter()
+        .any(|bind| bind.is_ipv6() && bind.ip().is_unspecified() && bind.port() == port);
+    ipv4 && (!ipv6_enabled || ipv6)
+}
+
 fn add_hijack_entry(config: &mut HijackConfig, bind: SocketAddr, rule: DnsHijackRule) {
     if !config.binds.contains(&bind) {
         config.binds.push(bind);

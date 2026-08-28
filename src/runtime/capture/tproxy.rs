@@ -3,6 +3,8 @@
 use crate::profile::Profile;
 use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
+use crate::runtime::dns::has_wildcard_hijack_binds;
+use crate::runtime::general::GeneralSettings;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -22,7 +24,7 @@ use tokio::io::Interest;
 use tokio::net::{TcpListener, UdpSocket};
 
 /// Version of the machine-readable `spike tproxy-plan --json` contract.
-pub const TPROXY_PLAN_SCHEMA_VERSION: u32 = 2;
+pub const TPROXY_PLAN_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_TPROXY_PORT: u16 = 6154;
 pub const DEFAULT_TPROXY_MARK: u32 = 0x0053_504b;
 pub const DEFAULT_TPROXY_ROUTE_TABLE: u32 = 20_261;
@@ -51,6 +53,7 @@ impl TproxyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TproxyConfig {
     pub port: u16,
+    pub dns_redirect_port: Option<u16>,
     pub mark: u32,
     pub route_table: u32,
     pub rule_priority: u32,
@@ -61,6 +64,7 @@ impl Default for TproxyConfig {
     fn default() -> Self {
         Self {
             port: DEFAULT_TPROXY_PORT,
+            dns_redirect_port: None,
             mark: DEFAULT_TPROXY_MARK,
             route_table: DEFAULT_TPROXY_ROUTE_TABLE,
             rule_priority: DEFAULT_TPROXY_RULE_PRIORITY,
@@ -72,6 +76,17 @@ impl Default for TproxyConfig {
 impl TproxyConfig {
     pub fn validate(self) -> Result<()> {
         ensure!(self.port != 0, "TPROXY listener port must be non-zero");
+        if let Some(port) = self.dns_redirect_port {
+            ensure!(port != 0, "TPROXY DNS redirect port must be non-zero");
+            ensure!(
+                port != self.port,
+                "TPROXY DNS redirect port must differ from the transparent listener port"
+            );
+            ensure!(
+                self.mode == TproxyMode::Managed,
+                "TPROXY DNS redirect requires managed mode"
+            );
+        }
         ensure!(self.mark != 0, "TPROXY packet mark must be non-zero");
         ensure!(
             self.route_table > 0 && !matches!(self.route_table, 253..=255),
@@ -99,6 +114,8 @@ pub struct TproxyPlan {
     pub owner: String,
     pub effective_uid: u32,
     pub listener_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_redirect_port: Option<u16>,
     pub ipv6_enabled: bool,
     pub included_routes: Vec<String>,
     pub excluded_routes: Vec<String>,
@@ -162,6 +179,26 @@ impl TproxyPlanReport {
                 issues,
             };
         };
+        if let Some(port) = config.dns_redirect_port {
+            let general = GeneralSettings::from_profile(profile);
+            let ipv6_enabled = capture.ipv6.mode != CaptureIpv6Mode::Off;
+            if !has_wildcard_hijack_binds(general.hijack_dns.as_deref(), port, ipv6_enabled) {
+                issues.push(CapturePlanIssue {
+                    key: "hijack-dns".into(),
+                    line: 0,
+                    value: format!("redirect to :{port}"),
+                    message: if ipv6_enabled {
+                        format!(
+                            "managed TPROXY DNS redirect requires wildcard hijack listeners on 0.0.0.0:{port} and [::]:{port}"
+                        )
+                    } else {
+                        format!(
+                            "managed TPROXY DNS redirect requires a wildcard hijack listener on 0.0.0.0:{port}"
+                        )
+                    },
+                });
+            }
+        }
         if !issues.is_empty() {
             return Self {
                 schema_version: TPROXY_PLAN_SCHEMA_VERSION,
@@ -229,6 +266,7 @@ impl TproxyPlanReport {
                 owner,
                 effective_uid,
                 listener_port: config.port,
+                dns_redirect_port: config.dns_redirect_port,
                 ipv6_enabled: capture.ipv6.mode != CaptureIpv6Mode::Off,
                 included_routes: capture.ipv4.included_routes,
                 excluded_routes: capture.ipv4.excluded_routes,
@@ -272,7 +310,7 @@ impl TproxyPlanReport {
 
 impl TproxyPlan {
     pub fn summary_lines(&self) -> Vec<String> {
-        vec![
+        let mut lines = vec![
             format!("owner={}", self.owner),
             format!("effective-uid={}", self.effective_uid),
             format!(
@@ -305,7 +343,11 @@ impl TproxyPlan {
                 self.policy_routing.priority,
                 self.policy_routing.protocol
             ),
-        ]
+        ];
+        if let Some(port) = self.dns_redirect_port {
+            lines.insert(3, format!("dns-redirect=53->{port} tcp+udp"));
+        }
+        lines
     }
 }
 
@@ -732,6 +774,10 @@ pub(crate) fn tproxy_owner_id(
     hasher.update(identity.to_string_lossy().as_bytes());
     hasher.update(&effective_uid.to_le_bytes());
     hasher.update(&config.port.to_le_bytes());
+    if let Some(port) = config.dns_redirect_port {
+        hasher.update(b"dns-redirect\0");
+        hasher.update(&port.to_le_bytes());
+    }
     hasher.update(&config.mark.to_le_bytes());
     hasher.update(&config.route_table.to_le_bytes());
     hasher.update(&config.rule_priority.to_le_bytes());
@@ -790,7 +836,14 @@ fn render_nft_script(
         "        type filter hook prerouting priority mangle; policy accept;".into(),
     ];
     render_safe_destination_returns(&mut lines, owner, "prerouting", ipv6.is_some());
-    render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some());
+    render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), true);
+    if config.dns_redirect_port.is_some() {
+        for protocol in ["tcp", "udp"] {
+            lines.push(format!(
+                "        {protocol} dport 53 return comment \"{owner}:dns-bypass-tproxy-{protocol}\""
+            ));
+        }
+    }
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
     ));
@@ -902,9 +955,21 @@ fn render_nft_script(
             "        ip daddr 0.0.0.0/0 meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:capture-output-ipv4\""
         ),
         "    }".into(),
-        "}".into(),
-        String::new(),
     ]);
+    if let Some(port) = config.dns_redirect_port {
+        lines.extend([
+            "    chain dns_redirect {".into(),
+            "        type nat hook prerouting priority dstnat; policy accept;".into(),
+        ]);
+        render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), false);
+        for protocol in ["tcp", "udp"] {
+            lines.push(format!(
+                "        {protocol} dport 53 redirect to :{port} comment \"{owner}:dns-redirect-{protocol}\""
+            ));
+        }
+        lines.push("    }".into());
+    }
+    lines.extend(["}".into(), String::new()]);
     lines.join("\n")
 }
 
@@ -913,6 +978,7 @@ fn render_gateway_prerouting_guard(
     owner: &str,
     gateway: &GatewayPlan,
     ipv6_enabled: bool,
+    log_rejections: bool,
 ) {
     let mut interfaces = vec!["lo".to_string()];
     interfaces.extend(gateway.interfaces.iter().cloned());
@@ -922,9 +988,11 @@ fn render_gateway_prerouting_guard(
         .collect::<Vec<_>>()
         .join(", ");
     let interface_guard = format!("iifname != {{ {interfaces} }}");
-    lines.push(format!(
-        "        {interface_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway interface \" level warn comment \"{owner}:reject-interface-log\""
-    ));
+    if log_rejections {
+        lines.push(format!(
+            "        {interface_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway interface \" level warn comment \"{owner}:reject-interface-log\""
+        ));
+    }
     lines.push(format!(
         "        {interface_guard} counter return comment \"{owner}:reject-interface\""
     ));
@@ -938,9 +1006,11 @@ fn render_gateway_prerouting_guard(
             "iifname != \"lo\" ip saddr != {{ {} }}",
             ipv4_cidrs.join(", ")
         );
-        lines.push(format!(
-            "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source \" level warn comment \"{owner}:reject-source-log\""
-        ));
+        if log_rejections {
+            lines.push(format!(
+                "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source \" level warn comment \"{owner}:reject-source-log\""
+            ));
+        }
         lines.push(format!(
             "        {source_guard} counter return comment \"{owner}:reject-source\""
         ));
@@ -955,9 +1025,11 @@ fn render_gateway_prerouting_guard(
             "iifname != \"lo\" ip6 saddr != {{ {} }}",
             ipv6_cidrs.join(", ")
         );
-        lines.push(format!(
-            "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source6 \" level warn comment \"{owner}:reject-source6-log\""
-        ));
+        if log_rejections {
+            lines.push(format!(
+                "        {source_guard} limit rate 10/second burst 20 packets log prefix \"spike gateway source6 \" level warn comment \"{owner}:reject-source6-log\""
+            ));
+        }
         lines.push(format!(
             "        {source_guard} counter return comment \"{owner}:reject-source6\""
         ));
@@ -1198,6 +1270,65 @@ mod tests {
     }
 
     #[test]
+    fn managed_dns_redirect_bypasses_tproxy_and_uses_owned_nat_chain() {
+        let source = profile("hijack-dns = *:5353");
+        let gateway = GatewayPlan::compile(
+            &source,
+            &GatewayConfig {
+                interfaces: vec!["eth0".into()],
+                client_cidrs: vec!["192.0.2.0/24".into()],
+            },
+        )
+        .unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig {
+                dns_redirect_port: Some(5353),
+                mode: TproxyMode::Managed,
+                ..TproxyConfig::default()
+            },
+            &gateway,
+            1000,
+        );
+        assert!(report.ok, "{:?}", report.issues);
+        let script = &report.plan.unwrap().nftables.script;
+        let bypass = script.find("tcp dport 53 return").unwrap();
+        let tproxy = script.find("tproxy ip to").unwrap();
+        let nat = script.find("chain dns_redirect").unwrap();
+        assert!(bypass < tproxy);
+        assert!(tproxy < nat);
+        assert!(script.contains("tcp dport 53 redirect to :5353"));
+        assert!(script.contains("udp dport 53 redirect to :5353"));
+        assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
+    }
+
+    #[test]
+    fn dual_stack_dns_redirect_requires_both_wildcard_listener_families() {
+        let source = profile("ipv6-vif = always\nhijack-dns = *:5353");
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let report = TproxyPlanReport::compile(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig {
+                dns_redirect_port: Some(5353),
+                mode: TproxyMode::Managed,
+                ..TproxyConfig::default()
+            },
+            &gateway,
+            1000,
+        );
+        assert!(!report.ok);
+        assert!(report.plan.is_none());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| { issue.key == "hijack-dns" && issue.message.contains("[::]:5353") })
+        );
+    }
+
+    #[test]
     fn prerouting_guard_scopes_each_source_address_family() {
         let source = profile("ipv6-vif = always");
         let gateway = GatewayPlan::compile(
@@ -1284,6 +1415,7 @@ mod tests {
     fn config_rejects_reserved_policy_state() {
         let config = TproxyConfig {
             port: 0,
+            dns_redirect_port: None,
             mark: 0,
             route_table: 254,
             rule_priority: 0,

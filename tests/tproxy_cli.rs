@@ -88,7 +88,7 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     );
 
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
     assert_eq!(report["ok"], true);
     let plan = &report["plan"];
     assert_eq!(plan["effective_uid"], 1000);
@@ -119,6 +119,42 @@ fn tproxy_plan_json_is_auditable_and_owner_scoped() {
     );
     assert!(!script.contains("REQUIREMENT"));
     assert_eq!(report["issues"], serde_json::json!([]));
+}
+
+#[test]
+fn tproxy_plan_dns_redirect_is_explicit_and_profile_checked() {
+    let root = TempRoot::new(
+        "dns-redirect",
+        "[General]\nhijack-dns = *:5353\n[Rule]\nFINAL,DIRECT\n",
+    );
+    let output = root
+        .command("tproxy-plan")
+        .args(["--json", "--dns-redirect-port", "5353", "--file"])
+        .arg(root.profile())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["plan"]["dns_redirect_port"], 5353);
+    let script = report["plan"]["nftables"]["script"].as_str().unwrap();
+    assert!(script.contains("tcp dport 53 return"));
+    assert!(script.contains("udp dport 53 redirect to :5353"));
+
+    let invalid = TempRoot::new("dns-redirect-missing-listener", profile());
+    let output = invalid
+        .command("tproxy-plan")
+        .args(["--json", "--dns-redirect-port", "5353", "--file"])
+        .arg(invalid.profile())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["issues"][0]["key"], "hijack-dns");
 }
 
 #[test]

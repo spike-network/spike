@@ -161,6 +161,9 @@ enum Commands {
         /// Transparent TCP/UDP listener port
         #[arg(long, default_value_t = DEFAULT_TPROXY_PORT)]
         port: u16,
+        /// Redirect standard TCP/UDP DNS to this wildcard hijack-dns listener
+        #[arg(long)]
+        dns_redirect_port: Option<u16>,
         /// Packet mark used by nftables and policy routing (decimal or 0x...)
         #[arg(long, default_value_t = DEFAULT_TPROXY_MARK, value_parser = parse_u32_auto)]
         mark: u32,
@@ -442,6 +445,14 @@ struct RunArgs {
         env = "SPIKE_TPROXY_PORT"
     )]
     tproxy_port: Option<u16>,
+    /// Redirect standard TCP/UDP DNS to this wildcard hijack-dns listener
+    #[arg(
+        long,
+        value_name = "PORT",
+        requires = "tproxy_port",
+        env = "SPIKE_TPROXY_DNS_REDIRECT_PORT"
+    )]
+    tproxy_dns_redirect_port: Option<u16>,
     /// Leave nftables external (default) or manage the generated plan
     #[arg(long, value_enum, requires = "tproxy_port", env = "SPIKE_TPROXY_MODE")]
     tproxy_mode: Option<TproxyModeArg>,
@@ -1262,6 +1273,7 @@ fn run() -> Result<ExitCode> {
         Commands::TproxyPlan {
             file,
             port,
+            dns_redirect_port,
             mark,
             route_table,
             rule_priority,
@@ -1290,10 +1302,11 @@ fn run() -> Result<ExitCode> {
                 &file,
                 TproxyConfig {
                     port,
+                    dns_redirect_port,
                     mark,
                     route_table,
                     rule_priority,
-                    mode: TproxyMode::Manual,
+                    mode: TproxyMode::Managed,
                 },
                 &gateway,
                 uid.unwrap_or_else(current_effective_uid),
@@ -1410,6 +1423,7 @@ fn run() -> Result<ExitCode> {
             tun_route_table,
             tun_route_priority,
             tproxy_port,
+            tproxy_dns_redirect_port,
             tproxy_mode,
             tproxy_mark,
             tproxy_route_table,
@@ -1452,6 +1466,7 @@ fn run() -> Result<ExitCode> {
             let tproxy = tproxy_port
                 .map(|port| TproxyConfig {
                     port,
+                    dns_redirect_port: tproxy_dns_redirect_port,
                     mark: tproxy_mark.unwrap_or(DEFAULT_TPROXY_MARK),
                     route_table: tproxy_route_table.unwrap_or(DEFAULT_TPROXY_ROUTE_TABLE),
                     rule_priority: tproxy_rule_priority.unwrap_or(DEFAULT_TPROXY_RULE_PRIORITY),

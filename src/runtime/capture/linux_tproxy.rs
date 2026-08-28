@@ -4,7 +4,8 @@
 use crate::profile::Profile;
 use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::tproxy::{
-    TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyPlanReport, tproxy_owner_id,
+    TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyMode, TproxyPlanReport,
+    tproxy_owner_id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Output, Stdio};
 
-const TPROXY_STATE_SCHEMA_VERSION: u32 = 2;
+const TPROXY_STATE_SCHEMA_VERSION: u32 = 3;
 const MAX_TPROXY_STATE_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_DELETE_ATTEMPTS: usize = 16;
@@ -54,6 +55,7 @@ impl ManagedTproxyPlan {
             nft_family: plan.nftables.family,
             comment: plan.nftables.comment,
             listener_port: plan.listener_port,
+            dns_redirect_port: plan.dns_redirect_port,
             mark: plan.policy_routing.mark,
             mask: plan.policy_routing.mask,
             route_table: plan.policy_routing.table,
@@ -77,6 +79,8 @@ struct ManagedTproxyResources {
     nft_family: String,
     comment: String,
     listener_port: u16,
+    #[serde(default)]
+    dns_redirect_port: Option<u16>,
     mark: u32,
     mask: u32,
     route_table: u32,
@@ -94,10 +98,11 @@ impl ManagedTproxyResources {
     fn config(&self) -> TproxyConfig {
         TproxyConfig {
             port: self.listener_port,
+            dns_redirect_port: self.dns_redirect_port,
             mark: self.mark,
             route_table: self.route_table,
             rule_priority: self.rule_priority,
-            ..TproxyConfig::default()
+            mode: TproxyMode::Managed,
         }
     }
 
@@ -206,6 +211,7 @@ impl LinuxTproxyManager {
                 mark = format_args!("{:#010x}", current.resources.mark),
                 route_table = current.resources.route_table,
                 priority = current.resources.rule_priority,
+                dns_redirect_port = ?current.resources.dns_redirect_port,
                 journal = %manager.state_path.display(),
                 "Linux TPROXY capture plan applied"
             );
@@ -460,7 +466,7 @@ fn read_journal(path: &Path) -> Result<Option<TproxyJournal>> {
     let journal: TproxyJournal =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
     ensure!(
-        matches!(journal.schema_version, 1 | TPROXY_STATE_SCHEMA_VERSION),
+        matches!(journal.schema_version, 1 | 2 | TPROXY_STATE_SCHEMA_VERSION),
         "TPROXY state {} has unsupported schema version {}",
         path.display(),
         journal.schema_version
