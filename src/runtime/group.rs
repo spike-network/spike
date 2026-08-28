@@ -573,6 +573,70 @@ struct GroupRuntimeState {
     smart_last_selected: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GroupProbeCacheState {
+    Missing,
+    Fresh,
+    Due,
+}
+
+impl GroupProbeCacheState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Fresh => "fresh",
+            Self::Due => "due",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GroupProbeCacheSnapshot {
+    state: GroupProbeCacheState,
+    age: Option<Duration>,
+    due_in: Option<Duration>,
+}
+
+impl GroupProbeCacheSnapshot {
+    fn new(last_eval: Option<Instant>, interval: Duration, now: Instant) -> Self {
+        let Some(last_eval) = last_eval else {
+            return Self {
+                state: GroupProbeCacheState::Missing,
+                age: None,
+                due_in: None,
+            };
+        };
+        let age = now.saturating_duration_since(last_eval);
+        if age >= interval {
+            Self {
+                state: GroupProbeCacheState::Due,
+                age: Some(age),
+                due_in: Some(Duration::ZERO),
+            }
+        } else {
+            Self {
+                state: GroupProbeCacheState::Fresh,
+                age: Some(age),
+                due_in: Some(interval.saturating_sub(age)),
+            }
+        }
+    }
+
+    fn probe_mode(self, evaluate_before_use: bool) -> &'static str {
+        match (self.state, evaluate_before_use) {
+            (GroupProbeCacheState::Fresh, _) => "reuse_cached_health",
+            (_, true) => "wait_for_probe",
+            (_, false) => "request_background_probe",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FallbackDecision {
+    order: Vec<String>,
+    available_count: usize,
+}
+
 impl GroupRuntimeState {
     fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
         let recorded_at = record.recorded_at;
@@ -3580,16 +3644,14 @@ impl PolicyEngine {
                     GroupKind::Select | GroupKind::Other | GroupKind::Subnet => {
                         self.pick_select_or_heuristic(group).await?
                     }
-                    GroupKind::Fallback => {
-                        self.prepare_group_probes(group, resolver.clone()).await;
-                        self.fallback_order(group)
-                            .await
-                            .into_iter()
-                            .next()
-                            .with_context(|| {
-                                format!("fallback group `{}` has no members", group.name)
-                            })?
-                    }
+                    GroupKind::Fallback => self
+                        .prepare_fallback_order(group, resolver.clone())
+                        .await
+                        .into_iter()
+                        .next()
+                        .with_context(|| {
+                            format!("fallback group `{}` has no members", group.name)
+                        })?,
                     GroupKind::UrlTest => {
                         self.prepare_group_probes(group, resolver.clone()).await;
                         self.url_test_dial_order(group)
@@ -4347,9 +4409,9 @@ impl PolicyEngine {
                 })
             }
             GroupKind::Fallback => {
-                self.prepare_group_probes(group, dial_context.probe_resolver.clone())
+                let order = self
+                    .prepare_fallback_order(group, dial_context.probe_resolver.clone())
                     .await;
-                let order = self.fallback_order(group).await;
                 let mut last_err = None;
                 for member in order {
                     match self
@@ -4998,6 +5060,10 @@ impl PolicyEngine {
     }
 
     async fn fallback_order(&self, group: &GroupDef) -> Vec<String> {
+        self.fallback_decision(group).await.order
+    }
+
+    async fn fallback_decision(&self, group: &GroupDef) -> FallbackDecision {
         let st = self.state.read().await;
         let mut alive = Vec::new();
         let mut dead = Vec::new();
@@ -5008,6 +5074,7 @@ impl PolicyEngine {
                 dead.push(m.clone());
             }
         }
+        let available_count = alive.len();
         // Prefer known-alive in list order, then retry dead
         alive.extend(dead);
         if alive.is_empty()
@@ -5015,7 +5082,56 @@ impl PolicyEngine {
         {
             alive.push(d.clone());
         }
-        alive
+        FallbackDecision {
+            order: alive,
+            available_count,
+        }
+    }
+
+    async fn prepare_fallback_order(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Vec<String> {
+        let cache = if tracing::enabled!(tracing::Level::DEBUG) {
+            let state = self.state.read().await;
+            Some(GroupProbeCacheSnapshot::new(
+                state.last_eval.get(&group.name).copied(),
+                group.interval,
+                Instant::now(),
+            ))
+        } else {
+            None
+        };
+
+        self.prepare_group_probes(group, resolver).await;
+        let decision = self.fallback_decision(group).await;
+        if let Some(cache) = cache {
+            let selected_index = decision.order.first().and_then(|selected| {
+                group
+                    .members
+                    .iter()
+                    .position(|member| member.eq_ignore_ascii_case(selected))
+            });
+            debug!(
+                group = %group.name,
+                health_cache = cache.state.as_str(),
+                health_age_ms = ?cache.age.map(duration_millis),
+                probe_interval_ms = duration_millis(group.interval),
+                probe_due_in_ms = ?cache.due_in.map(duration_millis),
+                probe_mode = cache.probe_mode(group.evaluate_before_use),
+                evaluate_before_use = group.evaluate_before_use,
+                candidate_count = decision.order.len(),
+                available_candidates = decision.available_count,
+                unavailable_candidates = decision
+                    .order
+                    .len()
+                    .saturating_sub(decision.available_count),
+                selected_index,
+                "fallback decision"
+            );
+        }
+        decision.order
     }
 
     /// Order for url-test **dialing**: known-good by RTT, then unprobed, then
@@ -7631,6 +7747,32 @@ mod tests {
                 .await
                 .expect("probe flight did not complete");
         }
+    }
+
+    #[test]
+    fn group_probe_cache_snapshot_reports_freshness_and_deadline() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(60);
+
+        let missing = GroupProbeCacheSnapshot::new(None, interval, now);
+        assert_eq!(missing.state, GroupProbeCacheState::Missing);
+        assert_eq!(missing.age, None);
+        assert_eq!(missing.due_in, None);
+
+        let fresh =
+            GroupProbeCacheSnapshot::new(now.checked_sub(Duration::from_secs(15)), interval, now);
+        assert_eq!(fresh.state, GroupProbeCacheState::Fresh);
+        assert_eq!(fresh.age, Some(Duration::from_secs(15)));
+        assert_eq!(fresh.due_in, Some(Duration::from_secs(45)));
+        assert_eq!(fresh.probe_mode(true), "reuse_cached_health");
+
+        let due =
+            GroupProbeCacheSnapshot::new(now.checked_sub(Duration::from_secs(61)), interval, now);
+        assert_eq!(due.state, GroupProbeCacheState::Due);
+        assert_eq!(due.age, Some(Duration::from_secs(61)));
+        assert_eq!(due.due_in, Some(Duration::ZERO));
+        assert_eq!(due.probe_mode(true), "wait_for_probe");
+        assert_eq!(due.probe_mode(false), "request_background_probe");
     }
 
     #[tokio::test]
