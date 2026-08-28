@@ -17,6 +17,10 @@ use crate::profile::{
     Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
+#[cfg(target_os = "linux")]
+use crate::runtime::capture::tproxy::{
+    recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option,
+};
 use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::{GeneralSettings, HostList};
@@ -37,6 +41,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -5168,6 +5174,28 @@ fn bind_hijack_udp(bind: SocketAddr) -> Result<UdpSocket> {
             .set_only_v6(true)
             .context("set IPV6_V6ONLY on UDP hijack-dns socket")?;
     }
+    #[cfg(target_os = "linux")]
+    {
+        let (level, original_destination, packet_info, family) = if bind.is_ipv4() {
+            (
+                libc::IPPROTO_IP,
+                libc::IP_RECVORIGDSTADDR,
+                libc::IP_PKTINFO,
+                "IPv4",
+            )
+        } else {
+            (
+                libc::IPPROTO_IPV6,
+                libc::IPV6_RECVORIGDSTADDR,
+                libc::IPV6_RECVPKTINFO,
+                "IPv6",
+            )
+        };
+        set_bool_socket_option(socket.as_raw_fd(), level, original_destination, true)
+            .with_context(|| format!("enable original destination on {family} hijack-dns"))?;
+        set_bool_socket_option(socket.as_raw_fd(), level, packet_info, true)
+            .with_context(|| format!("enable packet info on {family} hijack-dns"))?;
+    }
     socket
         .set_nonblocking(true)
         .context("set hijack-dns UDP socket nonblocking")?;
@@ -5221,8 +5249,8 @@ async fn run_hijack_udp(
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            received = sock.recv_from(&mut buf) => {
-                let (n, peer) = received?;
+            received = recv_hijack_udp(&sock, &mut buf) => {
+                let (req, peer, local_destination) = received?;
                 let span = tracing::error_span!(
                     "data_plane",
                     connection = 0_u64,
@@ -5235,7 +5263,6 @@ async fn run_hijack_udp(
                     span.in_scope(|| debug!("drop hijack DNS query at concurrency limit"));
                     continue;
                 };
-                let req = buf[..n].to_vec();
                 let resolver = Arc::clone(&resolver);
                 let sock = Arc::clone(&sock);
                 tasks.spawn(
@@ -5247,10 +5274,19 @@ async fn run_hijack_udp(
                             MAX_UDP_DNS_PAYLOAD,
                             peer,
                         )
-                        .await
+                            .await
                         {
                             Ok(Some(resp)) => {
-                                let _ = sock.send_to(&resp, peer).await;
+                                if let Err(error) = send_hijack_udp_response(
+                                    &sock,
+                                    local_destination,
+                                    peer,
+                                    &resp,
+                                )
+                                .await
+                                {
+                                    debug!(%error, "send hijack DNS UDP response failed");
+                                }
                             }
                             Ok(None) => {}
                             Err(e) => debug!(error = %e, "hijack dns answer failed"),
@@ -5265,6 +5301,54 @@ async fn run_hijack_udp(
                 }
             }
         }
+    }
+}
+
+async fn recv_hijack_udp(
+    socket: &UdpSocket,
+    scratch: &mut [u8],
+) -> Result<(Vec<u8>, SocketAddr, Option<SocketAddr>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let datagram = recv_tproxy_udp(socket, scratch).await?;
+        return Ok((
+            datagram.payload,
+            datagram.source,
+            Some(
+                datagram
+                    .local_destination
+                    .context("hijack DNS UDP datagram omitted local-destination metadata")?,
+            ),
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (length, peer) = socket.recv_from(scratch).await?;
+        Ok((scratch[..length].to_vec(), peer, None))
+    }
+}
+
+async fn send_hijack_udp_response(
+    socket: &UdpSocket,
+    local_destination: Option<SocketAddr>,
+    peer: SocketAddr,
+    response: &[u8],
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        return send_udp_reply_from(
+            socket,
+            local_destination.context("hijack DNS UDP response omitted its local source")?,
+            peer,
+            response,
+        )
+        .await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = local_destination;
+        socket.send_to(response, peer).await?;
+        Ok(())
     }
 }
 

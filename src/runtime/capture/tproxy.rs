@@ -12,6 +12,8 @@ use serde::Serialize;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::net::IpAddr;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::net::{SocketAddrV4, SocketAddrV6};
@@ -384,6 +386,8 @@ impl TproxyListeners {
 pub(crate) struct TproxyUdpDatagram {
     pub(crate) source: SocketAddr,
     pub(crate) destination: SocketAddr,
+    #[cfg(target_os = "linux")]
+    pub(crate) local_destination: Option<SocketAddr>,
     pub(crate) payload: Vec<u8>,
 }
 
@@ -398,9 +402,13 @@ pub(crate) async fn recv_tproxy_udp(
     }
     #[cfg(target_os = "linux")]
     {
+        let local_port = socket
+            .local_addr()
+            .context("read transparent UDP listener address")?
+            .port();
         let datagram = socket
             .async_io(Interest::READABLE, || {
-                recv_tproxy_udp_now(socket.as_raw_fd(), scratch)
+                recv_tproxy_udp_now(socket.as_raw_fd(), scratch, local_port)
             })
             .await
             .context("receive transparent UDP datagram")?;
@@ -479,6 +487,30 @@ pub(crate) async fn send_tproxy_udp_reply(
             .send(payload)
             .await
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn send_udp_reply_from(
+    socket: &UdpSocket,
+    source: SocketAddr,
+    client: SocketAddr,
+    payload: &[u8],
+) -> Result<()> {
+    ensure!(
+        source.is_ipv4() == client.is_ipv4(),
+        "UDP reply source and client address families differ"
+    );
+    ensure!(
+        source.port() == socket.local_addr()?.port(),
+        "UDP reply source port differs from listener port"
+    );
+    socket
+        .async_io(Interest::WRITABLE, || {
+            send_udp_reply_from_now(socket.as_raw_fd(), source, client, payload)
+        })
+        .await
+        .with_context(|| format!("send UDP reply from {source} to {client}"))?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -561,7 +593,7 @@ fn transparent_socket(domain: Domain, socket_type: Type, protocol: Protocol) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn set_bool_socket_option(
+pub(crate) fn set_bool_socket_option(
     fd: std::os::fd::RawFd,
     level: libc::c_int,
     option: libc::c_int,
@@ -590,6 +622,7 @@ fn set_bool_socket_option(
 fn recv_tproxy_udp_now(
     fd: std::os::fd::RawFd,
     payload: &mut [u8],
+    local_port: u16,
 ) -> std::io::Result<TproxyUdpDatagram> {
     let mut source = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
     let mut control = [0_usize; 32];
@@ -635,6 +668,7 @@ fn recv_tproxy_udp_now(
     // SAFETY: recvmsg initialized msg_name up to msg_namelen on success.
     let source = unsafe { sockaddr_storage(source.assume_init(), message.msg_namelen)? };
     let mut destination = None;
+    let mut local_destination = None;
     // SAFETY: recvmsg populated the control buffer and its recorded length;
     // CMSG_* walks only headers within that buffer.
     unsafe {
@@ -651,7 +685,6 @@ fn recv_tproxy_udp_now(
                         .cast::<libc::sockaddr_in>()
                         .read_unaligned();
                     destination = Some(SocketAddr::V4(sockaddr_in_v4(address)?));
-                    break;
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR)
                     if (*header).cmsg_len as u64
@@ -663,7 +696,36 @@ fn recv_tproxy_udp_now(
                         .cast::<libc::sockaddr_in6>()
                         .read_unaligned();
                     destination = Some(SocketAddr::V6(sockaddr_in_v6(address)?));
-                    break;
+                }
+                (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                    if (*header).cmsg_len as u64
+                        >= u64::from(libc::CMSG_LEN(
+                            std::mem::size_of::<libc::in_pktinfo>() as u32
+                        )) =>
+                {
+                    let packet = libc::CMSG_DATA(header)
+                        .cast::<libc::in_pktinfo>()
+                        .read_unaligned();
+                    local_destination = Some(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::from(u32::from_be(packet.ipi_addr.s_addr))),
+                        local_port,
+                    ));
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                    if (*header).cmsg_len as u64
+                        >= u64::from(libc::CMSG_LEN(
+                            std::mem::size_of::<libc::in6_pktinfo>() as u32
+                        )) =>
+                {
+                    let packet = libc::CMSG_DATA(header)
+                        .cast::<libc::in6_pktinfo>()
+                        .read_unaligned();
+                    local_destination = Some(SocketAddr::V6(SocketAddrV6::new(
+                        Ipv6Addr::from(packet.ipi6_addr.s6_addr),
+                        local_port,
+                        0,
+                        packet.ipi6_ifindex,
+                    )));
                 }
                 _ => {}
             }
@@ -685,8 +747,105 @@ fn recv_tproxy_udp_now(
     Ok(TproxyUdpDatagram {
         source,
         destination,
+        local_destination,
         payload: payload[..read].to_vec(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn send_udp_reply_from_now(
+    fd: std::os::fd::RawFd,
+    source: SocketAddr,
+    client: SocketAddr,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let client = SockAddr::from(client);
+    let mut iovec = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast(),
+        iov_len: payload.len(),
+    };
+    let mut control = [0_usize; 8];
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = client.as_ptr().cast_mut().cast();
+    message.msg_namelen = client.len();
+    message.msg_iov = &raw mut iovec;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: CMSG_SPACE only rounds these fixed ancillary payload sizes up
+    // to the platform alignment and does not dereference memory.
+    let control_length = unsafe {
+        match source {
+            SocketAddr::V4(_) => libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32),
+            SocketAddr::V6(_) => libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32),
+        }
+    };
+    #[cfg(target_env = "musl")]
+    {
+        message.msg_controllen = control_length;
+    }
+    #[cfg(not(target_env = "musl"))]
+    {
+        message.msg_controllen = control_length as usize;
+    }
+
+    // SAFETY: message owns a sufficiently large aligned control buffer and
+    // CMSG_FIRSTHDR returns a header within it while msg_controllen is set.
+    unsafe {
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        if header.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "UDP reply control buffer omitted its first header",
+            ));
+        }
+        match source {
+            SocketAddr::V4(source) => {
+                (*header).cmsg_level = libc::IPPROTO_IP;
+                (*header).cmsg_type = libc::IP_PKTINFO;
+                (*header).cmsg_len =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+                let packet = libc::in_pktinfo {
+                    ipi_ifindex: 0,
+                    ipi_spec_dst: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(source.ip().octets()),
+                    },
+                    ipi_addr: libc::in_addr { s_addr: 0 },
+                };
+                libc::CMSG_DATA(header)
+                    .cast::<libc::in_pktinfo>()
+                    .write_unaligned(packet);
+            }
+            SocketAddr::V6(source) => {
+                (*header).cmsg_level = libc::IPPROTO_IPV6;
+                (*header).cmsg_type = libc::IPV6_PKTINFO;
+                (*header).cmsg_len =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
+                let packet = libc::in6_pktinfo {
+                    ipi6_addr: libc::in6_addr {
+                        s6_addr: source.ip().octets(),
+                    },
+                    ipi6_ifindex: source.scope_id(),
+                };
+                libc::CMSG_DATA(header)
+                    .cast::<libc::in6_pktinfo>()
+                    .write_unaligned(packet);
+            }
+        }
+    }
+
+    // SAFETY: message references initialized destination, payload, and control
+    // buffers that remain live for the duration of sendmsg.
+    let sent = unsafe { libc::sendmsg(fd, &raw const message, 0) };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if usize::try_from(sent).ok() != Some(payload.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "UDP reply sendmsg wrote a partial datagram",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -827,6 +986,32 @@ fn render_nft_script(
             .then_with(|| left.network.cmp(&right.network))
             .then_with(|| right_include.cmp(left_include))
     });
+    let mut ipv6_specific = ipv6.map(|(included, excluded)| {
+        included
+            .iter()
+            .map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    true,
+                )
+            })
+            .chain(excluded.iter().map(|route| {
+                (
+                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
+                    false,
+                )
+            }))
+            .collect::<Vec<_>>()
+    });
+    if let Some(specific) = &mut ipv6_specific {
+        specific.sort_by(|(left, left_include), (right, right_include)| {
+            right
+                .prefix
+                .cmp(&left.prefix)
+                .then_with(|| left.network.cmp(&right.network))
+                .then_with(|| right_include.cmp(left_include))
+        });
+    }
 
     let family = if ipv6.is_some() { "inet" } else { "ip" };
     let mut lines = vec![
@@ -857,30 +1042,8 @@ fn render_nft_script(
         }
     }
     render_tproxy_rules(&mut lines, owner, "0.0.0.0/0", config.port, &mark);
-    if let Some((included, excluded)) = ipv6 {
-        let mut specific = included
-            .iter()
-            .map(|route| {
-                (
-                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
-                    true,
-                )
-            })
-            .chain(excluded.iter().map(|route| {
-                (
-                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
-                    false,
-                )
-            }))
-            .collect::<Vec<_>>();
-        specific.sort_by(|(left, left_include), (right, right_include)| {
-            right
-                .prefix
-                .cmp(&left.prefix)
-                .then_with(|| left.network.cmp(&right.network))
-                .then_with(|| right_include.cmp(left_include))
-        });
-        for (prefix, include) in &specific {
+    if let Some(specific) = &ipv6_specific {
+        for (prefix, include) in specific {
             if *include {
                 render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
             } else {
@@ -899,6 +1062,13 @@ fn render_nft_script(
         format!("        meta skuid {effective_uid} return comment \"{owner}:exclude-owner-uid\""),
     ]);
     render_safe_destination_returns(&mut lines, owner, "output", ipv6.is_some());
+    if config.dns_redirect_port.is_some() {
+        for protocol in ["tcp", "udp"] {
+            lines.push(format!(
+                "        {protocol} dport 53 return comment \"{owner}:dns-bypass-output-tproxy-{protocol}\""
+            ));
+        }
+    }
     for (prefix, include) in &ipv4_specific {
         if *include {
             lines.push(format!(
@@ -910,30 +1080,8 @@ fn render_nft_script(
             ));
         }
     }
-    if let Some((included, excluded)) = ipv6 {
-        let mut specific = included
-            .iter()
-            .map(|route| {
-                (
-                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
-                    true,
-                )
-            })
-            .chain(excluded.iter().map(|route| {
-                (
-                    Ipv6Prefix::from_str(route).expect("capture route is canonical"),
-                    false,
-                )
-            }))
-            .collect::<Vec<_>>();
-        specific.sort_by(|(left, left_include), (right, right_include)| {
-            right
-                .prefix
-                .cmp(&left.prefix)
-                .then_with(|| left.network.cmp(&right.network))
-                .then_with(|| right_include.cmp(left_include))
-        });
-        for (prefix, include) in &specific {
+    if let Some(specific) = &ipv6_specific {
+        for (prefix, include) in specific {
             if *include {
                 lines.push(format!(
                     "        ip6 daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
@@ -957,6 +1105,48 @@ fn render_nft_script(
         "    }".into(),
     ]);
     if let Some(port) = config.dns_redirect_port {
+        lines.extend([
+            "    chain dns_output_redirect {".into(),
+            "        type nat hook output priority dstnat; policy accept;".into(),
+            format!(
+                "        meta skuid {effective_uid} return comment \"{owner}:dns-output-exclude-owner-uid\""
+            ),
+        ]);
+        render_safe_destination_returns(&mut lines, owner, "dns-output", ipv6.is_some());
+        for (prefix, include) in &ipv4_specific {
+            if *include {
+                for protocol in ["tcp", "udp"] {
+                    lines.push(format!(
+                        "        ip daddr {prefix} {protocol} dport 53 redirect to :{port} comment \"{owner}:dns-output-include-{protocol}:{prefix}\""
+                    ));
+                }
+            } else {
+                lines.push(format!(
+                    "        ip daddr {prefix} return comment \"{owner}:dns-output-exclude:{prefix}\""
+                ));
+            }
+        }
+        if let Some(specific) = &ipv6_specific {
+            for (prefix, include) in specific {
+                if *include {
+                    for protocol in ["tcp", "udp"] {
+                        lines.push(format!(
+                            "        ip6 daddr {prefix} {protocol} dport 53 redirect to :{port} comment \"{owner}:dns-output-include-{protocol}:{prefix}\""
+                        ));
+                    }
+                } else {
+                    lines.push(format!(
+                        "        ip6 daddr {prefix} return comment \"{owner}:dns-output-exclude:{prefix}\""
+                    ));
+                }
+            }
+        }
+        for protocol in ["tcp", "udp"] {
+            lines.push(format!(
+                "        {protocol} dport 53 redirect to :{port} comment \"{owner}:dns-output-redirect-{protocol}\""
+            ));
+        }
+        lines.push("    }".into());
         lines.extend([
             "    chain dns_redirect {".into(),
             "        type nat hook prerouting priority dstnat; policy accept;".into(),
@@ -1271,7 +1461,11 @@ mod tests {
 
     #[test]
     fn managed_dns_redirect_bypasses_tproxy_and_uses_owned_nat_chain() {
-        let source = profile("hijack-dns = *:5353");
+        let source = profile(
+            "hijack-dns = *:5353\n\
+             tun-included-routes = 203.0.113.53/32\n\
+             tun-excluded-routes = 203.0.113.0/24",
+        );
         let gateway = GatewayPlan::compile(
             &source,
             &GatewayConfig {
@@ -1295,12 +1489,38 @@ mod tests {
         let script = &report.plan.unwrap().nftables.script;
         let bypass = script.find("tcp dport 53 return").unwrap();
         let tproxy = script.find("tproxy ip to").unwrap();
+        let output = script.find("chain output").unwrap();
+        let output_bypass = script[output..]
+            .find("tcp dport 53 return")
+            .map(|offset| output + offset)
+            .unwrap();
+        let output_capture = script[output..]
+            .find("capture-output-ipv4")
+            .map(|offset| output + offset)
+            .unwrap();
+        let output_nat = script.find("chain dns_output_redirect").unwrap();
         let nat = script.find("chain dns_redirect").unwrap();
         assert!(bypass < tproxy);
-        assert!(tproxy < nat);
+        assert!(output_bypass < output_capture);
+        assert!(tproxy < output_nat);
+        assert!(output_nat < nat);
         assert!(script.contains("tcp dport 53 redirect to :5353"));
         assert!(script.contains("udp dport 53 redirect to :5353"));
         assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
+        let output_nat = &script[output_nat..nat];
+        let owner = output_nat.find("meta skuid 1000 return").unwrap();
+        let local = output_nat.find("fib daddr type local return").unwrap();
+        let include = output_nat
+            .find("dns-output-include-tcp:203.0.113.53/32")
+            .unwrap();
+        let exclude = output_nat
+            .find("dns-output-exclude:203.0.113.0/24")
+            .unwrap();
+        let redirect = output_nat.find("dns-output-redirect-tcp").unwrap();
+        assert!(owner < local);
+        assert!(local < include);
+        assert!(include < exclude);
+        assert!(exclude < redirect);
     }
 
     #[test]

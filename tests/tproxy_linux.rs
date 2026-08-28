@@ -28,6 +28,7 @@ const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
 const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
 const TARGET_DNS_PORT: u16 = 53;
+const DNS_REDIRECT_PORT: u16 = 5353;
 const TARGET_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 77);
 const TARGET_NETWORK: &str = "198.51.100.0/24";
 const TARGET_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x198, 0, 0, 0, 0, 0x77);
@@ -68,7 +69,7 @@ impl TempRoot {
                  mixed-port = 0\n\
                  ipv6 = true\n\
                  ipv6-vif = always\n\
-                 hijack-dns = *:53\n\
+                 hijack-dns = *:53, *:{DNS_REDIRECT_PORT}\n\
                  {excluded}\
                  [Host]\n\
                  gateway.example.test = 192.0.2.1, 2001:db8::1\n\
@@ -163,7 +164,8 @@ impl RuntimeChild {
         mode: &str,
         gateway_interface: &str,
     ) -> Self {
-        let child = Command::new(test_binary::spike_binary())
+        let mut command = Command::new(test_binary::spike_binary());
+        command
             .arg("--cache-dir")
             .arg(root.cache())
             .arg("--state-dir")
@@ -187,7 +189,11 @@ impl RuntimeChild {
                 "2001:db8:201::/64",
                 "--shutdown-deadline",
                 "2",
-            ])
+            ]);
+        if mode == "managed" {
+            command.args(["--tproxy-dns-redirect-port", &DNS_REDIRECT_PORT.to_string()]);
+        }
+        let child = command
             .env("NO_COLOR", "1")
             .env("NO_PROXY", "*")
             .env("no_proxy", "*")
