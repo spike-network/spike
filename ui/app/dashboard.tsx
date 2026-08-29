@@ -36,7 +36,7 @@ import {
   type ControlProfileMutation,
   type ControlProfiles,
   type ControlProvider,
-  type ControlProviderRefreshResult,
+  type ControlProviderRefreshTask,
   type ControlProviders,
   type ControlRouteContext,
   type ControlRouteExplanation,
@@ -980,25 +980,17 @@ export function Dashboard() {
 
   const refreshProviders = async (
     id?: string,
-  ): Promise<{
-    ok: boolean;
-    providers?: ExternalProvider[];
-  }> => {
-    if (!connection) return { ok: false };
-    const result = await mutate<ControlProviderRefreshResult>(
+  ): Promise<ControlProviderRefreshTask | null> => {
+    if (!connection) return null;
+    return mutate<ControlProviderRefreshTask>(
       id ? `refresh-providers:${id}` : "refresh-providers",
       () =>
-        apiFetch<ControlProviderRefreshResult>(
+        apiFetch<ControlProviderRefreshTask>(
           connection,
-          "/spike/providers/refresh",
+          "/spike/provider-refreshes",
           { method: "POST", body: id ? { id } : undefined },
         ),
     );
-    if (result) await loadOverview();
-    return {
-      ok: Boolean(result),
-      providers: result?.providers,
-    };
   };
 
   if (phase === "boot") {
@@ -1317,7 +1309,7 @@ function OverviewView({
   ) => Promise<void>;
   onRefreshProviders: (
     id?: string,
-  ) => Promise<{ ok: boolean; providers?: ExternalProvider[] }>;
+  ) => Promise<ControlProviderRefreshTask | null>;
   onRuntimeChanged: () => Promise<void>;
 }) {
   const { status, connections, metrics } = overview;
@@ -1702,9 +1694,7 @@ function ProviderRefreshPanel({
   refresh: ProviderRefreshStatus;
   busy: string;
   connection: ConnectionConfig;
-  onRefresh: (
-    id?: string,
-  ) => Promise<{ ok: boolean; providers?: ExternalProvider[] }>;
+  onRefresh: (id?: string) => Promise<ControlProviderRefreshTask | null>;
 }) {
   const [open, setOpen] = useState(false);
   const total = refresh.policy_providers + refresh.ruleset_providers;
@@ -1773,9 +1763,7 @@ function ExternalResourcesDialog({
   busy: string;
   connection: ConnectionConfig;
   onClose: () => void;
-  onRefresh: (
-    id?: string,
-  ) => Promise<{ ok: boolean; providers?: ExternalProvider[] }>;
+  onRefresh: (id?: string) => Promise<ControlProviderRefreshTask | null>;
 }) {
   const [providers, setProviders] = useState<ExternalProvider[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -1783,6 +1771,16 @@ function ExternalResourcesDialog({
   const [error, setError] = useState("");
   const [notReadyOnly, setNotReadyOnly] = useState(false);
   const [rowBusy, setRowBusy] = useState("");
+  const taskStorageKey = `spike.eui.provider-refresh-task:${connection.baseUrl}`;
+  const [taskId, setTaskId] = useState<number | null>(() => {
+    try {
+      const value = Number(window.localStorage.getItem(taskStorageKey));
+      return Number.isSafeInteger(value) && value > 0 ? value : null;
+    } catch {
+      return null;
+    }
+  });
+  const [task, setTask] = useState<ControlProviderRefreshTask | null>(null);
   // Force relative-time labels to recompute after a successful update.
   const [clock, setClock] = useState(0);
 
@@ -1811,6 +1809,43 @@ function ExternalResourcesDialog({
   }, [loadProviders]);
 
   useEffect(() => {
+    if (taskId == null) return;
+    let cancelled = false;
+    let timer = 0;
+    const pollTask = async () => {
+      try {
+        const next = await apiFetch<ControlProviderRefreshTask>(
+          connection,
+          `/spike/provider-refreshes/${taskId}`,
+        );
+        if (cancelled) return;
+        setTask(next);
+        setRefreshing(next.status === "running");
+        if (next.status === "running") {
+          timer = window.setTimeout(pollTask, 800);
+          return;
+        }
+        window.localStorage.removeItem(taskStorageKey);
+        setTaskId(null);
+        if (next.status === "failed")
+          setError(next.error ?? "Provider refresh failed");
+        await loadProviders();
+      } catch (err) {
+        if (cancelled) return;
+        window.localStorage.removeItem(taskStorageKey);
+        setTaskId(null);
+        setRefreshing(false);
+        setError(err instanceof Error ? err.message : "Provider task failed");
+      }
+    };
+    void pollTask();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [connection, loadProviders, taskId, taskStorageKey]);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
@@ -1822,58 +1857,26 @@ function ExternalResourcesDialog({
     ? providers.filter((provider) => provider.status !== "ready")
     : providers;
 
-  /** Ensure rows we just refreshed show a last-updated at least as new as `startedUnix`. */
-  const stampRefreshed = (
-    list: ExternalProvider[],
-    id: string | undefined,
-    startedUnix: number,
-  ): ExternalProvider[] =>
-    list.map((provider) => {
-      if (id && provider.id !== id) return provider;
-      const last = provider.last_updated_unix ?? 0;
-      return {
-        ...provider,
-        status: provider.status === "missing" ? "ready" : provider.status,
-        last_updated_unix: Math.max(last, startedUnix),
-      };
-    });
-
   const runRefresh = async (id?: string) => {
     const key = id ?? "*";
-    // Event-handler timestamp; the purity rule flags Date.now() anywhere.
-    // eslint-disable-next-line react-hooks/purity
-    const startedUnix = Math.floor(Date.now() / 1000);
     setRowBusy(key);
     try {
-      const result = await onRefresh(id);
-      if (!result.ok) return;
-      // Prefer refresh response inventory, but always stamp the target row(s)
-      // so "Last updated" cannot stick on a multi-hour-old relative time.
-      if (result.providers && result.providers.length > 0) {
-        setProviders(stampRefreshed(result.providers, id, startedUnix));
-      } else {
-        setProviders((current) => stampRefreshed(current, id, startedUnix));
-      }
-      setClock(Date.now());
-      // Revalidate from GET; stamp again so a stale mtime cannot clobber UI.
-      try {
-        const data = await apiFetch<ControlProviders>(
-          connection,
-          "/spike/providers",
-        );
-        setProviders(stampRefreshed(data.providers, id, startedUnix));
-        setRefreshing(data.refreshing);
-        setClock(Date.now());
-      } catch {
-        // Keep stamped snapshot from the refresh response.
-      }
+      const started = await onRefresh(id);
+      if (!started) return;
+      setTask(started);
+      setTaskId(started.id);
+      setRefreshing(true);
+      window.localStorage.setItem(taskStorageKey, String(started.id));
     } finally {
       setRowBusy("");
     }
   };
 
   const refreshingAll =
-    busy === "refresh-providers" || refreshing || rowBusy === "*";
+    busy === "refresh-providers" ||
+    refreshing ||
+    task?.status === "running" ||
+    rowBusy === "*";
   // Touch so relative "Last updated" strings recompute after Update.
   void clock;
 
@@ -1899,6 +1902,15 @@ function ExternalResourcesDialog({
         </header>
 
         <div className="external-resources-table-wrap">
+          {task && (
+            <p
+              className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}
+            >
+              Refresh task #{task.id}: {task.status}
+              {task.provider_id ? ` · ${task.provider_id}` : " · all providers"}
+              {task.error ? ` · ${task.error}` : ""}
+            </p>
+          )}
           {loading ? (
             <p className="muted-copy">Loading providers…</p>
           ) : error ? (
@@ -2101,6 +2113,105 @@ function policyGroupDomId(name: string) {
   return `policy-group-${encodeURIComponent(name)}`;
 }
 
+type HiddenGroupsMode = "hide" | "smart" | "show";
+type GroupExpandMode = "smart" | "expand-all" | "collapse-all" | "remember";
+
+const HIDDEN_GROUPS_MODE_KEY = "spike.eui.hidden-groups-mode";
+const GROUP_EXPAND_MODE_KEY = "spike.eui.group-expand-mode";
+const GROUP_EXPAND_STATES_KEY = "spike.eui.group-expand-states";
+
+function storedChoice<T extends string>(
+  key: string,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  try {
+    const value = window.localStorage.getItem(key) as T | null;
+    return value && allowed.includes(value) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function storedExpandStates(): Record<string, boolean> {
+  try {
+    const value = JSON.parse(
+      window.localStorage.getItem(GROUP_EXPAND_STATES_KEY) ?? "{}",
+    ) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(
+      Object.entries(value).filter(
+        (entry): entry is [string, boolean] => typeof entry[1] === "boolean",
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function persistChoice(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Private browsing or a locked-down webview may reject persistence.
+  }
+}
+
+function persistExpandStates(states: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(
+      GROUP_EXPAND_STATES_KEY,
+      JSON.stringify(states),
+    );
+  } catch {
+    // Keep the in-memory interaction functional when storage is unavailable.
+  }
+}
+
+function selectedGroupMember(group?: Group): string {
+  return (group?.override_member || group?.selected || "").trim();
+}
+
+function groupsForHiddenMode(groups: Group[], mode: HiddenGroupsMode): Group[] {
+  if (mode === "show") return groups;
+  const byName = new Map(groups.map((group) => [group.name, group]));
+  const visible = new Set(
+    groups.filter((group) => !group.hidden).map((group) => group.name),
+  );
+  if (mode === "smart") {
+    const queue = [...visible];
+    while (queue.length > 0) {
+      const selected = selectedGroupMember(byName.get(queue.pop()!));
+      const child = byName.get(selected);
+      if (!child?.hidden || visible.has(child.name)) continue;
+      visible.add(child.name);
+      queue.push(child.name);
+    }
+  }
+  return groups.filter((group) => visible.has(group.name));
+}
+
+function groupsForSearch(groups: Group[], search: string): Group[] {
+  const needle = search.trim().toLocaleLowerCase();
+  if (!needle) return groups;
+  return groups.flatMap((group) => {
+    if (group.name.toLocaleLowerCase().includes(needle)) return [group];
+    const members = group.members.filter((member) =>
+      member.toLocaleLowerCase().includes(needle),
+    );
+    if (members.length === 0) return [];
+    return [
+      {
+        ...group,
+        members,
+        member_info: group.member_info?.filter((info) =>
+          members.includes(info.name),
+        ),
+      },
+    ];
+  });
+}
+
 function GroupsView({
   groups,
   probeResults,
@@ -2120,7 +2231,17 @@ function GroupsView({
   onTest: (group: string, member?: string) => Promise<void>;
   onCancel: (task: GroupTestTask) => Promise<void>;
 }) {
-  const [showHidden, setShowHidden] = useState(false);
+  const [hiddenMode, setHiddenMode] = useState<HiddenGroupsMode>(() =>
+    storedChoice(HIDDEN_GROUPS_MODE_KEY, ["hide", "smart", "show"], "hide"),
+  );
+  const [expandMode, setExpandMode] = useState<GroupExpandMode>(() =>
+    storedChoice(
+      GROUP_EXPAND_MODE_KEY,
+      ["smart", "expand-all", "collapse-all", "remember"],
+      "smart",
+    ),
+  );
+  const [search, setSearch] = useState("");
   const [focusRequest, setFocusRequest] = useState<{
     name: string;
     token: number;
@@ -2128,9 +2249,17 @@ function GroupsView({
   const [activeJump, setActiveJump] = useState<string | null>(null);
   const toolbarRef = useRef<HTMLElement>(null);
   const hiddenCount = groups.filter((group) => group.hidden === true).length;
-  const visibleGroups = showHidden
-    ? groups
-    : groups.filter((group) => group.hidden !== true);
+  const hiddenFilteredGroups = groupsForHiddenMode(groups, hiddenMode);
+  const visibleGroups = groupsForSearch(hiddenFilteredGroups, search);
+
+  const updateHiddenMode = (mode: HiddenGroupsMode) => {
+    setHiddenMode(mode);
+    persistChoice(HIDDEN_GROUPS_MODE_KEY, mode);
+  };
+  const updateExpandMode = (mode: GroupExpandMode) => {
+    setExpandMode(mode);
+    persistChoice(GROUP_EXPAND_MODE_KEY, mode);
+  };
 
   // Keep card scroll offset in sync with the sticky toolbar height so jumps
   // and free scrolling never hide a group header under the chip bar.
@@ -2153,7 +2282,7 @@ function GroupsView({
       observer.disconnect();
       document.documentElement.style.removeProperty("--group-toolbar-offset");
     };
-  }, [visibleGroups.length, showHidden]);
+  }, [visibleGroups.length, hiddenMode, search]);
 
   const jumpToGroup = (name: string) => {
     setActiveJump(name);
@@ -2172,23 +2301,51 @@ function GroupsView({
       >
         <div className="group-toolbar-top">
           <div>
-            <strong>
-              {showHidden ? "All policy groups" : "Visible policy groups"}
-            </strong>
+            <strong>Policy groups</strong>
             <span>
               {visibleGroups.length} shown
               {hiddenCount > 0 ? ` · ${hiddenCount} hidden by profile` : ""}
             </span>
           </div>
-          <label className="visibility-toggle">
-            <input
-              type="checkbox"
-              checked={showHidden}
-              disabled={hiddenCount === 0}
-              onChange={(event) => setShowHidden(event.target.checked)}
-            />
-            <span>Show all groups</span>
-          </label>
+          <div className="group-toolbar-controls">
+            <label>
+              <span>Search</span>
+              <input
+                type="search"
+                value={search}
+                placeholder="Group or member"
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </label>
+            <label>
+              <span>Hidden</span>
+              <select
+                value={hiddenMode}
+                disabled={hiddenCount === 0}
+                onChange={(event) =>
+                  updateHiddenMode(event.target.value as HiddenGroupsMode)
+                }
+              >
+                <option value="hide">Hide</option>
+                <option value="smart">Smart</option>
+                <option value="show">Show all</option>
+              </select>
+            </label>
+            <label>
+              <span>Expand</span>
+              <select
+                value={expandMode}
+                onChange={(event) =>
+                  updateExpandMode(event.target.value as GroupExpandMode)
+                }
+              >
+                <option value="smart">Smart</option>
+                <option value="expand-all">Expand all</option>
+                <option value="collapse-all">Collapse all</option>
+                <option value="remember">Remember</option>
+              </select>
+            </label>
+          </div>
         </div>
         {visibleGroups.length > 0 && (
           <nav className="group-jump-list" aria-label="Jump to policy group">
@@ -2222,14 +2379,19 @@ function GroupsView({
         tasks={tasks}
         busy={busy}
         focusRequest={focusRequest}
+        expandMode={expandMode}
+        searchActive={search.trim().length > 0}
+        onExpandModeChange={updateExpandMode}
         onSelect={onSelect}
         onAuto={onAuto}
         onTest={onTest}
         onCancel={onCancel}
         emptyMessage={
-          hiddenCount > 0
-            ? "All policy groups are hidden by the active profile. Use Show all groups to manage them."
-            : "No policy groups in the active profile."
+          search.trim()
+            ? "No policy group or member matches this search."
+            : hiddenCount > 0
+              ? "No policy groups are visible in this hidden-group mode."
+              : "No policy groups in the active profile."
         }
       />
     </div>
@@ -2243,6 +2405,9 @@ function GroupGrid({
   tasks,
   busy,
   focusRequest,
+  expandMode,
+  searchActive,
+  onExpandModeChange,
   onSelect,
   onAuto,
   onTest,
@@ -2256,15 +2421,17 @@ function GroupGrid({
   tasks: Record<string, GroupTestTask>;
   busy: string;
   focusRequest: { name: string; token: number } | null;
+  expandMode: GroupExpandMode;
+  searchActive: boolean;
+  onExpandModeChange: (mode: GroupExpandMode) => void;
   onSelect: (group: string, member: string) => Promise<void>;
   onAuto: (group: string) => Promise<void>;
   onTest: (group: string, member?: string) => Promise<void>;
   onCancel: (task: GroupTestTask) => Promise<void>;
   emptyMessage: string;
 }) {
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
-    {},
-  );
+  const [expandedGroups, setExpandedGroups] =
+    useState<Record<string, boolean>>(storedExpandStates);
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const groupLayoutKey = groups.map((group) => group.name).join("\u0000");
@@ -2458,8 +2625,15 @@ function GroupGrid({
         const selectionBusy =
           busy.startsWith(`select:${group.name}:`) ||
           busy === `auto:${group.name}`;
-        const expanded =
-          expandedGroups[group.name] ?? group.members.length <= 8;
+        const expanded = searchActive
+          ? true
+          : expandMode === "expand-all"
+            ? true
+            : expandMode === "collapse-all"
+              ? false
+              : expandMode === "remember"
+                ? (expandedGroups[group.name] ?? group.members.length <= 8)
+                : group.members.length <= 8;
         const resultMap = new Map(
           (probeResults[group.name] ?? []).map((result) => [
             result.member,
@@ -2485,12 +2659,12 @@ function GroupGrid({
                 type="button"
                 aria-expanded={expanded}
                 aria-controls={`group-members-${group.name}`}
-                onClick={() =>
-                  setExpandedGroups((current) => ({
-                    ...current,
-                    [group.name]: !expanded,
-                  }))
-                }
+                onClick={() => {
+                  const next = { ...expandedGroups, [group.name]: !expanded };
+                  setExpandedGroups(next);
+                  persistExpandStates(next);
+                  if (expandMode !== "remember") onExpandModeChange("remember");
+                }}
               >
                 <span className="group-chevron" aria-hidden="true" />
                 <div className="group-heading">

@@ -218,6 +218,27 @@ export interface ControlProviderRefreshResult {
   providers?: ControlProvider[];
 }
 
+export type ControlProviderRefreshTaskStatus =
+  "running" | "succeeded" | "failed";
+
+export interface ControlProviderRefreshItem {
+  provider_id: string;
+  status: "pending" | "succeeded" | "failed" | "skipped";
+  error?: string;
+}
+
+export interface ControlProviderRefreshTask {
+  schema_version: number;
+  id: number;
+  status: ControlProviderRefreshTaskStatus;
+  provider_id?: string;
+  started_at_unix_ms: number;
+  completed_at_unix_ms?: number;
+  revision?: number;
+  error?: string;
+  provider_results: ControlProviderRefreshItem[];
+}
+
 export interface ControlTrafficMetrics {
   upload_bytes_total: number;
   download_bytes_total: number;
