@@ -341,8 +341,14 @@ struct KernelPlan {
 }
 
 impl KernelPlan {
-    fn compile(root: &TempRoot, port: u16, gateway_interface: &str) -> Self {
-        let output = Command::new(test_binary::spike_binary())
+    fn compile(
+        root: &TempRoot,
+        port: u16,
+        dns_redirect_port: Option<u16>,
+        gateway_interface: &str,
+    ) -> Self {
+        let mut command = Command::new(test_binary::spike_binary());
+        command
             .arg("--cache-dir")
             .arg(root.cache())
             .arg("--state-dir")
@@ -363,9 +369,11 @@ impl KernelPlan {
                 "--gateway-client-cidr",
                 "2001:db8:201::/64",
                 "--json",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        if let Some(port) = dns_redirect_port {
+            command.args(["--dns-redirect-port", &port.to_string()]);
+        }
+        let output = command.output().unwrap();
         assert_output_ok("tproxy-plan", &output);
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["ok"], true, "invalid TPROXY report: {report}");
@@ -1026,7 +1034,12 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     root.write_profile(peer, false);
     let api_port = reserve_port();
     let tproxy_port = reserve_port();
-    let plan = KernelPlan::compile(&root, tproxy_port, &gateway_interface);
+    let plan = KernelPlan::compile(
+        &root,
+        tproxy_port,
+        Some(DNS_REDIRECT_PORT),
+        &gateway_interface,
+    );
     plan.assert_absent();
 
     let managed = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed", &gateway_interface);
@@ -1068,8 +1081,12 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
 
     let manual = RuntimeChild::spawn(&root, api_port, tproxy_port, "manual", &gateway_interface);
     plan.assert_absent();
-    let external =
-        ExternalPlanGuard::apply(KernelPlan::compile(&root, tproxy_port, &gateway_interface));
+    let external = ExternalPlanGuard::apply(KernelPlan::compile(
+        &root,
+        tproxy_port,
+        None,
+        &gateway_interface,
+    ));
     run_unprivileged_client("manual");
     let manual_output = manual.terminate();
     assert_output_ok("manual TPROXY SIGTERM", &manual_output);
