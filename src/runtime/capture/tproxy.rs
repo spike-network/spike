@@ -1149,7 +1149,10 @@ fn render_nft_script(
         lines.push("    }".into());
         lines.extend([
             "    chain dns_redirect {".into(),
-            "        type nat hook prerouting priority dstnat; policy accept;".into(),
+            // Redirect DNS before the mangle-priority TPROXY chain. A later
+            // prerouting NAT hook can discard the transparent socket assigned
+            // by TPROXY even when the packet itself is not redirected.
+            "        type nat hook prerouting priority mangle - 1; policy accept;".into(),
         ]);
         render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), false);
         for protocol in ["tcp", "udp"] {
@@ -1506,6 +1509,7 @@ mod tests {
         assert!(output_nat < nat);
         assert!(script.contains("tcp dport 53 redirect to :5353"));
         assert!(script.contains("udp dport 53 redirect to :5353"));
+        assert!(script.contains("type nat hook prerouting priority mangle - 1; policy accept;"));
         assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
         let output_nat = &script[output_nat..nat];
         let owner = output_nat.find("meta skuid 1000 return").unwrap();
