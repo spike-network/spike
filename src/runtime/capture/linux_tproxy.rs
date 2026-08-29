@@ -165,6 +165,26 @@ pub(crate) struct LinuxTproxyManager {
 }
 
 impl LinuxTproxyManager {
+    pub(crate) fn recover_owned_state(profile_path: &Path, state_root: &Path) -> Result<bool> {
+        #[cfg(not(target_os = "linux"))]
+        bail!("Linux TPROXY recovery is supported only on Linux");
+        #[cfg(target_os = "linux")]
+        {
+            let namespace_inode = network_namespace_inode()?;
+            let effective_uid = effective_uid();
+            let state_path =
+                tproxy_state_path(profile_path, state_root, namespace_inode, effective_uid);
+            let _state_lock = acquire_state_lock(&state_path)?;
+            recover_tproxy_state(
+                profile_path,
+                &state_path,
+                namespace_inode,
+                effective_uid,
+                &SystemTproxyOps,
+            )
+        }
+    }
+
     pub(crate) fn activate(
         profile_path: &Path,
         state_root: &Path,
@@ -300,58 +320,18 @@ impl LinuxTproxyManager {
     }
 
     fn recover_stale(&mut self) -> Result<()> {
-        let Some(journal) = read_journal(&self.state_path)? else {
-            return Ok(());
-        };
-        ensure!(
-            journal.namespace_inode == self.namespace_inode,
-            "TPROXY recovery journal belongs to network namespace inode {}, current is {}",
-            journal.namespace_inode,
-            self.namespace_inode
-        );
-        ensure!(
-            journal.effective_uid == self.effective_uid,
-            "TPROXY recovery journal belongs to uid {}, current is {}",
-            journal.effective_uid,
-            self.effective_uid
-        );
-        journal
-            .resources
-            .validate(&self.profile_path, self.effective_uid)?;
-        self.delete_resources(&journal.resources).with_context(|| {
-            format!(
-                "recover stale TPROXY state from {}",
-                self.state_path.display()
-            )
-        })?;
-        remove_state_file(&self.state_path)?;
-        tracing::warn!(
-            profile = %self.profile_path.display(),
-            owner = %journal.resources.owner,
-            journal = %self.state_path.display(),
-            "recovered stale Linux TPROXY plan"
-        );
+        recover_tproxy_state(
+            &self.profile_path,
+            &self.state_path,
+            self.namespace_inode,
+            self.effective_uid,
+            self.ops.as_ref(),
+        )?;
         Ok(())
     }
 
     fn delete_resources(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        let mut first_error = None;
-        for result in [
-            self.ops.delete_table(resources),
-            self.ops.delete_rule(resources),
-            self.ops.delete_route(resources),
-        ] {
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        delete_tproxy_resources(self.ops.as_ref(), resources)
     }
 
     fn write_journal(&self, resources: &ManagedTproxyResources) -> Result<()> {
@@ -364,6 +344,61 @@ impl LinuxTproxyManager {
                 resources: resources.clone(),
             },
         )
+    }
+}
+
+fn recover_tproxy_state(
+    profile_path: &Path,
+    state_path: &Path,
+    namespace_inode: u64,
+    effective_uid: u32,
+    ops: &dyn TproxyOps,
+) -> Result<bool> {
+    let Some(journal) = read_journal(state_path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        journal.namespace_inode == namespace_inode,
+        "TPROXY recovery journal belongs to network namespace inode {}, current is {}",
+        journal.namespace_inode,
+        namespace_inode
+    );
+    ensure!(
+        journal.effective_uid == effective_uid,
+        "TPROXY recovery journal belongs to uid {}, current is {}",
+        journal.effective_uid,
+        effective_uid
+    );
+    journal.resources.validate(profile_path, effective_uid)?;
+    delete_tproxy_resources(ops, &journal.resources)
+        .with_context(|| format!("recover stale TPROXY state from {}", state_path.display()))?;
+    remove_state_file(state_path)?;
+    tracing::warn!(
+        profile = %profile_path.display(),
+        owner = %journal.resources.owner,
+        journal = %state_path.display(),
+        "recovered stale Linux TPROXY plan"
+    );
+    Ok(true)
+}
+
+fn delete_tproxy_resources(ops: &dyn TproxyOps, resources: &ManagedTproxyResources) -> Result<()> {
+    let mut first_error = None;
+    for result in [
+        ops.delete_table(resources),
+        ops.delete_rule(resources),
+        ops.delete_route(resources),
+    ] {
+        if let Err(error) = result
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(())
     }
 }
 

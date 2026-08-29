@@ -4,16 +4,17 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use spike_core::profile::{ParseOptions, Profile, Severity, ValidateOptions, validate};
 use spike_core::runtime::{
-    CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport, CompatReport,
-    ControlApiClient, ControlAuth, ControlClientError, ControlConnectionKill, ControlConnections,
-    ControlDnsFlush, ControlDnsQuery, ControlFailureKind, ControlGroupSelection, ControlGroupTest,
-    ControlGroups, ControlOutbound, ControlOutboundRequest, ControlPolicies, ControlReload,
-    ControlReloadPreview, ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig,
-    ControlStatus, ControlThroughputDirection, ControlThroughputTestRequest,
-    ControlThroughputTestStatus, ControlThroughputTestTask, DEFAULT_CONTROL_SOCKET_MODE,
-    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
-    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport,
+    CaptureRecoveryReport, CompatReport, ControlApiClient, ControlAuth, ControlClientError,
+    ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlDnsQuery,
+    ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups, ControlOutbound,
+    ControlOutboundRequest, ControlPolicies, ControlReload, ControlReloadPreview,
+    ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig, ControlStatus,
+    ControlThroughputDirection, ControlThroughputTestRequest, ControlThroughputTestStatus,
+    ControlThroughputTestTask, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
+    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
+    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
@@ -151,6 +152,15 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-plan report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recover journaled Linux capture resources after an abnormal exit
+    CaptureRecover {
+        /// Exact Profile path used by the managed runtime
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Print the stable capture-recovery report as JSON
         #[arg(long)]
         json: bool,
     },
@@ -1270,6 +1280,15 @@ fn run() -> Result<ExitCode> {
                 ExitCode::from(1)
             })
         }
+        Commands::CaptureRecover { file, json } => {
+            let report = spike_core::runtime::recover_linux_capture(&file, &directories.state_dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_capture_recovery_report(&report);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::TproxyPlan {
             file,
             port,
@@ -2149,6 +2168,19 @@ fn print_capture_plan_report(report: &CapturePlanReport) {
             issue.key, issue.line, issue.value, issue.message
         );
     }
+}
+
+fn print_capture_recovery_report(report: &CaptureRecoveryReport) {
+    println!(
+        "capture-recover: {}",
+        if report.recovered {
+            "RECOVERED"
+        } else {
+            "NO OWNED STATE"
+        }
+    );
+    println!("tun-routes: {}", report.tun_routes.as_str());
+    println!("tproxy: {}", report.tproxy.as_str());
 }
 
 fn print_tproxy_plan_report(report: &TproxyPlanReport) {

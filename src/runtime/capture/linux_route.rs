@@ -537,6 +537,26 @@ pub(crate) struct LinuxRouteManager {
 }
 
 impl LinuxRouteManager {
+    pub(crate) fn recover_owned_state(profile_path: &Path, state_root: &Path) -> Result<bool> {
+        #[cfg(not(target_os = "linux"))]
+        bail!("Linux TUN route recovery is supported only on Linux");
+        #[cfg(target_os = "linux")]
+        {
+            let namespace_inode = network_namespace_inode()?;
+            let effective_uid = effective_uid();
+            let state_path =
+                route_state_path(profile_path, state_root, namespace_inode, effective_uid);
+            let _state_lock = acquire_state_lock(&state_path)?;
+            recover_route_state(
+                profile_path,
+                &state_path,
+                namespace_inode,
+                effective_uid,
+                &IpRouteOps,
+            )
+        }
+    }
+
     pub(crate) fn activate(
         profile_path: &Path,
         state_root: &Path,
@@ -692,42 +712,13 @@ impl LinuxRouteManager {
     }
 
     fn recover_stale(&mut self) -> Result<()> {
-        let Some(journal) = read_journal(&self.state_path)? else {
-            return Ok(());
-        };
-        ensure!(
-            journal.namespace_inode == self.namespace_inode,
-            "route recovery journal belongs to network namespace inode {}, current is {}",
-            journal.namespace_inode,
-            self.namespace_inode
-        );
-        ensure!(
-            journal.effective_uid == self.effective_uid,
-            "route recovery journal belongs to uid {}, current is {}",
-            journal.effective_uid,
-            self.effective_uid
-        );
-        for object in &journal.objects {
-            object.validate()?;
-            if let ManagedObject::UidRule {
-                uid_start, uid_end, ..
-            } = object
-            {
-                ensure!(
-                    *uid_start == self.effective_uid && *uid_end == self.effective_uid,
-                    "route recovery journal contains a foreign UID rule"
-                );
-            }
-        }
-        self.delete_objects(&journal.objects)
-            .with_context(|| format!("recover stale routes from {}", self.state_path.display()))?;
-        remove_state_file(&self.state_path)?;
-        tracing::warn!(
-            profile = %self.profile_path.display(),
-            journal = %self.state_path.display(),
-            objects = journal.objects.len(),
-            "recovered stale Linux route plan"
-        );
+        recover_route_state(
+            &self.profile_path,
+            &self.state_path,
+            self.namespace_inode,
+            self.effective_uid,
+            self.ops.as_ref(),
+        )?;
         Ok(())
     }
 
@@ -739,19 +730,7 @@ impl LinuxRouteManager {
     }
 
     fn delete_objects(&self, objects: &[ManagedObject]) -> Result<()> {
-        let mut first_error = None;
-        for object in objects.iter().rev() {
-            if let Err(error) = self.ops.delete(object)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        delete_route_objects(self.ops.as_ref(), objects)
     }
 
     fn write_journal(&self, objects: &[ManagedObject]) -> Result<()> {
@@ -764,6 +743,68 @@ impl LinuxRouteManager {
                 objects: objects.to_vec(),
             },
         )
+    }
+}
+
+fn recover_route_state(
+    profile_path: &Path,
+    state_path: &Path,
+    namespace_inode: u64,
+    effective_uid: u32,
+    ops: &dyn RouteOps,
+) -> Result<bool> {
+    let Some(journal) = read_journal(state_path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        journal.namespace_inode == namespace_inode,
+        "route recovery journal belongs to network namespace inode {}, current is {}",
+        journal.namespace_inode,
+        namespace_inode
+    );
+    ensure!(
+        journal.effective_uid == effective_uid,
+        "route recovery journal belongs to uid {}, current is {}",
+        journal.effective_uid,
+        effective_uid
+    );
+    for object in &journal.objects {
+        object.validate()?;
+        if let ManagedObject::UidRule {
+            uid_start, uid_end, ..
+        } = object
+        {
+            ensure!(
+                *uid_start == effective_uid && *uid_end == effective_uid,
+                "route recovery journal contains a foreign UID rule"
+            );
+        }
+    }
+    delete_route_objects(ops, &journal.objects)
+        .with_context(|| format!("recover stale routes from {}", state_path.display()))?;
+    remove_state_file(state_path)?;
+    tracing::warn!(
+        profile = %profile_path.display(),
+        journal = %state_path.display(),
+        objects = journal.objects.len(),
+        "recovered stale Linux route plan"
+    );
+    Ok(true)
+}
+
+fn delete_route_objects(ops: &dyn RouteOps, objects: &[ManagedObject]) -> Result<()> {
+    let mut first_error = None;
+    for object in objects.iter().rev() {
+        if let Err(error) = ops.delete(object)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(())
     }
 }
 

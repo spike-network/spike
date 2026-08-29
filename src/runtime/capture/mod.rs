@@ -5,6 +5,7 @@ pub(crate) mod linux_route;
 pub(crate) mod linux_tproxy;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_route;
+mod recovery;
 pub(crate) mod route_manager;
 pub(crate) mod tproxy;
 pub(crate) mod tproxy_udp;
@@ -21,6 +22,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Version of the machine-readable capture-plan contract.
 pub const CAPTURE_PLAN_SCHEMA_VERSION: u32 = 1;
+
+pub use recovery::{
+    CAPTURE_RECOVERY_SCHEMA_VERSION, CaptureRecoveryReport, CaptureRecoveryStatus,
+    recover_linux_capture,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CapturePlanReport {

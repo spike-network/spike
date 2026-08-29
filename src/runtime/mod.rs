@@ -77,8 +77,10 @@ pub use capture::tun::{
     TunDeviceConfig, TunIpv4Address, TunIpv6Address,
 };
 pub use capture::{
-    CAPTURE_PLAN_SCHEMA_VERSION, CaptureGatewayPlan, CaptureIpv4Plan, CaptureIpv6Mode,
-    CaptureIpv6Plan, CaptureNetworkScope, CapturePlan, CapturePlanIssue, CapturePlanReport,
+    CAPTURE_PLAN_SCHEMA_VERSION, CAPTURE_RECOVERY_SCHEMA_VERSION, CaptureGatewayPlan,
+    CaptureIpv4Plan, CaptureIpv6Mode, CaptureIpv6Plan, CaptureNetworkScope, CapturePlan,
+    CapturePlanIssue, CapturePlanReport, CaptureRecoveryReport, CaptureRecoveryStatus,
+    recover_linux_capture,
 };
 pub use control::client::{
     CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DEVICE_SCHEMA_VERSION, CONTROL_DNS_SCHEMA_VERSION,
