@@ -145,6 +145,49 @@ button:disabled {
   display: grid;
   gap: 18px;
 }
+.language-switcher {
+  display: grid;
+  gap: 7px;
+}
+.language-switcher-label {
+  color: #6f7b74;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.language-switcher-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  background: #121714;
+  border: 1px solid #303834;
+  border-radius: 6px;
+}
+.language-switcher button {
+  min-height: 30px;
+  padding: 0 9px;
+  color: #839088;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 800;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.language-switcher button:hover {
+  color: white;
+}
+.language-switcher button:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 1px;
+}
+.language-switcher button.active {
+  color: #111513;
+  background: var(--lime);
+}
 .connection-state {
   display: flex;
   gap: 10px;
@@ -2169,12 +2212,21 @@ td small {
     #111513;
 }
 .gate-card {
+  position: relative;
   width: min(100%, 590px);
   padding: 37px;
   background: #191f1c;
   border: 1px solid #303834;
   border-radius: 10px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.3);
+}
+.gate-card > .language-switcher.compact {
+  position: absolute;
+  top: 24px;
+  right: 24px;
+}
+.language-switcher.compact .language-switcher-options {
+  grid-template-columns: auto auto;
 }
 .gate-card .brand {
   margin-bottom: 60px;
@@ -2473,8 +2525,12 @@ td small {
   .sidebar-foot {
     margin-top: 16px;
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
+  }
+  .sidebar-foot .language-switcher {
+    min-width: 128px;
   }
   .main-panel {
     padding: 0 16px 38px;
@@ -2534,6 +2590,10 @@ td small {
   }
   .gate-card {
     padding: 28px;
+  }
+  .gate-card > .language-switcher.compact {
+    top: 18px;
+    right: 18px;
   }
   .login-row {
     grid-template-columns: 1fr;

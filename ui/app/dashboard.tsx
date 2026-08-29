@@ -62,6 +62,7 @@ import {
   reconnectDelay,
   routeExplainRequest,
 } from "@/lib/spike-api";
+import { LanguageSwitcher } from "./i18n";
 
 // UI-facing aliases for the upstream types; shapes match the old BFF exactly.
 type ExternalProvider = ControlProvider;
@@ -997,6 +998,7 @@ export function Dashboard() {
     return (
       <main className="gate-shell">
         <div className="gate-card loading-card" aria-live="polite">
+          <LanguageSwitcher compact />
           <Brand />
           <div className="loading-line" />
           <p>Opening the control console…</p>
@@ -1009,6 +1011,7 @@ export function Dashboard() {
     return (
       <main className="gate-shell">
         <section className="gate-card">
+          <LanguageSwitcher compact />
           <Brand />
           <div className="gate-copy">
             <p className="eyebrow">LOCAL MANAGEMENT PLANE</p>
@@ -1111,6 +1114,7 @@ export function Dashboard() {
           />
         </nav>
         <div className="sidebar-foot">
+          <LanguageSwitcher />
           <div className={`connection-state ${error ? "is-offline" : ""}`}>
             <span className="status-light" />
             <div>
