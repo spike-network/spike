@@ -5311,7 +5311,7 @@ async fn recv_hijack_udp(
     #[cfg(target_os = "linux")]
     {
         let datagram = recv_tproxy_udp(socket, scratch).await?;
-        return Ok((
+        Ok((
             datagram.payload,
             datagram.source,
             Some(
@@ -5319,7 +5319,7 @@ async fn recv_hijack_udp(
                     .local_destination
                     .context("hijack DNS UDP datagram omitted local-destination metadata")?,
             ),
-        ));
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
