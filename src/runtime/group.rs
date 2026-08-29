@@ -2697,7 +2697,7 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
     }
 
-    /// Apply probe-driven selection for url-test / fallback / smart.
+    /// Apply probe-driven selection for url-test / fallback / load-balance / smart.
     /// Returns true when the active route for the group changed.
     async fn finalize_auto_group_selection(&self, group: &GroupDef) -> bool {
         match group.kind {
@@ -2706,15 +2706,28 @@ impl PolicyEngine {
                     let state = self.state.read().await;
                     group_has_probe_samples(group, &state)
                 };
-                if has_samples
-                    && let Some(winner) = self.url_test_dial_order(group).await.first().cloned()
-                {
+                if !has_samples {
+                    return false;
+                }
+
+                let mut state = self.state.write().await;
+                Self::reapply_completed_probe_batch(group, &mut state);
+                drop(state);
+
+                if let Some(winner) = self.url_test_dial_order(group).await.first().cloned() {
                     self.set_url_test_winner(&group.name, &winner).await
                 } else {
                     false
                 }
             }
             GroupKind::Fallback => self.finalize_fallback_probe_health(group).await,
+            GroupKind::LoadBalance => {
+                let mut state = self.state.write().await;
+                if group_has_probe_samples(group, &state) {
+                    Self::reapply_completed_probe_batch(group, &mut state);
+                }
+                false
+            }
             GroupKind::Smart => {
                 if let Some(winner) = {
                     let state = self.state.read().await;
@@ -2732,24 +2745,8 @@ impl PolicyEngine {
         }
     }
 
-    /// Reapply the completed probe batch after concurrent live dials have had
-    /// a chance to update health. The explicit batch is authoritative at its
-    /// completion point; later dials may still recover a member normally.
-    async fn finalize_fallback_probe_health(&self, group: &GroupDef) -> bool {
-        let mut state = self.state.write().await;
-        let selected = |state: &GroupRuntimeState| {
-            group
-                .members
-                .iter()
-                .find(|member| group_member_is_available(group, state, member))
-                .cloned()
-                .or_else(|| group.members.first().cloned())
-                .or_else(|| group.default_member.clone())
-        };
-        let previous = selected(&state);
-        let override_active = state.selected.contains_key(&group.name);
+    fn reapply_completed_probe_batch(group: &GroupDef, state: &mut GroupRuntimeState) {
         let checked_at = Instant::now();
-
         for member in group.members.iter().chain(group.default_member.iter()) {
             let key = health_key(&group.name, member);
             let Some(snapshot) = state
@@ -2769,6 +2766,25 @@ impl PolicyEngine {
                 health.fail_streak = health.fail_streak.max(1);
             }
         }
+    }
+
+    /// Reapply the completed probe batch after concurrent live dials have had
+    /// a chance to update health. The explicit batch is authoritative at its
+    /// completion point; later dials may still recover a member normally.
+    async fn finalize_fallback_probe_health(&self, group: &GroupDef) -> bool {
+        let mut state = self.state.write().await;
+        let selected = |state: &GroupRuntimeState| {
+            group
+                .members
+                .iter()
+                .find(|member| group_member_is_available(group, state, member))
+                .cloned()
+                .or_else(|| group.members.first().cloned())
+                .or_else(|| group.default_member.clone())
+        };
+        let previous = selected(&state);
+        let override_active = state.selected.contains_key(&group.name);
+        Self::reapply_completed_probe_batch(group, &mut state);
 
         let current = selected(&state);
         let active_changed = !override_active && previous != current;
@@ -11239,6 +11255,95 @@ B = select, DIRECT, REJECT
         assert_eq!(engine.current_override("Home").await.as_deref(), Some("A"));
         assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
         assert!(!engine.state.read().await.health[&health_key("Home", "A")].alive);
+    }
+
+    #[tokio::test]
+    async fn url_test_reapplies_probe_batch_before_selecting_winner() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = http, 127.0.0.1, 10001\n\
+             B = http, 127.0.0.1, 10002\n\
+             [Proxy Group]\n\
+             Auto = url-test, A, B\n",
+        );
+        let group = engine.table().find_group("Auto").unwrap().clone();
+
+        engine
+            .record_probe_snapshot(
+                &group,
+                "A",
+                GroupProbeSnapshot {
+                    ok: false,
+                    latency_ms: Some(500),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        engine
+            .record_probe_snapshot(
+                &group,
+                "B",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(8),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        engine.mark_alive("Auto", "A", Some(1)).await;
+        engine.mark_alive("Auto", "B", Some(8)).await;
+
+        engine.finalize_group_test(&group).await;
+
+        assert_eq!(engine.current_selection("Auto").await.as_deref(), Some("B"));
+        let state = engine.state.read().await;
+        assert!(!state.health[&health_key("Auto", "A")].alive);
+        assert!(state.health[&health_key("Auto", "B")].alive);
+    }
+
+    #[tokio::test]
+    async fn load_balance_reapplies_probe_batch_before_building_candidate_pool() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = http, 127.0.0.1, 10001\n\
+             B = http, 127.0.0.1, 10002\n\
+             [Proxy Group]\n\
+             Pool = load-balance, A, B\n",
+        );
+        let group = engine.table().find_group("Pool").unwrap().clone();
+
+        engine
+            .record_probe_snapshot(
+                &group,
+                "A",
+                GroupProbeSnapshot {
+                    ok: false,
+                    latency_ms: Some(500),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        engine
+            .record_probe_snapshot(
+                &group,
+                "B",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(8),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        engine.mark_alive("Pool", "A", Some(1)).await;
+        engine.mark_alive("Pool", "B", Some(8)).await;
+
+        engine.finalize_group_test(&group).await;
+
+        let state = engine.state.read().await;
+        assert!(!state.health[&health_key("Pool", "A")].alive);
+        assert!(state.health[&health_key("Pool", "B")].alive);
+        drop(state);
+        assert_eq!(engine.alive_members(&group).await, vec!["B"]);
     }
 
     #[tokio::test]
