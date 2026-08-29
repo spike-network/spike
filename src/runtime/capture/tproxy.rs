@@ -1022,12 +1022,8 @@ fn render_nft_script(
     ];
     render_safe_destination_returns(&mut lines, owner, "prerouting", ipv6.is_some());
     render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), true);
-    if config.dns_redirect_port.is_some() {
-        for protocol in ["tcp", "udp"] {
-            lines.push(format!(
-                "        {protocol} dport 53 return comment \"{owner}:dns-bypass-tproxy-{protocol}\""
-            ));
-        }
+    if let Some(port) = config.dns_redirect_port {
+        render_dns_tproxy_rules(&mut lines, owner, port, &mark, ipv6.is_some());
     }
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
@@ -1147,20 +1143,6 @@ fn render_nft_script(
             ));
         }
         lines.push("    }".into());
-        lines.extend([
-            "    chain dns_redirect {".into(),
-            // Redirect DNS before the mangle-priority TPROXY chain. A later
-            // prerouting NAT hook can discard the transparent socket assigned
-            // by TPROXY even when the packet itself is not redirected.
-            "        type nat hook prerouting priority mangle - 1; policy accept;".into(),
-        ]);
-        render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), false);
-        for protocol in ["tcp", "udp"] {
-            lines.push(format!(
-                "        {protocol} dport 53 redirect to :{port} comment \"{owner}:dns-redirect-{protocol}\""
-            ));
-        }
-        lines.push("    }".into());
     }
     lines.extend(["}".into(), String::new()]);
     lines.join("\n")
@@ -1268,6 +1250,25 @@ fn render_tproxy_rules(lines: &mut Vec<String>, owner: &str, prefix: &str, port:
         lines.push(format!(
             "        {address_expression} {prefix} meta l4proto {protocol} tproxy {family} to :{port} meta mark set {mark} accept comment \"{owner}:capture-{protocol}:{prefix}\""
         ));
+    }
+}
+
+fn render_dns_tproxy_rules(
+    lines: &mut Vec<String>,
+    owner: &str,
+    port: u16,
+    mark: &str,
+    ipv6_enabled: bool,
+) {
+    for (address_expression, prefix, family) in [("ip daddr", "0.0.0.0/0", "ip")]
+        .into_iter()
+        .chain(ipv6_enabled.then_some(("ip6 daddr", "::/0", "ip6")))
+    {
+        for protocol in ["tcp", "udp"] {
+            lines.push(format!(
+                "        {address_expression} {prefix} {protocol} dport 53 tproxy {family} to :{port} meta mark set {mark} accept comment \"{owner}:dns-capture-{protocol}:{prefix}\""
+            ));
+        }
     }
 }
 
@@ -1463,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_dns_redirect_bypasses_tproxy_and_uses_owned_nat_chain() {
+    fn managed_dns_capture_uses_prerouting_tproxy_and_owned_output_nat() {
         let source = profile(
             "hijack-dns = *:5353\n\
              tun-included-routes = 203.0.113.53/32\n\
@@ -1490,8 +1491,8 @@ mod tests {
         );
         assert!(report.ok, "{:?}", report.issues);
         let script = &report.plan.unwrap().nftables.script;
-        let bypass = script.find("tcp dport 53 return").unwrap();
-        let tproxy = script.find("tproxy ip to").unwrap();
+        let dns_tproxy = script.find("tcp dport 53 tproxy ip to :5353").unwrap();
+        let tproxy = script.find("tproxy ip to :6154").unwrap();
         let output = script.find("chain output").unwrap();
         let output_bypass = script[output..]
             .find("tcp dport 53 return")
@@ -1502,16 +1503,14 @@ mod tests {
             .map(|offset| output + offset)
             .unwrap();
         let output_nat = script.find("chain dns_output_redirect").unwrap();
-        let nat = script.find("chain dns_redirect").unwrap();
-        assert!(bypass < tproxy);
+        assert!(dns_tproxy < tproxy);
         assert!(output_bypass < output_capture);
         assert!(tproxy < output_nat);
-        assert!(output_nat < nat);
         assert!(script.contains("tcp dport 53 redirect to :5353"));
         assert!(script.contains("udp dport 53 redirect to :5353"));
-        assert!(script.contains("type nat hook prerouting priority mangle - 1; policy accept;"));
+        assert!(!script.contains("chain dns_redirect"));
         assert!(script.contains("iifname != { \"lo\", \"eth0\" } counter return"));
-        let output_nat = &script[output_nat..nat];
+        let output_nat = &script[output_nat..];
         let owner = output_nat.find("meta skuid 1000 return").unwrap();
         let local = output_nat.find("fib daddr type local return").unwrap();
         let include = output_nat

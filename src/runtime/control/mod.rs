@@ -186,6 +186,7 @@ impl StartupSettings {
 pub(crate) struct ReloadRuntimeConfig {
     effective: crate::runtime::EffectiveConfigOptions,
     disable_skip_proxy: bool,
+    transparent_hijack_port: Option<u16>,
     startup: StdMutex<StartupSettings>,
     candidate_listener_security: ListenerSecurityConfig,
     active_listener_security: ListenerSecurityConfig,
@@ -197,6 +198,7 @@ impl ReloadRuntimeConfig {
         profile: &crate::profile::Profile,
         effective: crate::runtime::EffectiveConfigOptions,
         disable_skip_proxy: bool,
+        transparent_hijack_port: Option<u16>,
     ) -> Result<Self> {
         let candidate_listener_security = ListenerSecurityConfig::new(
             ListenerOverrides {
@@ -220,6 +222,7 @@ impl ReloadRuntimeConfig {
             )?),
             effective,
             disable_skip_proxy,
+            transparent_hijack_port,
             candidate_listener_security,
             active_listener_security,
         })
@@ -1404,6 +1407,7 @@ impl ControlPlane {
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
                 disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
                 allow_stale_on_error: true,
                 force_provider_refresh: false,
                 policy_path_cache_only: true,
@@ -1848,6 +1852,7 @@ impl ControlPlane {
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
                 disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
                 allow_stale_on_error: provider_cache_only || !scheduled_provider_refresh,
                 force_provider_refresh,
                 policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
@@ -2105,6 +2110,7 @@ impl ControlPlane {
                 ),
                 mtproto_port: self.transparent.reload_config.effective.mtproto_port,
                 disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
                 allow_stale_on_error: true,
                 force_provider_refresh: false,
                 policy_path_cache_only: true,
@@ -3796,6 +3802,7 @@ pub(crate) async fn load_snapshot(
     listener_security: &ListenerSecurityConfig,
     mtproto_port: Option<u16>,
     disable_skip_proxy: bool,
+    transparent_hijack_port: Option<u16>,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
     load_snapshot_at_revision(
@@ -3813,6 +3820,7 @@ pub(crate) async fn load_snapshot(
             candidate_listener_security: None,
             mtproto_port,
             disable_skip_proxy,
+            transparent_hijack_port,
             allow_stale_on_error: true,
             force_provider_refresh: false,
             policy_path_cache_only: true,
@@ -3837,6 +3845,7 @@ struct SnapshotLoadOptions<'a> {
     candidate_listener_security: Option<&'a ListenerSecurityConfig>,
     mtproto_port: Option<u16>,
     disable_skip_proxy: bool,
+    transparent_hijack_port: Option<u16>,
     allow_stale_on_error: bool,
     force_provider_refresh: bool,
     policy_path_cache_only: bool,
@@ -4142,7 +4151,7 @@ async fn load_snapshot_at_revision(
     // loaded. Reusable sockets let the candidate overlap the active snapshot
     // until the atomic swap aborts the previous listeners.
     let hijack = if options.activate_runtime_state {
-        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns))
+        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns), options.transparent_hijack_port)
     } else {
         HijackServers::empty()
     };

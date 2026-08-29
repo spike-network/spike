@@ -247,6 +247,11 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         .with_outbound_interface(capture_outbound_interface)
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
+    let transparent_hijack_port = opts
+        .tproxy
+        .as_ref()
+        .filter(|config| config.mode == TproxyMode::Managed)
+        .and_then(|config| config.dns_redirect_port);
     let snap = control::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
@@ -256,6 +261,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         &listener_security,
         opts.mtproto_port,
         opts.disable_skip_proxy,
+        transparent_hijack_port,
         &runtime_metrics,
     )
     .await?;
@@ -373,6 +379,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
             directories: opts.directories.clone(),
         },
         opts.disable_skip_proxy,
+        transparent_hijack_port,
     )?;
     let addrs = plan.data_addrs();
     let mtproto_listener_count = snap.mtproto.is_some() as usize;

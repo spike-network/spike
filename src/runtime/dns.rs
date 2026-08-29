@@ -5091,18 +5091,22 @@ impl Drop for HijackServers {
 }
 
 /// Spawn paired UDP/TCP DNS listeners for `hijack-dns`.
-pub fn spawn_hijack_servers(resolver: Arc<DnsResolver>) -> HijackServers {
+pub fn spawn_hijack_servers(
+    resolver: Arc<DnsResolver>,
+    transparent_port: Option<u16>,
+) -> HijackServers {
     let mut aborts = Vec::new();
     for bind in &resolver.cfg.hijack_binds {
         let bind = *bind;
-        let (udp, tcp, local) = match bind_hijack_pair(bind) {
+        let transparent = transparent_port == Some(bind.port());
+        let (udp, tcp, local) = match bind_hijack_pair(bind, transparent) {
             Ok(sockets) => sockets,
             Err(error) => {
                 warn!(%bind, %error, "dns hijack listener exited");
                 continue;
             }
         };
-        info!(configured = %bind, %local, "dns hijack listening (UDP/TCP)");
+        info!(configured = %bind, %local, transparent, "dns hijack listening (UDP/TCP)");
         let resolver = Arc::clone(&resolver);
         let handle = tokio::spawn(async move {
             if let Err(error) = run_hijack_pair(udp, tcp, resolver).await {
@@ -5134,11 +5138,36 @@ fn domain_servers_for<'a>(
     None
 }
 
-fn bind_hijack_pair(bind: SocketAddr) -> Result<(UdpSocket, TcpListener, SocketAddr)> {
-    let udp = bind_hijack_udp(bind)?;
+fn bind_hijack_pair(
+    bind: SocketAddr,
+    transparent: bool,
+) -> Result<(UdpSocket, TcpListener, SocketAddr)> {
+    let udp = bind_hijack_udp(bind, transparent)?;
     let local = udp.local_addr()?;
-    let tcp = bind_hijack_tcp(local)?;
+    let tcp = bind_hijack_tcp(local, transparent)?;
     Ok((udp, tcp, local))
+}
+
+fn configure_hijack_transparency(
+    socket: &Socket,
+    bind: SocketAddr,
+    transparent: bool,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if transparent {
+        if bind.is_ipv4() {
+            socket.set_ip_transparent_v4(true).with_context(|| {
+                format!("set IP_TRANSPARENT on UDP/TCP hijack-dns listener {bind}")
+            })?;
+        } else {
+            socket.set_ip_transparent_v6(true).with_context(|| {
+                format!("set IPV6_TRANSPARENT on UDP/TCP hijack-dns listener {bind}")
+            })?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (socket, bind, transparent);
+    Ok(())
 }
 
 async fn run_hijack_pair(
@@ -5154,7 +5183,7 @@ async fn run_hijack_pair(
     Ok(())
 }
 
-fn bind_hijack_udp(bind: SocketAddr) -> Result<UdpSocket> {
+fn bind_hijack_udp(bind: SocketAddr, transparent: bool) -> Result<UdpSocket> {
     let domain = if bind.is_ipv4() {
         Domain::IPV4
     } else {
@@ -5174,6 +5203,7 @@ fn bind_hijack_udp(bind: SocketAddr) -> Result<UdpSocket> {
             .set_only_v6(true)
             .context("set IPV6_V6ONLY on UDP hijack-dns socket")?;
     }
+    configure_hijack_transparency(&socket, bind, transparent)?;
     #[cfg(target_os = "linux")]
     {
         let (level, original_destination, packet_info, family) = if bind.is_ipv4() {
@@ -5206,7 +5236,7 @@ fn bind_hijack_udp(bind: SocketAddr) -> Result<UdpSocket> {
     UdpSocket::from_std(socket).context("register reusable hijack-dns UDP socket with Tokio")
 }
 
-fn bind_hijack_tcp(bind: SocketAddr) -> Result<TcpListener> {
+fn bind_hijack_tcp(bind: SocketAddr, transparent: bool) -> Result<TcpListener> {
     let domain = if bind.is_ipv4() {
         Domain::IPV4
     } else {
@@ -5226,6 +5256,7 @@ fn bind_hijack_tcp(bind: SocketAddr) -> Result<TcpListener> {
             .set_only_v6(true)
             .context("set IPV6_V6ONLY on TCP hijack-dns socket")?;
     }
+    configure_hijack_transparency(&socket, bind, transparent)?;
     socket
         .set_nonblocking(true)
         .context("set hijack-dns TCP socket nonblocking")?;
