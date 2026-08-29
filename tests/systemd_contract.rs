@@ -25,7 +25,8 @@ fn setting(section: &str, key: &str) -> Option<&'static str> {
 
 #[test]
 fn service_runs_in_foreground_and_maps_systemd_lifecycle_events() {
-    assert_eq!(setting("Service", "Type"), Some("simple"));
+    assert_eq!(setting("Service", "Type"), Some("notify"));
+    assert_eq!(setting("Service", "NotifyAccess"), Some("main"));
     assert_eq!(
         setting("Service", "ExecStart"),
         Some(

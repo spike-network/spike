@@ -401,6 +401,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         addrs.len() + mtproto_listener_count + port_forwarding_listener_count,
         expected_capture_tasks,
     );
+    let systemd = crate::runtime::systemd::SystemdNotifier::from_env();
     let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
     // Enable Surge-style mismatch kills when group decisions change.
     snap.engine.attach_connection_log(Arc::clone(&conn_log));
@@ -753,6 +754,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     let mut connection_tasks = JoinSet::new();
     let mut shutdown_signals = ShutdownSignals::new()?;
     readiness.mark_serving();
+    if let Err(error) = systemd.ready() {
+        warn!(%error, "failed to notify systemd that the runtime is ready");
+    }
     let signal = loop {
         tokio::select! {
             result = shutdown_signals.recv() => break result?,
@@ -815,6 +819,9 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     };
 
     readiness.begin_shutdown();
+    if let Err(error) = systemd.stopping() {
+        warn!(%error, "failed to notify systemd that the runtime is stopping");
+    }
     let signal_name = signal.as_str();
     let shutdown_grace = signal.grace_period(opts.limits.shutdown_deadline);
     info!(

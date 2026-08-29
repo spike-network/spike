@@ -32,6 +32,7 @@ mod script;
 mod state;
 mod stats;
 mod stream;
+mod systemd;
 mod throughput_tasks;
 pub(crate) mod udp_relay;
 
