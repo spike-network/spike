@@ -166,14 +166,6 @@ done
 [[ -c /dev/net/tun ]] || die "/dev/net/tun is unavailable"
 
 spike_binary="$(require_binary SPIKE_TEST_SPIKE_BINARY)"
-tun_device_binary="$(require_binary TEST_BINARY)"
-tun_tcp_binary="$(require_binary TCP_TEST_BINARY)"
-tun_udp_binary="$(require_binary UDP_TEST_BINARY)"
-tun_dns_binary="$(require_binary DNS_TEST_BINARY)"
-tun_route_binary="$(require_binary ROUTE_TEST_BINARY)"
-tun_loop_binary="$(require_binary LOOP_TEST_BINARY)"
-tproxy_binary="$(require_binary TPROXY_TEST_BINARY)"
-
 round_limit="${SPIKE_CAPTURE_ENDURANCE_ROUNDS:-3}"
 duration_seconds="${SPIKE_CAPTURE_ENDURANCE_DURATION_SECONDS:-0}"
 sample_interval="${SPIKE_CAPTURE_SAMPLE_INTERVAL_SECONDS:-0.1}"
@@ -183,6 +175,25 @@ capture_cases="${SPIKE_CAPTURE_CASES:-all}"
 [[ "${sample_interval}" =~ ^(0\.[0-9]+|[1-9][0-9]*(\.[0-9]+)?)$ ]] || \
   die "sample interval must be positive"
 [[ "${capture_cases}" =~ ^(all|tun|tproxy)$ ]] || die "capture cases must be all, tun, or tproxy"
+
+tun_device_binary=""
+tun_tcp_binary=""
+tun_udp_binary=""
+tun_dns_binary=""
+tun_route_binary=""
+tun_loop_binary=""
+tproxy_binary=""
+if [[ "${capture_cases}" != tproxy ]]; then
+  tun_device_binary="$(require_binary TEST_BINARY)"
+  tun_tcp_binary="$(require_binary TCP_TEST_BINARY)"
+  tun_udp_binary="$(require_binary UDP_TEST_BINARY)"
+  tun_dns_binary="$(require_binary DNS_TEST_BINARY)"
+  tun_route_binary="$(require_binary ROUTE_TEST_BINARY)"
+  tun_loop_binary="$(require_binary LOOP_TEST_BINARY)"
+fi
+if [[ "${capture_cases}" != tun ]]; then
+  tproxy_binary="$(require_binary TPROXY_TEST_BINARY)"
+fi
 
 suffix="$(printf '%05d' $$ | tail -c 6)"
 namespace="spk-cap-${suffix}"
@@ -226,8 +237,10 @@ active_pid=""
 peer_pid=""
 max_process_count=0
 trap on_exit EXIT INT TERM
-install -m 0755 "${tproxy_binary}" "${tproxy_copy}"
-tproxy_binary="${tproxy_copy}"
+if [[ -n "${tproxy_binary}" ]]; then
+  install -m 0755 "${tproxy_binary}" "${tproxy_copy}"
+  tproxy_binary="${tproxy_copy}"
+fi
 
 ip netns add "${namespace}"
 ip netns add "${peer_namespace}"

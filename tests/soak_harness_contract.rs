@@ -4,6 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
+const CAPTURE_HARNESS: &str = include_str!("../scripts/privileged-capture-endurance.sh");
+const CI_WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
 const H2_CONNECT_TESTS: &str = include_str!("interop_h2_connect.rs");
 const H2_CONNECT_UDP_TESTS: &str = include_str!("interop_h2_connect_udp.rs");
 const TRUST_TUNNEL_TESTS: &str = include_str!("interop_trust_tunnel.rs");
@@ -316,6 +318,37 @@ fn privileged_linux_tests_use_runtime_spike_binary() {
     ] {
         assert!(source.contains("test_binary::spike_binary()"));
         assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));
+    }
+}
+
+#[test]
+fn privileged_capture_ci_uses_the_shared_mode_matrix() {
+    for value in [
+        "capture: [tun, tproxy]",
+        "SPIKE_CAPTURE_CASES",
+        "scripts/privileged-capture-endurance.sh",
+        "privileged-capture-${{ matrix.capture }}",
+    ] {
+        assert!(CI_WORKFLOW.contains(value), "missing {value}");
+    }
+    assert_eq!(
+        CI_WORKFLOW
+            .matches("scripts/privileged-capture-endurance.sh")
+            .count(),
+        1
+    );
+    assert!(!CI_WORKFLOW.contains("privileged_tun_device_lifecycle"));
+}
+
+#[test]
+fn privileged_capture_harness_requires_only_selected_mode_binaries() {
+    for value in [
+        "if [[ \"${capture_cases}\" != tproxy ]]",
+        "if [[ \"${capture_cases}\" != tun ]]",
+        "require_binary TEST_BINARY",
+        "require_binary TPROXY_TEST_BINARY",
+    ] {
+        assert!(CAPTURE_HARNESS.contains(value), "missing {value}");
     }
 }
 
