@@ -108,11 +108,12 @@ pub use control::client::{
     ControlReadiness, ControlReadinessCheck, ControlReadinessStatus, ControlReload,
     ControlReloadChange, ControlReloadClassification, ControlReloadIssue, ControlReloadPreview,
     ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
-    ControlRouteGroupStep, ControlRouteResolution, ControlSmartGroup, ControlSmartMember,
-    ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTailscalePeerStatus,
-    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
-    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
-    ControlTrafficMetrics, ControlWireGuardPeerStatus, ControlWireGuardStatus,
+    ControlRouteGroupStep, ControlRouteResolution, ControlSessionPoolMetrics, ControlSmartGroup,
+    ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatus,
+    ControlTailscalePeerStatus, ControlTailscaleStatus, ControlThroughputDirection,
+    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
+    ControlThroughputTestTasks, ControlTrafficMetrics, ControlWireGuardPeerStatus,
+    ControlWireGuardStatus,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

@@ -1529,6 +1529,59 @@ function OverviewView({
         </section>
       )}
 
+      {metrics?.session_pools && metrics.session_pools.length > 0 && (
+        <section className="panel session-pools">
+          <div className="panel-head">
+            <div>
+              <p className="eyebrow">BOUNDED SESSION REUSE</p>
+              <h3>Session pools</h3>
+            </div>
+            <span>{metrics.session_pools.length} pools</span>
+          </div>
+          <div
+            className="session-pool-table"
+            role="region"
+            aria-label="Session pool metrics"
+          >
+            <table>
+              <thead>
+                <tr>
+                  <th>Pool</th>
+                  <th>Occupancy</th>
+                  <th>Active</th>
+                  <th>Reuse / miss</th>
+                  <th>Created / rebuilt / evicted</th>
+                  <th>Failures</th>
+                </tr>
+              </thead>
+              <tbody>
+                {metrics.session_pools.map((pool) => (
+                  <tr key={pool.name}>
+                    <td className="session-pool-name">{pool.name}</td>
+                    <td>
+                      {pool.keys}/{pool.max_keys} keys · {pool.sessions}{" "}
+                      sessions · {pool.max_sessions_per_key}/key
+                    </td>
+                    <td>{pool.active ?? "—"}</td>
+                    <td>
+                      {pool.reuses_total} / {pool.misses_total}
+                    </td>
+                    <td>
+                      {pool.created_total} / {pool.rebuilds_total} /{" "}
+                      {pool.evictions_total}
+                    </td>
+                    <td>
+                      {pool.failures_total}
+                      {pool.last_failure ? ` · ${pool.last_failure}` : ""}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {overview.capabilities.provider_refresh &&
         status.provider_refresh?.enabled && (
           <ProviderRefreshPanel

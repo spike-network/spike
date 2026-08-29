@@ -8,6 +8,7 @@ mod gecko;
 pub(crate) mod h2_connect;
 pub(crate) mod h3_connect;
 pub(crate) mod hysteria2;
+pub(crate) mod pool_metrics;
 pub(crate) mod port_hopping;
 pub(crate) mod proxy_headers;
 pub(crate) mod quic_session;

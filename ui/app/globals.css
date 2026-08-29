@@ -2687,3 +2687,39 @@ td small {
     scroll-behavior: auto !important;
   }
 }
+.session-pool-table {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.session-pool-table table {
+  width: 100%;
+  min-width: 840px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.session-pool-table th,
+.session-pool-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.session-pool-table th {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.session-pool-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.session-pool-name {
+  color: var(--ink);
+  font-weight: 700;
+}

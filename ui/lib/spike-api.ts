@@ -251,6 +251,22 @@ export interface ControlTrafficMetrics {
   sampled_at_unix_ms?: number;
 }
 
+export interface ControlSessionPoolMetrics {
+  name: string;
+  max_keys: number;
+  max_sessions_per_key: number;
+  keys: number;
+  sessions: number;
+  active?: number;
+  reuses_total: number;
+  misses_total: number;
+  created_total: number;
+  rebuilds_total: number;
+  evictions_total: number;
+  failures_total: number;
+  last_failure?: string;
+}
+
 export interface ControlMetrics {
   revision: number;
   started_at_unix: number;
@@ -274,6 +290,8 @@ export interface ControlMetrics {
     failed: number;
   };
   provider_refresh: ProviderRefreshStatus;
+  /** Fixed, bounded pool inventory. Absent when connected to an older core. */
+  session_pools?: ControlSessionPoolMetrics[];
 }
 
 export interface ControlRouteContext {

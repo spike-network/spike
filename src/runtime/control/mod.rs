@@ -768,6 +768,24 @@ impl ControlPlane {
                 failed: group_tests.failed,
             },
             provider_refresh: self.provider_refresh_status(),
+            session_pools: crate::runtime::outbound::pool_metrics::snapshots()
+                .into_iter()
+                .map(|pool| crate::runtime::ControlSessionPoolMetrics {
+                    name: pool.name.to_string(),
+                    max_keys: pool.max_keys,
+                    max_sessions_per_key: pool.max_sessions_per_key,
+                    keys: pool.keys,
+                    sessions: pool.sessions,
+                    active: pool.active,
+                    reuses_total: pool.reuses_total,
+                    misses_total: pool.misses_total,
+                    created_total: pool.created_total,
+                    rebuilds_total: pool.rebuilds_total,
+                    evictions_total: pool.evictions_total,
+                    failures_total: pool.failures_total,
+                    last_failure: pool.last_failure.map(str::to_string),
+                })
+                .collect(),
         }
     }
 
@@ -5271,7 +5289,78 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         "Completed group probe latency; successes, failures, and timeouts are included.",
         &metrics.latency.group_probe,
     );
+    append_session_pool_metrics(&mut output, &metrics.session_pools);
     output
+}
+
+fn append_session_pool_metrics(
+    output: &mut String,
+    pools: &[crate::runtime::ControlSessionPoolMetrics],
+) {
+    use std::fmt::Write as _;
+
+    output.push_str(
+        "# HELP spike_session_pool_keys Current session pool routing keys.\n\
+         # TYPE spike_session_pool_keys gauge\n\
+         # HELP spike_session_pool_sessions Current physical sessions retained by a pool.\n\
+         # TYPE spike_session_pool_sessions gauge\n\
+         # HELP spike_session_pool_active Current sessions with active logical work.\n\
+         # TYPE spike_session_pool_active gauge\n\
+         # HELP spike_session_pool_capacity_keys Maximum routing keys retained by a pool.\n\
+         # TYPE spike_session_pool_capacity_keys gauge\n\
+         # HELP spike_session_pool_capacity_sessions_per_key Maximum physical sessions retained per key.\n\
+         # TYPE spike_session_pool_capacity_sessions_per_key gauge\n\
+         # HELP spike_session_pool_events_total Session pool lifecycle events.\n\
+         # TYPE spike_session_pool_events_total counter\n",
+    );
+    for pool in pools {
+        let name = &pool.name;
+        let _ = writeln!(
+            output,
+            "spike_session_pool_keys{{pool=\"{name}\"}} {}",
+            pool.keys
+        );
+        let _ = writeln!(
+            output,
+            "spike_session_pool_sessions{{pool=\"{name}\"}} {}",
+            pool.sessions
+        );
+        if let Some(active) = pool.active {
+            let _ = writeln!(
+                output,
+                "spike_session_pool_active{{pool=\"{name}\"}} {active}"
+            );
+        }
+        let _ = writeln!(
+            output,
+            "spike_session_pool_capacity_keys{{pool=\"{name}\"}} {}",
+            pool.max_keys
+        );
+        let _ = writeln!(
+            output,
+            "spike_session_pool_capacity_sessions_per_key{{pool=\"{name}\"}} {}",
+            pool.max_sessions_per_key
+        );
+        for (event, value) in [
+            ("reuse", pool.reuses_total),
+            ("miss", pool.misses_total),
+            ("created", pool.created_total),
+            ("rebuild", pool.rebuilds_total),
+            ("eviction", pool.evictions_total),
+            ("failure", pool.failures_total),
+        ] {
+            let _ = writeln!(
+                output,
+                "spike_session_pool_events_total{{pool=\"{name}\",event=\"{event}\"}} {value}"
+            );
+        }
+        if let Some(reason) = &pool.last_failure {
+            let _ = writeln!(
+                output,
+                "spike_session_pool_last_failure{{pool=\"{name}\",reason=\"{reason}\"}} 1"
+            );
+        }
+    }
 }
 
 fn append_prometheus_histogram(

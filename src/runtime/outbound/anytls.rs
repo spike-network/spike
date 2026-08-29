@@ -35,6 +35,8 @@ const CMD_HEART_RESP: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const MAX_STREAMS_PER_SESSION: usize = 64;
+const MAX_POOL_KEYS: usize = 128;
+const MAX_SESSIONS_PER_KEY: usize = 16;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 /// Cap on queued wire frames per session. A slow upstream must not let a
 /// fast client buffer without bound; data writers wait for permits while
@@ -338,6 +340,8 @@ async fn get_or_create_session(
     if let Some(session) = find_reusable_session(key) {
         return Ok(session);
     }
+    let telemetry = super::pool_metrics::telemetry("anytls");
+    telemetry.record_miss();
     let session = Session::connect(
         &key.server,
         key.port,
@@ -350,11 +354,14 @@ async fn get_or_create_session(
         key.client_identity.as_deref(),
         opts,
     )
-    .await?;
+    .await
+    .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
     let reservation = session
         .try_reserve_stream()
-        .context("reserve new AnyTLS session capacity")?;
+        .context("reserve new AnyTLS session capacity")
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
     store_session(key.clone(), &session);
+    telemetry.record_created();
     Ok((session, reservation))
 }
 
@@ -376,11 +383,20 @@ where
     if let Some(session) = find_reusable_session(&key) {
         return Ok(session);
     }
-    let session = Session::from_raw(connect().await?, password).await?;
+    let telemetry = super::pool_metrics::telemetry("anytls");
+    telemetry.record_miss();
+    let transport = connect()
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
+    let session = Session::from_raw(transport, password)
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Protocol))?;
     let reservation = session
         .try_reserve_stream()
-        .context("reserve new chained AnyTLS session capacity")?;
+        .context("reserve new chained AnyTLS session capacity")
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
     store_session(key, &session);
+    telemetry.record_created();
     Ok((session, reservation))
 }
 
@@ -397,28 +413,51 @@ fn find_reusable_session(key: &PoolKey) -> Option<(Arc<Session>, StreamReservati
     let list = map.entry(key.clone()).or_default();
     for pooled in list.iter_mut().rev() {
         if let Some(reservation) = pooled.session.try_reserve_stream() {
-            return Some((Arc::clone(&pooled.session), reservation));
+            let session = Arc::clone(&pooled.session);
+            super::pool_metrics::telemetry("anytls").record_reuse();
+            sync_pool_metrics(&map);
+            return Some((session, reservation));
         }
     }
+    sync_pool_metrics(&map);
     None
 }
 
 fn store_session(key: PoolKey, session: &Arc<Session>) {
-    session_pool()
-        .lock()
-        .unwrap()
-        .entry(key)
-        .or_default()
-        .push(PooledSession {
-            session: Arc::clone(session),
-        });
+    let telemetry = super::pool_metrics::telemetry("anytls");
+    let mut map = session_pool().lock().unwrap();
+    if !map.contains_key(&key)
+        && map.len() >= MAX_POOL_KEYS
+        && let Some(evicted) = map.keys().next().cloned()
+    {
+        map.remove(&evicted);
+        telemetry.record_eviction();
+    }
+    let sessions = map.entry(key).or_default();
+    while sessions.len() >= MAX_SESSIONS_PER_KEY {
+        sessions.remove(0);
+        telemetry.record_eviction();
+    }
+    sessions.push(PooledSession {
+        session: Arc::clone(session),
+    });
+    sync_pool_metrics(&map);
+}
+
+fn sync_pool_metrics(map: &HashMap<PoolKey, Vec<PooledSession>>) {
+    let sessions = map.values().map(Vec::len).sum();
+    let active = map
+        .values()
+        .flatten()
+        .filter(|pooled| pooled.session.stream_count() > 0)
+        .count();
+    super::pool_metrics::telemetry("anytls").set_current(map.len(), sessions, active);
 }
 
 pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
-    session_pool()
-        .lock()
-        .unwrap()
-        .retain(|key, _| !key.transport_scope.starts_with(prefix));
+    let mut map = session_pool().lock().unwrap();
+    map.retain(|key, _| !key.transport_scope.starts_with(prefix));
+    sync_pool_metrics(&map);
 }
 
 // ---------------------------------------------------------------------------

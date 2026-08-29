@@ -806,6 +806,16 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert!(metrics_json["dns"]["refresh_failures_total"].is_u64());
     assert_eq!(metrics_json["latency"]["group_probe"]["count"], 1);
     assert!(metrics_json["smart_tcp_retransmissions"]["samples_total"].is_u64());
+    let session_pools = metrics_json["session_pools"].as_array().unwrap();
+    assert_eq!(session_pools.len(), 13);
+    assert!(session_pools.iter().all(|pool| {
+        pool["max_keys"].as_u64().unwrap() > 0
+            && pool["max_sessions_per_key"].as_u64().unwrap() > 0
+            && pool["keys"].is_u64()
+            && pool["sessions"].is_u64()
+            && pool["reuses_total"].is_u64()
+            && pool["failures_total"].is_u64()
+    }));
     assert_eq!(
         metrics_json["latency"]["group_probe"]["buckets"]
             .as_array()

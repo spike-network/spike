@@ -109,6 +109,7 @@ pub(crate) struct H3Session {
 
 impl Drop for H3Session {
     fn drop(&mut self) {
+        super::pool_metrics::telemetry("h3-connect").session_closed();
         self.retire("session dropped");
         self.driver.abort();
         self.datagram_driver.abort();
@@ -125,7 +126,7 @@ struct H3SessionPool {
 static SESSION_CACHE: OnceLock<SessionCache<H3SessionKey, H3SessionPool>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<H3SessionKey, H3SessionPool> {
-    SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
+    SESSION_CACHE.get_or_init(|| SessionCache::new("h3-connect", MAX_CACHED_SESSIONS))
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
@@ -489,13 +490,25 @@ impl H3SessionPool {
         }
 
         let generation = self.generation.load(Ordering::Acquire);
-        let session =
-            Arc::new(H3Session::connect(config, opts, datagram.take(), policy_transport).await?);
+        let telemetry = super::pool_metrics::telemetry("h3-connect");
+        telemetry.record_miss();
+        let session = Arc::new(
+            H3Session::connect(config, opts, datagram.take(), policy_transport)
+                .await
+                .inspect_err(|_| {
+                    telemetry.record_failure(super::pool_metrics::PoolFailure::Connect);
+                })?,
+        );
+        telemetry.record_created();
+        telemetry.session_opened();
         session.pool_generation.store(generation, Ordering::Release);
         let permit = Arc::clone(&session.streams)
             .try_acquire_owned()
             .context("reserve new HTTP/3 stream capacity")?;
         let mut sessions = self.sessions.lock().await;
+        if sessions.len() >= MAX_SESSIONS_PER_POOL {
+            telemetry.record_eviction();
+        }
         push_bounded(&mut sessions, Arc::clone(&session), MAX_SESSIONS_PER_POOL);
         Ok((session, permit, false))
     }
@@ -512,6 +525,7 @@ impl H3SessionPool {
             let selected = Arc::clone(&session);
             sessions.push_back(session);
             if let Some(permit) = permit {
+                super::pool_metrics::telemetry("h3-connect").record_reuse();
                 return Some((selected, permit));
             }
         }
@@ -532,6 +546,9 @@ impl H3SessionPool {
     }
 
     async fn invalidate_transport_generation(&self, failed: &Arc<H3Session>) {
+        super::pool_metrics::telemetry("h3-connect").record_rebuild();
+        super::pool_metrics::telemetry("h3-connect")
+            .record_failure(super::pool_metrics::PoolFailure::Stale);
         let failed_generation = failed.pool_generation.load(Ordering::Acquire);
         let stale = {
             let _creation = self.creation.lock().await;
@@ -1250,9 +1267,13 @@ impl H3SessionLease {
             anyhow::bail!("HTTP/3 session retired before request registration");
         }
         session.usage_epoch.fetch_add(1, Ordering::AcqRel);
-        session.users.fetch_add(1, Ordering::AcqRel);
+        if session.users.fetch_add(1, Ordering::AcqRel) == 0 {
+            super::pool_metrics::telemetry("h3-connect").active_opened();
+        }
         if !session.alive() {
-            let _ = session.release_user();
+            if session.release_user().is_some() {
+                super::pool_metrics::telemetry("h3-connect").active_closed();
+            }
             anyhow::bail!("HTTP/3 session retired during request registration");
         }
         Ok(Self { session, pool })
@@ -1277,6 +1298,7 @@ impl Drop for H3SessionLease {
         let Some(usage_epoch) = self.session.release_user() else {
             return;
         };
+        super::pool_metrics::telemetry("h3-connect").active_closed();
         if let Some(pool) = self.pool.upgrade() {
             pool.schedule_surplus_reap(Arc::clone(&self.session), usage_epoch);
         }

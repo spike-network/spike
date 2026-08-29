@@ -286,10 +286,19 @@ fn pooled_session_with_capacity(
         let session = Arc::clone(&entry.session);
         queue.push_back(entry);
         if let Some(reservation) = reservation {
+            let session = Arc::clone(&session);
+            super::pool_metrics::telemetry("h2-connect").record_reuse();
+            sync_pool_metrics(&map);
             return Some((session, reservation));
         }
     }
+    sync_pool_metrics(&map);
     None
+}
+
+fn sync_pool_metrics(map: &std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>) {
+    let sessions = map.values().map(VecDeque::len).sum();
+    super::pool_metrics::telemetry("h2-connect").set_current(map.len(), sessions, 0);
 }
 
 fn pool_key(
@@ -336,11 +345,16 @@ async fn get_or_create_session(
     if let Some(session) = pooled_session_with_capacity(&key, max_streams) {
         return Ok(session);
     }
-    let session = H2Session::connect(cfg, opts).await?;
+    let telemetry = super::pool_metrics::telemetry("h2-connect");
+    telemetry.record_miss();
+    let session = H2Session::connect(cfg, opts)
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
     let session = Arc::new(session);
     let reservation = session
         .try_reserve(max_streams)
-        .context("reserve new h2 session capacity")?;
+        .context("reserve new h2 session capacity")
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
     {
         let mut map = pool().lock().unwrap();
         if !map.contains_key(&key)
@@ -348,23 +362,26 @@ async fn get_or_create_session(
             && let Some(evicted) = map.keys().next().cloned()
         {
             map.remove(&evicted);
+            telemetry.record_eviction();
         }
         let queue = map.entry(key).or_default();
         while queue.len() >= MAX_SESSIONS_PER_KEY {
             queue.pop_front();
+            telemetry.record_eviction();
         }
         queue.push_back(PoolEntry {
             session: session.clone(),
         });
+        sync_pool_metrics(&map);
     }
+    telemetry.record_created();
     Ok((session, reservation))
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
-    pool()
-        .lock()
-        .unwrap()
-        .retain(|key, _| !key.reuse_scope.starts_with(prefix));
+    let mut map = pool().lock().unwrap();
+    map.retain(|key, _| !key.reuse_scope.starts_with(prefix));
+    sync_pool_metrics(&map);
 }
 
 struct H2Session {

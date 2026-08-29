@@ -514,6 +514,25 @@ pub struct ControlGroupTestTaskMetrics {
     pub failed: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSessionPoolMetrics {
+    pub name: String,
+    pub max_keys: usize,
+    pub max_sessions_per_key: usize,
+    pub keys: usize,
+    pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+    pub reuses_total: u64,
+    pub misses_total: u64,
+    pub created_total: u64,
+    pub rebuilds_total: u64,
+    pub evictions_total: u64,
+    pub failures_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlMetrics {
     pub schema_version: u32,
@@ -532,6 +551,8 @@ pub struct ControlMetrics {
     pub events: ControlEventMetrics,
     pub group_tests: ControlGroupTestTaskMetrics,
     pub provider_refresh: ControlProviderRefresh,
+    #[serde(default)]
+    pub session_pools: Vec<ControlSessionPoolMetrics>,
 }
 
 /// Stable successful `/reload` response consumed by `spike reload`.
@@ -1352,6 +1373,12 @@ impl ControlApiClient {
                 .successes_total
                 .saturating_add(metrics.provider_refresh.failures_total)
                 > metrics.provider_refresh.attempts_total
+            || metrics.session_pools.iter().any(|pool| {
+                pool.max_keys == 0
+                    || pool.max_sessions_per_key == 0
+                    || pool.keys > pool.max_keys
+                    || pool.sessions > pool.max_keys.saturating_mul(pool.max_sessions_per_key)
+            })
         {
             return Err(ControlClientError::InvalidStatus(
                 "runtime metrics invariants are invalid".into(),

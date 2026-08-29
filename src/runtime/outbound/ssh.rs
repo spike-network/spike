@@ -365,8 +365,22 @@ fn cached_session(key: &PoolKey) -> Option<Arc<SshSession>> {
     let mut pool = session_pool().lock().unwrap();
     if pool.get(key).is_some_and(|session| session.is_closed()) {
         pool.remove(key);
+        super::pool_metrics::telemetry("ssh").record_rebuild();
     }
-    pool.get(key).cloned()
+    let session = pool.get(key).cloned();
+    sync_pool_metrics(&pool);
+    if session.is_some() {
+        super::pool_metrics::telemetry("ssh").record_reuse();
+    }
+    session
+}
+
+fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<SshSession>>) {
+    let active = pool
+        .values()
+        .filter(|session| session.active_channels.load(Ordering::Acquire) > 0)
+        .count();
+    super::pool_metrics::telemetry("ssh").set_current(pool.len(), pool.len(), active);
 }
 
 fn invalidate_session(key: &PoolKey, session: &Arc<SshSession>) {
@@ -376,6 +390,8 @@ fn invalidate_session(key: &PoolKey, session: &Arc<SshSession>) {
         .is_some_and(|current| Arc::ptr_eq(current, session))
     {
         pool.remove(key);
+        super::pool_metrics::telemetry("ssh").record_rebuild();
+        sync_pool_metrics(&pool);
     }
 }
 
@@ -391,9 +407,11 @@ fn store_session(key: PoolKey, session: Arc<SshSession>) {
                 .or_else(|| pool.keys().next().cloned());
             if let Some(evicted) = evicted {
                 pool.remove(&evicted);
+                super::pool_metrics::telemetry("ssh").record_eviction();
             }
         }
         pool.insert(key.clone(), Arc::clone(&session));
+        sync_pool_metrics(&pool);
     }
     let session = Arc::downgrade(&session);
     tokio::spawn(async move {
@@ -411,10 +429,10 @@ fn store_session(key: PoolKey, session: Arc<SshSession>) {
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
-    session_pool()
-        .lock()
-        .unwrap()
-        .retain(|key, _| !key.transport_scope.starts_with(prefix));
+    let mut pool = session_pool().lock().unwrap();
+    pool.retain(|key, _| !key.transport_scope.starts_with(prefix));
+    sync_pool_metrics(&pool);
+    drop(pool);
     if let Some(locks) = SESSION_CONNECT_LOCKS.get() {
         locks
             .lock()
@@ -466,11 +484,20 @@ where
         }
     }
 
-    let session = SshSession::connect(connect().await?, config, timeout).await?;
+    let telemetry = super::pool_metrics::telemetry("ssh");
+    telemetry.record_miss();
+    let transport = connect()
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
+    let session = SshSession::connect(transport, config, timeout)
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Protocol))?;
     let stream = session
         .open_channel(target_host, target_port, timeout)
-        .await?;
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Protocol))?;
     store_session(key, session);
+    telemetry.record_created();
     Ok(stream)
 }
 

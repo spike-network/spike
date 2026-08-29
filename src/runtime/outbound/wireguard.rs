@@ -1902,8 +1902,25 @@ fn cached_session(key: &PoolKey) -> Option<Arc<WireGuardSession>> {
     let mut pool = session_pool().lock().unwrap();
     if pool.get(key).is_some_and(|session| !session.is_healthy()) {
         pool.remove(key);
+        super::pool_metrics::telemetry("wireguard").record_rebuild();
     }
-    pool.get(key).cloned()
+    let session = pool.get(key).cloned();
+    sync_pool_metrics(&pool);
+    if session.is_some() {
+        super::pool_metrics::telemetry("wireguard").record_reuse();
+    }
+    session
+}
+
+fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<WireGuardSession>>) {
+    let active = pool
+        .values()
+        .filter(|session| {
+            session.active_tcp.load(Ordering::Acquire) > 0
+                || session.active_udp.load(Ordering::Acquire) > 0
+        })
+        .count();
+    super::pool_metrics::telemetry("wireguard").set_current(pool.len(), pool.len(), active);
 }
 
 fn configured_runtime_status(
@@ -2018,9 +2035,15 @@ pub(crate) fn runtime_status(
 }
 
 fn store_session(key: PoolKey, session: Arc<WireGuardSession>) {
+    let telemetry = super::pool_metrics::telemetry("wireguard");
     let mut pool = session_pool().lock().unwrap();
     pool.retain(|_, session| session.is_healthy());
+    let evicts = !pool.contains_key(&key) && pool.len() >= MAX_POOLED_SESSIONS;
     insert_bounded_session(&mut pool, key, session, MAX_POOLED_SESSIONS);
+    if evicts {
+        telemetry.record_eviction();
+    }
+    sync_pool_metrics(&pool);
 }
 
 fn insert_bounded_session<K, V>(
@@ -2067,10 +2090,15 @@ where
     if let Some(session) = cached_session(&key) {
         return Ok(session);
     }
+    let telemetry = super::pool_metrics::telemetry("wireguard");
+    telemetry.record_miss();
     let transports = make_transports().await?;
-    let session = WireGuardSession::start(config, transports, ecn).await?;
+    let session = WireGuardSession::start(config, transports, ecn)
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
     tracing::debug!(scope = %key.scope, "created WireGuard session");
     store_session(key, Arc::clone(&session));
+    telemetry.record_created();
     Ok(session)
 }
 
@@ -2095,10 +2123,10 @@ where
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
-    session_pool()
-        .lock()
-        .unwrap()
-        .retain(|key, _| !key.scope.starts_with(prefix));
+    let mut pool = session_pool().lock().unwrap();
+    pool.retain(|key, _| !key.scope.starts_with(prefix));
+    sync_pool_metrics(&pool);
+    drop(pool);
     if let Some(locks) = SESSION_LOCKS.get() {
         locks
             .lock()

@@ -41,18 +41,27 @@ where
 pub(crate) struct SessionCache<K, V> {
     capacity: usize,
     entries: Mutex<HashMap<K, SessionCell<V>>>,
+    telemetry: &'static super::pool_metrics::PoolTelemetry,
 }
 
 impl<K, V> SessionCache<K, V>
 where
     K: Clone + Eq + Hash,
 {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(name: &'static str, capacity: usize) -> Self {
         assert!(capacity > 0, "QUIC session cache must not be empty");
         Self {
             capacity,
             entries: Mutex::new(HashMap::new()),
+            telemetry: super::pool_metrics::telemetry(name),
         }
+    }
+
+    fn sync_current(&self, entries: &HashMap<K, SessionCell<V>>) {
+        self.telemetry.set_cache_current(
+            entries.len(),
+            entries.values().filter(|cell| cell.get().is_some()).count(),
+        );
     }
 
     pub(crate) async fn get_or_try_init<E, F, Fut>(
@@ -67,25 +76,47 @@ where
         let cell = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(cell) = entries.get(&key) {
+                self.telemetry.record_reuse();
                 Arc::clone(cell)
             } else {
+                self.telemetry.record_miss();
                 if entries.len() >= self.capacity
                     && let Some(evicted) = entries.keys().next().cloned()
                 {
                     entries.remove(&evicted);
+                    self.telemetry.record_eviction();
                 }
                 let cell = Arc::new(OnceCell::new());
                 entries.insert(key, Arc::clone(&cell));
+                self.sync_current(&entries);
                 cell
             }
         };
-        let value = Arc::clone(cell.get_or_try_init(init).await?);
+        let initialized = cell
+            .get_or_try_init(|| async {
+                match init().await {
+                    Ok(value) => {
+                        self.telemetry.record_created();
+                        Ok(value)
+                    }
+                    Err(error) => {
+                        self.telemetry
+                            .record_failure(super::pool_metrics::PoolFailure::Connect);
+                        Err(error)
+                    }
+                }
+            })
+            .await?;
+        let value = Arc::clone(initialized);
+        let entries = self.entries.lock().unwrap();
+        self.sync_current(&entries);
         Ok((cell, value))
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<(SessionCell<V>, Arc<V>)> {
         let cell = Arc::clone(self.entries.lock().unwrap().get(key)?);
         let value = Arc::clone(cell.get()?);
+        self.telemetry.record_reuse();
         Some((cell, value))
     }
 
@@ -96,6 +127,8 @@ where
             .is_some_and(|current| Arc::ptr_eq(current, expected))
         {
             entries.remove(key);
+            self.telemetry.record_rebuild();
+            self.sync_current(&entries);
         }
     }
 
@@ -113,7 +146,9 @@ where
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
-        self.entries.lock().unwrap().retain(|key, _| keep(key));
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|key, _| keep(key));
+        self.sync_current(&entries);
     }
 
     #[cfg(test)]
@@ -129,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_callers_share_one_initialization() {
-        let cache = Arc::new(SessionCache::<u8, usize>::new(4));
+        let cache = Arc::new(SessionCache::<u8, usize>::new("tuic-tcp", 4));
         let initializations = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
         for _ in 0..16 {
@@ -155,7 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_is_bounded_and_supports_targeted_invalidation() {
-        let cache = SessionCache::<u8, usize>::new(2);
+        let cache = SessionCache::<u8, usize>::new("tuic-udp", 2);
         let (first_cell, _) = cache
             .get_or_try_init(1, || async { Ok::<_, ()>(Arc::new(1)) })
             .await
@@ -187,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalidation_guard_removes_only_an_unfinished_session() {
-        let cache = SessionCache::<u8, usize>::new(2);
+        let cache = SessionCache::<u8, usize>::new("dns-doq", 2);
         let (cell, _) = cache
             .get_or_try_init(1, || async { Ok::<_, ()>(Arc::new(1)) })
             .await

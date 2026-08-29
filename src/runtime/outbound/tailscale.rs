@@ -1669,8 +1669,22 @@ fn cached_session(key: &PoolKey) -> Option<Arc<TailscaleSession>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if pool.get(key).is_some_and(|session| session.is_closed()) {
         pool.remove(key);
+        super::pool_metrics::telemetry("tailscale").record_rebuild();
     }
-    pool.get(key).cloned()
+    let session = pool.get(key).cloned();
+    sync_pool_metrics(&pool);
+    if session.is_some() {
+        super::pool_metrics::telemetry("tailscale").record_reuse();
+    }
+    session
+}
+
+fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<TailscaleSession>>) {
+    let active = pool
+        .values()
+        .filter(|session| session.activity.active.load(Ordering::Acquire) > 0)
+        .count();
+    super::pool_metrics::telemetry("tailscale").set_current(pool.len(), pool.len(), active);
 }
 
 fn invalidate_session(key: &PoolKey, session: &Arc<TailscaleSession>) {
@@ -1682,6 +1696,8 @@ fn invalidate_session(key: &PoolKey, session: &Arc<TailscaleSession>) {
         .is_some_and(|current| Arc::ptr_eq(current, session))
     {
         pool.remove(key);
+        super::pool_metrics::telemetry("tailscale").record_rebuild();
+        sync_pool_metrics(&pool);
     }
 }
 
@@ -1937,6 +1953,8 @@ pub(crate) async fn session_reused(
     if let Some(session) = cached_session(&key) {
         return Ok(session);
     }
+    let telemetry = super::pool_metrics::telemetry("tailscale");
+    telemetry.record_miss();
     let session = TailscaleSession::start(
         &key,
         &config,
@@ -1949,7 +1967,8 @@ pub(crate) async fn session_reused(
         },
         dynamic_route_sink,
     )
-    .await?;
+    .await
+    .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
     let mut pool = session_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1958,8 +1977,11 @@ pub(crate) async fn session_reused(
         && let Some(candidate) = pool.keys().next().cloned()
     {
         pool.remove(&candidate);
+        telemetry.record_eviction();
     }
     pool.insert(key, Arc::clone(&session));
+    sync_pool_metrics(&pool);
+    telemetry.record_created();
     Ok(session)
 }
 
@@ -2039,6 +2061,8 @@ pub(crate) async fn dial_reused(
                 "Tailscale daemon exited during SOCKS5 dial; rebuilding session"
             );
             invalidate_session(&key, &session);
+            super::pool_metrics::telemetry("tailscale")
+                .record_failure(super::pool_metrics::PoolFailure::Stale);
             let retry = session_reused(
                 scope,
                 config,
@@ -2063,6 +2087,7 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     pool.retain(|key, _| !key.scope.starts_with(prefix));
+    sync_pool_metrics(&pool);
 }
 
 pub(crate) fn shutdown_sessions() {

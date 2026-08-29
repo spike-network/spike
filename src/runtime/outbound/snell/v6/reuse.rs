@@ -32,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, split};
 use tracing::debug;
 
 const POOL_SIZE_PER_KEY: usize = 8;
+const MAX_POOL_KEYS: usize = 128;
 const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE: u8 = 0;
 const READY: u8 = 1;
@@ -154,6 +155,10 @@ fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> 
     if pool.sessions.get(key).is_some_and(Vec::is_empty) {
         pool.sessions.remove(key);
     }
+    sync_pool_metrics(&pool);
+    if session.is_some() {
+        crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_reuse();
+    }
     session.map(|session| {
         let lease = pool.begin_lease(&key.scope);
         (session, lease)
@@ -167,11 +172,27 @@ fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> 
 fn invalidate_ready_sessions(key: &V6PoolKey) {
     let mut pool = pool().lock().unwrap();
     if let Some(sessions) = pool.sessions.remove(key) {
+        if !sessions.is_empty() {
+            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_rebuild();
+            crate::runtime::outbound::pool_metrics::telemetry("snell-v6")
+                .record_failure(crate::runtime::outbound::pool_metrics::PoolFailure::Stale);
+        }
         for session in sessions {
             session.close();
         }
     }
     pool.cleanup_scope_epoch(&key.scope);
+    sync_pool_metrics(&pool);
+}
+
+fn sync_pool_metrics(pool: &V6ReusePool) {
+    let sessions = pool.sessions.values().map(Vec::len).sum();
+    let active = pool.active_leases.values().copied().sum();
+    crate::runtime::outbound::pool_metrics::telemetry("snell-v6").set_current(
+        pool.sessions.len(),
+        sessions,
+        active,
+    );
 }
 
 #[cfg(test)]
@@ -203,14 +224,26 @@ fn release_session(
     let mut pool = pool().lock().unwrap();
     let scope_is_current = pool.finish_lease(&mut lease);
     if clean && scope_is_current && session.mark_ready() {
+        if !pool.sessions.contains_key(&key)
+            && pool.sessions.len() >= MAX_POOL_KEYS
+            && let Some(evicted) = pool.sessions.keys().next().cloned()
+            && let Some(sessions) = pool.sessions.remove(&evicted)
+        {
+            for session in sessions {
+                session.close();
+            }
+            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
+        }
         let list = pool.sessions.entry(key).or_default();
         if list.len() >= POOL_SIZE_PER_KEY {
-            list.remove(0);
+            list.remove(0).close();
+            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
         }
         list.push(Arc::clone(session));
     } else {
         session.close();
     }
+    sync_pool_metrics(&pool);
 }
 
 /// Drop all pooled sessions whose transport scope starts with `prefix`
@@ -247,6 +280,7 @@ pub(crate) fn clear_scope(prefix: &str) {
     for scope in inactive_scopes {
         pool.cleanup_scope_epoch(&scope);
     }
+    sync_pool_metrics(&pool);
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +553,10 @@ async fn try_open_pooled(
     deadline: Duration,
 ) -> Option<AnyStream> {
     let key = pool_key(client, scope, server, server_port);
-    let (session, lease) = take_session(&key)?;
+    let Some((session, lease)) = take_session(&key) else {
+        crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_miss();
+        return None;
+    };
     let pooled_deadline = deadline.min(POOLED_OPEN_TIMEOUT);
     let opened = tokio::time::timeout(pooled_deadline, async {
         write_request(&session, host, port).await?;
@@ -570,6 +607,7 @@ async fn open_on_transport(
     let key = pool_key(&client, scope, server, server_port);
     let (read, write) = split(transport);
     let session = Arc::new(V6ReuseSession::new(client, read, write, route_chain));
+    crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_created();
     let written = tokio::time::timeout(deadline, write_request(&session, host, port))
         .await
         .map_err(|_| anyhow::anyhow!("snell v6 reuse request timed out after {deadline:?}"))

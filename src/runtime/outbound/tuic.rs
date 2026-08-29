@@ -83,11 +83,11 @@ static SESSION_CACHE: OnceLock<SessionCache<TuicSessionKey, TuicSession>> = Once
 static UDP_SESSION_CACHE: OnceLock<SessionCache<TuicSessionKey, TuicUdpSession>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<TuicSessionKey, TuicSession> {
-    SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
+    SESSION_CACHE.get_or_init(|| SessionCache::new("tuic-tcp", MAX_CACHED_SESSIONS))
 }
 
 fn udp_session_cache() -> &'static SessionCache<TuicSessionKey, TuicUdpSession> {
-    UDP_SESSION_CACHE.get_or_init(|| SessionCache::new(MAX_CACHED_SESSIONS))
+    UDP_SESSION_CACHE.get_or_init(|| SessionCache::new("tuic-udp", MAX_CACHED_SESSIONS))
 }
 
 fn session_key(
