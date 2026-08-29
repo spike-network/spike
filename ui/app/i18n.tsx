@@ -145,6 +145,18 @@ const zhCN: Record<string, string> = {
   "Jump to policy group": "跳转到策略组",
   "No policy group or member matches this search.":
     "没有匹配搜索条件的策略组或成员。",
+  "Selected manually": "手工选择",
+  "Configured default": "配置默认值",
+  "First usable member": "首个可用成员",
+  "Network condition": "网络条件",
+  "First available member": "首个健康成员",
+  "Retrying in order": "按顺序重试",
+  "Latency test winner": "延迟测速胜者",
+  "Latest smart choice": "最近智能选择",
+  "Chosen per connection": "按连接选择",
+  "Empty group substitute": "空组替代项",
+  "Cycle substitute": "循环替代项",
+  "No usable member": "无可用成员",
   "No policy groups are visible in this hidden-group mode.":
     "当前隐藏组显示模式下没有可见策略组。",
   "No policy groups in the active profile.": "当前 Profile 中没有策略组。",

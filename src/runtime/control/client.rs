@@ -637,6 +637,9 @@ pub struct ControlGroup {
     #[serde(default)]
     pub hidden: bool,
     pub selected: Option<String>,
+    /// Stable reason code describing how `selected` was obtained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_basis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_member: Option<String>,
     /// Underlying policy applied when this group selects a concrete proxy member.
@@ -2443,5 +2446,30 @@ mod tests {
             ..valid
         };
         assert!(!group_test_result_is_invalid(&tcp_only));
+    }
+
+    #[test]
+    fn group_selection_basis_is_additive_for_legacy_responses() {
+        let group = ControlGroup {
+            name: "Auto".into(),
+            kind: "fallback".into(),
+            members: vec!["A".into(), "B".into()],
+            member_info: Vec::new(),
+            hidden: false,
+            selected: Some("B".into()),
+            selection_basis: Some("first_available_member".into()),
+            override_member: None,
+            underlying_proxy: None,
+            smart: None,
+        };
+        let mut value = serde_json::to_value(group).unwrap();
+        assert_eq!(
+            value.get("selection_basis").and_then(Value::as_str),
+            Some("first_available_member")
+        );
+
+        value.as_object_mut().unwrap().remove("selection_basis");
+        let legacy: ControlGroup = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.selection_basis, None);
     }
 }

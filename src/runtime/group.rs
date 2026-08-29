@@ -637,6 +637,12 @@ struct FallbackDecision {
     available_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupSelectionSnapshot {
+    pub(crate) selected: Option<String>,
+    pub(crate) basis: &'static str,
+}
+
 impl GroupRuntimeState {
     fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
         let recorded_at = record.recorded_at;
@@ -1977,16 +1983,25 @@ impl PolicyEngine {
         self.state.read().await.selected.get(&group.name).cloned()
     }
 
-    pub async fn current_selection(&self, group: &str) -> Option<String> {
+    pub(crate) async fn current_selection_snapshot(
+        &self,
+        group: &str,
+    ) -> Option<GroupSelectionSnapshot> {
         let g = self.table.find_group(group)?;
         if g.members.is_empty() && g.default_member.is_none() {
-            return Some(EMPTY_GROUP_SUBSTITUTE.into());
+            return Some(GroupSelectionSnapshot {
+                selected: Some(EMPTY_GROUP_SUBSTITUTE.into()),
+                basis: "empty_group_substitute",
+            });
         }
         let state = self.state.read().await;
         if let Some(cycle) = self.selected_group_cycle(g, &state) {
             drop(state);
             self.warn_cyclic_group_substitute(&cycle);
-            return Some(CYCLIC_GROUP_SUBSTITUTE.into());
+            return Some(GroupSelectionSnapshot {
+                selected: Some(CYCLIC_GROUP_SUBSTITUTE.into()),
+                basis: "cycle_substitute",
+            });
         }
         if let Some(selected) = state.selected.get(&g.name).cloned()
             && self
@@ -1994,11 +2009,25 @@ impl PolicyEngine {
                 .validate_group_member_underlying(&g.name, &selected)
                 .is_ok()
         {
-            return Some(selected);
+            return Some(GroupSelectionSnapshot {
+                selected: Some(selected),
+                basis: "manual_override",
+            });
         }
         drop(state);
         if g.kind == GroupKind::Fallback {
-            return self.fallback_order(g).await.into_iter().next();
+            let decision = self.fallback_decision(g).await;
+            let selected = decision.order.into_iter().next();
+            return Some(GroupSelectionSnapshot {
+                basis: if selected.is_none() {
+                    "unavailable"
+                } else if decision.available_count > 0 {
+                    "first_available_member"
+                } else {
+                    "retry_first_member"
+                },
+                selected,
+            });
         }
         let st = self.state.read().await;
         let first_usable = || {
@@ -2012,35 +2041,82 @@ impl PolicyEngine {
                 })
                 .cloned()
         };
-        match g.kind {
-            GroupKind::Select | GroupKind::Other => first_usable(),
-            GroupKind::Subnet => subnet_group_member(g).filter(|member| {
-                self.table
-                    .validate_group_member_underlying(&g.name, member)
-                    .is_ok()
-            }),
-            GroupKind::UrlTest => st
-                .url_test_winner
-                .get(&g.name)
-                .cloned()
-                .filter(|member| {
+        let snapshot = match g.kind {
+            GroupKind::Select | GroupKind::Other => {
+                let configured_default = g.default_member.as_ref().filter(|member| {
                     self.table
                         .validate_group_member_underlying(&g.name, member)
                         .is_ok()
-                })
-                .or_else(first_usable),
-            GroupKind::Smart => st
-                .smart_last_selected
-                .get(&g.name)
-                .cloned()
-                .filter(|member| {
+                });
+                GroupSelectionSnapshot {
+                    selected: configured_default.cloned().or_else(first_usable),
+                    basis: if configured_default.is_some() {
+                        "configured_default"
+                    } else {
+                        "first_usable_member"
+                    },
+                }
+            }
+            GroupKind::Subnet => GroupSelectionSnapshot {
+                selected: subnet_group_member(g).filter(|member| {
                     self.table
                         .validate_group_member_underlying(&g.name, member)
                         .is_ok()
-                })
-                .or_else(first_usable),
-            _ => first_usable(),
-        }
+                }),
+                basis: "network_condition",
+            },
+            GroupKind::UrlTest => {
+                let winner = st.url_test_winner.get(&g.name).cloned().filter(|member| {
+                    self.table
+                        .validate_group_member_underlying(&g.name, member)
+                        .is_ok()
+                });
+                GroupSelectionSnapshot {
+                    selected: winner.clone().or_else(first_usable),
+                    basis: if winner.is_some() {
+                        "url_test_winner"
+                    } else {
+                        "first_usable_member"
+                    },
+                }
+            }
+            GroupKind::Smart => {
+                let last_selected = st
+                    .smart_last_selected
+                    .get(&g.name)
+                    .cloned()
+                    .filter(|member| {
+                        self.table
+                            .validate_group_member_underlying(&g.name, member)
+                            .is_ok()
+                    });
+                GroupSelectionSnapshot {
+                    selected: last_selected.clone().or_else(first_usable),
+                    basis: if last_selected.is_some() {
+                        "last_smart_selection"
+                    } else {
+                        "first_usable_member"
+                    },
+                }
+            }
+            GroupKind::LoadBalance => GroupSelectionSnapshot {
+                selected: first_usable(),
+                basis: "per_connection_preview",
+            },
+            GroupKind::Fallback => unreachable!("fallback handled before state snapshot"),
+        };
+        Some(GroupSelectionSnapshot {
+            basis: if snapshot.selected.is_some() {
+                snapshot.basis
+            } else {
+                "unavailable"
+            },
+            ..snapshot
+        })
+    }
+
+    pub async fn current_selection(&self, group: &str) -> Option<String> {
+        self.current_selection_snapshot(group).await?.selected
     }
 
     fn selected_group_cycle(
@@ -5144,10 +5220,6 @@ impl PolicyEngine {
             })
             .cloned()
             .with_context(|| format!("policy group `{}` has no usable members", group.name))
-    }
-
-    async fn fallback_order(&self, group: &GroupDef) -> Vec<String> {
-        self.fallback_decision(group).await.order
     }
 
     async fn fallback_decision(&self, group: &GroupDef) -> FallbackDecision {
@@ -8511,6 +8583,54 @@ G = select, Leaf, underlying-proxy=G
     }
 
     #[tokio::test]
+    async fn current_selection_snapshot_reports_the_runtime_decision_basis() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = direct\n\
+             B = direct\n\
+             [Proxy Group]\n\
+             Manual = select, A, B\n\
+             Fallback = fallback, A, B\n\
+             Url = url-test, A, B\n\
+             Smart = smart, A, B\n\
+             Balanced = load-balance, A, B\n",
+        );
+
+        assert_eq!(
+            engine.current_selection_snapshot("Manual").await.unwrap(),
+            GroupSelectionSnapshot {
+                selected: Some("A".into()),
+                basis: "first_usable_member",
+            }
+        );
+        engine.select_member("Manual", "B").await.unwrap();
+        engine.mark_dead("Fallback", "A").await;
+        engine.mark_alive("Fallback", "B", Some(20)).await;
+        {
+            let mut state = engine.state.write().await;
+            state.url_test_winner.insert("Url".into(), "B".into());
+            state.smart_last_selected.insert("Smart".into(), "B".into());
+        }
+
+        for (group, selected, basis) in [
+            ("Manual", "B", "manual_override"),
+            ("Fallback", "B", "first_available_member"),
+            ("Url", "B", "url_test_winner"),
+            ("Smart", "B", "last_smart_selection"),
+            ("Balanced", "A", "per_connection_preview"),
+        ] {
+            assert_eq!(
+                engine.current_selection_snapshot(group).await.unwrap(),
+                GroupSelectionSnapshot {
+                    selected: Some(selected.into()),
+                    basis,
+                },
+                "unexpected selection snapshot for {group}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn conditional_underlying_cycle_skips_invalid_default_member() {
         let engine = engine_from_profile(
             r#"
@@ -10410,8 +10530,9 @@ Balance = load-balance, Slow, Fast, timeout=1
         );
         assert_eq!(
             engine
-                .fallback_order(engine.table().find_group("Fallback").unwrap())
+                .fallback_decision(engine.table().find_group("Fallback").unwrap())
                 .await
+                .order
                 .first()
                 .map(String::as_str),
             Some("Fast")

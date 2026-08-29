@@ -2255,7 +2255,10 @@ impl ControlPlane {
             let Some(g) = table.groups.get(name) else {
                 continue;
             };
-            let selected = snap.engine.current_selection(name).await;
+            let selection = snap.engine.current_selection_snapshot(name).await;
+            let selected = selection
+                .as_ref()
+                .and_then(|selection| selection.selected.clone());
             let override_member = snap.engine.current_override(name).await;
             let smart = snap.engine.smart_group_report(g).await;
             let probe_snapshots = snap.engine.group_probe_snapshots(g).await;
@@ -2279,6 +2282,7 @@ impl ControlPlane {
                 member_info,
                 hidden: g.hidden,
                 selected,
+                selection_basis: selection.map(|selection| selection.basis.into()),
                 override_member,
                 underlying_proxy: g.underlying.clone(),
                 smart,

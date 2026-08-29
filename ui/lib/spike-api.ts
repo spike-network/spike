@@ -83,6 +83,8 @@ export interface Group {
   member_info?: GroupMemberInfo[];
   hidden?: boolean;
   selected?: string | null;
+  /** Stable core reason code for the current selection. */
+  selection_basis?: string | null;
   override_member?: string | null;
 }
 

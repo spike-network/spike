@@ -77,6 +77,25 @@ type DnsFlushResult = ControlDnsFlush;
 
 type RuntimeModeChoice = "rule" | "direct" | "global";
 
+const GROUP_SELECTION_BASIS_LABELS: Record<string, string> = {
+  manual_override: "Selected manually",
+  configured_default: "Configured default",
+  first_usable_member: "First usable member",
+  network_condition: "Network condition",
+  first_available_member: "First available member",
+  retry_first_member: "Retrying in order",
+  url_test_winner: "Latency test winner",
+  last_smart_selection: "Latest smart choice",
+  per_connection_preview: "Chosen per connection",
+  empty_group_substitute: "Empty group substitute",
+  cycle_substitute: "Cycle substitute",
+  unavailable: "No usable member",
+};
+
+function groupSelectionBasisLabel(basis?: string | null): string | null {
+  return basis ? (GROUP_SELECTION_BASIS_LABELS[basis] ?? null) : null;
+}
+
 interface GroupTestActionResponse {
   mode: "async" | "legacy";
   task?: GroupTestTask;
@@ -2619,6 +2638,7 @@ function GroupGrid({
         const automatic = ["url-test", "fallback", "smart"].includes(
           group.kind,
         );
+        const selectionBasis = groupSelectionBasisLabel(group.selection_basis);
         const canSelect = [
           "select",
           "other",
@@ -2690,6 +2710,7 @@ function GroupGrid({
                     <strong title={group.selected ?? undefined}>
                       {group.selected ?? "No active member"}
                     </strong>
+                    {selectionBasis && <span>{selectionBasis}</span>}
                     <span>{group.members.length} members</span>
                   </p>
                 </div>
