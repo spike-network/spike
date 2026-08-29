@@ -49,11 +49,18 @@ where
     K: Clone + Eq + Hash,
 {
     pub(crate) fn new(name: &'static str, capacity: usize) -> Self {
+        Self::with_telemetry(capacity, super::pool_metrics::telemetry(name))
+    }
+
+    fn with_telemetry(
+        capacity: usize,
+        telemetry: &'static super::pool_metrics::PoolTelemetry,
+    ) -> Self {
         assert!(capacity > 0, "QUIC session cache must not be empty");
         Self {
             capacity,
             entries: Mutex::new(HashMap::new()),
-            telemetry: super::pool_metrics::telemetry(name),
+            telemetry,
         }
     }
 
@@ -76,7 +83,11 @@ where
         let cell = {
             let mut entries = self.entries.lock().unwrap();
             if let Some(cell) = entries.get(&key) {
-                self.telemetry.record_reuse();
+                if cell.get().is_some() {
+                    self.telemetry.record_reuse();
+                } else {
+                    self.telemetry.record_miss();
+                }
                 Arc::clone(cell)
             } else {
                 self.telemetry.record_miss();
@@ -236,5 +247,49 @@ mod tests {
             .unwrap();
         cache.invalidate_on_drop(1, cell).disarm();
         assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn initialization_failure_is_retryable_and_updates_lifecycle_metrics() {
+        let telemetry = Box::leak(Box::new(super::super::pool_metrics::PoolTelemetry::new(
+            "fault-injection-session-cache",
+            2,
+            1,
+            false,
+        )));
+        let cache = SessionCache::<u8, usize>::with_telemetry(2, telemetry);
+
+        let failed = cache
+            .get_or_try_init(1, || async {
+                Err::<Arc<usize>, _>("injected connect failure")
+            })
+            .await;
+        assert_eq!(failed.unwrap_err(), "injected connect failure");
+        let after_failure = telemetry.snapshot();
+        assert_eq!(after_failure.keys, 1);
+        assert_eq!(after_failure.sessions, 0);
+        assert_eq!(after_failure.misses_total, 1);
+        assert_eq!(after_failure.reuses_total, 0);
+        assert_eq!(after_failure.failures_total, 1);
+        assert_eq!(after_failure.last_failure, Some("connect"));
+
+        let (cell, value) = cache
+            .get_or_try_init(1, || async { Ok::<_, &str>(Arc::new(7)) })
+            .await
+            .unwrap();
+        assert_eq!(*value, 7);
+        let after_retry = telemetry.snapshot();
+        assert_eq!(after_retry.sessions, 1);
+        assert_eq!(after_retry.misses_total, 2);
+        assert_eq!(after_retry.reuses_total, 0);
+        assert_eq!(after_retry.created_total, 1);
+
+        assert!(cache.get(&1).is_some());
+        cache.remove_if(&1, &cell);
+        let after_invalidation = telemetry.snapshot();
+        assert_eq!(after_invalidation.keys, 0);
+        assert_eq!(after_invalidation.sessions, 0);
+        assert_eq!(after_invalidation.reuses_total, 1);
+        assert_eq!(after_invalidation.rebuilds_total, 1);
     }
 }

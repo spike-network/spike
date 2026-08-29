@@ -54,7 +54,7 @@ pub(crate) struct PoolTelemetry {
 }
 
 impl PoolTelemetry {
-    const fn new(
+    pub(super) const fn new(
         name: &'static str,
         max_keys: usize,
         max_sessions_per_key: usize,
@@ -140,7 +140,7 @@ impl PoolTelemetry {
         self.last_failure.store(failure as usize, Ordering::Relaxed);
     }
 
-    fn snapshot(&self) -> SessionPoolSnapshot {
+    pub(super) fn snapshot(&self) -> SessionPoolSnapshot {
         let failure = match self.last_failure.load(Ordering::Relaxed) {
             value if value == PoolFailure::Connect as usize => Some(PoolFailure::Connect.label()),
             value if value == PoolFailure::Stale as usize => Some(PoolFailure::Stale.label()),
