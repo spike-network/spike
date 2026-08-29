@@ -19,7 +19,7 @@ use crate::profile::{
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
 #[cfg(target_os = "linux")]
 use crate::runtime::capture::tproxy::{
-    recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option,
+    recv_tproxy_udp, send_tproxy_udp_reply, send_udp_reply_from, set_bool_socket_option,
 };
 use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::domain_pattern::DomainWildcardPattern;
@@ -5109,7 +5109,7 @@ pub fn spawn_hijack_servers(
         info!(configured = %bind, %local, transparent, "dns hijack listening (UDP/TCP)");
         let resolver = Arc::clone(&resolver);
         let handle = tokio::spawn(async move {
-            if let Err(error) = run_hijack_pair(udp, tcp, resolver).await {
+            if let Err(error) = run_hijack_pair(udp, tcp, resolver, transparent).await {
                 warn!(%bind, %error, "dns hijack listener exited");
             }
         });
@@ -5174,10 +5174,16 @@ async fn run_hijack_pair(
     udp: UdpSocket,
     tcp: TcpListener,
     resolver: Arc<DnsResolver>,
+    transparent: bool,
 ) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_HIJACK_INFLIGHT));
     tokio::try_join!(
-        run_hijack_udp(udp, Arc::clone(&resolver), Arc::clone(&permits)),
+        run_hijack_udp(
+            udp,
+            Arc::clone(&resolver),
+            Arc::clone(&permits),
+            transparent,
+        ),
         run_hijack_tcp(tcp, resolver, permits),
     )?;
     Ok(())
@@ -5274,6 +5280,7 @@ async fn run_hijack_udp(
     sock: UdpSocket,
     resolver: Arc<DnsResolver>,
     permits: Arc<Semaphore>,
+    transparent: bool,
 ) -> Result<()> {
     let sock = Arc::new(sock);
     let mut buf = vec![0u8; MAX_DNS_MESSAGE_SIZE];
@@ -5313,6 +5320,7 @@ async fn run_hijack_udp(
                                     local_destination,
                                     peer,
                                     &resp,
+                                    transparent,
                                 )
                                 .await
                                 {
@@ -5335,21 +5343,32 @@ async fn run_hijack_udp(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct HijackUdpDestination {
+    original: SocketAddr,
+    local: SocketAddr,
+}
+
+#[cfg(not(target_os = "linux"))]
+type HijackUdpDestination = ();
+
 async fn recv_hijack_udp(
     socket: &UdpSocket,
     scratch: &mut [u8],
-) -> Result<(Vec<u8>, SocketAddr, Option<SocketAddr>)> {
+) -> Result<(Vec<u8>, SocketAddr, Option<HijackUdpDestination>)> {
     #[cfg(target_os = "linux")]
     {
         let datagram = recv_tproxy_udp(socket, scratch).await?;
         Ok((
             datagram.payload,
             datagram.source,
-            Some(
-                datagram
+            Some(HijackUdpDestination {
+                original: datagram.destination,
+                local: datagram
                     .local_destination
                     .context("hijack DNS UDP datagram omitted local-destination metadata")?,
-            ),
+            }),
         ))
     }
     #[cfg(not(target_os = "linux"))]
@@ -5361,23 +5380,22 @@ async fn recv_hijack_udp(
 
 async fn send_hijack_udp_response(
     socket: &UdpSocket,
-    local_destination: Option<SocketAddr>,
+    destination: Option<HijackUdpDestination>,
     peer: SocketAddr,
     response: &[u8],
+    transparent: bool,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        return send_udp_reply_from(
-            socket,
-            local_destination.context("hijack DNS UDP response omitted its local source")?,
-            peer,
-            response,
-        )
-        .await;
+        let destination = destination.context("hijack DNS UDP response omitted its destination")?;
+        if transparent {
+            return send_tproxy_udp_reply(destination.original, peer, response).await;
+        }
+        return send_udp_reply_from(socket, destination.local, peer, response).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = local_destination;
+        let _ = (destination, transparent);
         socket.send_to(response, peer).await?;
         Ok(())
     }

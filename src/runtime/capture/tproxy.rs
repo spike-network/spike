@@ -445,6 +445,9 @@ impl TproxyUdpReplySocket {
                 Protocol::UDP,
             )?;
             socket
+                .set_reuse_port(true)
+                .context("set SO_REUSEPORT on transparent UDP reply socket")?;
+            socket
                 .bind(&SockAddr::from(source))
                 .with_context(|| format!("bind transparent UDP reply source {source}"))?;
             let socket = UdpSocket::from_std(socket.into())
