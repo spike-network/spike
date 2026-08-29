@@ -2663,6 +2663,37 @@ impl PolicyEngine {
         self.sync_group_member_health(group).await;
         self.finalize_auto_group_selection(group).await;
 
+        // A child group test can update probe snapshots for other automatic
+        // groups that share the same leaf and route (for example through
+        // include-other-group). Refresh their cached winner without marking
+        // their own full probe interval as completed.
+        let mut shared_groups = HashSet::new();
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+                continue;
+            };
+            for owner in self.probe_owner_names(member, &route) {
+                if !owner.eq_ignore_ascii_case(&group.name) {
+                    shared_groups.insert(owner);
+                }
+            }
+        }
+        let mut shared_groups = shared_groups
+            .into_iter()
+            .filter_map(|name| self.table.find_group(&name).cloned())
+            .filter(|shared| is_auto_group_kind(shared.kind))
+            .collect::<Vec<_>>();
+        shared_groups.sort_by(|left, right| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        for shared in shared_groups {
+            self.sync_group_member_health(&shared).await;
+            self.finalize_auto_group_selection(&shared).await;
+        }
+
         self.mark_group_runtime_dirty();
     }
 
@@ -6509,6 +6540,20 @@ fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<Str
     let mut any_checked = false;
     for member in &group.members {
         let health = state.health.get(&health_key(&group.name, member));
+        if let Some(snapshot) = health.and_then(|health| health.last_probe.as_ref()) {
+            any_checked = true;
+            if !snapshot.ok {
+                continue;
+            }
+            if let Some(rtt) = snapshot.latency_ms {
+                let priority = group.smart_priority_adjustment(member);
+                let adjusted = ((rtt as f64) * priority).round() as u64;
+                scored.push((adjusted, member.as_str()));
+            } else {
+                alive_without_rtt.push(member.as_str());
+            }
+            continue;
+        }
         match health {
             Some(h) if h.checked_at.is_some() && !h.alive => {
                 any_checked = true;
@@ -11194,6 +11239,61 @@ B = select, DIRECT, REJECT
         assert_eq!(engine.current_override("Home").await.as_deref(), Some("A"));
         assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
         assert!(!engine.state.read().await.health[&health_key("Home", "A")].alive);
+    }
+
+    #[tokio::test]
+    async fn smart_probe_batch_reselects_shared_parent_after_live_health_race() {
+        let engine = engine_from_profile(
+            "[Proxy]\n\
+             A = http, 127.0.0.1, 10001\n\
+             B = http, 127.0.0.1, 10002\n\
+             [Proxy Group]\n\
+             Child = smart, A, B\n\
+             Parent = smart, A, B\n",
+        );
+        let child = engine.table().find_group("Child").unwrap().clone();
+        engine.set_smart_last_selected("Child", "A").await;
+        engine.set_smart_last_selected("Parent", "A").await;
+
+        engine
+            .record_probe_snapshot(
+                &child,
+                "A",
+                GroupProbeSnapshot {
+                    ok: false,
+                    latency_ms: Some(500),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+        engine
+            .record_probe_snapshot(
+                &child,
+                "B",
+                GroupProbeSnapshot {
+                    ok: true,
+                    latency_ms: Some(8),
+                    checked_at_unix_ms: unix_time_ms(),
+                },
+            )
+            .await;
+
+        // Concurrent live dials can make the failed member look healthier
+        // than the successful end-to-end probe before the batch finalizes.
+        engine.mark_alive("Child", "A", Some(1)).await;
+        engine.mark_alive("Parent", "A", Some(1)).await;
+        engine.finalize_group_test(&child).await;
+
+        assert_eq!(
+            engine.current_selection("Child").await.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            engine.current_selection("Parent").await.as_deref(),
+            Some("B")
+        );
+        assert!(engine.state.read().await.last_eval.contains_key("Child"));
+        assert!(!engine.state.read().await.last_eval.contains_key("Parent"));
     }
 
     #[tokio::test]
