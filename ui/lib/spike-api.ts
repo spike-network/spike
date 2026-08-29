@@ -236,7 +236,7 @@ export interface ControlProviderRefreshTask {
   completed_at_unix_ms?: number;
   revision?: number;
   error?: string;
-  provider_results: ControlProviderRefreshItem[];
+  provider_results?: ControlProviderRefreshItem[];
 }
 
 export interface ControlTrafficMetrics {
