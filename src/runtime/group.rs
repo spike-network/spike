@@ -10896,28 +10896,24 @@ G = select, A
         );
     }
 
-    #[tokio::test]
-    async fn mixed_stream_datagram_cycle_reports_the_full_path() {
-        let engine = engine_from_profile(
+    #[test]
+    fn mixed_stream_datagram_cycle_is_rejected_before_runtime() {
+        let profile = parse_str(
             r#"
 [Proxy]
 A = hysteria2, 127.0.0.1, 10001, password=x, skip-cert-verify=true, underlying-proxy=B
 B = trojan, 127.0.0.1, 10002, password=x, skip-cert-verify=true, underlying-proxy=A
 "#,
-        );
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            engine.dial("A", "target.example", 443),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
         )
-        .await
-        .expect("mixed cycle detection timed out");
-        let error = match result {
-            Ok(_) => panic!("cyclic mixed proxy chain unexpectedly dialed"),
-            Err(error) => error,
-        };
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+
         assert!(
-            format!("{error:#}").contains("policy chain cycle: A -> B -> A"),
+            format!("{error:#}").contains("policy underlying-proxy cycle detected: A -> B -> A"),
             "unexpected error: {error:#}"
         );
     }
