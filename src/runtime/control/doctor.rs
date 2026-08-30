@@ -11,6 +11,7 @@ use crate::runtime::general::GeneralSettings;
 use crate::runtime::listen::ListenPlan;
 
 use serde::Serialize;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -814,7 +815,7 @@ fn check_dns_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
     let mut remediation = Vec::new();
     let mut details = Vec::new();
     for address in addresses {
-        let tcp_address = match UdpSocket::bind(address) {
+        let tcp_address = match bind_probe_udp(*address) {
             Ok(socket) => {
                 let local = socket.local_addr().unwrap_or(*address);
                 details.push(format!("dns udp://{local}"));
@@ -827,7 +828,7 @@ fn check_dns_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
                 *address
             }
         };
-        match TcpListener::bind(tcp_address) {
+        match bind_probe_tcp(tcp_address) {
             Ok(listener) => {
                 details.push(format!("dns tcp://{tcp_address}"));
                 held_tcp.push(listener);
@@ -862,6 +863,35 @@ fn check_dns_ports(addresses: &[SocketAddr], checks: &mut Vec<DoctorCheck>) {
             .remediation(remediation),
         );
     }
+}
+
+fn bind_probe_udp(address: SocketAddr) -> std::io::Result<UdpSocket> {
+    let domain = if address.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
+fn bind_probe_tcp(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = if address.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&address.into())?;
+    socket.listen(1)?;
+    Ok(socket.into())
 }
 
 fn port_remediation(address: SocketAddr, kind: ErrorKind, protocol: &str) -> Vec<String> {

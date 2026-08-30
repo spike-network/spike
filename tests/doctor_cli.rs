@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -286,6 +286,60 @@ fn doctor_reports_both_dns_protocols_when_the_pair_is_occupied() {
         details
             .iter()
             .any(|detail| detail.as_str().unwrap().contains("dns tcp://"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_accepts_dual_stack_dns_wildcard_pair() {
+    let root = TempRoot::new("dns-dual-stack-wildcard");
+    let reserved_tcp = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = reserved_tcp.local_addr().unwrap().port();
+    let reserved_udp = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+    drop(reserved_udp);
+    drop(reserved_tcp);
+    let profile = root.path().join("config/Profile.conf");
+    fs::write(
+        &profile,
+        format!(
+            "[General]\n\
+             mixed-port = 0\n\
+             hijack-dns = *:{port},[::]:{port}\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+
+    let output = doctor_command(&root)
+        .arg("--json")
+        .arg("-f")
+        .arg(profile)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let dns = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "port.dns")
+        .unwrap();
+    assert_eq!(dns["status"], "pass");
+    let details = dns["details"].as_array().unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.as_str().unwrap().contains("0.0.0.0"))
+    );
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.as_str().unwrap().contains("[::]"))
     );
 }
 
