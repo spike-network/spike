@@ -4044,10 +4044,19 @@ async fn load_snapshot_at_revision(
         cache_writes: options.remote_cache_writes,
         ..Default::default()
     };
+    let ruleset_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        // Normal activation uses an existing ruleset cache immediately. The
+        // provider scheduler owns revalidation; cold caches and explicit
+        // refreshes still fetch before activation.
+        prefer_stale_cache: options.allow_stale_on_error
+            && !options.force_provider_refresh
+            && !options.remote_cache_only,
+        ..remote_opts.clone()
+    };
     let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
         &profile,
         base_dir.clone(),
-        remote_opts.clone(),
+        ruleset_opts,
         RULESET_REFRESH_INTERVAL,
         &fetch_policy,
     )

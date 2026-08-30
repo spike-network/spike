@@ -141,6 +141,9 @@ pub struct RemoteCacheOptions {
     pub cache_writes: bool,
     /// Read an existing cache entry without attempting network access.
     pub cache_only: bool,
+    /// Return an existing stale cache entry before network I/O. Callers that
+    /// enable this must arrange a separate revalidation path.
+    pub prefer_stale_cache: bool,
     /// Permit a failed network fetch to return an older validated cache file.
     pub allow_stale_on_error: bool,
     pub timeout: Duration,
@@ -155,6 +158,7 @@ impl Default for RemoteCacheOptions {
             force_refresh: false,
             cache_writes: true,
             cache_only: false,
+            prefer_stale_cache: false,
             allow_stale_on_error: true,
             timeout: Duration::from_secs(30),
             user_agent: format!("spike/{}", env!("CARGO_PKG_VERSION")),
@@ -325,15 +329,19 @@ async fn fetch_url_cached(
 
     if !opts.force_refresh
         && let Some(age) = regular_file_age(&cache_path)
-        && age < update_interval
+        && (age < update_interval || opts.prefer_stale_cache)
     {
         match read_bounded_bytes_async(&cache_path, opts.max_bytes, true).await {
             Ok(bytes) => {
-                debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "remote cache hit");
+                if age < update_interval {
+                    debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "remote cache hit");
+                } else {
+                    debug!(url = %safe_url, age_secs = age.as_secs(), resource = resource_kind, "preferred stale remote cache hit");
+                }
                 return Ok((bytes, cache_path));
             }
             Err(error) => {
-                warn!(url = %safe_url, error = %error, "fresh remote cache is unusable; refetching");
+                warn!(url = %safe_url, error = %error, "remote cache is unusable; refetching");
             }
         }
     }
@@ -1916,6 +1924,37 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn preferred_stale_cache_returns_before_network_revalidation() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/list");
+        let cache_dir = temp_dir("prefer-stale");
+        let cache_path = cache_file(&cache_dir, "test", &url);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        write_cache_atomic(&cache_path, b"stale-safe").unwrap();
+        let opts = RemoteCacheOptions {
+            cache_dir: cache_dir.clone(),
+            prefer_stale_cache: true,
+            max_bytes: 32,
+            ..Default::default()
+        };
+
+        let (text, path) = load_text(&url, Path::new("."), "test", Duration::ZERO, &opts)
+            .await
+            .unwrap();
+        assert_eq!(text, "stale-safe");
+        assert_eq!(path, cache_path);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        fs::remove_dir_all(cache_dir).unwrap();
     }
 
     #[tokio::test]

@@ -29,7 +29,9 @@ struct ProviderServer {
     address: SocketAddr,
     response: Arc<Mutex<ProviderResponse>>,
     policy_requests: Arc<AtomicU64>,
+    rules_requests: Arc<AtomicU64>,
     block_policy_fetches: Arc<AtomicBool>,
+    block_rules_fetches: Arc<AtomicBool>,
     request_log: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -45,12 +47,16 @@ impl ProviderServer {
             rules_body: "DOMAIN,blocked.example\n".to_string(),
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
+        let rules_requests = Arc::new(AtomicU64::new(0));
         let block_policy_fetches = Arc::new(AtomicBool::new(false));
+        let block_rules_fetches = Arc::new(AtomicBool::new(false));
         let request_log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_response = Arc::clone(&response);
         let thread_requests = Arc::clone(&policy_requests);
+        let thread_rules_requests = Arc::clone(&rules_requests);
         let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
+        let thread_block_rules_fetches = Arc::clone(&block_rules_fetches);
         let thread_request_log = Arc::clone(&request_log);
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
@@ -90,6 +96,12 @@ impl ProviderServer {
                             let response = thread_response.lock().unwrap();
                             ("200 OK", response.policy_body.clone())
                         } else if path == "/rules" {
+                            thread_rules_requests.fetch_add(1, Ordering::Relaxed);
+                            while thread_block_rules_fetches.load(Ordering::Relaxed)
+                                && !thread_stop.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
                             let response = thread_response.lock().unwrap();
                             ("200 OK", response.rules_body.clone())
                         } else {
@@ -112,7 +124,9 @@ impl ProviderServer {
             address,
             response,
             policy_requests,
+            rules_requests,
             block_policy_fetches,
+            block_rules_fetches,
             request_log,
             stop,
             thread: Some(thread),
@@ -143,6 +157,10 @@ impl ProviderServer {
         self.block_policy_fetches.store(blocked, Ordering::Relaxed);
     }
 
+    fn set_rules_fetch_blocked(&self, blocked: bool) {
+        self.block_rules_fetches.store(blocked, Ordering::Relaxed);
+    }
+
     fn wait_for_policy_request(&self) {
         for _ in 0..240 {
             if self.policy_requests.load(Ordering::Relaxed) > 0 {
@@ -151,6 +169,16 @@ impl ProviderServer {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("timed out waiting for a policy provider request");
+    }
+
+    fn wait_for_rules_request_after(&self, previous: u64) {
+        for _ in 0..240 {
+            if self.rules_requests.load(Ordering::Relaxed) > previous {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for a ruleset provider request");
     }
 }
 
@@ -306,6 +334,23 @@ impl RunningSpike {
             .post(format!("{}/spike/providers/refresh", self.base_url))
             .bearer_auth(CONTROL_PASSWORD)
             .send()
+            .unwrap()
+    }
+
+    fn reload(&self) -> Value {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}/spike/reload", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .map(|body| serde_json::from_str(&body).unwrap())
             .unwrap()
     }
 
@@ -688,4 +733,40 @@ fn provider_refresh_does_not_block_or_overwrite_group_selection() {
     wait_for_member(&mut runtime, &server, "Node-A");
     let groups = runtime.groups();
     assert_eq!(selected_group_member(&groups, "Ops"), Some("REJECT"));
+}
+
+#[test]
+fn ordinary_reload_activates_stale_rules_before_background_refresh() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let mut runtime = RunningSpike::start_with_interval(&server, 3600);
+    wait_for_member(&mut runtime, &server, "Node-A");
+    assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+
+    runtime.expire_ruleset_cache();
+    let previous_requests = server.rules_requests.load(Ordering::Relaxed);
+    server.set_rules_fetch_blocked(true);
+    let started = Instant::now();
+    let reloaded = runtime.reload();
+    let elapsed = started.elapsed();
+    assert_eq!(reloaded["ok"], true);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "ordinary reload waited for stale ruleset revalidation: {elapsed:?}"
+    );
+    assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+
+    server.wait_for_rules_request_after(previous_requests);
+    let refreshing = wait_for_status(
+        &runtime,
+        |status| status["provider_refresh"]["refreshing"] == true,
+        "background ruleset refresh",
+    );
+    assert!(refreshing["revision"].as_u64().unwrap() >= 2);
+    server.set_rules_fetch_blocked(false);
+    wait_for_status(
+        &runtime,
+        |status| status["provider_refresh"]["successes_total"].as_u64() >= Some(1),
+        "background ruleset refresh completion",
+    );
 }
