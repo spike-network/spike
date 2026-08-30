@@ -38,7 +38,7 @@ RUN cargo build --locked --release \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 
-ARG VERSION=0.1.0-beta.1
+ARG VERSION=0.1.0-beta.2
 ARG REVISION=unknown
 ARG IPROUTE2_VERSION=6.1.0-3
 ARG NFTABLES_VERSION=1.0.6-2+deb12u2
