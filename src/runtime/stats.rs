@@ -528,6 +528,7 @@ struct LiveConn {
     finished: Arc<AtomicBool>,
     process: Option<crate::runtime::ControlProcessMetadata>,
     client: Option<crate::runtime::ControlClientMetadata>,
+    decision_trace: Option<crate::runtime::ControlConnectionDecisionTrace>,
 }
 
 #[derive(Debug, Default)]
@@ -656,6 +657,7 @@ impl ConnectionLog {
                 finished: Arc::clone(&finished),
                 process: None,
                 client: None,
+                decision_trace: None,
             },
         );
         state.started_total = state.started_total.saturating_add(1);
@@ -794,6 +796,7 @@ impl ConnectionLog {
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process,
                 client: connection.client,
+                decision_trace: connection.decision_trace,
             };
             state.recent.push_front(record.clone());
             while state.recent.len() > self.max_recent {
@@ -849,6 +852,12 @@ impl ConnectionLog {
         connection.resolved_leaf = identity.node.clone();
         connection.resolved_chain = display_chain;
         connection.resolved_route = Some(identity.clone());
+        if let Some(trace) = connection.decision_trace.as_mut() {
+            trace.route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+                identity.policy_chain.clone(),
+                Some(identity.node.clone()),
+            );
+        }
         let pending_groups = std::mem::take(&mut connection.pending_route_retests);
         Some(RecordedResolvedRoute {
             snapshot: LiveRouteSnapshot {
@@ -857,6 +866,18 @@ impl ConnectionLog {
             },
             pending_groups,
         })
+    }
+
+    pub(crate) async fn record_decision_trace(
+        &self,
+        id: u64,
+        trace: crate::runtime::ControlConnectionDecisionTrace,
+    ) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            connection.decision_trace = Some(trace);
+            state.sequence = state.sequence.saturating_add(1);
+        }
     }
 
     /// Record the host the connection actually dialed against, used by policy
@@ -976,6 +997,7 @@ impl ConnectionLog {
                 download_bytes: connection.activity.bytes().1,
                 process: connection.process.clone(),
                 client: connection.client.clone(),
+                decision_trace: connection.decision_trace.clone(),
             })
             .collect();
         let recent = state.recent.iter().cloned().collect();

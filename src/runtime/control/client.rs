@@ -942,6 +942,84 @@ pub struct ControlConnection {
     pub process: Option<ControlProcessMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ControlClientMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_trace: Option<ControlConnectionDecisionTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionDecisionTrace {
+    pub rule: String,
+    pub rule_policy: String,
+    pub pre_matching: bool,
+    pub dns: ControlConnectionDnsDecision,
+    pub route: ControlConnectionRouteDecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionDnsDecision {
+    pub mode: String,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionRouteDecision {
+    pub policy_chain: Vec<String>,
+    pub node: Option<String>,
+    pub group_steps: Vec<ControlConnectionGroupStep>,
+    pub underlying_chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionGroupStep {
+    pub group: String,
+    pub selected: String,
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual: Option<bool>,
+}
+
+impl ControlConnectionRouteDecision {
+    pub fn from_policy_chain(policy_chain: Vec<String>, node: Option<String>) -> Self {
+        let node_index = node.as_ref().and_then(|node| {
+            policy_chain
+                .iter()
+                .position(|policy| policy.eq_ignore_ascii_case(node))
+        });
+        let primary_chain = node_index
+            .and_then(|index| policy_chain.get(..=index))
+            .unwrap_or(&policy_chain);
+        let group_steps = primary_chain
+            .windows(2)
+            .map(|step| ControlConnectionGroupStep {
+                group: step[0].clone(),
+                selected: step[1].clone(),
+                stage: "policy".into(),
+                manual: None,
+            })
+            .chain(
+                node_index
+                    .and_then(|index| policy_chain.get(index + 1..))
+                    .unwrap_or_default()
+                    .windows(2)
+                    .map(|step| ControlConnectionGroupStep {
+                        group: step[0].clone(),
+                        selected: step[1].clone(),
+                        stage: "underlying".into(),
+                        manual: None,
+                    }),
+            )
+            .collect();
+        let underlying_chain = node_index
+            .and_then(|index| policy_chain.get(index + 1..))
+            .unwrap_or_default()
+            .to_vec();
+        Self {
+            policy_chain,
+            node,
+            group_steps,
+            underlying_chain,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

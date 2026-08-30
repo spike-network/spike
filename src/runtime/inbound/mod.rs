@@ -147,7 +147,33 @@ pub(crate) fn proxy_target_host(
 /// Seed inexpensive data-plane span fields after rule match. The real route
 /// chain is recorded only after dial succeeds, avoiding a second recursive
 /// policy resolution on every connection.
-pub(crate) fn record_data_plane_request(
+pub(crate) fn connection_dns_decision(
+    target_host: &str,
+    resolved_addresses: &ResolvedAddresses,
+) -> crate::runtime::ControlConnectionDnsDecision {
+    let (mode, addresses) = if target_host.parse::<IpAddr>().is_ok() {
+        ("not_required", Vec::new())
+    } else if let Some(addresses) = resolved_addresses.addresses() {
+        let addresses = addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            ("failed", addresses)
+        } else {
+            ("resolved", addresses)
+        }
+    } else {
+        ("deferred", Vec::new())
+    };
+    crate::runtime::ControlConnectionDnsDecision {
+        mode: mode.into(),
+        addresses,
+    }
+}
+
+pub(crate) async fn record_data_plane_request(
+    conn_log: &ConnectionLog,
     connection: u64,
     route: &ResolvedPolicy,
     target_host: &str,
@@ -156,6 +182,21 @@ pub(crate) fn record_data_plane_request(
     span.record("connection", connection);
     span.record("host", tracing::field::display(target_host));
     span.record("rule", tracing::field::display(route.rule.as_str()));
+    conn_log
+        .record_decision_trace(
+            connection,
+            crate::runtime::ControlConnectionDecisionTrace {
+                rule: route.rule.clone(),
+                rule_policy: route.policy.clone(),
+                pre_matching: route.pre_matching_reject,
+                dns: connection_dns_decision(target_host, &route.resolved_addresses),
+                route: crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+                    vec![route.policy.clone()],
+                    None,
+                ),
+            },
+        )
+        .await;
 }
 
 /// Record the entry policy when no concrete outbound stream was produced.

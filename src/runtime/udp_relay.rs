@@ -79,6 +79,8 @@ struct CachedUdpRoute {
     smart_target_host: Option<String>,
     proxy_target: Option<IpAddr>,
     group_choices: Vec<UdpGroupChoice>,
+    dns: crate::runtime::ControlConnectionDnsDecision,
+    pre_matching: bool,
     root_generation: u64,
     leaf_generation: u64,
     protocol: &'static str,
@@ -911,6 +913,9 @@ pub(crate) struct UdpSessionRoute {
     pub leaf: LeafPolicy,
     pub smart_group: Option<String>,
     pub smart_target_host: String,
+    pub group_choices: Vec<UdpGroupChoice>,
+    pub dns: crate::runtime::ControlConnectionDnsDecision,
+    pub pre_matching: bool,
 }
 
 pub(crate) struct UdpSessionLog {
@@ -1148,6 +1153,11 @@ async fn handle_client_udp(
             cached.policy = policy;
             cached.policy_key = policy_identity_key(&cached.policy);
             cached.rule = matched.rule;
+            cached.dns = crate::runtime::inbound::connection_dns_decision(
+                &host,
+                &matched.resolved_addresses,
+            );
+            cached.pre_matching = matched.pre_matching_reject;
             cached.group = group;
             cached.proxy_target =
                 (!matches!(cached.leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
@@ -1204,6 +1214,11 @@ async fn handle_client_udp(
             route_cache.insert(
                 cache_key.clone(),
                 CachedUdpRoute {
+                    dns: crate::runtime::inbound::connection_dns_decision(
+                        &host,
+                        &matched.resolved_addresses,
+                    ),
+                    pre_matching: matched.pre_matching_reject,
                     transport_identity: Arc::new(UdpTransportIdentity {
                         policy_key: policy_key.clone(),
                         leaf_name: resolved.leaf_name.clone(),
@@ -1297,6 +1312,9 @@ async fn handle_client_udp(
             leaf: route.leaf.clone(),
             smart_group: route.smart_group.clone(),
             smart_target_host: host.clone(),
+            group_choices: route.group_choices.clone(),
+            dns: route.dns.clone(),
+            pre_matching: route.pre_matching,
         },
         conn_log.clone(),
         ctx.udp_session_idle_timeout,
@@ -1559,6 +1577,9 @@ pub(crate) async fn open_udp_session(
         leaf,
         smart_group,
         smart_target_host,
+        group_choices,
+        dns,
+        pre_matching,
     } = route;
     if let Outbound::Reject(reject) = &leaf.outbound {
         return Err(crate::runtime::reject::RejectError::new(*reject).into());
@@ -1594,6 +1615,49 @@ pub(crate) async fn open_udp_session(
     let cid = connection.id();
     conn_log.set_process_metadata(cid, log.process).await;
     conn_log.set_client_metadata(cid, log.client).await;
+    let mut policy_chain = vec![policy.clone()];
+    for choice in &group_choices {
+        if !policy_chain
+            .last()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&choice.group))
+        {
+            policy_chain.push(choice.group.clone());
+        }
+        if !policy_chain
+            .last()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&choice.member))
+        {
+            policy_chain.push(choice.member.clone());
+        }
+    }
+    if !policy_chain
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&leaf_name))
+    {
+        policy_chain.push(leaf_name.clone());
+    }
+    let mut route_decision = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+        policy_chain,
+        Some(leaf_name.clone()),
+    );
+    for step in &mut route_decision.group_steps {
+        step.manual = group_choices
+            .iter()
+            .find(|choice| choice.group.eq_ignore_ascii_case(&step.group))
+            .map(|choice| choice.manual);
+    }
+    conn_log
+        .record_decision_trace(
+            cid,
+            crate::runtime::ControlConnectionDecisionTrace {
+                rule: rule.clone(),
+                rule_policy: policy.clone(),
+                pre_matching,
+                dns,
+                route: route_decision,
+            },
+        )
+        .await;
     connection.delegate_drop_cleanup();
     let task_conn_log = Arc::clone(&conn_log);
     let activity = connection.activity_marker();
@@ -5101,6 +5165,11 @@ mod tests {
             smart_target_host: smart_target_host.clone(),
         });
         CachedUdpRoute {
+            dns: crate::runtime::ControlConnectionDnsDecision {
+                mode: "not_required".into(),
+                addresses: Vec::new(),
+            },
+            pre_matching: false,
             policy: policy.into(),
             policy_key,
             rule: "FINAL#0".into(),

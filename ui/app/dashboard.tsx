@@ -3063,6 +3063,23 @@ function ConnectionTable({
                   </td>
                   <td>
                     <span className="policy-pill">{item.policy}</span>
+                    {item.decision_trace && (
+                      <details>
+                        <summary className="mono subtle">
+                          {item.decision_trace.route.policy_chain.join(" → ")}
+                        </summary>
+                        <small className="mono">
+                          rule {item.decision_trace.rule}
+                          {` · DNS ${item.decision_trace.dns.mode}`}
+                          {item.decision_trace.dns.addresses.length
+                            ? ` (${item.decision_trace.dns.addresses.join(", ")})`
+                            : ""}
+                          {item.decision_trace.route.underlying_chain.length
+                            ? ` · underlying ${item.decision_trace.route.underlying_chain.join(" → ")}`
+                            : ""}
+                        </small>
+                      </details>
+                    )}
                   </td>
                   <td className="mono subtle">{formatMemberType(item.kind)}</td>
                   <td>{live ? "live" : duration(item.duration_ms)}</td>

@@ -1331,7 +1331,7 @@ pub async fn handle_connection(
     // The display `host` carries an annotated label (`… (Telegram DC n …)`);
     // retests must re-resolve with the bare dial host instead.
     conn_log.set_dial_host(cid, host.clone()).await;
-    inbound::record_data_plane_request(cid, &route, &target_label);
+    inbound::record_data_plane_request(&conn_log, cid, &route, &target_label).await;
 
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
         inbound::record_data_plane_fallback_chain(&policy_name);

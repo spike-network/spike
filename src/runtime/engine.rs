@@ -1423,7 +1423,7 @@ where
         .set_client_metadata(connection_id, route.client.clone())
         .await;
     activity.bind(connection_id, connection.activity_marker());
-    inbound::record_data_plane_request(connection_id, &route, &host);
+    inbound::record_data_plane_request(&conn_log, connection_id, &route, &host).await;
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
         inbound::record_data_plane_fallback_chain(&policy_name);
         let decision = general.reject_tracker.decide_tcp(policy, &host);

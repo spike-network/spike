@@ -266,7 +266,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .await;
             let cid = connection.id();
             ctx.activity.bind(cid, connection.activity_marker());
-            record_data_plane_request(cid, &route, &host);
+            record_data_plane_request(&conn_log, cid, &route, &host).await;
             if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
                 record_data_plane_fallback_chain(&policy_name);
                 info!(%peer, %host, port, id = cid, "HTTP CONNECT");
@@ -423,7 +423,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         let cid = connection.id();
         ctx.activity.bind(cid, connection.activity_marker());
-        record_data_plane_request(cid, &route, &host);
+        record_data_plane_request(&conn_log, cid, &route, &host).await;
         if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);
             info!(%peer, %method, %host, port, id = cid, "HTTP request");

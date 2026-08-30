@@ -78,7 +78,7 @@ where
                 .await;
             let cid = connection.id();
             ctx.activity.bind(cid, connection.activity_marker());
-            record_data_plane_request(cid, &route, &host);
+            record_data_plane_request(&conn_log, cid, &route, &host).await;
 
             if let Some(policy) = RejectPolicy::from_name(&policy_name) {
                 record_data_plane_fallback_chain(&policy_name);

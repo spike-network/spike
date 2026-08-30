@@ -690,6 +690,11 @@ async fn handle_datagram(
                 client: route.client.clone(),
             },
             UdpSessionRoute {
+                dns: crate::runtime::inbound::connection_dns_decision(
+                    &host,
+                    &route.resolved_addresses,
+                ),
+                pre_matching: route.pre_matching_reject,
                 engine: Arc::clone(&snapshot.engine),
                 resolver: Arc::clone(&snapshot.dns),
                 policy: route.policy,
@@ -698,6 +703,7 @@ async fn handle_datagram(
                 leaf_name: resolved.leaf_name,
                 leaf: resolved.leaf,
                 smart_group: resolved.smart_group,
+                group_choices: resolved.group_choices,
                 smart_target_host: host.clone(),
             },
             Arc::clone(conn_log),

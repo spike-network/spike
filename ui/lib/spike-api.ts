@@ -109,6 +109,28 @@ export interface Connection {
   started_unix_ms: number;
   duration_ms?: number;
   kill_requested?: boolean;
+  decision_trace?: ConnectionDecisionTrace;
+}
+
+export interface ConnectionDecisionTrace {
+  rule: string;
+  rule_policy: string;
+  pre_matching: boolean;
+  dns: {
+    mode: string;
+    addresses: string[];
+  };
+  route: {
+    policy_chain: string[];
+    node?: string | null;
+    group_steps: Array<{
+      group: string;
+      selected: string;
+      stage: string;
+      manual?: boolean | null;
+    }>;
+    underlying_chain: string[];
+  };
 }
 
 export interface ConnectionsResponse {
