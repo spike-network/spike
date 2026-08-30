@@ -534,6 +534,8 @@ pub struct ControlDnsMetrics {
     #[serde(default)]
     pub refresh_failures_total: u64,
     pub fake_ip_entries: usize,
+    #[serde(default)]
+    pub real_ip_mappings: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1116,6 +1118,8 @@ pub struct ControlDnsFlush {
     pub revision: u64,
     pub cache_entries_removed: usize,
     pub fake_ip_entries_removed: usize,
+    #[serde(default)]
+    pub real_ip_mappings_removed: usize,
 }
 
 /// Input accepted by the versioned runtime route explanation endpoint.

@@ -518,10 +518,11 @@ async fn establish_session(
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     first_payload: Vec<u8>,
 ) -> Result<EstablishOutcome> {
-    let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
-    let host = fake_domain
-        .clone()
-        .unwrap_or_else(|| destination.ip().to_string());
+    let dns_target = snapshot
+        .dns
+        .transparent_target(source.ip(), destination.ip())
+        .await;
+    let host = dns_target.host.clone();
     let gateway_interfaces = snapshot
         .gateway
         .as_ref()
@@ -542,7 +543,7 @@ async fn establish_session(
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
-        ip: fake_domain.is_none().then_some(destination.ip()),
+        ip: dns_target.ip,
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
         protocol: Some(protocol.into()),

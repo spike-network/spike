@@ -281,6 +281,15 @@ impl HostList {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Whether every hostname and port is included without an exclusion.
+    pub fn covers_all(&self) -> bool {
+        self.entries.iter().all(|entry| !entry.exclude)
+            && self.entries.iter().any(|entry| {
+                matches!(&entry.pattern, SkipPattern::Exact(value) if value == "*")
+                    && entry.port.is_none_or(|port| port == 0)
+            })
+    }
 }
 
 fn split_special_host_token(token: &str) -> Option<(String, Option<u16>)> {

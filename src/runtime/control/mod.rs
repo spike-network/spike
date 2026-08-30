@@ -755,6 +755,7 @@ impl ControlPlane {
                 refresh_successes_total: dns.refresh_successes_total,
                 refresh_failures_total: dns.refresh_failures_total,
                 fake_ip_entries: dns.fake_ip_entries,
+                real_ip_mappings: dns.real_ip_mappings,
             },
             events: crate::runtime::ControlEventMetrics {
                 sequence: event_sequence,
@@ -2544,6 +2545,7 @@ impl ControlPlane {
             revision: snap.revision,
             cache_entries_removed: result.cache_entries_removed,
             fake_ip_entries_removed: result.fake_ip_entries_removed,
+            real_ip_mappings_removed: result.real_ip_mappings_removed,
         };
         self.events.publish("dns.flushed", &flushed);
         Ok(flushed)
@@ -5213,6 +5215,9 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
             "# HELP spike_dns_fake_ip_entries Current fake-IP mappings.\n",
             "# TYPE spike_dns_fake_ip_entries gauge\n",
             "spike_dns_fake_ip_entries {}\n",
+            "# HELP spike_dns_real_ip_mappings Current client-scoped real-IP domain mappings.\n",
+            "# TYPE spike_dns_real_ip_mappings gauge\n",
+            "spike_dns_real_ip_mappings {}\n",
             "# HELP spike_control_events_sequence Latest runtime event sequence.\n",
             "# TYPE spike_control_events_sequence gauge\n",
             "spike_control_events_sequence {}\n",
@@ -5272,6 +5277,7 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         metrics.dns.refresh_successes_total,
         metrics.dns.refresh_failures_total,
         metrics.dns.fake_ip_entries,
+        metrics.dns.real_ip_mappings,
         metrics.events.sequence,
         metrics.events.retained,
         metrics.group_tests.queued,

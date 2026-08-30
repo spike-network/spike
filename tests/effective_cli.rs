@@ -36,7 +36,7 @@ fn effective_command_outputs_redacted_stable_json() {
     );
 
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["schema_version"], 8);
+    assert_eq!(json["schema_version"], 9);
     assert_eq!(
         json["runtime"]["udp_policy_not_supported_behaviour"],
         "REJECT"

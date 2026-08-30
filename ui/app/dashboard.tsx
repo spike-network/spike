@@ -1452,7 +1452,7 @@ function OverviewView({
           value={metrics?.dns.cache_entries ?? status.groups}
           note={
             metrics
-              ? `${metrics.dns.fake_ip_entries} fake-IP entries`
+              ? `${metrics.dns.fake_ip_entries} fake-IP / ${metrics.dns.real_ip_mappings ?? 0} real-IP mappings`
               : `${status.leaves} outbound nodes`
           }
           tone="amber"
@@ -3280,7 +3280,7 @@ function DiagnosticsView({
         },
       );
       setDnsNotice(
-        `Flushed ${result.cache_entries_removed} cached address entries and ${result.fake_ip_entries_removed} fake-IP mappings at revision ${result.revision}.`,
+        `Flushed ${result.cache_entries_removed} cached address entries, ${result.fake_ip_entries_removed} fake-IP mappings, and ${result.real_ip_mappings_removed ?? 0} real-IP mappings at revision ${result.revision}.`,
       );
       setDnsResult(null);
       void onRuntimeChanged();

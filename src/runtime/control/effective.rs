@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 
-pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 8;
+pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 9;
 const REDACTED: &str = "<redacted>";
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +66,7 @@ pub struct EffectiveListener {
 
 #[derive(Debug, Serialize)]
 pub struct EffectiveDns {
+    pub enhanced_mode: String,
     pub plain_servers: Vec<String>,
     pub failed_servers: Vec<String>,
     pub encrypted_servers: Vec<EffectiveEncryptedDns>,
@@ -400,6 +401,7 @@ fn effective_dns(config: &DnsConfig) -> EffectiveDns {
     hijack_listeners.sort();
 
     EffectiveDns {
+        enhanced_mode: config.enhanced_mode().into(),
         plain_servers,
         failed_servers,
         encrypted_servers,

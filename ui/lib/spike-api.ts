@@ -306,7 +306,11 @@ export interface ControlMetrics {
     kill_requests_total: number;
   };
   traffic?: ControlTrafficMetrics;
-  dns: { cache_entries: number; fake_ip_entries: number };
+  dns: {
+    cache_entries: number;
+    fake_ip_entries: number;
+    real_ip_mappings?: number;
+  };
   events: { sequence: number; retained: number };
   group_tests: {
     queued: number;
@@ -388,6 +392,7 @@ export interface ControlDnsFlush {
   revision: number;
   cache_entries_removed: number;
   fake_ip_entries_removed: number;
+  real_ip_mappings_removed?: number;
 }
 
 export interface ControlProfiles {

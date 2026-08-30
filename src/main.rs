@@ -2303,6 +2303,10 @@ fn print_control_dns_flush(flushed: &ControlDnsFlush) {
         "fake_ip_entries_removed: {}",
         flushed.fake_ip_entries_removed
     );
+    println!(
+        "real_ip_mappings_removed: {}",
+        flushed.real_ip_mappings_removed
+    );
 }
 
 fn list_profile_groups(

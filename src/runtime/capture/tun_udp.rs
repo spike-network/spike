@@ -475,10 +475,11 @@ async fn handle_datagram(
         );
     }
 
-    let fake_domain = snapshot.dns.fake_ip_domain(destination.ip()).await;
-    let host = fake_domain
-        .clone()
-        .unwrap_or_else(|| destination.ip().to_string());
+    let dns_target = snapshot
+        .dns
+        .transparent_target(datagram.flow.source.ip(), destination.ip())
+        .await;
+    let host = dns_target.host.clone();
     let protocol = sessions.get(&datagram.flow).map_or_else(
         || classify_udp_protocol(&datagram.payload, destination.port()),
         |session| session.route.protocol,
@@ -505,7 +506,7 @@ async fn handle_datagram(
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
-        ip: fake_domain.is_none().then_some(destination.ip()),
+        ip: dns_target.ip,
         src_ip: Some(datagram.flow.source.ip()),
         src_port: Some(datagram.flow.source.port()),
         protocol: Some(protocol.into()),

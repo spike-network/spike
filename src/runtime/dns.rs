@@ -39,7 +39,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -56,7 +56,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_FAMILY_RESPONSE_GRACE: Duration = Duration::from_millis(500);
 const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 const MAX_FAKE_IP_ENTRIES: usize = 65_536;
+const MAX_REAL_IP_MAPPINGS: usize = 8192;
 const FAKE_IP_LEASE: Duration = Duration::from_secs(60 * 60);
+const REAL_IP_MAPPING_TTL: Duration = Duration::from_secs(60);
 const LEGACY_FAKE_IP_RANGE_START: u32 = 0xC6_12_00_02; // 198.18.0.2
 const FAKE_IP_RANGE_START: u32 = 0xC6_12_01_01; // 198.18.1.1
 const FAKE_IPV6_RANGE_START: u128 = 0xfd00_6152_0000_0000_0000_0000_0000_0002;
@@ -189,8 +191,8 @@ impl DnsConfig {
         dedicated.extend(parse_encrypted_list(
             general.encrypted_dns_server.as_deref(),
         ));
-        // Fake-IP only meaningful when hijacking DNS for clients
-        let fake_ip_enabled = !hijack.rules.is_empty();
+        // A global always-real-ip list is the profile-compatible redir-host mode.
+        let fake_ip_enabled = !hijack.rules.is_empty() && !general.always_real_ip.covers_all();
         Self {
             read_etc_hosts: general.read_etc_hosts,
             ipv6: general.ipv6,
@@ -222,6 +224,16 @@ impl DnsConfig {
         let mappings = expand_host_set_mappings(profile, base_dir, remote_texts)?;
         self.host_mappings = mappings;
         Ok(self)
+    }
+
+    pub fn enhanced_mode(&self) -> &'static str {
+        if self.hijack_rules.is_empty() {
+            "disabled"
+        } else if self.fake_ip_enabled {
+            "fake-ip"
+        } else {
+            "redir-host"
+        }
     }
 
     /// Backward-compatible helper used by unit tests.
@@ -1242,6 +1254,120 @@ impl FakeIpPool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RealIpMappingKey {
+    client: IpAddr,
+    address: IpAddr,
+}
+
+struct RealIpMappingEntry {
+    name: String,
+    expires: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct RealIpDomainMap {
+    by_key: HashMap<RealIpMappingKey, RealIpMappingEntry>,
+    order: VecDeque<(u64, RealIpMappingKey)>,
+    generation: u64,
+}
+
+impl RealIpDomainMap {
+    fn remember(&mut self, client: IpAddr, name: &str, addresses: &[IpAddr], now: Instant) {
+        self.expire(now);
+        let client = normalize_mapping_client(client);
+        for &address in addresses {
+            let key = RealIpMappingKey { client, address };
+            if !self.by_key.contains_key(&key) && self.by_key.len() >= MAX_REAL_IP_MAPPINGS {
+                self.evict_oldest();
+            }
+            self.generation = self.generation.wrapping_add(1).max(1);
+            let generation = self.generation;
+            self.by_key.insert(
+                key,
+                RealIpMappingEntry {
+                    name: normalize_name(name),
+                    expires: now + REAL_IP_MAPPING_TTL,
+                    generation,
+                },
+            );
+            self.order.push_back((generation, key));
+        }
+        if self.order.len() > MAX_REAL_IP_MAPPINGS * 2 {
+            let mut current = self
+                .by_key
+                .iter()
+                .map(|(key, entry)| (entry.generation, *key))
+                .collect::<Vec<_>>();
+            current.sort_unstable_by_key(|(generation, _)| *generation);
+            self.order = current.into();
+        }
+    }
+
+    fn lookup(&mut self, client: IpAddr, address: IpAddr, now: Instant) -> Option<String> {
+        self.expire(now);
+        let key = RealIpMappingKey {
+            client: normalize_mapping_client(client),
+            address,
+        };
+        self.by_key.get(&key).map(|entry| entry.name.clone())
+    }
+
+    fn len(&mut self, now: Instant) -> usize {
+        self.expire(now);
+        self.by_key.len()
+    }
+
+    fn clear(&mut self) -> usize {
+        let removed = self.by_key.len();
+        self.by_key.clear();
+        self.order.clear();
+        removed
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(generation, key)) = self.order.front() {
+            match self.by_key.get(&key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(entry) if entry.generation != generation => {
+                    self.order.pop_front();
+                }
+                Some(entry) if entry.expires <= now => {
+                    self.order.pop_front();
+                    self.by_key.remove(&key);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((generation, key)) = self.order.pop_front() {
+            if self
+                .by_key
+                .get(&key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                self.by_key.remove(&key);
+                return;
+            }
+        }
+    }
+}
+
+fn normalize_mapping_client(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(address)),
+        address => address,
+    }
+}
+
 pub(crate) struct DnsQueryDiagnostic {
     pub name: String,
     pub source: String,
@@ -1259,6 +1385,7 @@ pub(crate) struct DnsCacheDumpEntry {
 pub(crate) struct DnsFlushResult {
     pub cache_entries_removed: usize,
     pub fake_ip_entries_removed: usize,
+    pub real_ip_mappings_removed: usize,
 }
 
 pub(crate) struct DnsMetricsSnapshot {
@@ -1268,6 +1395,12 @@ pub(crate) struct DnsMetricsSnapshot {
     pub refresh_successes_total: u64,
     pub refresh_failures_total: u64,
     pub fake_ip_entries: usize,
+    pub real_ip_mappings: usize,
+}
+
+pub(crate) struct TransparentDnsTarget {
+    pub host: String,
+    pub ip: Option<IpAddr>,
 }
 
 const MAX_DISTINCT_UPSTREAM_FLIGHTS: usize = 256;
@@ -1389,6 +1522,7 @@ pub struct DnsResolver {
     refresh_successes_total: AtomicU64,
     refresh_failures_total: AtomicU64,
     fake: RwLock<FakeIpPool>,
+    real: RwLock<RealIpDomainMap>,
     fake_store: Option<Arc<FakeIpStore>>,
     /// In-flight upstream resolutions keyed by name, for singleflight.
     inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
@@ -1555,6 +1689,7 @@ impl DnsResolver {
             refresh_successes_total: AtomicU64::new(0),
             refresh_failures_total: AtomicU64::new(0),
             fake: RwLock::new(FakeIpPool::new()),
+            real: RwLock::new(RealIpDomainMap::default()),
             fake_store,
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             inflight_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DISTINCT_UPSTREAM_FLIGHTS)),
@@ -1851,6 +1986,38 @@ impl DnsResolver {
             .map(|s| s.to_string())
     }
 
+    /// Recover the domain associated with a transparent destination.
+    /// Fake addresses suppress the synthetic destination IP; redir-host
+    /// mappings retain the real IP so ordered IP rules can still evaluate it.
+    pub(crate) async fn transparent_target(
+        &self,
+        client: IpAddr,
+        destination: IpAddr,
+    ) -> TransparentDnsTarget {
+        if let Some(host) = self.fake_ip_domain(destination).await {
+            return TransparentDnsTarget { host, ip: None };
+        }
+        let host = self
+            .real
+            .write()
+            .await
+            .lookup(client, destination, Instant::now())
+            .unwrap_or_else(|| destination.to_string());
+        TransparentDnsTarget {
+            host,
+            ip: Some(destination),
+        }
+    }
+
+    async fn remember_real_answers(&self, client: IpAddr, name: &str, addresses: &[IpAddr]) {
+        if !addresses.is_empty() {
+            self.real
+                .write()
+                .await
+                .remember(client, name, addresses, Instant::now());
+        }
+    }
+
     /// Whether this host must use real IP (always-real-ip list or static mapping).
     pub fn must_real_ip(&self, host: &str, port: u16) -> bool {
         if host.parse::<IpAddr>().is_ok() {
@@ -2137,6 +2304,7 @@ impl DnsResolver {
             removed
         };
         let fake_ip_entries_removed = self.fake.write().await.clear();
+        let real_ip_mappings_removed = self.real.write().await.clear();
         if let Some(store) = &self.fake_store {
             store
                 .clear()
@@ -2146,6 +2314,7 @@ impl DnsResolver {
         Ok(DnsFlushResult {
             cache_entries_removed,
             fake_ip_entries_removed,
+            real_ip_mappings_removed,
         })
     }
 
@@ -2166,6 +2335,7 @@ impl DnsResolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.real.write().await.clear();
         self.inflight.lock().await.clear();
         self.bootstrap_addresses
             .lock()
@@ -2220,6 +2390,7 @@ impl DnsResolver {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len();
         let fake_ip_entries = self.fake.read().await.by_name.len();
+        let real_ip_mappings = self.real.write().await.len(now);
         DnsMetricsSnapshot {
             cache_entries,
             stale_cache_entries,
@@ -2227,6 +2398,7 @@ impl DnsResolver {
             refresh_successes_total: self.refresh_successes_total.load(Ordering::Relaxed),
             refresh_failures_total: self.refresh_failures_total.load(Ordering::Relaxed),
             fake_ip_entries,
+            real_ip_mappings,
         }
     }
 
@@ -5654,6 +5826,13 @@ async fn answer_query_for_client(
         .await;
     if resolution.upstream_failed && resolution.ips.is_empty() {
         return Ok(Some(dns_error_response(req, &question, 2)?));
+    }
+    if !resolution.fake
+        && let Some(client) = client
+    {
+        resolver
+            .remember_real_answers(client.ip(), &question.name, &resolution.ips)
+            .await;
     }
 
     // Build response: copy question, add answers
@@ -10265,6 +10444,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn redir_host_answers_restore_real_targets_per_client() {
+        let address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 17));
+        let client = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 53000));
+        let other_client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let resolver = DnsResolver::new(DnsConfig {
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("redir.example.test".into(), vec![address])]),
+            ..Default::default()
+        });
+        let request = build_query("redir.example.test", 1).unwrap();
+        let response =
+            answer_query_for_client(&resolver, &request, Some(FakeIpFamily::Ipv4), Some(client))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&response[response.len() - 4..], &[203, 0, 113, 17]);
+
+        let target = resolver.transparent_target(client.ip(), address).await;
+        assert_eq!(target.host, "redir.example.test");
+        assert_eq!(target.ip, Some(address));
+        let unrelated = resolver.transparent_target(other_client, address).await;
+        assert_eq!(unrelated.host, address.to_string());
+        assert_eq!(resolver.metrics().await.real_ip_mappings, 1);
+        assert_eq!(resolver.flush().await.unwrap().real_ip_mappings_removed, 1);
+    }
+
+    #[test]
+    fn real_ip_domain_map_expires_and_evicts_oldest_entries() {
+        let now = Instant::now();
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        let mut mappings = RealIpDomainMap::default();
+        let first = IpAddr::V6(Ipv6Addr::from(1_u128));
+        mappings.remember(client, "first.example.test", &[first], now);
+        assert_eq!(
+            mappings.lookup(client, first, now).as_deref(),
+            Some("first.example.test")
+        );
+        assert!(
+            mappings
+                .lookup(client, first, now + REAL_IP_MAPPING_TTL)
+                .is_none()
+        );
+
+        for index in 1..=MAX_REAL_IP_MAPPINGS + 1 {
+            mappings.remember(
+                client,
+                "bounded.example.test",
+                &[IpAddr::V6(Ipv6Addr::from(index as u128))],
+                now,
+            );
+        }
+        assert_eq!(mappings.len(now), MAX_REAL_IP_MAPPINGS);
+        assert!(
+            mappings
+                .lookup(client, IpAddr::V6(Ipv6Addr::from(1_u128)), now)
+                .is_none()
+        );
+    }
+
     #[test]
     fn always_real_ip_respected() {
         let p = parse_str(
@@ -10281,6 +10520,19 @@ mod tests {
         assert!(dns.must_real_ip("foo.local", 0));
         assert!(dns.must_real_ip("example.com", 443));
         assert!(!dns.must_real_ip("google.com", 443));
+
+        let all = parse_str(
+            "[General]\nhijack-dns = *:53\nalways-real-ip = *\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = crate::runtime::general::GeneralSettings::from_profile(&all);
+        let config = DnsConfig::from_general(&all, &general);
+        assert_eq!(config.enhanced_mode(), "redir-host");
+        assert!(!config.fake_ip_enabled);
     }
 
     #[test]
