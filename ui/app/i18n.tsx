@@ -284,8 +284,12 @@ const zhCN: Record<string, string> = {
   RECONNECTING: "重连中",
   POLLING: "轮询",
   IDLE: "空闲",
+  Keyword: "关键字",
+  "Filter level, target, message, or fields": "筛选级别、目标、消息或字段",
+  Clear: "清除",
   "No log entries in the retained runtime window.":
     "保留的运行时窗口中没有日志。",
+  "No log entries match this keyword.": "没有匹配该关键字的日志。",
   "Active profile": "当前 Profile",
   "ACTIVE PROFILE": "当前 PROFILE",
   "Switching…": "切换中…",

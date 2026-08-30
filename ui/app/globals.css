@@ -2115,6 +2115,46 @@ td small {
 .stream-label.fallback {
   color: #8b9690;
 }
+.log-filter {
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 16px;
+  background: #171c19;
+  border-bottom: 1px solid #303834;
+}
+.log-filter label {
+  color: #7e8a84;
+  font:
+    8px / 1 var(--font-geist-mono),
+    monospace;
+  text-transform: uppercase;
+}
+.log-filter input {
+  min-width: 0;
+  padding: 8px 10px;
+  color: #dfe7e2;
+  font:
+    9px / 1.2 var(--font-geist-mono),
+    monospace;
+  background: #0f1311;
+  border: 1px solid #36403b;
+  border-radius: 5px;
+  outline: none;
+}
+.log-filter input:focus {
+  border-color: #6fa995;
+  box-shadow: 0 0 0 2px rgba(111, 169, 149, 0.16);
+}
+.log-filter .button {
+  color: #aeb8b2;
+  background: #222925;
+  border-color: #3a443f;
+}
+.log-filter .button:disabled {
+  opacity: 0.42;
+}
 .log-lines {
   min-height: 350px;
   max-height: 610px;
@@ -2177,6 +2217,15 @@ td small {
   font:
     9px / 1 var(--font-geist-mono),
     monospace;
+}
+
+@media (max-width: 640px) {
+  .log-filter {
+    grid-template-columns: 1fr auto;
+  }
+  .log-filter label {
+    grid-column: 1 / -1;
+  }
 }
 
 .empty-state {

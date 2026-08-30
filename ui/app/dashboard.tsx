@@ -3945,6 +3945,17 @@ function LogsView({
   streamState: "idle" | "live" | "reconnecting" | "fallback";
   runtimeLogs: boolean;
 }) {
+  const [keyword, setKeyword] = useState("");
+  const normalizedKeyword = keyword.trim().toLocaleLowerCase();
+  const filteredLogs = useMemo(() => {
+    if (!normalizedKeyword) return logs;
+    return logs.filter((entry) =>
+      [entry.level, entry.target, entry.message, displayFields(entry.fields)]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(normalizedKeyword),
+    );
+  }, [logs, normalizedKeyword]);
   const streamLabel =
     streamState === "live"
       ? "LIVE"
@@ -3976,11 +3987,30 @@ function LogsView({
           </div>
           <p>spike-core / structured runtime logs</p>
           <span className={`stream-label ${streamState}`}>
-            {streamLabel} · {logs.length}
+            {streamLabel} · {filteredLogs.length}/{logs.length}
           </span>
         </header>
+        <div className="log-filter">
+          <label htmlFor="runtime-log-filter">Keyword</label>
+          <input
+            id="runtime-log-filter"
+            type="search"
+            value={keyword}
+            placeholder="Filter level, target, message, or fields"
+            autoComplete="off"
+            onChange={(event) => setKeyword(event.target.value)}
+          />
+          <button
+            className="button secondary small"
+            type="button"
+            disabled={!keyword}
+            onClick={() => setKeyword("")}
+          >
+            Clear
+          </button>
+        </div>
         <div className="log-lines">
-          {logs.map((entry) => (
+          {filteredLogs.map((entry) => (
             <div className="log-line" key={entry.sequence}>
               <time>{dateTime(entry.occurred_at_unix_ms, true)}</time>
               <span className={`log-level ${entry.level}`}>
@@ -4001,6 +4031,9 @@ function LogsView({
             <div className="empty-log">
               No log entries in the retained runtime window.
             </div>
+          )}
+          {logs.length > 0 && !filteredLogs.length && (
+            <div className="empty-log">No log entries match this keyword.</div>
           )}
         </div>
       </section>
