@@ -1,5 +1,5 @@
 {
-  "schema_version": 8,
+  "schema_version": 9,
   "profile": "<workspace>/testdata/fixtures/synthetic/effective-config.conf",
   "directories": {
     "cache": "/var/cache/spike",
@@ -39,6 +39,7 @@
     }
   ],
   "dns": {
+    "enhanced_mode": "fake-ip",
     "plain_servers": [
       "1.1.1.1:53",
       "8.8.8.8:53"
