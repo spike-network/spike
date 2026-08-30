@@ -22,6 +22,14 @@ pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
+/// Version of the native Control API HTTP contract.
+pub const CONTROL_API_VERSION: u32 = 1;
+/// Oldest native Control API version accepted by this runtime.
+pub const CONTROL_API_MIN_VERSION: u32 = 1;
+/// Schema version of `GET /spike/api`.
+pub const CONTROL_API_INFO_SCHEMA_VERSION: u32 = 1;
+/// Optional request and response header used for native API negotiation.
+pub const CONTROL_API_VERSION_HEADER: &str = "spike-control-api-version";
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
@@ -33,6 +41,35 @@ pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_POLICIES_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DEVICE_SCHEMA_VERSION: u32 = 1;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlApiInfo {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub api_version: u32,
+    pub minimum_supported_api_version: u32,
+    pub features: BTreeMap<String, u32>,
+}
+
+impl ControlApiInfo {
+    pub fn current() -> Self {
+        Self {
+            schema_version: CONTROL_API_INFO_SCHEMA_VERSION,
+            ok: true,
+            api_version: CONTROL_API_VERSION,
+            minimum_supported_api_version: CONTROL_API_MIN_VERSION,
+            features: BTreeMap::from([
+                ("connection_decision_trace".into(), 1),
+                ("group_test_tasks".into(), 1),
+                ("provider_refresh_tasks".into(), 2),
+                ("reload_preview".into(), 1),
+                ("runtime_event_stream".into(), 1),
+                ("runtime_log_stream".into(), 1),
+                ("session_pool_metrics".into(), 1),
+            ]),
+        }
+    }
+}
 
 /// Authentication attached to every control API request.
 #[derive(Clone, PartialEq, Eq)]
@@ -1963,6 +2000,7 @@ impl ControlApiClient {
     }
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
+        let request = request.header(CONTROL_API_VERSION_HEADER, CONTROL_API_VERSION);
         match &self.auth {
             Some(ControlAuth::Bearer(token)) => request.bearer_auth(token),
             Some(ControlAuth::Basic { username, password }) => {

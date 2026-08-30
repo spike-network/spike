@@ -4448,6 +4448,7 @@ async fn serve_control_connection_with_permit<Socket>(
 fn native_control_routes() -> AxumRouter<ControlApiState> {
     AxumRouter::new()
         .route("/health", get(control_health))
+        .route("/api", get(control_api_info))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
         .route("/policies", get(control_policies))
@@ -4649,7 +4650,9 @@ fn control_cors() -> CorsLayer {
             AUTHORIZATION,
             CONTENT_TYPE,
             HeaderName::from_static("x-key"),
+            HeaderName::from_static(client::CONTROL_API_VERSION_HEADER),
         ])
+        .expose_headers([HeaderName::from_static(client::CONTROL_API_VERSION_HEADER)])
         .max_age(Duration::from_secs(3600))
 }
 
@@ -4658,6 +4661,39 @@ async fn control_guard(
     request: Request,
     next: Next,
 ) -> Response {
+    if let Some(value) = request.headers().get(client::CONTROL_API_VERSION_HEADER) {
+        let version = match value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            Some(version) => version,
+            None => {
+                return control_response(control_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "schema_version": client::CONTROL_API_INFO_SCHEMA_VERSION,
+                        "ok": false,
+                        "error": "invalid control API version header",
+                        "api_version": client::CONTROL_API_VERSION,
+                        "minimum_supported_api_version": client::CONTROL_API_MIN_VERSION,
+                    }),
+                ));
+            }
+        };
+        if !(client::CONTROL_API_MIN_VERSION..=client::CONTROL_API_VERSION).contains(&version) {
+            return control_response(control_json(
+                StatusCode::UPGRADE_REQUIRED,
+                serde_json::json!({
+                    "schema_version": client::CONTROL_API_INFO_SCHEMA_VERSION,
+                    "ok": false,
+                    "error": "unsupported control API version",
+                    "api_version": client::CONTROL_API_VERSION,
+                    "minimum_supported_api_version": client::CONTROL_API_MIN_VERSION,
+                }),
+            ));
+        }
+    }
     if state.require_local_host {
         let local_host = request
             .headers()
@@ -4745,6 +4781,10 @@ fn control_request_authorized(request: &Request, password: &str) -> bool {
 }
 
 fn control_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        HeaderName::from_static(client::CONTROL_API_VERSION_HEADER),
+        HeaderValue::from_static("1"),
+    );
     let streaming = response
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -4756,6 +4796,10 @@ fn control_response(mut response: Response) -> Response {
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     response
+}
+
+async fn control_api_info() -> Json<client::ControlApiInfo> {
+    Json(client::ControlApiInfo::current())
 }
 
 fn control_json<T: Serialize>(status: StatusCode, value: T) -> Response {

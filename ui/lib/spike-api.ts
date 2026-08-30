@@ -6,6 +6,10 @@
  */
 
 import type { ConnectionConfig } from "@/lib/connection";
+import {
+  CONTROL_API_VERSION,
+  CONTROL_API_VERSION_HEADER,
+} from "@/lib/control-api-contract";
 
 // ---------------------------------------------------------------------------
 // Error model
@@ -530,6 +534,7 @@ export async function apiFetch<T>(
   options: ApiFetchOptions = {},
 ): Promise<T> {
   const headers = new Headers();
+  headers.set(CONTROL_API_VERSION_HEADER, String(CONTROL_API_VERSION));
   if (config.secret) headers.set("Authorization", `Bearer ${config.secret}`);
   if (options.body !== undefined)
     headers.set("Content-Type", "application/json");

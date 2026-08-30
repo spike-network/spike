@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "contract:check": "node --test tests/control-api-contract.test.mjs"
   },
   "dependencies": {
     "react": "19.2.8",
