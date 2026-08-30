@@ -11672,9 +11672,14 @@ Adaptive = smart, A, B
 
     #[tokio::test]
     async fn udp_revalidation_does_not_advance_load_balance_or_smart_cursors() {
-        let balance = engine_from_profile(
-            "[Proxy Group]\nBalance = load-balance, DIRECT, REJECT, evaluate-before-use=true\n",
-        );
+        let balance =
+            engine_from_profile("[Proxy Group]\nBalance = load-balance, DIRECT, REJECT\n");
+        balance
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert("Balance".into(), Instant::now());
         let initial = balance
             .resolve_udp_leaf("Balance", "example.com")
             .await
@@ -11696,6 +11701,12 @@ B = http, 127.0.0.1, 8002
 Adaptive = smart, A, B
 "#,
         );
+        smart
+            .state
+            .write()
+            .await
+            .last_eval
+            .insert("Adaptive".into(), Instant::now());
         let initial = smart
             .resolve_udp_leaf("Adaptive", "example.com")
             .await
