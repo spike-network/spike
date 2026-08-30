@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "default_max_regression_pct": 20.0,
+  "groups": {
+    "router_domains": { "max_regression_pct": 15.0 },
+    "router_gateway_rules": { "max_regression_pct": 15.0 },
+    "ss_tcp": { "max_regression_pct": 20.0 },
+    "ss_udp": { "max_regression_pct": 20.0 },
+    "vmess": { "max_regression_pct": 20.0 }
+  }
+}

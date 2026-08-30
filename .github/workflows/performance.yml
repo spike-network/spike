@@ -1,0 +1,82 @@
+name: Performance regression
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Commit or ref used as the same-run baseline
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  criterion:
+    runs-on: [self-hosted, Linux, X64, astra]
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/spike-performance-target
+      RUSTUP_TOOLCHAIN: 1.97.1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          path: current
+
+      - name: Prepare toolchain and baseline worktree
+        shell: bash
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          node --version
+          python3 current/scripts/test_performance_gate.py
+          if ! base_sha="$(git -C current rev-parse "${BASE_REF}^{commit}" 2>/dev/null)"; then
+            base_sha="$(git -C current rev-parse "origin/${BASE_REF}^{commit}")"
+          fi
+          base_dir="$RUNNER_TEMP/spike-performance-base-$GITHUB_RUN_ID"
+          git -C current worktree add --detach "$base_dir" "$base_sha"
+          echo "BASE_DIR=$base_dir" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$base_sha" >> "$GITHUB_ENV"
+
+      - name: Benchmark baseline
+        run: |
+          cd "$BASE_DIR"
+          cargo bench --locked --features bench-internals --bench hotpath -- --save-baseline base --noplot
+
+      - name: Benchmark current commit
+        working-directory: current
+        run: cargo bench --locked --features bench-internals --bench hotpath -- --baseline base --noplot
+
+      - name: Enforce regression policy
+        working-directory: current
+        run: |
+          python3 scripts/performance_gate.py \
+            --criterion-dir "$CARGO_TARGET_DIR/criterion" \
+            --policy performance/criterion-policy.json \
+            --output performance-report.json
+
+      - name: Upload comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: performance-${{ github.run_id }}
+          path: |
+            current/performance-report.json
+            ${{ env.CARGO_TARGET_DIR }}/criterion/**/change/estimates.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Remove baseline worktree
+        if: always()
+        run: |
+          if [[ -n "${BASE_DIR:-}" && -d "$BASE_DIR" ]]; then
+            git -C current worktree remove --force "$BASE_DIR"
+          fi
