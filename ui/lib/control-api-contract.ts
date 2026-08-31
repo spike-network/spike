@@ -12,6 +12,7 @@ export interface ControlApiInfo {
 const REQUIRED_FEATURES = [
   "connection_decision_trace",
   "group_test_tasks",
+  "operational_event_metadata",
   "provider_refresh_tasks",
   "reload_preview",
   "runtime_event_stream",

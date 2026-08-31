@@ -1,7 +1,8 @@
 //! Bounded runtime event journal and tracing capture for the control API.
 
 use crate::runtime::{
-    CONTROL_EVENT_SCHEMA_VERSION, ControlEvent, ControlEvents, ControlLogEntry, ControlLogs,
+    CONTROL_EVENT_SCHEMA_VERSION, ControlEvent, ControlEventAction, ControlEvents, ControlLogEntry,
+    ControlLogs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,13 +53,22 @@ impl RuntimeEventLog {
         T: Serialize,
     {
         let data = serde_json::to_value(data).unwrap_or(Value::Null);
+        let kind = kind.into();
+        let metadata = classify_event(&kind, &data);
         let event = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.sequence = state.sequence.saturating_add(1);
             let event = ControlEvent {
                 sequence: state.sequence,
                 occurred_at_unix_ms: unix_time_ms(),
-                kind: kind.into(),
+                kind,
+                category: metadata.category.into(),
+                severity: metadata.severity.into(),
+                summary: metadata.summary.into(),
+                action: metadata.action.map(|(target, label)| ControlEventAction {
+                    target: target.into(),
+                    label: label.into(),
+                }),
                 data,
             };
             state.recent.push_back(event.clone());
@@ -90,11 +100,27 @@ impl RuntimeEventLog {
     }
 
     pub(crate) fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
+        self.snapshot_filtered(after, limit, kind, None, None)
+    }
+
+    pub(crate) fn snapshot_filtered(
+        &self,
+        after: u64,
+        limit: usize,
+        kind: Option<&str>,
+        category: Option<&str>,
+        severity: Option<&str>,
+    ) -> ControlEvents {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let matching = state
             .recent
             .iter()
-            .filter(|event| event.sequence > after && kind.is_none_or(|kind| event.kind == kind))
+            .filter(|event| {
+                event.sequence > after
+                    && kind.is_none_or(|kind| event.kind == kind)
+                    && category.is_none_or(|category| event.category == category)
+                    && severity.is_none_or(|severity| event.severity == severity)
+            })
             .collect::<Vec<_>>();
         let start = if after == 0 {
             matching.len().saturating_sub(limit)
@@ -137,6 +163,123 @@ impl RuntimeEventLog {
     pub(crate) fn metrics(&self) -> (u64, usize) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         (state.sequence, state.recent.len())
+    }
+}
+
+struct EventMetadata {
+    category: &'static str,
+    severity: &'static str,
+    summary: &'static str,
+    action: Option<(&'static str, &'static str)>,
+}
+
+fn classify_event(kind: &str, data: &Value) -> EventMetadata {
+    if kind == "log" {
+        let level = data.get("level").and_then(Value::as_str).unwrap_or("info");
+        return EventMetadata {
+            category: "log",
+            severity: match level {
+                "error" => "error",
+                "warn" => "warning",
+                "trace" | "debug" => "debug",
+                _ => "info",
+            },
+            summary: "Runtime log entry",
+            action: Some(("logs", "Open logs")),
+        };
+    }
+    let category = match kind.split(['.', '-']).next().unwrap_or("runtime") {
+        "provider" => "provider",
+        "group" => "group",
+        "dns" => "dns",
+        "network" => "network",
+        "outbound" => "outbound",
+        "device" => "device",
+        "capture" => "capture",
+        "script" => "script",
+        _ => "runtime",
+    };
+    let severity = if kind.contains("failed") || kind.contains("error") {
+        "error"
+    } else if kind.contains("fallback") || kind.contains("cancel") {
+        "warning"
+    } else {
+        "info"
+    };
+    let (summary, action) = match kind {
+        "runtime.reloaded" => (
+            "Runtime configuration reloaded",
+            Some(("config", "Open config")),
+        ),
+        "runtime.reload-failed" => (
+            "Runtime configuration reload failed",
+            Some(("diagnostics", "Open diagnostics")),
+        ),
+        "provider.refresh-requested" => (
+            "Provider refresh started",
+            Some(("providers", "Open providers")),
+        ),
+        "provider.refresh-succeeded" => (
+            "Provider refresh completed",
+            Some(("providers", "Open providers")),
+        ),
+        "provider.refresh-failed" => (
+            "Provider refresh failed",
+            Some(("providers", "Open providers")),
+        ),
+        "group.selected" => (
+            "Policy group selection changed",
+            Some(("groups", "Open groups")),
+        ),
+        "group.selection_cleared" => (
+            "Policy group resumed automatic selection",
+            Some(("groups", "Open groups")),
+        ),
+        "group.test-completed" => (
+            "Policy group test completed",
+            Some(("groups", "Open groups")),
+        ),
+        "dns.flushed" => (
+            "DNS cache flushed",
+            Some(("diagnostics", "Open diagnostics")),
+        ),
+        "network.changed" => (
+            "Network environment changed",
+            Some(("overview", "Open overview")),
+        ),
+        "outbound.changed" => ("Outbound mode changed", Some(("overview", "Open overview"))),
+        "outbound.fallback" => (
+            "Outbound mode fell back to rule routing",
+            Some(("overview", "Open overview")),
+        ),
+        "device.override-changed" => (
+            "LAN device override changed",
+            Some(("connections", "Open connections")),
+        ),
+        _ => ("Runtime event", None),
+    };
+    EventMetadata {
+        category,
+        severity,
+        summary,
+        action,
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_operational_and_log_events() {
+        let provider = classify_event("provider.refresh-failed", &Value::Null);
+        assert_eq!(provider.category, "provider");
+        assert_eq!(provider.severity, "error");
+        assert_eq!(provider.action, Some(("providers", "Open providers")));
+
+        let log = classify_event("log", &serde_json::json!({ "level": "warn" }));
+        assert_eq!(log.category, "log");
+        assert_eq!(log.severity, "warning");
     }
 }
 

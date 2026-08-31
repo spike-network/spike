@@ -157,12 +157,27 @@ export interface ControlEvent {
   sequence: number;
   occurred_at_unix_ms: number;
   kind: string;
+  category: string;
+  severity: string;
+  summary: string;
+  action?: { target: string; label: string };
   data: unknown;
 }
 
 export interface ControlEvents {
   sequence: number;
   events: ControlEvent[];
+}
+
+export function isControlEvent(value: unknown): value is ControlEvent {
+  if (!value || typeof value !== "object") return false;
+  const event = value as Partial<ControlEvent>;
+  return (
+    Number.isSafeInteger(event.sequence) &&
+    typeof event.kind === "string" &&
+    typeof event.category === "string" &&
+    typeof event.severity === "string"
+  );
 }
 
 export type ControlGroupTestStatus =

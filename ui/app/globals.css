@@ -2772,3 +2772,58 @@ td small {
   color: var(--ink);
   font-weight: 700;
 }
+
+.event-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.event-list {
+  display: grid;
+  gap: 8px;
+}
+
+.event-row {
+  display: grid;
+  grid-template-columns: 150px 90px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 3px solid #738078;
+  border-radius: 7px;
+}
+
+.event-row.warning {
+  border-left-color: #c87922;
+}
+.event-row.error {
+  border-left-color: #b84a4a;
+}
+.event-row time,
+.event-row > span,
+.event-row small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.event-row > span {
+  text-transform: uppercase;
+}
+.event-row div {
+  display: grid;
+  gap: 3px;
+}
+
+@media (max-width: 720px) {
+  .event-filters {
+    grid-template-columns: 1fr;
+  }
+  .event-row {
+    grid-template-columns: 1fr auto;
+  }
+  .event-row div {
+    grid-column: 1 / -1;
+  }
+}

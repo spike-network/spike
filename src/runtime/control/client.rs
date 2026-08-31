@@ -31,7 +31,7 @@ pub const CONTROL_API_INFO_SCHEMA_VERSION: u32 = 1;
 /// Optional request and response header used for native API negotiation.
 pub const CONTROL_API_VERSION_HEADER: &str = "spike-control-api-version";
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
-pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 2;
@@ -63,6 +63,7 @@ impl ControlApiInfo {
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 2),
                 ("reload_preview".into(), 1),
+                ("operational_event_metadata".into(), 1),
                 ("runtime_event_stream".into(), 1),
                 ("runtime_log_stream".into(), 1),
                 ("session_pool_metrics".into(), 1),
@@ -1235,7 +1236,21 @@ pub struct ControlEvent {
     pub sequence: u64,
     pub occurred_at_unix_ms: u64,
     pub kind: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ControlEventAction>,
     pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEventAction {
+    pub target: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

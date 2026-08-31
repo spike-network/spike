@@ -5466,10 +5466,13 @@ async fn control_events(
     let query = ControlEventQuery::parse(query.as_deref());
     control_json(
         StatusCode::OK,
-        state
-            .plane
-            .events
-            .snapshot(query.after, query.limit, query.kind.as_deref()),
+        state.plane.events.snapshot_filtered(
+            query.after,
+            query.limit,
+            query.kind.as_deref(),
+            query.category.as_deref(),
+            query.severity.as_deref(),
+        ),
     )
 }
 
@@ -5516,6 +5519,8 @@ struct ControlEventQuery {
     after: u64,
     limit: usize,
     kind: Option<String>,
+    category: Option<String>,
+    severity: Option<String>,
 }
 
 impl ControlEventQuery {
@@ -5531,7 +5536,19 @@ impl ControlEventQuery {
         let kind = query_param(query, "kind")
             .filter(|kind| !kind.is_empty())
             .map(ToOwned::to_owned);
-        Self { after, limit, kind }
+        let category = query_param(query, "category")
+            .filter(|category| !category.is_empty())
+            .map(ToOwned::to_owned);
+        let severity = query_param(query, "severity")
+            .filter(|severity| !severity.is_empty())
+            .map(ToOwned::to_owned);
+        Self {
+            after,
+            limit,
+            kind,
+            category,
+            severity,
+        }
     }
 }
 

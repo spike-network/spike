@@ -25,6 +25,8 @@ import {
   type ControlGroupTestTasks,
   type ControlLogEntry,
   type ControlLogs,
+  type ControlEvent,
+  type ControlEvents,
   type ControlMetrics,
   type ControlModules,
   type ControlOutbound,
@@ -56,6 +58,7 @@ import {
   groupSelectPath,
   dnsQueryRequest,
   isLogEntry,
+  isControlEvent,
   loadOverview as loadOverviewFromApi,
   parseManagedProfile,
   profileStem,
@@ -70,6 +73,7 @@ type ProbeResult = ControlGroupTestResult;
 type GroupTestStatus = ControlGroupTestStatus;
 type GroupTestTask = ControlGroupTestTask;
 type LogEntry = ControlLogEntry;
+type OperationalEvent = ControlEvent;
 type RouteContext = ControlRouteContext;
 type RouteExplanation = ControlRouteExplanation;
 type DnsQueryResult = ControlDnsQuery;
@@ -103,7 +107,13 @@ interface GroupTestActionResponse {
 }
 
 type Tab =
-  "overview" | "groups" | "connections" | "diagnostics" | "config" | "logs";
+  | "overview"
+  | "groups"
+  | "connections"
+  | "diagnostics"
+  | "config"
+  | "events"
+  | "logs";
 type ConnectionPhase = "boot" | "setup" | "connecting" | "connected";
 
 function shortProfile(path: string): string {
@@ -425,6 +435,7 @@ export function Dashboard() {
   /** Latest group membership for fanning probe results across include-other-group. */
   const groupsRef = useRef<Group[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [events, setEvents] = useState<OperationalEvent[]>([]);
   const [logStreamState, setLogStreamState] = useState<
     "idle" | "live" | "reconnecting" | "fallback"
   >("idle");
@@ -518,6 +529,38 @@ export function Dashboard() {
     },
     [connection],
   );
+
+  const loadEvents = useCallback(async (): Promise<ControlEvents | null> => {
+    if (!connection) return null;
+    try {
+      const payload = await apiFetch<ControlEvents>(
+        connection,
+        "/spike/events?after=0&limit=500",
+      );
+      eventSequence.current = Math.max(eventSequence.current, payload.sequence);
+      setEvents(
+        payload.events.filter((event) => event.kind !== "log").reverse(),
+      );
+      return payload;
+    } catch (eventError) {
+      setError(
+        eventError instanceof Error
+          ? eventError.message
+          : "Unable to load events",
+      );
+      return null;
+    }
+  }, [connection]);
+
+  const addOperationalEvent = useCallback((event: OperationalEvent) => {
+    if (event.kind === "log") return;
+    setEvents((current) =>
+      [
+        event,
+        ...current.filter((item) => item.sequence !== event.sequence),
+      ].slice(0, 500),
+    );
+  }, []);
 
   const scheduleRuntimeRefresh = useCallback(() => {
     if (refreshTimer.current !== null) return;
@@ -636,6 +679,11 @@ export function Dashboard() {
   ]);
 
   useEffect(() => {
+    if (phase === "connected" && connection && tab === "events")
+      void loadEvents();
+  }, [phase, connection, tab, loadEvents]);
+
+  useEffect(() => {
     if (phase !== "connected" || !connection) return;
     let cancelled = false;
     const tick = async () => {
@@ -740,6 +788,8 @@ export function Dashboard() {
                     message.id,
                   );
                 }
+                if (isControlEvent(message.data))
+                  addOperationalEvent(message.data);
                 if (message.event !== "log") scheduleRuntimeRefresh();
               },
             );
@@ -766,6 +816,7 @@ export function Dashboard() {
     connection,
     overview?.capabilities.runtime_event_stream,
     scheduleRuntimeRefresh,
+    addOperationalEvent,
   ]);
 
   useEffect(() => {
@@ -1127,6 +1178,12 @@ export function Dashboard() {
           />
           <NavButton
             index="06"
+            label="Events"
+            active={tab === "events"}
+            onClick={() => setTab("events")}
+          />
+          <NavButton
+            index="07"
             label="Runtime logs"
             active={tab === "logs"}
             onClick={() => setTab("logs")}
@@ -1163,9 +1220,11 @@ export function Dashboard() {
                 ? "Policy groups"
                 : tab === "logs"
                   ? "Runtime logs"
-                  : tab === "config"
-                    ? "Profile and modules"
-                    : tab[0].toUpperCase() + tab.slice(1)}
+                  : tab === "events"
+                    ? "Operational events"
+                    : tab === "config"
+                      ? "Profile and modules"
+                      : tab[0].toUpperCase() + tab.slice(1)}
             </h1>
           </div>
           <div className="top-actions">
@@ -1242,6 +1301,11 @@ export function Dashboard() {
             status={overview.status}
             onRuntimeChanged={() => loadOverview(true)}
           />
+        ) : tab === "events" ? (
+          <EventsView
+            events={events}
+            onNavigate={(target) => setTab(target as Tab)}
+          />
         ) : (
           <LogsView
             logs={logs}
@@ -1250,6 +1314,92 @@ export function Dashboard() {
           />
         )}
       </main>
+    </div>
+  );
+}
+
+function EventsView({
+  events,
+  onNavigate,
+}: {
+  events: OperationalEvent[];
+  onNavigate: (target: string) => void;
+}) {
+  const [keyword, setKeyword] = useState("");
+  const [severity, setSeverity] = useState("all");
+  const normalized = keyword.trim().toLocaleLowerCase();
+  const filtered = useMemo(
+    () =>
+      events.filter((event) => {
+        if (severity !== "all" && event.severity !== severity) return false;
+        return (
+          !normalized ||
+          [event.category, event.kind, event.summary]
+            .join(" ")
+            .toLocaleLowerCase()
+            .includes(normalized)
+        );
+      }),
+    [events, normalized, severity],
+  );
+  return (
+    <div className="view-stack">
+      <section className="panel event-center">
+        <div className="panel-head">
+          <div>
+            <span>OPERATIONS</span>
+            <h3>Bounded event timeline</h3>
+          </div>
+          <strong>
+            {filtered.length}/{events.length}
+          </strong>
+        </div>
+        <div className="event-filters">
+          <input
+            type="search"
+            value={keyword}
+            placeholder="Filter category, kind, or summary"
+            onChange={(event) => setKeyword(event.target.value)}
+          />
+          <select
+            value={severity}
+            onChange={(event) => setSeverity(event.target.value)}
+          >
+            <option value="all">All severities</option>
+            <option value="info">Info</option>
+            <option value="warning">Warning</option>
+            <option value="error">Error</option>
+          </select>
+        </div>
+        <div className="event-list">
+          {filtered.map((event) => (
+            <article
+              className={`event-row ${event.severity}`}
+              key={event.sequence}
+            >
+              <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
+              <span>{event.category}</span>
+              <div>
+                <strong>{event.summary || event.kind}</strong>
+                <small>{event.kind}</small>
+              </div>
+              {event.action && (
+                <button
+                  className="button secondary small"
+                  onClick={() => onNavigate(event.action!.target)}
+                >
+                  {event.action.label}
+                </button>
+              )}
+            </article>
+          ))}
+          {!filtered.length && (
+            <div className="empty-log">
+              No operational events match this filter.
+            </div>
+          )}
+        </div>
+      </section>
     </div>
   );
 }
