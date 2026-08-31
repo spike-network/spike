@@ -105,7 +105,7 @@ pub(crate) fn apply_profile_modules_with_installs(
             },
         )
         .map_err(|error| module_parse_error(&module_path, error))?;
-        validate_module_sections(&module)?;
+        validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
         merge_module(&mut profile, module)?;
     }
 
@@ -416,7 +416,20 @@ fn find_unresolved_placeholder(input: &str) -> Option<String> {
     None
 }
 
-fn validate_module_sections(module: &Profile) -> Result<(), ParseError> {
+fn is_spike_managed_policy_module(module: &Profile) -> bool {
+    module.meta.iter().any(|item| {
+        item.key.eq_ignore_ascii_case("spike-managed-client-policy")
+            && matches!(
+                item.value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true"
+            )
+    })
+}
+
+fn validate_module_sections(
+    module: &Profile,
+    allow_profile_policies: bool,
+) -> Result<(), ParseError> {
     for section in &module.sections {
         if section.name.eq_ignore_ascii_case("Proxy")
             || section.name.eq_ignore_ascii_case("Proxy Group")
@@ -468,7 +481,7 @@ fn validate_module_sections(module: &Profile) -> Result<(), ParseError> {
                         message: error,
                     })?;
                     let policy = rule.policy.as_deref().unwrap_or("");
-                    if !matches_internal_rule_policy(policy) {
+                    if !allow_profile_policies && !matches_internal_rule_policy(policy) {
                         return Err(ParseError::At {
                             file: file
                                 .as_ref()
@@ -824,6 +837,35 @@ mod tests {
         assert_eq!(
             list_values(&applied, "Rule"),
             vec!["DOMAIN,blocked.example.test,REJECT", "FINAL,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn managed_client_policy_module_can_reference_profile_policies() {
+        let dir = temp_dir("managed-client-policy");
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            dir.join("Spike-LAN-Client-Policies.sgmodule"),
+            "#!spike-managed-client-policy=true\n[Rule]\nSRC-IP,192.0.2.8/32,Proxy\n",
+        )
+        .unwrap();
+        fs::write(
+            &profile_path,
+            "[Proxy]\nEdge = direct\n[Proxy Group]\nProxy = select, Edge\n[Module]\nSpike-LAN-Client-Policies = Spike-LAN-Client-Policies.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let applied = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            list_values(&applied, "Rule"),
+            vec!["SRC-IP,192.0.2.8/32,Proxy", "FINAL,DIRECT"]
         );
     }
 
