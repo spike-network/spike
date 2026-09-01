@@ -21,8 +21,7 @@ const REQUIRED_FEATURES = [
 ] as const;
 
 export function validateControlApiInfo(value: unknown): ControlApiInfo {
-  if (!value || typeof value !== "object")
-    throw new Error("invalid Control API contract");
+  if (!value || typeof value !== "object") throw new Error("invalid Control API contract");
   const info = value as Partial<ControlApiInfo>;
   if (
     info.schema_version !== 1 ||
@@ -35,10 +34,7 @@ export function validateControlApiInfo(value: unknown): ControlApiInfo {
     throw new Error("unsupported Control API contract");
   }
   for (const feature of REQUIRED_FEATURES) {
-    if (
-      !Number.isInteger(info.features[feature]) ||
-      info.features[feature] < 1
-    ) {
+    if (!Number.isInteger(info.features[feature]) || info.features[feature] < 1) {
       throw new Error(`missing Control API feature: ${feature}`);
     }
   }

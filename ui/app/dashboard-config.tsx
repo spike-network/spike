@@ -52,16 +52,11 @@ export function ProfileBar({
       try {
         const [list, current] = await Promise.all([
           apiFetch<ControlProfiles>(connection, "/spike/profiles"),
-          apiFetch<ControlProfileCurrent>(
-            connection,
-            "/spike/profiles/current",
-          ),
+          apiFetch<ControlProfileCurrent>(connection, "/spike/profiles/current"),
         ]);
         if (cancelled) return;
         setNames(list.profiles ?? []);
-        setManaged(
-          current.profile ? parseManagedProfile(current.profile) : null,
-        );
+        setManaged(current.profile ? parseManagedProfile(current.profile) : null);
       } catch {
         if (!cancelled) setNames([]);
       }
@@ -76,11 +71,10 @@ export function ProfileBar({
     setBusy(true);
     setError("");
     try {
-      const checked = await apiFetch<ControlProfileMutation>(
-        connection,
-        "/spike/profiles/check",
-        { method: "POST", body: { name: selected } },
-      );
+      const checked = await apiFetch<ControlProfileMutation>(connection, "/spike/profiles/check", {
+        method: "POST",
+        body: { name: selected },
+      });
       if (checked.error) throw new Error(checked.error);
       const switched = await apiFetch<ControlProfileMutation>(
         connection,
@@ -90,11 +84,7 @@ export function ProfileBar({
       if (switched.error) throw new Error(switched.error);
       await onRuntimeChanged();
     } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to switch profile",
-      );
+      setError(requestError instanceof Error ? requestError.message : "Unable to switch profile");
     } finally {
       setBusy(false);
     }
@@ -156,9 +146,7 @@ export function ConfigView({
   const [moduleBusy, setModuleBusy] = useState("");
   const [moduleError, setModuleError] = useState("");
   const [scripts, setScripts] = useState<ControlScripts | null>(null);
-  const [scriptText, setScriptText] = useState(
-    "$done({trigger: $trigger, cron: $cronexp});",
-  );
+  const [scriptText, setScriptText] = useState("$done({trigger: $trigger, cron: $cronexp});");
   const [mockType, setMockType] = useState("cron");
   const [scriptResult, setScriptResult] = useState("");
   const [scriptBusy, setScriptBusy] = useState("");
@@ -175,38 +163,26 @@ export function ConfigView({
         if (!cancelled) setExportText(current.profile ?? "");
       } catch (error) {
         if (!cancelled) {
-          setExportError(
-            error instanceof Error ? error.message : "Unable to export profile",
-          );
+          setExportError(error instanceof Error ? error.message : "Unable to export profile");
         }
       }
       try {
-        const result = await apiFetch<ControlModules>(
-          connection,
-          "/spike/modules",
-        );
+        const result = await apiFetch<ControlModules>(connection, "/spike/modules");
         if (!cancelled) {
           setModules(result);
           if (result.error) setModuleError(result.error);
         }
       } catch (error) {
         if (!cancelled) {
-          setModuleError(
-            error instanceof Error ? error.message : "Unable to list modules",
-          );
+          setModuleError(error instanceof Error ? error.message : "Unable to list modules");
         }
       }
       try {
-        const result = await apiFetch<ControlScripts>(
-          connection,
-          "/spike/scripts",
-        );
+        const result = await apiFetch<ControlScripts>(connection, "/spike/scripts");
         if (!cancelled) setScripts(result);
       } catch (error) {
         if (!cancelled) {
-          setScriptError(
-            error instanceof Error ? error.message : "Unable to list scripts",
-          );
+          setScriptError(error instanceof Error ? error.message : "Unable to list scripts");
         }
       }
     })();
@@ -215,51 +191,39 @@ export function ConfigView({
     };
   }, [connection, status.revision]);
 
-  const mutateModules = async (
-    body: Record<string, unknown>,
-    label: string,
-  ) => {
+  const mutateModules = async (body: Record<string, unknown>, label: string) => {
     setModuleBusy(label);
     setModuleError("");
     try {
-      const result = await apiFetch<ControlModules>(
-        connection,
-        "/spike/modules",
-        { method: "POST", body, timeoutMs: 30_000 },
-      );
+      const result = await apiFetch<ControlModules>(connection, "/spike/modules", {
+        method: "POST",
+        body,
+        timeoutMs: 30_000,
+      });
       setModules(result);
       if (result.error) setModuleError(result.error);
       else await onRuntimeChanged();
     } catch (error) {
-      setModuleError(
-        error instanceof Error ? error.message : "Module update failed",
-      );
+      setModuleError(error instanceof Error ? error.message : "Module update failed");
     } finally {
       setModuleBusy("");
     }
   };
 
-  const evaluateScript = async (
-    body: Record<string, unknown>,
-    label: string,
-  ) => {
+  const evaluateScript = async (body: Record<string, unknown>, label: string) => {
     setScriptBusy(label);
     setScriptError("");
     setScriptResult("");
     try {
       const result = await apiFetch<ControlScriptEvaluate>(
         connection,
-        body.script_name
-          ? "/spike/scripts/cron/evaluate"
-          : "/spike/scripts/evaluate",
+        body.script_name ? "/spike/scripts/cron/evaluate" : "/spike/scripts/evaluate",
         { method: "POST", body, timeoutMs: 35_000 },
       );
       if (result.error) setScriptError(result.error);
       else setScriptResult(JSON.stringify(result.result ?? result, null, 2));
     } catch (error) {
-      setScriptError(
-        error instanceof Error ? error.message : "Script evaluation failed",
-      );
+      setScriptError(error instanceof Error ? error.message : "Script evaluation failed");
     } finally {
       setScriptBusy("");
     }
@@ -275,11 +239,7 @@ export function ConfigView({
 
   return (
     <div className="view-stack config-stack">
-      <ProfileBar
-        connection={connection}
-        status={status}
-        onRuntimeChanged={onRuntimeChanged}
-      />
+      <ProfileBar connection={connection} status={status} onRuntimeChanged={onRuntimeChanged} />
 
       <section className="panel diagnostic-panel">
         <div className="panel-head diagnostic-head">
@@ -297,9 +257,7 @@ export function ConfigView({
             Copy
           </button>
         </div>
-        {exportError && (
-          <p className="diagnostic-feedback is-error">{exportError}</p>
-        )}
+        {exportError && <p className="diagnostic-feedback is-error">{exportError}</p>}
         <pre className="profile-export">{exportText || "—"}</pre>
       </section>
 
@@ -308,10 +266,7 @@ export function ConfigView({
           <div>
             <p className="eyebrow">MODULES</p>
             <h2>Installed overlays</h2>
-            <p>
-              Remote modules live in XDG state. Toggle or uninstall, then the
-              runtime reloads.
-            </p>
+            <p>Remote modules live in XDG state. Toggle or uninstall, then the runtime reloads.</p>
           </div>
         </div>
         <form
@@ -342,9 +297,7 @@ export function ConfigView({
             {moduleBusy === "install" ? "Installing…" : "Install"}
           </button>
         </form>
-        {moduleError && (
-          <p className="diagnostic-feedback is-error">{moduleError}</p>
-        )}
+        {moduleError && <p className="diagnostic-feedback is-error">{moduleError}</p>}
         <div className="table-scroll">
           <table>
             <thead>
@@ -370,10 +323,7 @@ export function ConfigView({
                       type="button"
                       disabled={moduleBusy !== ""}
                       onClick={() =>
-                        void mutateModules(
-                          { [module.name]: !module.enabled },
-                          module.name,
-                        )
+                        void mutateModules({ [module.name]: !module.enabled }, module.name)
                       }
                     >
                       {module.enabled ? "Disable" : "Enable"}
@@ -382,12 +332,7 @@ export function ConfigView({
                       className="button danger small"
                       type="button"
                       disabled={moduleBusy !== ""}
-                      onClick={() =>
-                        void mutateModules(
-                          { uninstall: module.name },
-                          module.name,
-                        )
-                      }
+                      onClick={() => void mutateModules({ uninstall: module.name }, module.name)}
                     >
                       Uninstall
                     </button>
@@ -410,8 +355,8 @@ export function ConfigView({
             <p className="eyebrow">SCRIPTS</p>
             <h2>Evaluate configured or temporary scripts</h2>
             <p>
-              Named evaluate and cron-by-name use the current snapshot.
-              Temporary text is not written to disk.
+              Named evaluate and cron-by-name use the current snapshot. Temporary text is not
+              written to disk.
             </p>
           </div>
         </div>
@@ -436,9 +381,7 @@ export function ConfigView({
                       className="button secondary small"
                       type="button"
                       disabled={scriptBusy !== ""}
-                      onClick={() =>
-                        void evaluateScript({ name: script.name }, script.name)
-                      }
+                      onClick={() => void evaluateScript({ name: script.name }, script.name)}
                     >
                       Evaluate
                     </button>
@@ -448,10 +391,7 @@ export function ConfigView({
                         type="button"
                         disabled={scriptBusy !== ""}
                         onClick={() =>
-                          void evaluateScript(
-                            { script_name: script.name },
-                            script.name,
-                          )
+                          void evaluateScript({ script_name: script.name }, script.name)
                         }
                       >
                         Run cron
@@ -472,18 +412,12 @@ export function ConfigView({
           className="diagnostic-form"
           onSubmit={(event) => {
             event.preventDefault();
-            void evaluateScript(
-              { script_text: scriptText, mock_type: mockType },
-              "text",
-            );
+            void evaluateScript({ script_text: scriptText, mock_type: mockType }, "text");
           }}
         >
           <label>
             <span>mock_type</span>
-            <select
-              value={mockType}
-              onChange={(event) => setMockType(event.target.value)}
-            >
+            <select value={mockType} onChange={(event) => setMockType(event.target.value)}>
               <option value="cron">cron</option>
               <option value="generic">generic</option>
               <option value="http-request">http-request</option>
@@ -505,9 +439,7 @@ export function ConfigView({
             {scriptBusy === "text" ? "Evaluating…" : "Evaluate text"}
           </button>
         </form>
-        {scriptError && (
-          <p className="diagnostic-feedback is-error">{scriptError}</p>
-        )}
+        {scriptError && <p className="diagnostic-feedback is-error">{scriptError}</p>}
         {scriptResult && <pre className="script-result">{scriptResult}</pre>}
       </section>
     </div>

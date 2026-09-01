@@ -44,10 +44,7 @@ export function EventsView({
             placeholder="Filter category, kind, or summary"
             onChange={(event) => setKeyword(event.target.value)}
           />
-          <select
-            value={severity}
-            onChange={(event) => setSeverity(event.target.value)}
-          >
+          <select value={severity} onChange={(event) => setSeverity(event.target.value)}>
             <option value="all">All severities</option>
             <option value="info">Info</option>
             <option value="warning">Warning</option>
@@ -56,10 +53,7 @@ export function EventsView({
         </div>
         <div className="event-list">
           {filtered.map((event) => (
-            <article
-              className={`event-row ${event.severity}`}
-              key={event.sequence}
-            >
+            <article className={`event-row ${event.severity}`} key={event.sequence}>
               <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
               <span>{event.category}</span>
               <div>
@@ -77,9 +71,7 @@ export function EventsView({
             </article>
           ))}
           {!filtered.length && (
-            <div className="empty-log">
-              No operational events match this filter.
-            </div>
+            <div className="empty-log">No operational events match this filter.</div>
           )}
         </div>
       </section>

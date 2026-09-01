@@ -2,8 +2,7 @@
 
 :root {
   --font-geist-sans: "Geist", Arial, sans-serif;
-  --font-geist-mono:
-    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-geist-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --ink: #171b1a;
   --muted: #69716d;
   --line: #dfe4df;
@@ -31,8 +30,7 @@ body {
   min-height: 100vh;
   background:
     linear-gradient(rgba(25, 32, 28, 0.025) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(25, 32, 28, 0.025) 1px, transparent 1px),
-    var(--paper);
+    linear-gradient(90deg, rgba(25, 32, 28, 0.025) 1px, transparent 1px), var(--paper);
   background-size: 24px 24px;
   font-family: var(--font-geist-sans), Arial, sans-serif;
 }
@@ -2253,12 +2251,7 @@ td small {
   padding: 28px;
   color: white;
   background:
-    radial-gradient(
-      circle at 75% 20%,
-      rgba(185, 229, 72, 0.08),
-      transparent 28%
-    ),
-    #111513;
+    radial-gradient(circle at 75% 20%, rgba(185, 229, 72, 0.08), transparent 28%), #111513;
 }
 .gate-card {
   position: relative;

@@ -121,9 +121,7 @@ export function ConnectionTable({
                   <td className="mono subtle">{formatMemberType(item.kind)}</td>
                   <td>{live ? "live" : duration(item.duration_ms)}</td>
                   <td>
-                    <span
-                      className={`result ${live ? "live" : item.ok ? "ok" : "failed"}`}
-                    >
+                    <span className={`result ${live ? "live" : item.ok ? "ok" : "failed"}`}>
                       <i />
                       {live ? "live" : item.ok ? "complete" : "failed"}
                     </span>
@@ -134,9 +132,7 @@ export function ConnectionTable({
                         <button
                           className="kill-button"
                           onClick={() => void onKill(item.id)}
-                          disabled={
-                            busy === `kill:${item.id}` || item.kill_requested
-                          }
+                          disabled={busy === `kill:${item.id}` || item.kill_requested}
                         >
                           {item.kill_requested ? "Stopping" : "Terminate"}
                         </button>

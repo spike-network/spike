@@ -11,12 +11,7 @@ import {
 export type Language = "en" | "zh-CN";
 
 const LANGUAGE_STORAGE_KEY = "spike.eui.language";
-const LOCALIZED_ATTRIBUTES = [
-  "aria-label",
-  "data-tooltip",
-  "placeholder",
-  "title",
-] as const;
+const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
   "Opening the control console…": "正在打开控制台…",
@@ -30,8 +25,7 @@ const zhCN: Record<string, string> = {
   Connect: "连接",
   "Connecting to spike Control API…": "正在连接 Spike Control API…",
   "LOCAL SECRET": "本地密钥",
-  "Secret stored in this browser · localStorage":
-    "密钥仅保存在当前浏览器 · localStorage",
+  "Secret stored in this browser · localStorage": "密钥仅保存在当前浏览器 · localStorage",
   "Control sections": "控制台栏目",
   Overview: "总览",
   "Policy groups": "策略组",
@@ -151,8 +145,7 @@ const zhCN: Record<string, string> = {
   "Collapse all": "全部收起",
   Remember: "记住状态",
   "Jump to policy group": "跳转到策略组",
-  "No policy group or member matches this search.":
-    "没有匹配搜索条件的策略组或成员。",
+  "No policy group or member matches this search.": "没有匹配搜索条件的策略组或成员。",
   "Selected manually": "手工选择",
   "Configured default": "配置默认值",
   "First usable member": "首个可用成员",
@@ -165,8 +158,7 @@ const zhCN: Record<string, string> = {
   "Empty group substitute": "空组替代项",
   "Cycle substitute": "循环替代项",
   "No usable member": "无可用成员",
-  "No policy groups are visible in this hidden-group mode.":
-    "当前隐藏组显示模式下没有可见策略组。",
+  "No policy groups are visible in this hidden-group mode.": "当前隐藏组显示模式下没有可见策略组。",
   "No policy groups in the active profile.": "当前 Profile 中没有策略组。",
   override: "手动覆盖",
   hidden: "已隐藏",
@@ -199,8 +191,7 @@ const zhCN: Record<string, string> = {
   live: "活动",
   complete: "完成",
   failed: "失败",
-  "Traffic will appear here as it flows through spike.":
-    "流量经过 Spike 后将在这里显示。",
+  "Traffic will appear here as it flows through spike.": "流量经过 Spike 后将在这里显示。",
   "No connections in this snapshot.": "当前快照中没有连接。",
   "ROUTE EXPLANATION": "路由解释",
   "Trace the active policy path": "追踪当前策略路径",
@@ -275,8 +266,7 @@ const zhCN: Record<string, string> = {
   "No addresses returned.": "未返回地址。",
   "No resolution stages reported.": "未报告解析阶段。",
   "LEGACY CORE": "旧版 CORE",
-  "This spike-core version has no runtime log API":
-    "此版本 spike-core 没有运行日志 API",
+  "This spike-core version has no runtime log API": "此版本 spike-core 没有运行日志 API",
   "Upgrade spike-core to enable structured history and the resumable live stream.":
     "升级 spike-core 以启用结构化历史和可恢复的实时日志流。",
   "spike-core / structured runtime logs": "spike-core / 结构化运行日志",
@@ -287,8 +277,7 @@ const zhCN: Record<string, string> = {
   Keyword: "关键字",
   "Filter level, target, message, or fields": "筛选级别、目标、消息或字段",
   Clear: "清除",
-  "No log entries in the retained runtime window.":
-    "保留的运行时窗口中没有日志。",
+  "No log entries in the retained runtime window.": "保留的运行时窗口中没有日志。",
   "No log entries match this keyword.": "没有匹配该关键字的日志。",
   "Active profile": "当前 Profile",
   "ACTIVE PROFILE": "当前 PROFILE",
@@ -333,15 +322,10 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 const textState = new WeakMap<Text, { source: string; rendered: string }>();
-const attributeState = new WeakMap<
-  Element,
-  Map<string, { source: string; rendered: string }>
->();
+const attributeState = new WeakMap<Element, Map<string, { source: string; rendered: string }>>();
 
 export function preferredLanguage(languages: readonly string[]): Language {
-  return languages.some((language) => language.toLowerCase().startsWith("zh"))
-    ? "zh-CN"
-    : "en";
+  return languages.some((language) => language.toLowerCase().startsWith("zh")) ? "zh-CN" : "en";
 }
 
 function initialLanguage(): Language {
@@ -375,10 +359,7 @@ function translatePattern(value: string): string | null {
     [/^(\d+) outbound nodes$/u, "$1 个出站节点"],
     [/^started (.+)$/u, "启动于 $1"],
     [/^(\d+) policy · (\d+) ruleset$/u, "$1 个策略 · $2 个规则集"],
-    [
-      /^(\d+) policy · (\d+) ruleset · last (.+)$/u,
-      "$1 个策略 · $2 个规则集 · 上次结果 $3",
-    ],
+    [/^(\d+) policy · (\d+) ruleset · last (.+)$/u, "$1 个策略 · $2 个规则集 · 上次结果 $3"],
     [/^Testing (.+)$/u, "正在测试 $1"],
     [/^Use (.+) in (.+)$/u, "在 $2 中使用 $1"],
     [/^Unpin (.+)$/u, "取消固定 $1"],
@@ -392,10 +373,7 @@ function translatePattern(value: string): string | null {
       /^Flushed (\d+) cached address entries and (\d+) fake-IP mappings at revision (.+)\.$/u,
       "已在版本 $3 清除 $1 个地址缓存条目和 $2 个 fake-IP 映射。",
     ],
-    [
-      /^Loaded (\d+) cached answers \(bounded dump\)\.$/u,
-      "已加载 $1 条缓存结果（有界转储）。",
-    ],
+    [/^Loaded (\d+) cached answers \(bounded dump\)\.$/u, "已加载 $1 条缓存结果（有界转储）。"],
     [/^Refresh task #(\d+): (.+)$/u, "刷新任务 #$1：$2"],
     [/^(\d+) minutes? ago$/u, "$1 分钟前"],
     [/^(\d+) hours? ago$/u, "$1 小时前"],
@@ -428,8 +406,7 @@ function translate(source: string, language: Language): string {
 }
 
 function skipped(node: Node): boolean {
-  const element =
-    node instanceof Element ? node : (node.parentElement ?? undefined);
+  const element = node instanceof Element ? node : (node.parentElement ?? undefined);
   return Boolean(element?.closest("code, pre, script, style, textarea"));
 }
 
@@ -498,9 +475,7 @@ function DocumentLocalizer({ language }: { language: Language }) {
           const name = mutation.attributeName;
           if (
             name &&
-            LOCALIZED_ATTRIBUTES.includes(
-              name as (typeof LOCALIZED_ATTRIBUTES)[number],
-            )
+            LOCALIZED_ATTRIBUTES.includes(name as (typeof LOCALIZED_ATTRIBUTES)[number])
           ) {
             localizeAttribute(
               mutation.target as Element,

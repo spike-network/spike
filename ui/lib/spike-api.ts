@@ -6,17 +6,18 @@
  */
 
 import type { ConnectionConfig } from "@/lib/connection";
-import {
-  CONTROL_API_VERSION,
-  CONTROL_API_VERSION_HEADER,
-} from "@/lib/control-api-contract";
+import { CONTROL_API_VERSION, CONTROL_API_VERSION_HEADER } from "@/lib/control-api-contract";
 
 // ---------------------------------------------------------------------------
 // Error model
 // ---------------------------------------------------------------------------
 
 export type SpikeClientErrorKind =
-  "network" | "timeout" | "unauthorized" | "http" | "invalid-config";
+  | "network"
+  | "timeout"
+  | "unauthorized"
+  | "http"
+  | "invalid-config";
 
 export class SpikeClientError extends Error {
   constructor(
@@ -180,8 +181,7 @@ export function isControlEvent(value: unknown): value is ControlEvent {
   );
 }
 
-export type ControlGroupTestStatus =
-  "queued" | "running" | "completed" | "cancelled" | "failed";
+export type ControlGroupTestStatus = "queued" | "running" | "completed" | "cancelled" | "failed";
 
 export interface ControlGroupTestResult {
   member: string;
@@ -261,8 +261,7 @@ export interface ControlProviderRefreshResult {
   providers?: ControlProvider[];
 }
 
-export type ControlProviderRefreshTaskStatus =
-  "running" | "succeeded" | "failed";
+export type ControlProviderRefreshTaskStatus = "running" | "succeeded" | "failed";
 
 export interface ControlProviderRefreshItem {
   provider_id: string;
@@ -554,10 +553,7 @@ export function nativeApiPath(path: string): string {
   const pathname = separator < 0 ? path : path.slice(0, separator);
   const query = separator < 0 ? "" : path.slice(separator);
   if (pathname === "/v1" || pathname.startsWith("/v1/")) {
-    throw new SpikeClientError(
-      "embedded UI uses native /spike APIs only",
-      "invalid-config",
-    );
+    throw new SpikeClientError("embedded UI uses native /spike APIs only", "invalid-config");
   }
   const native =
     pathname === "/spike" || pathname.startsWith("/spike/")
@@ -578,8 +574,7 @@ export async function apiFetch<T>(
   const headers = new Headers();
   headers.set(CONTROL_API_VERSION_HEADER, String(CONTROL_API_VERSION));
   if (config.secret) headers.set("Authorization", `Bearer ${config.secret}`);
-  if (options.body !== undefined)
-    headers.set("Content-Type", "application/json");
+  if (options.body !== undefined) headers.set("Content-Type", "application/json");
   else headers.set("Accept", "application/json");
 
   let response: Response;
@@ -587,29 +582,21 @@ export async function apiFetch<T>(
     response = await fetch(config.baseUrl + nativeApiPath(path), {
       method: options.method ?? "GET",
       headers,
-      body:
-        options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
       // Explicitly cookie-free, which also keeps the wildcard-origin CORS
       // mode (Access-Control-Allow-Origin: *) legal.
       credentials: "omit",
       redirect: "follow",
-      signal: timeoutSignal(
-        options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        options.signal,
-      ),
+      signal: timeoutSignal(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal),
     });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") throw error;
     if (
       error instanceof Error &&
-      (error.name === "TimeoutError" ||
-        /(?:timed? out|due to timeout)/iu.test(error.message))
+      (error.name === "TimeoutError" || /(?:timed? out|due to timeout)/iu.test(error.message))
     ) {
-      throw new SpikeClientError(
-        "spike Control API timed out; core may be busy",
-        "timeout",
-      );
+      throw new SpikeClientError("spike Control API timed out; core may be busy", "timeout");
     }
     throw new SpikeClientError(
       `Cannot reach spike at ${config.baseUrl} — is the runtime running and CORS enabled?`,
@@ -618,11 +605,7 @@ export async function apiFetch<T>(
   }
 
   if (response.status === 401) {
-    throw new SpikeClientError(
-      "Control API rejected the connection secret",
-      "unauthorized",
-      401,
-    );
+    throw new SpikeClientError("Control API rejected the connection secret", "unauthorized", 401);
   }
   if (!response.ok) {
     let message = `Control API returned HTTP ${response.status}`;
@@ -657,8 +640,7 @@ export function parseSseBlock(block: string): SseMessage | null {
     if (!line || line.startsWith(":")) continue;
     const separator = line.indexOf(":");
     const field = separator < 0 ? line : line.slice(0, separator);
-    const value =
-      separator < 0 ? "" : line.slice(separator + 1).replace(/^ /, "");
+    const value = separator < 0 ? "" : line.slice(separator + 1).replace(/^ /, "");
     if (field === "event") event = value;
     if (field === "id" && /^\d+$/u.test(value)) id = Number(value);
     if (field === "data") data.push(value);
@@ -702,18 +684,10 @@ export async function consumeSse(
     );
   }
   if (response.status === 401) {
-    throw new SpikeClientError(
-      "Control API rejected the connection secret",
-      "unauthorized",
-      401,
-    );
+    throw new SpikeClientError("Control API rejected the connection secret", "unauthorized", 401);
   }
   if (!response.ok || !response.body) {
-    throw new SpikeClientError(
-      `Stream failed (${response.status})`,
-      "http",
-      response.status,
-    );
+    throw new SpikeClientError(`Stream failed (${response.status})`, "http", response.status);
   }
 
   const reader = response.body.getReader();
@@ -771,10 +745,7 @@ export function isLogEntry(value: unknown): value is ControlLogEntry {
 // Overview aggregation + capability probing
 // ---------------------------------------------------------------------------
 
-async function optionalProbe<T>(
-  config: ConnectionConfig,
-  path: string,
-): Promise<T | null> {
+async function optionalProbe<T>(config: ConnectionConfig, path: string): Promise<T | null> {
   try {
     return await apiFetch<T>(config, path);
   } catch {
@@ -782,30 +753,19 @@ async function optionalProbe<T>(
   }
 }
 
-export async function loadOverview(
-  config: ConnectionConfig,
-): Promise<Overview> {
-  const [
-    status,
-    groups,
-    connections,
-    logs,
-    events,
-    groupTests,
-    metrics,
-    outbound,
-    policies,
-  ] = await Promise.all([
-    apiFetch<StatusResponse>(config, "/spike/status"),
-    apiFetch<GroupsResponse>(config, "/spike/groups"),
-    apiFetch<ConnectionsResponse>(config, "/spike/connections"),
-    optionalProbe<ControlLogs>(config, "/spike/logs?limit=1"),
-    optionalProbe<ControlEvents>(config, "/spike/events?limit=1"),
-    optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1"),
-    optionalProbe<ControlMetrics>(config, "/spike/metrics.json"),
-    optionalProbe<ControlOutbound>(config, "/spike/outbound"),
-    optionalProbe<ControlPolicies>(config, "/spike/policies"),
-  ]);
+export async function loadOverview(config: ConnectionConfig): Promise<Overview> {
+  const [status, groups, connections, logs, events, groupTests, metrics, outbound, policies] =
+    await Promise.all([
+      apiFetch<StatusResponse>(config, "/spike/status"),
+      apiFetch<GroupsResponse>(config, "/spike/groups"),
+      apiFetch<ConnectionsResponse>(config, "/spike/connections"),
+      optionalProbe<ControlLogs>(config, "/spike/logs?limit=1"),
+      optionalProbe<ControlEvents>(config, "/spike/events?limit=1"),
+      optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1"),
+      optionalProbe<ControlMetrics>(config, "/spike/metrics.json"),
+      optionalProbe<ControlOutbound>(config, "/spike/outbound"),
+      optionalProbe<ControlPolicies>(config, "/spike/policies"),
+    ]);
   return {
     fetched_at: new Date().toISOString(),
     status,
@@ -847,11 +807,7 @@ export function textField(value: unknown, name: string): string {
   return trimmed;
 }
 
-export function boundedTextField(
-  value: unknown,
-  name: string,
-  maximum: number,
-): string {
+export function boundedTextField(value: unknown, name: string, maximum: number): string {
   if (typeof value !== "string") throw new Error(`${name} must be a string`);
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > maximum) {
@@ -870,36 +826,27 @@ export function optionalTextField(
 }
 
 export function portField(value: unknown, name: string): number {
-  if (
-    !Number.isSafeInteger(value) ||
-    Number(value) < 1 ||
-    Number(value) > 65535
-  ) {
+  if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > 65535) {
     throw new Error(`${name} must be an integer from 1 to 65535`);
   }
   return Number(value);
 }
 
-export function optionalPortField(
-  value: unknown,
-  name: string,
-): number | undefined {
+export function optionalPortField(value: unknown, name: string): number | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   return portField(value, name);
 }
 
 export function hostField(value: unknown, name = "host"): string {
   const host = boundedTextField(value, name, 253);
+  // oxlint-disable-next-line no-control-regex -- Reject ASCII controls in host input.
   if (/[/\\?#@\s\u0000-\u001f\u007f]/u.test(host)) {
     throw new Error(`${name} contains invalid characters`);
   }
   return host;
 }
 
-export function optionalIpField(
-  value: unknown,
-  name: string,
-): string | undefined {
+export function optionalIpField(value: unknown, name: string): string | undefined {
   const address = optionalTextField(value, name, 64);
   if (address === undefined) return undefined;
 
@@ -924,11 +871,7 @@ export function optionalIpField(
 export function routeExplainRequest(body: Record<string, unknown>) {
   const host = hostField(body.host);
   const port = portField(body.port, "port");
-  const protocol = boundedTextField(
-    body.protocol,
-    "protocol",
-    16,
-  ).toUpperCase();
+  const protocol = boundedTextField(body.protocol, "protocol", 16).toUpperCase();
   if (!/^[A-Z0-9-]+$/u.test(protocol)) {
     throw new Error("protocol must be an alphanumeric tag");
   }
@@ -960,9 +903,7 @@ export function parseManagedProfile(text: string): ManagedProfileInfo | null {
     return {
       managed: true,
       intervalSeconds: interval ? Number(interval[1]) : undefined,
-      strict: strict
-        ? ["true", "1"].includes(strict[1].toLowerCase())
-        : undefined,
+      strict: strict ? ["true", "1"].includes(strict[1].toLowerCase()) : undefined,
     };
   }
   return null;

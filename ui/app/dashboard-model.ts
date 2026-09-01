@@ -67,9 +67,7 @@ export function shortProfile(path: string): string {
 }
 
 export function dateTime(value: string | number, milliseconds = false): string {
-  const date = new Date(
-    typeof value === "number" ? value * (milliseconds ? 1 : 1000) : value,
-  );
+  const date = new Date(typeof value === "number" ? value * (milliseconds ? 1 : 1000) : value);
   if (Number.isNaN(date.valueOf())) return "—";
   return new Intl.DateTimeFormat(undefined, {
     month: "short",
@@ -252,10 +250,7 @@ export function mergePersistedProbeResults(
       }));
     if (!persisted.length) continue;
     if (next === current) next = { ...current };
-    next[group.name] = mergeProbeResultsByMember(
-      next[group.name] ?? [],
-      persisted,
-    );
+    next[group.name] = mergeProbeResultsByMember(next[group.name] ?? [], persisted);
   }
   return next;
 }
@@ -290,10 +285,7 @@ export function fanOutProbeResults(
       group.members.some((name) => name === result.member),
     );
     if (!relevant.length) continue;
-    next[group.name] = mergeProbeResultsByMember(
-      next[group.name] ?? [],
-      relevant,
-    );
+    next[group.name] = mergeProbeResultsByMember(next[group.name] ?? [], relevant);
   }
   return next;
 }
@@ -337,21 +329,10 @@ export function resolveMemberProbeResult(
 
   let best: ProbeResult | undefined;
   for (const name of nested.members) {
-    const result = resolveMemberProbeResult(
-      name,
-      nestedMap,
-      groups,
-      probeResults,
-      nextVisited,
-    );
+    const result = resolveMemberProbeResult(name, nestedMap, groups, probeResults, nextVisited);
     if (!result) continue;
     if (result.ok && result.latency_ms != null) {
-      if (
-        !best ||
-        !best.ok ||
-        best.latency_ms == null ||
-        result.latency_ms < best.latency_ms
-      ) {
+      if (!best || !best.ok || best.latency_ms == null || result.latency_ms < best.latency_ms) {
         best = result;
       }
     } else if (!best) {

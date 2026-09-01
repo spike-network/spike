@@ -31,9 +31,7 @@ export function normalizeBaseUrl(raw: string): string {
     throw new Error("The API URL must use http: or https:");
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error(
-      "The API URL must not include credentials, a query string, or a fragment",
-    );
+    throw new Error("The API URL must not include credentials, a query string, or a fragment");
   }
   const path = url.pathname.replace(/\/+$/u, "");
   return `${url.origin}${path}`;

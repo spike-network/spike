@@ -34,13 +34,8 @@ export function OverviewView({
   overview: Overview;
   busy: string;
   connection: ConnectionConfig;
-  onSetOutboundMode: (
-    mode: ControlOutboundMode,
-    policy?: string,
-  ) => Promise<void>;
-  onRefreshProviders: (
-    id?: string,
-  ) => Promise<ControlProviderRefreshTask | null>;
+  onSetOutboundMode: (mode: ControlOutboundMode, policy?: string) => Promise<void>;
+  onRefreshProviders: (id?: string) => Promise<ControlProviderRefreshTask | null>;
   onRuntimeChanged: () => Promise<void>;
 }) {
   const { status, connections, metrics } = overview;
@@ -53,9 +48,7 @@ export function OverviewView({
     : 0;
   const lifetimeSuccessRate =
     metrics && lifetimeFinished
-      ? Math.round(
-          (metrics.connections.succeeded_total / lifetimeFinished) * 100,
-        )
+      ? Math.round((metrics.connections.succeeded_total / lifetimeFinished) * 100)
       : 100;
   const policyCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -71,11 +64,7 @@ export function OverviewView({
         overview.groups.groups,
         overview.outbound?.global_policy,
       ),
-    [
-      overview.policies,
-      overview.groups.groups,
-      overview.outbound?.global_policy,
-    ],
+    [overview.policies, overview.groups.groups, overview.outbound?.global_policy],
   );
   const maxPolicy = Math.max(1, ...policyCounts.map(([, count]) => count));
 
@@ -88,8 +77,7 @@ export function OverviewView({
           </div>
           <h2>{shortProfile(status.profile)}</h2>
           <p>
-            Loaded {dateTime(status.loaded_at_unix)} · revision{" "}
-            {status.revision ?? "—"}
+            Loaded {dateTime(status.loaded_at_unix)} · revision {status.revision ?? "—"}
           </p>
         </div>
         <div className="hero-revision">
@@ -98,24 +86,16 @@ export function OverviewView({
         </div>
       </section>
 
-      <ProfileBar
-        connection={connection}
-        status={status}
-        onRuntimeChanged={onRuntimeChanged}
-      />
+      <ProfileBar connection={connection} status={status} onRuntimeChanged={onRuntimeChanged} />
 
       <section className="throughput-strip" aria-label="Live throughput">
         <div>
           <p>DOWNLOAD</p>
-          <strong>
-            {formatRate(metrics?.traffic?.download_bytes_per_second)}
-          </strong>
+          <strong>{formatRate(metrics?.traffic?.download_bytes_per_second)}</strong>
         </div>
         <div>
           <p>UPLOAD</p>
-          <strong>
-            {formatRate(metrics?.traffic?.upload_bytes_per_second)}
-          </strong>
+          <strong>{formatRate(metrics?.traffic?.upload_bytes_per_second)}</strong>
         </div>
         <small>
           {formatByteCount(metrics?.traffic?.download_bytes_total)} down ·{" "}
@@ -167,9 +147,7 @@ export function OverviewView({
         />
         <Metric
           label={metrics ? "Runtime uptime" : "Routing rules"}
-          value={
-            metrics ? duration(metrics.uptime_seconds * 1000) : status.rules
-          }
+          value={metrics ? duration(metrics.uptime_seconds * 1000) : status.rules}
           note={
             metrics
               ? `started ${dateTime(metrics.started_at_unix)}`
@@ -194,8 +172,8 @@ export function OverviewView({
             <div>
               <dt>Connections</dt>
               <dd>
-                {metrics.connections.finished_total} finished /{" "}
-                {metrics.connections.started_total} started
+                {metrics.connections.finished_total} finished / {metrics.connections.started_total}{" "}
+                started
               </dd>
             </div>
             <div>
@@ -211,15 +189,13 @@ export function OverviewView({
             <div>
               <dt>Probe queue</dt>
               <dd>
-                {metrics.group_tests.queued} queued /{" "}
-                {metrics.group_tests.running} running
+                {metrics.group_tests.queued} queued / {metrics.group_tests.running} running
               </dd>
             </div>
             <div>
               <dt>Probe outcomes</dt>
               <dd>
-                {metrics.group_tests.completed} done /{" "}
-                {metrics.group_tests.failed} failed
+                {metrics.group_tests.completed} done / {metrics.group_tests.failed} failed
               </dd>
             </div>
             <div>
@@ -246,11 +222,7 @@ export function OverviewView({
             </div>
             <span>{metrics.session_pools.length} pools</span>
           </div>
-          <div
-            className="session-pool-table"
-            role="region"
-            aria-label="Session pool metrics"
-          >
+          <div className="session-pool-table" role="region" aria-label="Session pool metrics">
             <table>
               <thead>
                 <tr>
@@ -267,16 +239,15 @@ export function OverviewView({
                   <tr key={pool.name}>
                     <td className="session-pool-name">{pool.name}</td>
                     <td>
-                      {pool.keys}/{pool.max_keys} keys · {pool.sessions}{" "}
-                      sessions · {pool.max_sessions_per_key}/key
+                      {pool.keys}/{pool.max_keys} keys · {pool.sessions} sessions ·{" "}
+                      {pool.max_sessions_per_key}/key
                     </td>
                     <td>{pool.active ?? "—"}</td>
                     <td>
                       {pool.reuses_total} / {pool.misses_total}
                     </td>
                     <td>
-                      {pool.created_total} / {pool.rebuilds_total} /{" "}
-                      {pool.evictions_total}
+                      {pool.created_total} / {pool.rebuilds_total} / {pool.evictions_total}
                     </td>
                     <td>
                       {pool.failures_total}
@@ -290,15 +261,14 @@ export function OverviewView({
         </section>
       )}
 
-      {overview.capabilities.provider_refresh &&
-        status.provider_refresh?.enabled && (
-          <ProviderRefreshPanel
-            refresh={status.provider_refresh}
-            busy={busy}
-            connection={connection}
-            onRefresh={onRefreshProviders}
-          />
-        )}
+      {overview.capabilities.provider_refresh && status.provider_refresh?.enabled && (
+        <ProviderRefreshPanel
+          refresh={status.provider_refresh}
+          busy={busy}
+          connection={connection}
+          onRefresh={onRefreshProviders}
+        />
+      )}
 
       <section className="split-grid">
         <article className="panel">
@@ -307,9 +277,7 @@ export function OverviewView({
               <p className="eyebrow">TRAFFIC DISTRIBUTION</p>
               <h3>Connections by policy</h3>
             </div>
-            <span>
-              {connections.live.length + connections.recent.length} total
-            </span>
+            <span>{connections.live.length + connections.recent.length} total</span>
           </div>
           <div className="policy-bars">
             {policyCounts.length ? (
@@ -343,11 +311,7 @@ export function OverviewView({
           <dl>
             <div>
               <dt>Gateway</dt>
-              <dd>
-                {status.gateway?.forwarding_enabled
-                  ? "Forwarding"
-                  : "Local only"}
-              </dd>
+              <dd>{status.gateway?.forwarding_enabled ? "Forwarding" : "Local only"}</dd>
             </div>
             <div>
               <dt>Interfaces</dt>
@@ -407,9 +371,7 @@ function OutboundModePanel({
           <h3>Outbound mode</h3>
         </div>
         <span>
-          {available
-            ? `${outboundModeLabel(currentMode ?? "rule")} mode`
-            : "unavailable"}
+          {available ? `${outboundModeLabel(currentMode ?? "rule")} mode` : "unavailable"}
         </span>
       </div>
       <div className="outbound-mode-controls">
@@ -429,12 +391,7 @@ function OutboundModePanel({
                   (choice === "global" && !policy) ||
                   (currentMode === choice && !changesGlobalPolicy)
                 }
-                onClick={() =>
-                  void onSetMode(
-                    choice,
-                    choice === "global" ? policy : undefined,
-                  )
-                }
+                onClick={() => void onSetMode(choice, choice === "global" ? policy : undefined)}
               >
                 {outboundModeLabel(choice)}
               </button>
@@ -487,12 +444,9 @@ function ProviderRefreshPanel({
       <section className="panel provider-refresh-panel">
         <div className="provider-refresh-copy">
           <p className="eyebrow">REMOTE PROVIDERS</p>
-          <h3>
-            {refresh.refreshing ? "Refresh in progress" : "Provider sources"}
-          </h3>
+          <h3>{refresh.refreshing ? "Refresh in progress" : "Provider sources"}</h3>
           <p>
-            {refresh.policy_providers} policy · {refresh.ruleset_providers}{" "}
-            ruleset
+            {refresh.policy_providers} policy · {refresh.ruleset_providers} ruleset
             {refresh.last_result ? ` · last ${refresh.last_result}` : ""}
           </p>
         </div>
@@ -511,11 +465,7 @@ function ProviderRefreshPanel({
           </div>
           <div>
             <dt>Next attempt</dt>
-            <dd>
-              {refresh.next_attempt_unix
-                ? dateTime(refresh.next_attempt_unix)
-                : "Manual"}
-            </dd>
+            <dd>{refresh.next_attempt_unix ? dateTime(refresh.next_attempt_unix) : "Manual"}</dd>
           </div>
         </dl>
         <button
@@ -571,10 +521,7 @@ function ExternalResourcesDialog({
   const loadProviders = useCallback(async () => {
     setError("");
     try {
-      const data = await apiFetch<ControlProviders>(
-        connection,
-        "/spike/providers",
-      );
+      const data = await apiFetch<ControlProviders>(connection, "/spike/providers");
       setProviders(data.providers);
       setRefreshing(data.refreshing);
       setClock(Date.now());
@@ -611,8 +558,7 @@ function ExternalResourcesDialog({
         }
         window.localStorage.removeItem(taskStorageKey);
         setTaskId(null);
-        if (next.status === "failed")
-          setError(next.error ?? "Provider refresh failed");
+        if (next.status === "failed") setError(next.error ?? "Provider refresh failed");
         await loadProviders();
       } catch (err) {
         if (cancelled) return;
@@ -657,10 +603,7 @@ function ExternalResourcesDialog({
   };
 
   const refreshingAll =
-    busy === "refresh-providers" ||
-    refreshing ||
-    task?.status === "running" ||
-    rowBusy === "*";
+    busy === "refresh-providers" || refreshing || task?.status === "running" || rowBusy === "*";
   // Touch so relative "Last updated" strings recompute after Update.
   void clock;
 
@@ -687,9 +630,7 @@ function ExternalResourcesDialog({
 
         <div className="external-resources-table-wrap">
           {task && (
-            <p
-              className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}
-            >
+            <p className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}>
               Refresh task #{task.id}: {task.status}
               {task.provider_id ? ` · ${task.provider_id}` : " · all providers"}
               {task.error ? ` · ${task.error}` : ""}
@@ -722,9 +663,7 @@ function ExternalResourcesDialog({
                 ) : (
                   visible.map((provider) => (
                     <tr key={provider.id}>
-                      <td className="provider-type">
-                        {providerTypeLabel(provider.type)}
-                      </td>
+                      <td className="provider-type">{providerTypeLabel(provider.type)}</td>
                       <td
                         className="provider-updated"
                         title={
@@ -735,9 +674,7 @@ function ExternalResourcesDialog({
                       >
                         {provider.last_updated_unix ? (
                           <>
-                            <span>
-                              {relativeTime(provider.last_updated_unix)}
-                            </span>
+                            <span>{relativeTime(provider.last_updated_unix)}</span>
                             <span className="provider-updated-abs">
                               {absoluteTime(provider.last_updated_unix)}
                             </span>
@@ -794,9 +731,7 @@ function ExternalResourcesDialog({
               type="button"
               className="button secondary"
               disabled={
-                refreshingAll ||
-                providers.length === 0 ||
-                busy.startsWith("refresh-providers")
+                refreshingAll || providers.length === 0 || busy.startsWith("refresh-providers")
               }
               onClick={() => void runRefresh()}
             >
@@ -835,14 +770,10 @@ function providerStatusTooltip(provider: ExternalProvider) {
   if (provider.group) lines.push(`Group: ${provider.group}`);
   lines.push(
     `Last updated: ${
-      provider.last_updated_unix
-        ? absoluteTime(provider.last_updated_unix)
-        : "never"
+      provider.last_updated_unix ? absoluteTime(provider.last_updated_unix) : "never"
     }`,
   );
-  lines.push(
-    `Update interval: ${formatInterval(provider.update_interval_seconds)}`,
-  );
+  lines.push(`Update interval: ${formatInterval(provider.update_interval_seconds)}`);
   return lines.join("\n");
 }
 

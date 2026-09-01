@@ -1,11 +1,4 @@
-import {
-  type FormEvent,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ConnectionConfig,
   DEFAULT_BASE_URL,
@@ -15,55 +8,26 @@ import {
   saveConnection,
 } from "@/lib/connection";
 import {
-  type ControlDnsCache,
-  type ControlDnsDelay,
-  type ControlDnsFlush,
-  type ControlDnsQuery,
-  type ControlGroupTestResult,
-  type ControlGroupTestStatus,
-  type ControlGroupTestTask,
   type ControlGroupTestTasks,
-  type ControlLogEntry,
   type ControlLogs,
-  type ControlEvent,
   type ControlEvents,
   type ControlMetrics,
-  type ControlModules,
   type ControlOutbound,
   type ControlOutboundMode,
   type ControlOutboundRequest,
-  type ControlPolicies,
-  type ControlPolicyProbe,
-  type ControlProfileCurrent,
-  type ControlProfileMutation,
-  type ControlProfiles,
-  type ControlProvider,
   type ControlProviderRefreshTask,
-  type ControlProviders,
-  type ControlRouteContext,
-  type ControlRouteExplanation,
-  type ControlScriptEvaluate,
-  type ControlScripts,
-  type Connection,
   type Group,
-  type GroupMemberInfo,
   LEGACY_GROUP_TEST_TIMEOUT_MS,
-  type ManagedProfileInfo,
   type Overview,
-  type ProviderRefreshStatus,
   SpikeClientError,
   type StatusResponse,
   apiFetch,
   consumeSse,
   groupSelectPath,
-  dnsQueryRequest,
-  isLogEntry,
   isControlEvent,
+  isLogEntry,
   loadOverview as loadOverviewFromApi,
-  parseManagedProfile,
-  profileStem,
   reconnectDelay,
-  routeExplainRequest,
 } from "@/lib/spike-api";
 import { LanguageSwitcher } from "./i18n";
 import { EventsView } from "./dashboard-events";
@@ -75,34 +39,16 @@ import { GroupsView } from "./dashboard-groups";
 import { OverviewView } from "./dashboard-overview";
 import {
   type ConnectionPhase,
-  type DnsFlushResult,
-  type DnsQueryResult,
-  type ExternalProvider,
   type GroupTestActionResponse,
-  type GroupTestStatus,
   type GroupTestTask,
   type LogEntry,
   type OperationalEvent,
   type ProbeResult,
-  type RouteContext,
-  type RouteExplanation,
-  type RuntimeModeChoice,
   type Tab,
   dateTime,
-  duration,
   fanOutProbeResults,
-  formatByteCount,
-  formatMemberType,
-  formatRate,
-  groupSelectionBasisLabel,
   isTerminalGroupTest,
-  latencyClass,
-  memberTypeLabel,
   mergePersistedProbeResults,
-  outboundModeLabel,
-  outboundPolicyNames,
-  resolveMemberProbeResult,
-  shortProfile,
 } from "./dashboard-model";
 
 // UI-facing aliases for the upstream types; shapes match the old BFF exactly.
@@ -117,12 +63,8 @@ export function Dashboard() {
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
-  const [probeResults, setProbeResults] = useState<
-    Record<string, ProbeResult[]>
-  >({});
-  const [groupTasks, setGroupTasks] = useState<Record<string, GroupTestTask>>(
-    {},
-  );
+  const [probeResults, setProbeResults] = useState<Record<string, ProbeResult[]>>({});
+  const [groupTasks, setGroupTasks] = useState<Record<string, GroupTestTask>>({});
   /** Latest group membership for fanning probe results across include-other-group. */
   const groupsRef = useRef<Group[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -143,8 +85,7 @@ export function Dashboard() {
       setPhase("connected");
     } catch (connectError) {
       setAuthError(
-        connectError instanceof SpikeClientError &&
-          connectError.kind === "unauthorized"
+        connectError instanceof SpikeClientError && connectError.kind === "unauthorized"
           ? "spike rejected the connection secret (HTTP 401)"
           : connectError instanceof Error
             ? connectError.message
@@ -167,16 +108,10 @@ export function Dashboard() {
           );
         }
         setOverview(payload);
-        setProbeResults((current) =>
-          mergePersistedProbeResults(current, payload.groups.groups),
-        );
+        setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
         setError("");
       } catch (loadError) {
-        setError(
-          loadError instanceof Error
-            ? loadError.message
-            : "Unable to load runtime",
-        );
+        setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
       } finally {
         setRefreshing(false);
       }
@@ -188,17 +123,12 @@ export function Dashboard() {
     async (merge = false): Promise<ControlLogs | null> => {
       if (!connection) return null;
       try {
-        const payload = await apiFetch<ControlLogs>(
-          connection,
-          "/spike/logs?after=0&limit=500",
-        );
+        const payload = await apiFetch<ControlLogs>(connection, "/spike/logs?after=0&limit=500");
         logSequence.current = Math.max(logSequence.current, payload.sequence);
         const incoming = payload.entries.slice().reverse();
         setLogs((current) => {
           if (!merge) return incoming;
-          const entries = new Map(
-            current.map((entry) => [entry.sequence, entry]),
-          );
+          const entries = new Map(current.map((entry) => [entry.sequence, entry]));
           for (const entry of incoming) entries.set(entry.sequence, entry);
           return [...entries.values()]
             .sort((left, right) => right.sequence - left.sequence)
@@ -212,9 +142,7 @@ export function Dashboard() {
           setLogs([]);
           return { sequence: logSequence.current, entries: [] };
         }
-        setError(
-          logError instanceof Error ? logError.message : "Unable to load logs",
-        );
+        setError(logError instanceof Error ? logError.message : "Unable to load logs");
         return null;
       }
     },
@@ -224,21 +152,12 @@ export function Dashboard() {
   const loadEvents = useCallback(async (): Promise<ControlEvents | null> => {
     if (!connection) return null;
     try {
-      const payload = await apiFetch<ControlEvents>(
-        connection,
-        "/spike/events?after=0&limit=500",
-      );
+      const payload = await apiFetch<ControlEvents>(connection, "/spike/events?after=0&limit=500");
       eventSequence.current = Math.max(eventSequence.current, payload.sequence);
-      setEvents(
-        payload.events.filter((event) => event.kind !== "log").reverse(),
-      );
+      setEvents(payload.events.filter((event) => event.kind !== "log").reverse());
       return payload;
     } catch (eventError) {
-      setError(
-        eventError instanceof Error
-          ? eventError.message
-          : "Unable to load events",
-      );
+      setError(eventError instanceof Error ? eventError.message : "Unable to load events");
       return null;
     }
   }, [connection]);
@@ -246,10 +165,7 @@ export function Dashboard() {
   const addOperationalEvent = useCallback((event: OperationalEvent) => {
     if (event.kind === "log") return;
     setEvents((current) =>
-      [
-        event,
-        ...current.filter((item) => item.sequence !== event.sequence),
-      ].slice(0, 500),
+      [event, ...current.filter((item) => item.sequence !== event.sequence)].slice(0, 500),
     );
   }, []);
 
@@ -264,9 +180,7 @@ export function Dashboard() {
   const addRuntimeLog = useCallback((entry: LogEntry) => {
     logSequence.current = Math.max(logSequence.current, entry.sequence);
     setLogs((current) => {
-      const withoutDuplicate = current.filter(
-        (item) => item.sequence !== entry.sequence,
-      );
+      const withoutDuplicate = current.filter((item) => item.sequence !== entry.sequence);
       return [entry, ...withoutDuplicate].slice(0, 500);
     });
   }, []);
@@ -288,13 +202,7 @@ export function Dashboard() {
     });
     if (task.results.length) {
       setProbeResults((current) =>
-        fanOutProbeResults(
-          current,
-          task.group,
-          task.results,
-          task.member,
-          groupsRef.current,
-        ),
+        fanOutProbeResults(current, task.group, task.results, task.member, groupsRef.current),
       );
     }
   }, []);
@@ -315,10 +223,7 @@ export function Dashboard() {
   useEffect(() => {
     if (phase !== "connected" || !connection) return;
     let cancelled = false;
-    void apiFetch<ControlGroupTestTasks>(
-      connection,
-      "/spike/group-tests?limit=100",
-    )
+    void apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100")
       .then((response) => {
         if (cancelled) return;
         for (const task of response.tasks.slice().sort((a, b) => a.id - b.id)) {
@@ -362,16 +267,10 @@ export function Dashboard() {
       window.clearTimeout(initial);
       window.clearInterval(timer);
     };
-  }, [
-    phase,
-    connection,
-    loadOverview,
-    overview?.capabilities.runtime_event_stream,
-  ]);
+  }, [phase, connection, loadOverview, overview?.capabilities.runtime_event_stream]);
 
   useEffect(() => {
-    if (phase === "connected" && connection && tab === "events")
-      void loadEvents();
+    if (phase === "connected" && connection && tab === "events") void loadEvents();
   }, [phase, connection, tab, loadEvents]);
 
   useEffect(() => {
@@ -379,10 +278,7 @@ export function Dashboard() {
     let cancelled = false;
     const tick = async () => {
       try {
-        const metrics = await apiFetch<ControlMetrics>(
-          connection,
-          "/spike/metrics.json",
-        );
+        const metrics = await apiFetch<ControlMetrics>(connection, "/spike/metrics.json");
         if (cancelled) return;
         setOverview((current) => (current ? { ...current, metrics } : current));
       } catch {
@@ -428,17 +324,13 @@ export function Dashboard() {
             );
           } catch (streamError) {
             if (!controller.signal.aborted) {
-              if (
-                streamError instanceof SpikeClientError &&
-                streamError.kind === "unauthorized"
-              ) {
+              if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
                 setError(streamError.message);
               }
               setLogStreamState("reconnecting");
             }
           }
-          if (!controller.signal.aborted)
-            await reconnectDelay(controller.signal);
+          if (!controller.signal.aborted) await reconnectDelay(controller.signal);
         }
       })();
     }, 0);
@@ -447,21 +339,10 @@ export function Dashboard() {
       if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer);
       controller.abort();
     };
-  }, [
-    phase,
-    connection,
-    tab,
-    loadLogs,
-    addRuntimeLog,
-    overview?.capabilities.runtime_log_stream,
-  ]);
+  }, [phase, connection, tab, loadLogs, addRuntimeLog, overview?.capabilities.runtime_log_stream]);
 
   useEffect(() => {
-    if (
-      phase !== "connected" ||
-      !connection ||
-      !overview?.capabilities.runtime_event_stream
-    )
+    if (phase !== "connected" || !connection || !overview?.capabilities.runtime_event_stream)
       return;
     const controller = new AbortController();
     const initial = window.setTimeout(() => {
@@ -474,27 +355,19 @@ export function Dashboard() {
               controller.signal,
               (message) => {
                 if (message.id !== undefined) {
-                  eventSequence.current = Math.max(
-                    eventSequence.current,
-                    message.id,
-                  );
+                  eventSequence.current = Math.max(eventSequence.current, message.id);
                 }
-                if (isControlEvent(message.data))
-                  addOperationalEvent(message.data);
+                if (isControlEvent(message.data)) addOperationalEvent(message.data);
                 if (message.event !== "log") scheduleRuntimeRefresh();
               },
             );
           } catch (streamError) {
-            if (
-              streamError instanceof SpikeClientError &&
-              streamError.kind === "unauthorized"
-            ) {
+            if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
               setError(streamError.message);
             }
             // Periodic snapshots remain the watchdog while the stream reconnects.
           }
-          if (!controller.signal.aborted)
-            await reconnectDelay(controller.signal);
+          if (!controller.signal.aborted) await reconnectDelay(controller.signal);
         }
       })();
     }, 0);
@@ -520,17 +393,11 @@ export function Dashboard() {
       await Promise.all(
         ids.map(async (id) => {
           try {
-            const task = await apiFetch<GroupTestTask>(
-              connection,
-              `/spike/group-tests/${id}`,
-            );
+            const task = await apiFetch<GroupTestTask>(connection, `/spike/group-tests/${id}`);
             if (!stopped) recordGroupTask(task);
           } catch (pollError) {
             if (!stopped) {
-              if (
-                pollError instanceof SpikeClientError &&
-                pollError.status === 404
-              ) {
+              if (pollError instanceof SpikeClientError && pollError.status === 404) {
                 // Task evicted from the core; drop it silently.
                 setGroupTasks((current) => {
                   const next = { ...current };
@@ -541,9 +408,7 @@ export function Dashboard() {
                 });
               } else {
                 setError(
-                  pollError instanceof Error
-                    ? pollError.message
-                    : "Unable to update group test",
+                  pollError instanceof Error ? pollError.message : "Unable to update group test",
                 );
               }
             }
@@ -558,18 +423,11 @@ export function Dashboard() {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [
-    phase,
-    connection,
-    activeGroupTaskKey,
-    activeGroupTaskIds,
-    recordGroupTask,
-  ]);
+  }, [phase, connection, activeGroupTaskKey, activeGroupTaskIds, recordGroupTask]);
 
   useEffect(
     () => () => {
-      if (refreshTimer.current !== null)
-        window.clearTimeout(refreshTimer.current);
+      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
     },
     [],
   );
@@ -581,9 +439,7 @@ export function Dashboard() {
     try {
       normalized = normalizeBaseUrl(baseUrl);
     } catch (urlError) {
-      setAuthError(
-        urlError instanceof Error ? urlError.message : "Invalid API URL",
-      );
+      setAuthError(urlError instanceof Error ? urlError.message : "Invalid API URL");
       return;
     }
     setPhase("connecting");
@@ -604,25 +460,18 @@ export function Dashboard() {
   };
 
   /** Keep the setBusy/setError feel of the old BFF `action` helper. */
-  const mutate = useCallback(
-    async <T,>(key: string, run: () => Promise<T>): Promise<T | null> => {
-      setBusy(key);
-      setError("");
-      try {
-        return await run();
-      } catch (mutateError) {
-        setError(
-          mutateError instanceof Error
-            ? mutateError.message
-            : "Operation failed",
-        );
-        return null;
-      } finally {
-        setBusy("");
-      }
-    },
-    [],
-  );
+  const mutate = useCallback(async <T,>(key: string, run: () => Promise<T>): Promise<T | null> => {
+    setBusy(key);
+    setError("");
+    try {
+      return await run();
+    } catch (mutateError) {
+      setError(mutateError instanceof Error ? mutateError.message : "Operation failed");
+      return null;
+    } finally {
+      setBusy("");
+    }
+  }, []);
 
   const selectMember = async (group: string, member: string) => {
     if (!connection) return;
@@ -650,17 +499,13 @@ export function Dashboard() {
       `test:${group}:${member ?? "*"}`,
       async () => {
         try {
-          const task = await apiFetch<GroupTestTask>(
-            connection,
-            "/spike/group-tests",
-            { method: "POST", body: taskBody },
-          );
+          const task = await apiFetch<GroupTestTask>(connection, "/spike/group-tests", {
+            method: "POST",
+            body: taskBody,
+          });
           return { mode: "async", task } satisfies GroupTestActionResponse;
         } catch (startError) {
-          if (
-            startError instanceof SpikeClientError &&
-            startError.status === 404
-          ) {
+          if (startError instanceof SpikeClientError && startError.status === 404) {
             // Legacy cores expose only the synchronous probe endpoint.
             const result = await apiFetch<{
               ok: boolean;
@@ -685,13 +530,7 @@ export function Dashboard() {
     }
     if (result?.mode === "legacy" && result.results) {
       setProbeResults((current) =>
-        fanOutProbeResults(
-          current,
-          group,
-          result.results ?? [],
-          member,
-          groupsRef.current,
-        ),
+        fanOutProbeResults(current, group, result.results ?? [], member, groupsRef.current),
       );
       await loadOverview(true);
     }
@@ -724,13 +563,9 @@ export function Dashboard() {
     if (result) await loadOverview();
   };
 
-  const setOutboundMode = async (
-    mode: ControlOutboundMode,
-    policy?: string,
-  ) => {
+  const setOutboundMode = async (mode: ControlOutboundMode, policy?: string) => {
     if (!connection) return;
-    const body: ControlOutboundRequest =
-      mode === "global" ? { mode, policy } : { mode };
+    const body: ControlOutboundRequest = mode === "global" ? { mode, policy } : { mode };
     const result = await mutate<ControlOutbound>(`outbound:${mode}`, () =>
       apiFetch<ControlOutbound>(connection, "/spike/outbound", {
         method: "PUT",
@@ -740,18 +575,15 @@ export function Dashboard() {
     if (result) await loadOverview(true);
   };
 
-  const refreshProviders = async (
-    id?: string,
-  ): Promise<ControlProviderRefreshTask | null> => {
+  const refreshProviders = async (id?: string): Promise<ControlProviderRefreshTask | null> => {
     if (!connection) return null;
     return mutate<ControlProviderRefreshTask>(
       id ? `refresh-providers:${id}` : "refresh-providers",
       () =>
-        apiFetch<ControlProviderRefreshTask>(
-          connection,
-          "/spike/provider-refreshes",
-          { method: "POST", body: id ? { id } : undefined },
-        ),
+        apiFetch<ControlProviderRefreshTask>(connection, "/spike/provider-refreshes", {
+          method: "POST",
+          body: id ? { id } : undefined,
+        }),
     );
   };
 
@@ -778,8 +610,8 @@ export function Dashboard() {
             <p className="eyebrow">LOCAL MANAGEMENT PLANE</p>
             <h1>Connect to spike</h1>
             <p>
-              Enter the Control API address and secret. Your browser talks to
-              spike-core directly — nothing is stored on a server.
+              Enter the Control API address and secret. Your browser talks to spike-core directly —
+              nothing is stored on a server.
             </p>
           </div>
           {phase === "setup" && (
@@ -885,13 +717,9 @@ export function Dashboard() {
           <div className={`connection-state ${error ? "is-offline" : ""}`}>
             <span className="status-light" />
             <div>
-              <strong>
-                {error ? "Runtime unavailable" : "Runtime connected"}
-              </strong>
+              <strong>{error ? "Runtime unavailable" : "Runtime connected"}</strong>
               <small>
-                {status?.revision
-                  ? `Revision ${status.revision}`
-                  : "Awaiting snapshot"}
+                {status?.revision ? `Revision ${status.revision}` : "Awaiting snapshot"}
               </small>
               <small className="connection-url">{connection?.baseUrl}</small>
             </div>
@@ -950,10 +778,7 @@ export function Dashboard() {
         )}
 
         {!overview ? (
-          <EmptyState
-            refreshing={refreshing}
-            onRetry={() => void loadOverview()}
-          />
+          <EmptyState refreshing={refreshing} onRetry={() => void loadOverview()} />
         ) : tab === "overview" ? (
           <OverviewView
             overview={overview}
@@ -975,11 +800,7 @@ export function Dashboard() {
             onCancel={cancelGroupTest}
           />
         ) : tab === "connections" ? (
-          <ConnectionsView
-            connections={overview.connections}
-            busy={busy}
-            onKill={killConnection}
-          />
+          <ConnectionsView connections={overview.connections} busy={busy} onKill={killConnection} />
         ) : tab === "diagnostics" ? (
           <DiagnosticsView
             connection={connection}
@@ -993,10 +814,7 @@ export function Dashboard() {
             onRuntimeChanged={() => loadOverview(true)}
           />
         ) : tab === "events" ? (
-          <EventsView
-            events={events}
-            onNavigate={(target) => setTab(target as Tab)}
-          />
+          <EventsView events={events} onNavigate={(target) => setTab(target as Tab)} />
         ) : (
           <LogsView
             logs={logs}
@@ -1044,26 +862,13 @@ function NavButton({
   );
 }
 
-function EmptyState({
-  refreshing,
-  onRetry,
-}: {
-  refreshing: boolean;
-  onRetry: () => void;
-}) {
+function EmptyState({ refreshing, onRetry }: { refreshing: boolean; onRetry: () => void }) {
   return (
     <section className="empty-state">
       <p className="eyebrow">NO SNAPSHOT</p>
       <h2>Waiting for spike-core</h2>
-      <p>
-        Start spike with its Control API enabled, then check the sidecar
-        configuration.
-      </p>
-      <button
-        className="button primary"
-        onClick={onRetry}
-        disabled={refreshing}
-      >
+      <p>Start spike with its Control API enabled, then check the sidecar configuration.</p>
+      <button className="button primary" onClick={onRetry} disabled={refreshing}>
         Try again
       </button>
     </section>

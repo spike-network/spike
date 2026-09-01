@@ -4,8 +4,7 @@ import { type LogEntry, dateTime } from "./dashboard-model";
 function displayFields(fields: Record<string, unknown>): string {
   return Object.entries(fields)
     .map(([key, value]) => {
-      const rendered =
-        typeof value === "string" ? value : JSON.stringify(value);
+      const rendered = typeof value === "string" ? value : JSON.stringify(value);
       return `${key}=${rendered}`;
     })
     .join("  ");
@@ -46,10 +45,7 @@ export function LogsView({
           <span>LEGACY CORE</span>
           <div>
             <h2>This spike-core version has no runtime log API</h2>
-            <p>
-              Upgrade spike-core to enable structured history and the resumable
-              live stream.
-            </p>
+            <p>Upgrade spike-core to enable structured history and the resumable live stream.</p>
           </div>
         </section>
       )}
@@ -88,24 +84,18 @@ export function LogsView({
           {filteredLogs.map((entry) => (
             <div className="log-line" key={entry.sequence}>
               <time>{dateTime(entry.occurred_at_unix_ms, true)}</time>
-              <span className={`log-level ${entry.level}`}>
-                {entry.level.toUpperCase()}
-              </span>
+              <span className={`log-level ${entry.level}`}>{entry.level.toUpperCase()}</span>
               <code title={entry.target}>{entry.target}</code>
               <p>
                 {entry.message}
                 {Object.keys(entry.fields).length > 0 && (
-                  <small className="log-fields">
-                    {displayFields(entry.fields)}
-                  </small>
+                  <small className="log-fields">{displayFields(entry.fields)}</small>
                 )}
               </p>
             </div>
           ))}
           {!logs.length && (
-            <div className="empty-log">
-              No log entries in the retained runtime window.
-            </div>
+            <div className="empty-log">No log entries in the retained runtime window.</div>
           )}
           {logs.length > 0 && !filteredLogs.length && (
             <div className="empty-log">No log entries match this keyword.</div>

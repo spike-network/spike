@@ -43,9 +43,7 @@ export function DiagnosticsView({
   const [dnsType, setDnsType] = useState<"A" | "AAAA">("A");
   const [dnsClientMode, setDnsClientMode] = useState(false);
   const [dnsResult, setDnsResult] = useState<DnsQueryResult | null>(null);
-  const [dnsBusy, setDnsBusy] = useState<
-    "" | "query" | "flush" | "cache" | "delay"
-  >("");
+  const [dnsBusy, setDnsBusy] = useState<"" | "query" | "flush" | "cache" | "delay">("");
   const [dnsError, setDnsError] = useState("");
   const [dnsNotice, setDnsNotice] = useState("");
   const [dnsCache, setDnsCache] = useState<ControlDnsCache | null>(null);
@@ -54,9 +52,7 @@ export function DiagnosticsView({
   const [probeSelected, setProbeSelected] = useState<string[]>([]);
   const [probeBusy, setProbeBusy] = useState(false);
   const [probeError, setProbeError] = useState("");
-  const [probeResults, setProbeResults] = useState<ControlPolicyProbe | null>(
-    null,
-  );
+  const [probeResults, setProbeResults] = useState<ControlPolicyProbe | null>(null);
   const policyNames = (policies?.policies ?? []).map((policy) => policy.name);
 
   const explainRoute = async (event: FormEvent) => {
@@ -73,35 +69,28 @@ export function DiagnosticsView({
         protocol: routeForm.protocol,
         ...(routeForm.sourceIp ? { source_ip: routeForm.sourceIp } : {}),
         ...(routeForm.inPort ? { in_port: Number(routeForm.inPort) } : {}),
-        ...(routeForm.destinationIp
-          ? { destination_ip: routeForm.destinationIp }
-          : {}),
+        ...(routeForm.destinationIp ? { destination_ip: routeForm.destinationIp } : {}),
         ...(routeForm.userAgent ? { user_agent: routeForm.userAgent } : {}),
         ...(routeForm.url ? { url: routeForm.url } : {}),
       });
     } catch (validationError) {
       setRouteResult(null);
       setRouteError(
-        validationError instanceof Error
-          ? validationError.message
-          : "Invalid route context",
+        validationError instanceof Error ? validationError.message : "Invalid route context",
       );
       setRouteBusy(false);
       return;
     }
     try {
-      const result = await apiFetch<RouteExplanation>(
-        connection,
-        "/spike/rules/explain",
-        { method: "POST", body: context },
-      );
+      const result = await apiFetch<RouteExplanation>(connection, "/spike/rules/explain", {
+        method: "POST",
+        body: context,
+      });
       setRouteResult(result);
     } catch (requestError) {
       setRouteResult(null);
       setRouteError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to explain route",
+        requestError instanceof Error ? requestError.message : "Unable to explain route",
       );
     } finally {
       setRouteBusy(false);
@@ -122,31 +111,19 @@ export function DiagnosticsView({
       });
     } catch (validationError) {
       setDnsResult(null);
-      setDnsError(
-        validationError instanceof Error
-          ? validationError.message
-          : "Invalid DNS query",
-      );
+      setDnsError(validationError instanceof Error ? validationError.message : "Invalid DNS query");
       setDnsBusy("");
       return;
     }
     try {
-      const result = await apiFetch<DnsQueryResult>(
-        connection,
-        "/spike/dns/query",
-        {
-          method: "POST",
-          body: request,
-        },
-      );
+      const result = await apiFetch<DnsQueryResult>(connection, "/spike/dns/query", {
+        method: "POST",
+        body: request,
+      });
       setDnsResult(result);
     } catch (requestError) {
       setDnsResult(null);
-      setDnsError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to query DNS",
-      );
+      setDnsError(requestError instanceof Error ? requestError.message : "Unable to query DNS");
     } finally {
       setDnsBusy("");
     }
@@ -164,13 +141,9 @@ export function DiagnosticsView({
     setDnsError("");
     setDnsNotice("");
     try {
-      const result = await apiFetch<DnsFlushResult>(
-        connection,
-        "/spike/dns/flush",
-        {
-          method: "POST",
-        },
-      );
+      const result = await apiFetch<DnsFlushResult>(connection, "/spike/dns/flush", {
+        method: "POST",
+      });
       setDnsNotice(
         `Flushed ${result.cache_entries_removed} cached address entries, ${result.fake_ip_entries_removed} fake-IP mappings, and ${result.real_ip_mappings_removed ?? 0} real-IP mappings at revision ${result.revision}.`,
       );
@@ -178,9 +151,7 @@ export function DiagnosticsView({
       void onRuntimeChanged();
     } catch (requestError) {
       setDnsError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to flush DNS state",
+        requestError instanceof Error ? requestError.message : "Unable to flush DNS state",
       );
     } finally {
       setDnsBusy("");
@@ -192,20 +163,13 @@ export function DiagnosticsView({
     setDnsError("");
     setDnsNotice("");
     try {
-      const result = await apiFetch<ControlDnsCache>(
-        connection,
-        "/spike/dns/cache",
-      );
+      const result = await apiFetch<ControlDnsCache>(connection, "/spike/dns/cache");
       setDnsCache(result);
-      setDnsNotice(
-        `Loaded ${result.dnsCache?.length ?? 0} cached answers (bounded dump).`,
-      );
+      setDnsNotice(`Loaded ${result.dnsCache?.length ?? 0} cached answers (bounded dump).`);
     } catch (requestError) {
       setDnsCache(null);
       setDnsError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to dump DNS cache",
+        requestError instanceof Error ? requestError.message : "Unable to dump DNS cache",
       );
     } finally {
       setDnsBusy("");
@@ -217,11 +181,9 @@ export function DiagnosticsView({
     setDnsError("");
     setDnsNotice("");
     try {
-      const result = await apiFetch<ControlDnsDelay>(
-        connection,
-        "/spike/dns/delay",
-        { method: "POST" },
-      );
+      const result = await apiFetch<ControlDnsDelay>(connection, "/spike/dns/delay", {
+        method: "POST",
+      });
       setDnsDelay(result);
       if (result.error) {
         setDnsError(result.error);
@@ -231,9 +193,7 @@ export function DiagnosticsView({
     } catch (requestError) {
       setDnsDelay(null);
       setDnsError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to measure DNS delay",
+        requestError instanceof Error ? requestError.message : "Unable to measure DNS delay",
       );
     } finally {
       setDnsBusy("");
@@ -249,23 +209,17 @@ export function DiagnosticsView({
     setProbeBusy(true);
     setProbeError("");
     try {
-      const result = await apiFetch<ControlPolicyProbe>(
-        connection,
-        "/spike/policies/test",
-        {
-          method: "POST",
-          body: { policy_names: probeSelected, url: probeUrl },
-          timeoutMs: 60_000,
-        },
-      );
+      const result = await apiFetch<ControlPolicyProbe>(connection, "/spike/policies/test", {
+        method: "POST",
+        body: { policy_names: probeSelected, url: probeUrl },
+        timeoutMs: 60_000,
+      });
       setProbeResults(result);
       if (result.error) setProbeError(result.error);
     } catch (requestError) {
       setProbeResults(null);
       setProbeError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Unable to probe policies",
+        requestError instanceof Error ? requestError.message : "Unable to probe policies",
       );
     } finally {
       setProbeBusy(false);
@@ -279,10 +233,7 @@ export function DiagnosticsView({
           <div>
             <p className="eyebrow">ROUTE EXPLANATION</p>
             <h2>Trace the active policy path</h2>
-            <p>
-              Read-only preview from spike-core. No connection or group state is
-              changed.
-            </p>
+            <p>Read-only preview from spike-core. No connection or group state is changed.</p>
           </div>
           <span>SCHEMA V1</span>
         </div>
@@ -339,10 +290,7 @@ export function DiagnosticsView({
           </div>
           <details className="diagnostic-context">
             <summary>Request context</summary>
-            <p>
-              Add only the metadata needed by SRC-IP, IN-PORT, IP, URL or
-              USER-AGENT rules.
-            </p>
+            <p>Add only the metadata needed by SRC-IP, IN-PORT, IP, URL or USER-AGENT rules.</p>
             <div className="diagnostic-context-grid">
               <label>
                 <span>Source / client IP</span>
@@ -418,10 +366,7 @@ export function DiagnosticsView({
               </label>
             </div>
           </details>
-          <button
-            className="button primary diagnostic-submit"
-            disabled={routeBusy}
-          >
+          <button className="button primary diagnostic-submit" disabled={routeBusy}>
             {routeBusy ? "Explaining…" : "Explain route"}
           </button>
         </form>
@@ -458,9 +403,7 @@ export function DiagnosticsView({
             <span>Record</span>
             <select
               value={dnsType}
-              onChange={(event) =>
-                setDnsType(event.target.value as "A" | "AAAA")
-              }
+              onChange={(event) => setDnsType(event.target.value as "A" | "AAAA")}
             >
               <option value="A">A / IPv4</option>
               <option value="AAAA">AAAA / IPv6</option>
@@ -493,8 +436,8 @@ export function DiagnosticsView({
           <div>
             <strong>Cache dump and delay</strong>
             <p>
-              Bounded dump of live answers, plus a resolver delay probe. Flush
-              still only clears cache and fake-IP mappings.
+              Bounded dump of live answers, plus a resolver delay probe. Flush still only clears
+              cache and fake-IP mappings.
             </p>
           </div>
           <div className="dns-extra-actions">
@@ -558,8 +501,8 @@ export function DiagnosticsView({
             <p className="eyebrow">POLICY PROBE</p>
             <h2>Test known policies by URL</h2>
             <p>
-              Probes up to 16 known leaves or groups. Unknown names fail the
-              whole request. This does not change group health.
+              Probes up to 16 known leaves or groups. Unknown names fail the whole request. This
+              does not change group health.
             </p>
           </div>
         </div>
@@ -620,12 +563,8 @@ export function DiagnosticsView({
                 {probeResults.results.map((row) => (
                   <tr key={row.policy}>
                     <td>{row.policy}</td>
-                    <td className={row.ok ? "ok" : "failed"}>
-                      {row.ok ? "ok" : "failed"}
-                    </td>
-                    <td>
-                      {row.latency_ms != null ? `${row.latency_ms} ms` : "—"}
-                    </td>
+                    <td className={row.ok ? "ok" : "failed"}>{row.ok ? "ok" : "failed"}</td>
+                    <td>{row.latency_ms != null ? `${row.latency_ms} ms` : "—"}</td>
                     <td>{row.error ?? "—"}</td>
                   </tr>
                 ))}
@@ -640,9 +579,7 @@ export function DiagnosticsView({
 
 function RouteExplanationResult({ result }: { result: RouteExplanation }) {
   const terminal =
-    result.resolution.builtin_action?.toUpperCase() ??
-    result.resolution.final_node ??
-    "Unresolved";
+    result.resolution.builtin_action?.toUpperCase() ?? result.resolution.final_node ?? "Unresolved";
   const context = Object.entries(result.context).filter(
     ([, value]) => value !== undefined && value !== "",
   );
@@ -657,16 +594,13 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
           <small>
             {result.resolution.outbound_type
               ? formatMemberType(result.resolution.outbound_type)
-              : (result.resolution.builtin_action?.toUpperCase() ??
-                "No outbound type")}
+              : (result.resolution.builtin_action?.toUpperCase() ?? "No outbound type")}
           </small>
         </div>
         <span>revision {result.revision}</span>
       </div>
       {result.resolution.error && (
-        <p className="diagnostic-feedback is-error">
-          {result.resolution.error}
-        </p>
+        <p className="diagnostic-feedback is-error">{result.resolution.error}</p>
       )}
       <dl className="route-summary">
         <div>
@@ -687,10 +621,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
           </small>
         </div>
       </dl>
-      <RouteChain
-        label="Policy chain"
-        values={result.resolution.policy_chain}
-      />
+      <RouteChain label="Policy chain" values={result.resolution.policy_chain} />
       <RouteChain
         label="Underlying chain"
         values={result.resolution.underlying_chain}
@@ -703,10 +634,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
         </div>
         {result.resolution.groups.length ? (
           result.resolution.groups.map((step, index) => (
-            <div
-              className="route-group-step"
-              key={`${step.stage}-${step.name}-${index}`}
-            >
+            <div className="route-group-step" key={`${step.stage}-${step.name}-${index}`}>
               <span className="stage-badge">{step.stage}</span>
               <div>
                 <strong>{step.name}</strong>
@@ -720,9 +648,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
             </div>
           ))
         ) : (
-          <p className="diagnostic-empty">
-            The rule resolves without a policy group.
-          </p>
+          <p className="diagnostic-empty">The rule resolves without a policy group.</p>
         )}
       </div>
       <details className="normalized-context">
@@ -792,9 +718,7 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
       </div>
       <div className="dns-addresses">
         {result.addresses.length ? (
-          result.addresses.map((address) => (
-            <code key={address}>{address}</code>
-          ))
+          result.addresses.map((address) => <code key={address}>{address}</code>)
         ) : (
           <p className="diagnostic-empty">No addresses returned.</p>
         )}
@@ -810,9 +734,7 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
             <span>{step.latency_ms} ms</span>
           </li>
         ))}
-        {!result.steps.length && (
-          <li className="dns-step-empty">No resolution stages reported.</li>
-        )}
+        {!result.steps.length && <li className="dns-step-empty">No resolution stages reported.</li>}
       </ol>
     </div>
   );

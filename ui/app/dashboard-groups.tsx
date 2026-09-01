@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type Group } from "@/lib/spike-api";
 import {
   type GroupTestTask,
@@ -23,11 +23,7 @@ const HIDDEN_GROUPS_MODE_KEY = "spike.eui.hidden-groups-mode";
 const GROUP_EXPAND_MODE_KEY = "spike.eui.group-expand-mode";
 const GROUP_EXPAND_STATES_KEY = "spike.eui.group-expand-states";
 
-function storedChoice<T extends string>(
-  key: string,
-  allowed: readonly T[],
-  fallback: T,
-): T {
+function storedChoice<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
     const value = window.localStorage.getItem(key) as T | null;
     return value && allowed.includes(value) ? value : fallback;
@@ -62,10 +58,7 @@ function persistChoice(key: string, value: string) {
 
 function persistExpandStates(states: Record<string, boolean>) {
   try {
-    window.localStorage.setItem(
-      GROUP_EXPAND_STATES_KEY,
-      JSON.stringify(states),
-    );
+    window.localStorage.setItem(GROUP_EXPAND_STATES_KEY, JSON.stringify(states));
   } catch {
     // Keep the in-memory interaction functional when storage is unavailable.
   }
@@ -78,9 +71,7 @@ function selectedGroupMember(group?: Group): string {
 function groupsForHiddenMode(groups: Group[], mode: HiddenGroupsMode): Group[] {
   if (mode === "show") return groups;
   const byName = new Map(groups.map((group) => [group.name, group]));
-  const visible = new Set(
-    groups.filter((group) => !group.hidden).map((group) => group.name),
-  );
+  const visible = new Set(groups.filter((group) => !group.hidden).map((group) => group.name));
   if (mode === "smart") {
     const queue = [...visible];
     while (queue.length > 0) {
@@ -99,17 +90,13 @@ function groupsForSearch(groups: Group[], search: string): Group[] {
   if (!needle) return groups;
   return groups.flatMap((group) => {
     if (group.name.toLocaleLowerCase().includes(needle)) return [group];
-    const members = group.members.filter((member) =>
-      member.toLocaleLowerCase().includes(needle),
-    );
+    const members = group.members.filter((member) => member.toLocaleLowerCase().includes(needle));
     if (members.length === 0) return [];
     return [
       {
         ...group,
         members,
-        member_info: group.member_info?.filter((info) =>
-          members.includes(info.name),
-        ),
+        member_info: group.member_info?.filter((info) => members.includes(info.name)),
       },
     ];
   });
@@ -172,10 +159,7 @@ export function GroupsView({
 
     const applyOffset = () => {
       const height = Math.ceil(toolbar.getBoundingClientRect().height);
-      document.documentElement.style.setProperty(
-        "--group-toolbar-offset",
-        `${height + 12}px`,
-      );
+      document.documentElement.style.setProperty("--group-toolbar-offset", `${height + 12}px`);
     };
 
     applyOffset();
@@ -197,11 +181,7 @@ export function GroupsView({
 
   return (
     <div className="groups-view">
-      <section
-        className="group-toolbar"
-        aria-label="Group visibility"
-        ref={toolbarRef}
-      >
+      <section className="group-toolbar" aria-label="Group visibility" ref={toolbarRef}>
         <div className="group-toolbar-top">
           <div>
             <strong>Policy groups</strong>
@@ -225,9 +205,7 @@ export function GroupsView({
               <select
                 value={hiddenMode}
                 disabled={hiddenCount === 0}
-                onChange={(event) =>
-                  updateHiddenMode(event.target.value as HiddenGroupsMode)
-                }
+                onChange={(event) => updateHiddenMode(event.target.value as HiddenGroupsMode)}
               >
                 <option value="hide">Hide</option>
                 <option value="smart">Smart</option>
@@ -238,9 +216,7 @@ export function GroupsView({
               <span>Expand</span>
               <select
                 value={expandMode}
-                onChange={(event) =>
-                  updateExpandMode(event.target.value as GroupExpandMode)
-                }
+                onChange={(event) => updateExpandMode(event.target.value as GroupExpandMode)}
               >
                 <option value="smart">Smart</option>
                 <option value="expand-all">Expand all</option>
@@ -259,17 +235,11 @@ export function GroupsView({
                 className={`group-jump-item${
                   activeJump === group.name ? " is-active" : ""
                 }${group.hidden ? " is-hidden" : ""}`}
-                title={
-                  group.selected
-                    ? `${group.name} · ${group.selected}`
-                    : group.name
-                }
+                title={group.selected ? `${group.name} · ${group.selected}` : group.name}
                 onClick={() => jumpToGroup(group.name)}
               >
                 <span className="group-jump-name">{group.name}</span>
-                {group.selected && (
-                  <span className="group-jump-selected">{group.selected}</span>
-                )}
+                {group.selected && <span className="group-jump-selected">{group.selected}</span>}
               </button>
             ))}
           </nav>
@@ -333,8 +303,7 @@ function GroupGrid({
   onCancel: (task: GroupTestTask) => Promise<void>;
   emptyMessage: string;
 }) {
-  const [expandedGroups, setExpandedGroups] =
-    useState<Record<string, boolean>>(storedExpandStates);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(storedExpandStates);
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const groupLayoutKey = groups.map((group) => group.name).join("\u0000");
@@ -372,9 +341,7 @@ function GroupGrid({
       });
       // Match group-card-locate (0.45s): hold ~0.2s then fade out.
       highlightTimer = window.setTimeout(() => {
-        setHighlightedGroup((current) =>
-          current === focusName ? null : current,
-        );
+        setHighlightedGroup((current) => (current === focusName ? null : current));
       }, 450);
     };
 
@@ -387,13 +354,8 @@ function GroupGrid({
       }
       const toolbar = document.querySelector(".group-toolbar");
       const offset =
-        (toolbar instanceof HTMLElement
-          ? toolbar.getBoundingClientRect().height
-          : 0) + 12;
-      const top = Math.max(
-        0,
-        window.scrollY + card.getBoundingClientRect().top - offset,
-      );
+        (toolbar instanceof HTMLElement ? toolbar.getBoundingClientRect().height : 0) + 12;
+      const top = Math.max(0, window.scrollY + card.getBoundingClientRect().top - offset);
       const distance = Math.abs(window.scrollY - top);
 
       // Already in place: flash immediately.
@@ -444,9 +406,7 @@ function GroupGrid({
     if (!grid) return;
 
     let animationFrame = 0;
-    const cards = Array.from(
-      grid.querySelectorAll<HTMLElement>(":scope > .group-card"),
-    );
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>(":scope > .group-card"));
 
     const layout = () => {
       animationFrame = 0;
@@ -457,19 +417,12 @@ function GroupGrid({
       }
 
       const gridStyle = getComputedStyle(grid);
-      const configuredColumns = Number.parseInt(
-        gridStyle.getPropertyValue("--group-columns"),
-        10,
-      );
+      const configuredColumns = Number.parseInt(gridStyle.getPropertyValue("--group-columns"), 10);
       const columns = Math.max(
         1,
-        Math.min(
-          cards.length,
-          Number.isFinite(configuredColumns) ? configuredColumns : 1,
-        ),
+        Math.min(cards.length, Number.isFinite(configuredColumns) ? configuredColumns : 1),
       );
-      const gap =
-        Number.parseFloat(gridStyle.getPropertyValue("--group-gap")) || 14;
+      const gap = Number.parseFloat(gridStyle.getPropertyValue("--group-gap")) || 14;
       const top = Number.parseFloat(gridStyle.paddingTop) || 0;
       const cardWidth = (grid.clientWidth - gap * (columns - 1)) / columns;
 
@@ -515,20 +468,11 @@ function GroupGrid({
   return (
     <div className="group-grid" ref={gridRef}>
       {groups.map((group) => {
-        const automatic = ["url-test", "fallback", "smart"].includes(
-          group.kind,
-        );
+        const automatic = ["url-test", "fallback", "smart"].includes(group.kind);
         const selectionBasis = groupSelectionBasisLabel(group.selection_basis);
-        const canSelect = [
-          "select",
-          "other",
-          "url-test",
-          "fallback",
-          "smart",
-        ].includes(group.kind);
+        const canSelect = ["select", "other", "url-test", "fallback", "smart"].includes(group.kind);
         const selectionBusy =
-          busy.startsWith(`select:${group.name}:`) ||
-          busy === `auto:${group.name}`;
+          busy.startsWith(`select:${group.name}:`) || busy === `auto:${group.name}`;
         const expanded = searchActive
           ? true
           : expandMode === "expand-all"
@@ -539,10 +483,7 @@ function GroupGrid({
                 ? (expandedGroups[group.name] ?? group.members.length <= 8)
                 : group.members.length <= 8;
         const resultMap = new Map(
-          (probeResults[group.name] ?? []).map((result) => [
-            result.member,
-            result,
-          ]),
+          (probeResults[group.name] ?? []).map((result) => [result.member, result]),
         );
         const task = tasks[group.name];
         const taskActive = task && !isTerminalGroupTest(task.status);
@@ -575,15 +516,9 @@ function GroupGrid({
                   <div className="group-title-line">
                     <h2>{group.name}</h2>
                     <div className="group-badges">
-                      <span className="kind-badge">
-                        {formatMemberType(group.kind)}
-                      </span>
-                      {group.override_member && (
-                        <span className="override-badge">override</span>
-                      )}
-                      {group.hidden && (
-                        <span className="hidden-badge">hidden</span>
-                      )}
+                      <span className="kind-badge">{formatMemberType(group.kind)}</span>
+                      {group.override_member && <span className="override-badge">override</span>}
+                      {group.hidden && <span className="hidden-badge">hidden</span>}
                     </div>
                   </div>
                   <p className="group-current">
@@ -641,20 +576,13 @@ function GroupGrid({
                 <button
                   className="button secondary small"
                   onClick={() => void onTest(group.name)}
-                  disabled={
-                    Boolean(taskActive) ||
-                    busy.startsWith(`test:${group.name}:`)
-                  }
+                  disabled={Boolean(taskActive) || busy.startsWith(`test:${group.name}:`)}
                 >
                   {busy === `test:${group.name}:*` ? "Testing…" : "Test all"}
                 </button>
               </div>
             </header>
-            <div
-              className="group-body"
-              id={`group-members-${group.name}`}
-              hidden={!expanded}
-            >
+            <div className="group-body" id={`group-members-${group.name}`} hidden={!expanded}>
               <div className="member-list">
                 {group.members.map((member, memberIndex) => {
                   const result = resolveMemberProbeResult(
@@ -690,12 +618,8 @@ function GroupGrid({
                       key={member}
                       role={canSelect ? "button" : undefined}
                       tabIndex={canSelect && !selectionBusy ? 0 : undefined}
-                      aria-pressed={
-                        canSelect ? active || overridden : undefined
-                      }
-                      aria-label={
-                        canSelect ? `Use ${member} in ${group.name}` : member
-                      }
+                      aria-pressed={canSelect ? active || overridden : undefined}
+                      aria-label={canSelect ? `Use ${member} in ${group.name}` : member}
                       onClick={() => {
                         if (!canSelect || selectionBusy) return;
                         if (automatic ? overridden : active) return;
@@ -738,13 +662,9 @@ function GroupGrid({
                                 }
                               }}
                               disabled={selectionBusy || selecting}
-                              aria-label={
-                                overridden ? `Unpin ${member}` : `Pin ${member}`
-                              }
+                              aria-label={overridden ? `Unpin ${member}` : `Pin ${member}`}
                               aria-pressed={overridden}
-                              title={
-                                overridden ? "Unpin override" : "Pin override"
-                              }
+                              title={overridden ? "Unpin override" : "Pin override"}
                             >
                               {selecting ? "…" : "📌"}
                             </button>
@@ -770,11 +690,7 @@ function GroupGrid({
                             }
                             title={result?.error ?? lastResultTitle}
                           >
-                            {testing
-                              ? "…"
-                              : latencyLabel != null
-                                ? latencyLabel
-                                : "⚡"}
+                            {testing ? "…" : latencyLabel != null ? latencyLabel : "⚡"}
                           </button>
                         </div>
                       </div>
