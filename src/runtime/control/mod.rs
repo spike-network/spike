@@ -114,6 +114,7 @@ pub struct RuntimeSnapshot {
     pub(crate) testing: crate::profile::TestingConfig,
     pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
     pub(crate) scripts: Arc<crate::runtime::script::ScriptRuntime>,
+    reload_facts: std::sync::OnceLock<reload::ReloadFacts>,
 }
 
 #[derive(Debug)]
@@ -3819,6 +3820,7 @@ async fn load_snapshot_at_revision(
         testing,
         http_inspect,
         scripts,
+        reload_facts: std::sync::OnceLock::new(),
     }))
 }
 

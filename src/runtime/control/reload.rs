@@ -7,6 +7,19 @@ pub(super) struct ReloadChanges {
     pub(super) restart_required: Vec<crate::runtime::ControlReloadChange>,
 }
 
+#[derive(Debug)]
+pub(super) struct ReloadFacts {
+    categories: Vec<ReloadCategoryFacts>,
+}
+
+#[derive(Debug)]
+struct ReloadCategoryFacts {
+    field: &'static str,
+    semantic: blake3::Hash,
+    raw: Option<blake3::Hash>,
+    summary: String,
+}
+
 impl ReloadChanges {
     pub(super) fn classification(&self) -> crate::runtime::ControlReloadClassification {
         use crate::runtime::ControlReloadClassification::{
@@ -48,34 +61,20 @@ pub(super) fn reload_changes(
     candidate: &RuntimeSnapshot,
     config: &ReloadRuntimeConfig,
 ) -> Result<ReloadChanges> {
-    let current_effective = serde_json::to_value(crate::runtime::effective_config(
-        &current.profile,
-        &current.profile_path,
-        &config.effective,
-    )?)?;
-    let candidate_effective = serde_json::to_value(crate::runtime::effective_config(
-        &candidate.profile,
-        &candidate.profile_path,
-        &config.effective,
-    )?)?;
+    let current_facts = reload_facts(current, &config.effective)?;
+    let candidate_facts = reload_facts(candidate, &config.effective)?;
     let mut hot_applied = Vec::new();
-    for (field, key) in [
-        ("snapshot.dns", "dns"),
-        ("snapshot.outbounds", "outbounds"),
-        ("snapshot.groups", "groups"),
-        ("snapshot.rules", "rules"),
-        ("snapshot.providers", "providers"),
-        ("snapshot.runtime", "runtime"),
-    ] {
-        let before = normalize_reload_value(key, &current_effective[key]);
-        let after = normalize_reload_value(key, &candidate_effective[key]);
-        if before != after
-            || raw_reload_category_changed(field, &current.profile, &candidate.profile)
-        {
+    for (before, after) in current_facts
+        .categories
+        .iter()
+        .zip(&candidate_facts.categories)
+    {
+        debug_assert_eq!(before.field, after.field);
+        if before.semantic != after.semantic || before.raw != after.raw {
             hot_applied.push(crate::runtime::ControlReloadChange {
-                field: field.into(),
-                before: reload_value_summary(&before),
-                after: reload_value_summary(&after),
+                field: before.field.into(),
+                before: before.summary.clone(),
+                after: after.summary.clone(),
             });
         }
     }
@@ -179,19 +178,54 @@ pub(super) fn reload_changes(
     })
 }
 
-fn raw_reload_category_changed(
+fn reload_facts<'a>(
+    snapshot: &'a RuntimeSnapshot,
+    options: &crate::runtime::EffectiveConfigOptions,
+) -> Result<&'a ReloadFacts> {
+    if let Some(facts) = snapshot.reload_facts.get() {
+        return Ok(facts);
+    }
+    let effective = serde_json::to_value(crate::runtime::effective_config(
+        &snapshot.profile,
+        &snapshot.profile_path,
+        options,
+    )?)?;
+    let mut categories = Vec::with_capacity(6);
+    for (field, key) in [
+        ("snapshot.dns", "dns"),
+        ("snapshot.outbounds", "outbounds"),
+        ("snapshot.groups", "groups"),
+        ("snapshot.rules", "rules"),
+        ("snapshot.providers", "providers"),
+        ("snapshot.runtime", "runtime"),
+    ] {
+        let value = normalize_reload_value(key, &effective[key]);
+        categories.push(ReloadCategoryFacts {
+            field,
+            semantic: blake3::hash(&serde_json::to_vec(&value)?),
+            raw: raw_reload_category_fingerprint(field, &snapshot.profile),
+            summary: reload_value_summary(&value),
+        });
+    }
+    let _ = snapshot.reload_facts.set(ReloadFacts { categories });
+    Ok(snapshot
+        .reload_facts
+        .get()
+        .expect("reload facts initialized by this call or a concurrent caller"))
+}
+
+fn raw_reload_category_fingerprint(
     field: &str,
-    current: &crate::profile::Profile,
-    candidate: &crate::profile::Profile,
-) -> bool {
+    profile: &crate::profile::Profile,
+) -> Option<blake3::Hash> {
     let names: &[&str] = match field {
         "snapshot.outbounds" => &["Proxy"],
         "snapshot.groups" => &["Proxy Group"],
         "snapshot.rules" => &["Rule", "Ruleset"],
         "snapshot.runtime" => &["General"],
-        _ => return false,
+        _ => return None,
     };
-    reload_category_fingerprint(current, names) != reload_category_fingerprint(candidate, names)
+    Some(reload_category_fingerprint(profile, names))
 }
 
 fn reload_category_fingerprint(
