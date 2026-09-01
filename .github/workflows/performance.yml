@@ -35,6 +35,7 @@ jobs:
           BASE_REF: ${{ inputs.base_ref }}
         run: |
           set -euo pipefail
+          . current/scripts/ci-ensure-rustup.sh
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           node --version
           python3 current/scripts/test_performance_gate.py
