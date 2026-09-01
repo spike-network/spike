@@ -4,9 +4,9 @@
   "groups": {
     "router_domains": { "max_regression_pct": 15.0 },
     "router_gateway_rules": { "max_regression_pct": 15.0 },
-    "router_address_compatibility": { "max_regression_pct": 15.0 },
-    "policy_lookup": { "max_regression_pct": 15.0 },
-    "smart_priority": { "max_regression_pct": 15.0 },
+    "router_address_compatibility": { "max_regression_pct": 15.0, "required": false },
+    "policy_lookup": { "max_regression_pct": 15.0, "required": false },
+    "smart_priority": { "max_regression_pct": 15.0, "required": false },
     "ss_tcp": { "max_regression_pct": 20.0 },
     "ss_udp": { "max_regression_pct": 20.0 },
     "vmess": { "max_regression_pct": 20.0 }

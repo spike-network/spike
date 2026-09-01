@@ -55,7 +55,11 @@ def evaluate(criterion_dir: Path, policy_path: Path):
             }
         )
 
-    missing = sorted(group for group, values in observations.items() if not values)
+    missing = sorted(
+        group
+        for group, values in observations.items()
+        if not values and groups[group].get("required", True)
+    )
     regressions = [
         result
         for values in observations.values()

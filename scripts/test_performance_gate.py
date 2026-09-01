@@ -68,6 +68,18 @@ class PerformanceGateTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["missing_groups"], ["vmess"])
 
+    def test_allows_missing_optional_group_evidence(self):
+        temporary, criterion, policy = self.fixture(omit="vmess")
+        self.addCleanup(temporary.cleanup)
+        config = json.loads(policy.read_text())
+        config["groups"]["vmess"]["required"] = False
+        policy.write_text(json.dumps(config))
+
+        report = evaluate(criterion, policy)
+
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["missing_groups"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
