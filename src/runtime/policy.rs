@@ -130,10 +130,29 @@ pub struct GroupDef {
     pub external_policy_modifier: Option<String>,
     /// Ordered `policy-priority` regex rules. The first matching rule wins.
     pub smart_priorities: Vec<SmartPriorityRule>,
+    smart_priority_adjustments: OnceLock<HashMap<String, f64>>,
 }
 
 impl GroupDef {
     pub fn smart_priority_adjustment(&self, member: &str) -> f64 {
+        let adjustments = self.smart_priority_adjustments.get_or_init(|| {
+            self.members
+                .iter()
+                .map(|member| {
+                    (
+                        member.clone(),
+                        self.uncached_smart_priority_adjustment(member),
+                    )
+                })
+                .collect()
+        });
+        if let Some(adjustment) = adjustments.get(member) {
+            return *adjustment;
+        }
+        self.uncached_smart_priority_adjustment(member)
+    }
+
+    fn uncached_smart_priority_adjustment(&self, member: &str) -> f64 {
         self.smart_priorities
             .iter()
             .find(|rule| rule.matcher.is_match(member).unwrap_or(false))
@@ -1331,6 +1350,7 @@ pub(super) fn group_def_from_parsed(
         external_policy_name_prefix,
         external_policy_modifier,
         smart_priorities,
+        smart_priority_adjustments: OnceLock::new(),
     })
 }
 
