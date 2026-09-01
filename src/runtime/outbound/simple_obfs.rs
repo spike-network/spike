@@ -293,7 +293,10 @@ impl AsyncWrite for TlsObfs {
             return Poll::Ready(Ok(0));
         }
         if this.first_write {
-            this.write_pending = make_client_hello(buf, &this.server);
+            this.write_pending = match make_client_hello(buf, &this.server) {
+                Ok(client_hello) => client_hello,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
             this.first_write = false;
         } else {
             for chunk in buf.chunks(TLS_CHUNK) {
@@ -426,7 +429,17 @@ fn parse_tls_record_header(header: &[u8]) -> io::Result<usize> {
     Ok(len)
 }
 
-fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
+fn make_client_hello(data: &[u8], server: &str) -> io::Result<Vec<u8>> {
+    let length = 212usize
+        .checked_add(data.len())
+        .and_then(|length| length.checked_add(server.len()))
+        .filter(|length| *length <= u16::MAX as usize)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "simple-obfs TLS ClientHello exceeds 65535 bytes",
+            )
+        })?;
     let mut random = [0u8; 28];
     let mut session_id = [0u8; 32];
     rand::rng().fill_bytes(&mut random);
@@ -436,7 +449,6 @@ fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
     // TLS record: Handshake
     buf.push(22);
     buf.extend_from_slice(&[0x03, 0x01]);
-    let length = 212 + data.len() + server.len();
     buf.extend_from_slice(&(length as u16).to_be_bytes());
 
     // Handshake: ClientHello
@@ -487,7 +499,7 @@ fn make_client_hello(data: &[u8], server: &str) -> Vec<u8> {
     ]);
     buf.extend_from_slice(&[0x00, 0x16, 0x00, 0x00]);
     buf.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
-    buf
+    Ok(buf)
 }
 
 fn b64_encode(input: &[u8]) -> String {
@@ -526,8 +538,16 @@ mod tests {
 
     #[test]
     fn client_hello_has_sni() {
-        let h = make_client_hello(b"hello", "example.com");
+        let h = make_client_hello(b"hello", "example.com").unwrap();
         assert!(h.windows(11).any(|w| w == b"example.com"));
+    }
+
+    #[test]
+    fn client_hello_rejects_lengths_that_do_not_fit_the_wire_format() {
+        let payload = vec![0u8; u16::MAX as usize];
+        let error = make_client_hello(&payload, "example.com").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
