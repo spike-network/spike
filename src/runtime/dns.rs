@@ -1727,6 +1727,16 @@ async fn send_hijack_udp_response(
     {
         let destination = destination.context("hijack DNS UDP response omitted its destination")?;
         if transparent {
+            if destination.original.port() == listener_port {
+                return send_udp_reply_from(
+                    socket,
+                    listener_port,
+                    destination.original,
+                    peer,
+                    response,
+                )
+                .await;
+            }
             return transparent_reply_pool
                 .send(destination.original, peer, response)
                 .await;
@@ -1743,6 +1753,40 @@ async fn send_hijack_udp_response(
         );
         socket.send_to(response, peer).await?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod hijack_udp_reply_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transparent_redirect_reply_reuses_listener_socket() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listener_port = socket.local_addr().unwrap().port();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let destination = HijackUdpDestination {
+            original: SocketAddr::from(([127, 0, 0, 1], listener_port)),
+            local: SocketAddr::from(([127, 0, 0, 1], listener_port)),
+        };
+
+        send_hijack_udp_response(
+            &socket,
+            listener_port,
+            &TproxyUdpReplyPool::default(),
+            Some(destination),
+            peer_addr,
+            b"reply",
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut response = [0u8; 16];
+        let (length, source) = peer.recv_from(&mut response).await.unwrap();
+        assert_eq!(&response[..length], b"reply");
+        assert_eq!(source.port(), listener_port);
     }
 }
 
