@@ -141,6 +141,96 @@ impl GroupDef {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    pub struct PolicyLookupFixture {
+        table: PolicyTable,
+        lookup: String,
+    }
+
+    pub fn policy_lookup_fixture(policy_count: usize) -> PolicyLookupFixture {
+        let mut source = String::from("[Proxy]\n");
+        for index in 0..policy_count {
+            source.push_str(&format!(
+                "Node{index:05} = http, 127.0.0.1, {}\n",
+                10_000 + index % 50_000
+            ));
+        }
+        let profile = parse_str(
+            &source,
+            &ParseOptions {
+                expand_includes: false,
+                ..ParseOptions::default()
+            },
+        )
+        .expect("benchmark profile parses");
+        PolicyLookupFixture {
+            table: PolicyTable::from_profile(&profile).expect("benchmark policy table builds"),
+            lookup: format!("node{:05}", policy_count.saturating_sub(1)),
+        }
+    }
+
+    pub fn find_case_insensitive(fixture: &PolicyLookupFixture) -> bool {
+        fixture.table.find_leaf(&fixture.lookup).is_some()
+    }
+
+    pub struct SmartPriorityFixture {
+        table: PolicyTable,
+        members: Vec<String>,
+    }
+
+    pub fn smart_priority_fixture(member_count: usize, rule_count: usize) -> SmartPriorityFixture {
+        let members = (0..member_count)
+            .map(|index| format!("Node{index:05}"))
+            .collect::<Vec<_>>();
+        let mut source = String::from("[Proxy]\n");
+        for (index, member) in members.iter().enumerate() {
+            source.push_str(&format!(
+                "{member} = http, 127.0.0.1, {}\n",
+                10_000 + index % 50_000
+            ));
+        }
+        let priorities = (0..rule_count)
+            .map(|index| format!("^missing-{index}$:1.1"))
+            .collect::<Vec<_>>()
+            .join(";");
+        source.push_str("[Proxy Group]\nAdaptive = smart");
+        for member in &members {
+            source.push_str(", ");
+            source.push_str(member);
+        }
+        source.push_str(&format!(", policy-priority=\"{priorities}\"\n"));
+        let profile = parse_str(
+            &source,
+            &ParseOptions {
+                expand_includes: false,
+                ..ParseOptions::default()
+            },
+        )
+        .expect("benchmark profile parses");
+        SmartPriorityFixture {
+            table: PolicyTable::from_profile(&profile).expect("benchmark policy table builds"),
+            members,
+        }
+    }
+
+    pub fn evaluate_smart_priorities(fixture: &SmartPriorityFixture) -> f64 {
+        let group = fixture
+            .table
+            .find_group("Adaptive")
+            .expect("benchmark smart group exists");
+        fixture
+            .members
+            .iter()
+            .map(|member| group.smart_priority_adjustment(member))
+            .sum()
+    }
+}
+
 /// A leaf policy: concrete outbound plus optional chain (`underlying-proxy`).
 #[derive(Debug, Clone)]
 pub struct LeafPolicy {

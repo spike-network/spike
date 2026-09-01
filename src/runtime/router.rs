@@ -2832,6 +2832,41 @@ pub mod bench {
         pub source_bytes: usize,
     }
 
+    pub fn match_gateway_multi_address_miss(table: &GatewayTable, address_count: usize) -> usize {
+        let addresses = (0..address_count)
+            .map(|index| {
+                IpAddr::V6(Ipv6Addr::new(
+                    0x2001,
+                    0x0db8,
+                    0xffff,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u16::try_from(index).unwrap_or(u16::MAX),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let meta = RequestMeta {
+            host: "multi-address-miss.example.test".into(),
+            ip: addresses.first().copied(),
+            ..RequestMeta::default()
+        };
+        let detail = table.router.match_detail(&meta, None);
+        let detail = table.router.retain_compatible_addresses(
+            &meta,
+            None,
+            &normalize_host(&meta.host),
+            0,
+            detail,
+            ResolvedAddresses::resolved(addresses),
+        );
+        detail
+            .resolved_addresses
+            .addresses()
+            .map_or(0, <[IpAddr]>::len)
+    }
+
     pub struct DomainTable {
         router: Router,
         late_hit: String,

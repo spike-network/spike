@@ -3,7 +3,7 @@
 //! Run with: `cargo bench --features bench-internals`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::runtime::bench::{router, ss, vmess};
+use spike_core::runtime::bench::{policy, router, ss, vmess};
 use std::hint::black_box;
 
 const FRAMES: usize = 64;
@@ -92,12 +92,60 @@ fn router_gateway_rules(c: &mut Criterion) {
     group.finish();
 }
 
+fn router_address_compatibility(c: &mut Criterion) {
+    let mut group = c.benchmark_group("router_address_compatibility");
+    for rule_count in [1_000usize, 10_000] {
+        let table = router::gateway_table(rule_count);
+        for address_count in [2usize, 8] {
+            group.bench_with_input(
+                BenchmarkId::new(format!("{address_count}_addresses"), rule_count),
+                &table,
+                |b, table| {
+                    b.iter(|| {
+                        router::match_gateway_multi_address_miss(black_box(table), address_count)
+                    })
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+fn policy_lookup(c: &mut Criterion) {
+    let mut group = c.benchmark_group("policy_lookup");
+    for policy_count in [1_000usize, 10_000] {
+        let fixture = policy::policy_lookup_fixture(policy_count);
+        group.bench_with_input(
+            BenchmarkId::new("case_insensitive_late_hit", policy_count),
+            &fixture,
+            |b, fixture| b.iter(|| policy::find_case_insensitive(black_box(fixture))),
+        );
+    }
+    group.finish();
+}
+
+fn smart_priority(c: &mut Criterion) {
+    let mut group = c.benchmark_group("smart_priority");
+    for member_count in [16usize, 64] {
+        let fixture = policy::smart_priority_fixture(member_count, 8);
+        group.bench_with_input(
+            BenchmarkId::new("eight_rules", member_count),
+            &fixture,
+            |b, fixture| b.iter(|| policy::evaluate_smart_priorities(black_box(fixture))),
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     ss_tcp,
     ss_udp,
     vmess_frames,
     router_domains,
-    router_gateway_rules
+    router_gateway_rules,
+    router_address_compatibility,
+    policy_lookup,
+    smart_priority
 );
 criterion_main!(benches);
