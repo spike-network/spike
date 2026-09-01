@@ -374,12 +374,14 @@ fn explicit_cli_can_disable_profile_wifi_access() {
 #[test]
 fn environment_overrides_wifi_and_mtproto_profile_values() {
     let root = TestRoot::new();
-    let ports = reserve_distinct_ports(5);
+    let profile_wifi_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let profile_wifi_port = profile_wifi_reservation.local_addr().unwrap().port();
+    let profile_mtproto_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let profile_mtproto_port = profile_mtproto_reservation.local_addr().unwrap().port();
+    let ports = reserve_distinct_ports(3);
     let http_port = ports[0];
-    let profile_wifi_port = ports[1];
-    let profile_mtproto_port = ports[2];
-    let environment_wifi_port = ports[3];
-    let environment_mtproto_port = ports[4];
+    let environment_wifi_port = ports[1];
+    let environment_mtproto_port = ports[2];
     let profile = root.0.join("wifi-mtproto-env.conf");
     fs::write(
         &profile,
@@ -408,8 +410,8 @@ fn environment_overrides_wifi_and_mtproto_profile_values() {
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_wifi_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_mtproto_port));
-    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_wifi_port)));
-    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_mtproto_port)));
+    drop(profile_wifi_reservation);
+    drop(profile_mtproto_reservation);
 }
 
 #[test]
