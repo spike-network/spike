@@ -218,6 +218,9 @@ enum Commands {
         /// Require TUN, forwarding, capability, ip, and nft gateway prerequisites
         #[arg(long)]
         gateway: bool,
+        /// Allow exact listeners already held by this Linux process
+        #[arg(long, value_name = "PID", hide = true)]
+        allow_listener_owner_pid: Option<u32>,
         /// Print the stable diagnostic report as JSON
         #[arg(long)]
         json: bool,
@@ -1350,6 +1353,7 @@ fn run() -> Result<ExitCode> {
             api_port,
             proxy_auth,
             gateway,
+            allow_listener_owner_pid,
             json,
         } => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -1363,6 +1367,7 @@ fn run() -> Result<ExitCode> {
                 api_port,
                 proxy_auth,
                 gateway,
+                allow_listener_owner_pid,
             }));
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

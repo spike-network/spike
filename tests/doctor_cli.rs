@@ -200,6 +200,74 @@ fn doctor_text_fails_for_an_occupied_port_and_prints_a_fix() {
     assert!(stdout.contains("  fix:"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_accepts_an_exact_listener_owned_by_the_allowed_process() {
+    let root = TempRoot::new("allowed-listener-owner");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let output = doctor_command(&root)
+        .arg("--json")
+        .arg("--mixed-port")
+        .arg(port.to_string())
+        .arg("--allow-listener-owner-pid")
+        .arg(std::process::id().to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "port.data")
+        .unwrap();
+    assert_eq!(data["status"], "pass");
+    assert!(
+        data["details"][0]
+            .as_str()
+            .unwrap()
+            .contains("held by listener owner pid")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_still_rejects_duplicate_candidate_listeners_from_the_allowed_process() {
+    let root = TempRoot::new("allowed-listener-owner-duplicate");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let output = doctor_command(&root)
+        .arg("--json")
+        .arg("--mixed-port")
+        .arg(port.to_string())
+        .arg("--api-port")
+        .arg(port.to_string())
+        .arg("--allow-listener-owner-pid")
+        .arg(std::process::id().to_string())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let api = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "port.api")
+        .unwrap();
+    assert_eq!(api["status"], "fail");
+    assert!(
+        api["details"][0]
+            .as_str()
+            .unwrap()
+            .contains("duplicates another candidate listener")
+    );
+}
+
 #[test]
 fn doctor_fails_when_the_dns_tcp_half_of_a_pair_is_occupied() {
     let root = TempRoot::new("dns-tcp-occupied");
