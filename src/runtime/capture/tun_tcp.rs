@@ -2837,9 +2837,12 @@ async fn run_tun_driver(
     let mut accepting = true;
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
+    let mut pending_fifo_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
     let mut ipv4_fragments = Ipv4FragmentReassembler::default();
     let mut ipv6_fragments = Ipv6FragmentReassembler::default();
+    let driver_sleep = tokio::time::sleep(MAX_DRIVER_SLEEP);
+    tokio::pin!(driver_sleep);
     tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
     loop {
         let now = Instant::now();
@@ -2863,38 +2866,38 @@ async fn run_tun_driver(
                 Err(mpsc::error::TryRecvError::Disconnected) => udp_outbound_open = false,
             }
         }
-        if !udp_priority
-            && pending_udp_outbound.is_some()
-            && shared.lock()?.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
-        {
-            shared
-                .lock()?
-                .device
-                .tx
-                .push_back(pending_udp_outbound.take().expect("pending packet checked"));
-        }
-        let tcp_outbound = {
-            let state = shared.lock()?;
-            state.device.tx.front().cloned()
+        let (can_read, can_enqueue_udp_reply) = {
+            let mut state = shared.lock()?;
+            if !udp_priority
+                && pending_udp_outbound.is_some()
+                && state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
+            {
+                state
+                    .device
+                    .tx
+                    .push_back(pending_udp_outbound.take().expect("pending packet checked"));
+            }
+            if pending_fifo_outbound.is_none() {
+                pending_fifo_outbound = state.device.tx.pop_front();
+            }
+            (
+                state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE,
+                state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE,
+            )
         };
         let egress_class = egress_scheduler.select(
             pending_udp_outbound.is_some(),
-            tcp_outbound.is_some(),
+            pending_fifo_outbound.is_some(),
             udp_priority,
         );
         let outbound = match egress_class {
-            Some(TunEgressClass::Udp) => pending_udp_outbound.clone(),
-            Some(TunEgressClass::Tcp) => tcp_outbound,
+            Some(TunEgressClass::Udp) => pending_udp_outbound.as_ref(),
+            Some(TunEgressClass::Tcp) => pending_fifo_outbound.as_ref(),
             None => None,
         };
-        let can_read = {
-            let state = shared.lock()?;
-            state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE
-        };
-        let can_enqueue_udp_reply = {
-            let state = shared.lock()?;
-            state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
-        };
+        driver_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + delay);
 
         tokio::select! {
             biased;
@@ -2911,14 +2914,14 @@ async fn run_tun_driver(
             }
             readiness = device.writable(), if outbound.is_some() => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
-                let frame = framing.encode(&packet).context("encode TUN packet frame")?;
+                let frame = framing.encode(packet).context("encode TUN packet frame")?;
                 let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
                 match readiness.try_io(|inner| inner.get_ref().write_frame(&frame)) {
                     Ok(Ok(written)) if written == frame.len() => {
                         let class = egress_class.expect("writable branch requires a packet class");
                         match class {
                             TunEgressClass::Tcp => {
-                                shared.lock()?.device.tx.pop_front();
+                                pending_fifo_outbound.take();
                             }
                             TunEgressClass::Udp => {
                                 pending_udp_outbound.take();
@@ -2965,7 +2968,7 @@ async fn run_tun_driver(
                 }
             }
             _ = shared.notify.notified() => {}
-            _ = tokio::time::sleep(delay) => {}
+            _ = &mut driver_sleep => {}
         }
     }
     tracing::info!(interface = %interface_name, platform, "TUN forwarding stopped");
