@@ -2593,6 +2593,62 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
     Ok((accepted, delay))
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    pub struct TunTransitionFixture {
+        shared: Arc<SharedStack>,
+    }
+
+    impl TunTransitionFixture {
+        pub fn new(flow_count: usize) -> Self {
+            assert!(flow_count <= 10_000);
+            let shared = Arc::new(
+                SharedStack::new(&TunDeviceConfig::default())
+                    .expect("build TUN transition benchmark stack"),
+            );
+            let semaphore = Arc::new(Semaphore::new(flow_count));
+            {
+                let mut state = shared.lock().expect("lock TUN transition benchmark stack");
+                for id in 0..flow_count {
+                    let flow = FlowKey {
+                        source: SocketAddr::V4(SocketAddrV4::new(
+                            Ipv4Addr::new(192, 0, 2, 10),
+                            40_000 + id as u16,
+                        )),
+                        destination: SocketAddr::V4(SocketAddrV4::new(
+                            Ipv4Addr::new(198, 18, 0, 2),
+                            10_000 + id as u16,
+                        )),
+                    };
+                    let permit = Arc::clone(&semaphore)
+                        .try_acquire_owned()
+                        .expect("benchmark connection permit");
+                    state
+                        .add_listener(flow, permit)
+                        .expect("add benchmark TUN flow");
+                    state
+                        .flows
+                        .get_mut(&flow)
+                        .expect("benchmark flow was inserted")
+                        .accepted = true;
+                }
+            }
+            Self { shared }
+        }
+
+        pub fn scan(&self) -> usize {
+            self.shared
+                .lock()
+                .expect("lock TUN transition benchmark stack")
+                .transitions(&self.shared)
+                .len()
+        }
+    }
+}
+
 struct TunPacketIngress<'a> {
     shared: &'a Arc<SharedStack>,
     semaphore: &'a Arc<Semaphore>,

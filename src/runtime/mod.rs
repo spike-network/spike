@@ -48,6 +48,7 @@ pub fn ensure_rustls_provider() {
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod bench {
+    pub use crate::runtime::capture::tun_tcp::bench as tun;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;
     pub use crate::runtime::policy::bench as policy;

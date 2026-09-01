@@ -3,7 +3,7 @@
 //! Run with: `cargo bench --features bench-internals`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::runtime::bench::{connection_log, policy, router, ss, vmess};
+use spike_core::runtime::bench::{connection_log, policy, router, ss, tun, vmess};
 use std::hint::black_box;
 
 const FRAMES: usize = 64;
@@ -160,6 +160,19 @@ fn connection_log_snapshot(c: &mut Criterion) {
     group.finish();
 }
 
+fn tun_flow_transitions(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tun_flow_transitions");
+    for flow_count in [200usize, 2_000, 10_000] {
+        let fixture = tun::TunTransitionFixture::new(flow_count);
+        group.bench_with_input(
+            BenchmarkId::from_parameter(flow_count),
+            &fixture,
+            |b, fixture| b.iter(|| black_box(fixture.scan())),
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     ss_tcp,
@@ -170,6 +183,7 @@ criterion_group!(
     router_address_compatibility,
     policy_lookup,
     smart_priority,
-    connection_log_snapshot
+    connection_log_snapshot,
+    tun_flow_transitions
 );
 criterion_main!(benches);
