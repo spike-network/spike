@@ -32,14 +32,14 @@ impl CacheEvictionIndex {
     }
 
     pub(super) fn evict_oldest(&mut self, cache: &mut HashMap<String, CacheEntry>) {
-        while let Some(std::cmp::Reverse((access, host))) = self.oldest.pop() {
-            let current = cache
-                .get(&host)
-                .map(|entry| entry.last_access.load(Ordering::Relaxed));
-            if current == Some(access) {
-                cache.remove(&host);
-                return;
-            }
+        self.oldest = cache
+            .iter()
+            .map(|(host, entry)| {
+                std::cmp::Reverse((entry.last_access.load(Ordering::Relaxed), host.clone()))
+            })
+            .collect();
+        if let Some(std::cmp::Reverse((_access, host))) = self.oldest.pop() {
+            cache.remove(&host);
         }
     }
 
@@ -65,6 +65,36 @@ pub(super) fn insert_cache_entry(
     let indexed_host = host.clone();
     cache.insert(host, entry);
     eviction.record(cache, &indexed_host, access, max_entries);
+}
+
+#[cfg(test)]
+mod cache_eviction_tests {
+    use super::*;
+
+    fn entry(access: u64) -> CacheEntry {
+        CacheEntry {
+            ips: Vec::new(),
+            expires: Instant::now() + Duration::from_secs(60),
+            last_access: AtomicU64::new(access),
+        }
+    }
+
+    #[test]
+    fn eviction_uses_current_access_without_per_hit_heap_updates() {
+        let mut cache = HashMap::from([
+            ("recent.example.test".into(), entry(1)),
+            ("old.example.test".into(), entry(2)),
+        ]);
+        let mut eviction = CacheEvictionIndex::default();
+        cache["recent.example.test"]
+            .last_access
+            .store(3, Ordering::Relaxed);
+
+        eviction.evict_oldest(&mut cache);
+
+        assert!(cache.contains_key("recent.example.test"));
+        assert!(!cache.contains_key("old.example.test"));
+    }
 }
 
 /// Fake-IP pool state (198.18.0.0/15 style).

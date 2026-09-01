@@ -975,10 +975,6 @@ impl DnsResolver {
             if let Some(entry) = cache.get(&original_host) {
                 let access = self.cache_clock.fetch_add(1, Ordering::Relaxed);
                 entry.last_access.store(access, Ordering::Relaxed);
-                self.cache_eviction
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record(&cache, &original_host, access, MAX_DNS_CACHE_ENTRIES);
                 let now = Instant::now();
                 if entry.expires > now {
                     record_dns_step(&mut steps, trace, "cache", "hit", started);
