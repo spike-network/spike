@@ -1,8 +1,8 @@
 //! Bounded runtime event journal and tracing capture for the control API.
 
 use crate::runtime::{
-    CONTROL_EVENT_SCHEMA_VERSION, ControlEvent, ControlEventAction, ControlEvents, ControlLogEntry,
-    ControlLogs,
+    CONTROL_EVENT_SCHEMA_VERSION, CONTROL_LOG_SCHEMA_VERSION, ControlEvent, ControlEventAction,
+    ControlEvents, ControlLogEntry, ControlLogs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -149,7 +149,7 @@ impl RuntimeEventLog {
             .filter_map(ControlLogEntry::from_event)
             .collect();
         ControlLogs {
-            schema_version: CONTROL_EVENT_SCHEMA_VERSION,
+            schema_version: CONTROL_LOG_SCHEMA_VERSION,
             ok: true,
             sequence: events.sequence,
             entries,
