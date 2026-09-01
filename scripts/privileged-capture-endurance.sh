@@ -277,6 +277,10 @@ ip -n "${peer_namespace}" route add "${gateway_peer_address%/*}" via "${client_a
 ip -n "${peer_namespace}" -6 route add "${gateway_peer_address_v6%/*}" \
   via "${client_address_v6%/*}"
 ip netns exec "${namespace}" sysctl -q -w net.ipv4.ip_forward=1
+# A host-level src_valid_mark=1 can be inherited by the namespace. It makes
+# the TPROXY mark's local table participate in ingress source validation and
+# drops forwarded gateway traffic before the transparent listener sees it.
+ip netns exec "${namespace}" sysctl -q -w net.ipv4.conf.all.src_valid_mark=0
 ip netns exec "${namespace}" sysctl -q -w net.ipv6.conf.all.forwarding=1
 ip netns exec "${namespace}" sysctl -q -w net.ipv4.ping_group_range='0 2147483647'
 
