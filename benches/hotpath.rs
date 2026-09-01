@@ -3,7 +3,7 @@
 //! Run with: `cargo bench --features bench-internals`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::runtime::bench::{policy, router, ss, vmess};
+use spike_core::runtime::bench::{connection_log, policy, router, ss, vmess};
 use std::hint::black_box;
 
 const FRAMES: usize = 64;
@@ -137,6 +137,19 @@ fn smart_priority(c: &mut Criterion) {
     group.finish();
 }
 
+fn connection_log_snapshot(c: &mut Criterion) {
+    let mut group = c.benchmark_group("connection_log_snapshot");
+    for live_count in [200usize, 2_000, 10_000] {
+        let fixture = connection_log::ConnectionLogFixture::new(live_count, 200);
+        group.bench_with_input(
+            BenchmarkId::new("live_with_recent_200", live_count),
+            &fixture,
+            |b, fixture| b.iter(|| black_box(fixture.snapshot_checksum())),
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     ss_tcp,
@@ -146,6 +159,7 @@ criterion_group!(
     router_gateway_rules,
     router_address_compatibility,
     policy_lookup,
-    smart_priority
+    smart_priority,
+    connection_log_snapshot
 );
 criterion_main!(benches);

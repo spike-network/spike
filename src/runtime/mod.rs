@@ -52,6 +52,7 @@ pub mod bench {
     pub use crate::runtime::outbound::vmess::bench as vmess;
     pub use crate::runtime::policy::bench as policy;
     pub use crate::runtime::router::bench as router;
+    pub use crate::runtime::stats::bench as connection_log;
 }
 
 /// Interoperability-only surface; not a stable API.

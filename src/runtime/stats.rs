@@ -1036,6 +1036,72 @@ impl ConnectionLog {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    pub struct ConnectionLogFixture {
+        runtime: tokio::runtime::Runtime,
+        log: Arc<ConnectionLog>,
+        _live: Vec<TrackedConnection>,
+    }
+
+    impl ConnectionLogFixture {
+        pub fn new(live_count: usize, recent_count: usize) -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build connection-log benchmark runtime");
+            let log = ConnectionLog::new_inner(recent_count.max(16), None, RuntimeMetrics::new());
+            runtime.block_on(async {
+                for id in 0..recent_count {
+                    let connection = log
+                        .start(
+                            format!("127.0.0.1:{}", 10_000 + id % 50_000),
+                            format!("recent-{id}.example.test"),
+                            443,
+                            "DIRECT".into(),
+                            "benchmark",
+                        )
+                        .await;
+                    log.finish(connection.id(), true, None).await;
+                }
+            });
+            let live = runtime.block_on(async {
+                let mut live = Vec::with_capacity(live_count);
+                for id in 0..live_count {
+                    live.push(
+                        log.start(
+                            format!("127.0.0.1:{}", 10_000 + id % 50_000),
+                            format!("live-{id}.example.test"),
+                            443,
+                            "DIRECT".into(),
+                            "benchmark",
+                        )
+                        .await,
+                    );
+                }
+                live
+            });
+            Self {
+                runtime,
+                log,
+                _live: live,
+            }
+        }
+
+        pub fn snapshot_checksum(&self) -> u64 {
+            self.runtime.block_on(async {
+                let (sequence, live, recent) = self.log.snapshot().await;
+                sequence
+                    .saturating_add(live.len() as u64)
+                    .saturating_add(recent.len() as u64)
+            })
+        }
+    }
+}
+
 /// Validate one HTTP Authorization header for the control API.
 pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
     api_authorized_value(value, password)
