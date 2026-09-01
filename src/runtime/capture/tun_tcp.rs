@@ -14,7 +14,7 @@ use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
@@ -1476,6 +1476,7 @@ struct StackState {
     device: QueueDevice,
     sockets: SocketSet<'static>,
     flows: HashMap<FlowKey, FlowRecord>,
+    transition_candidates: HashSet<FlowKey>,
     started: Instant,
 }
 
@@ -1516,6 +1517,7 @@ impl StackState {
             device,
             sockets: SocketSet::new(Vec::new()),
             flows: HashMap::new(),
+            transition_candidates: HashSet::new(),
             started: Instant::now(),
         })
     }
@@ -1549,15 +1551,20 @@ impl StackState {
                 abort_after_egress: false,
             },
         );
+        self.transition_candidates.insert(flow);
         Ok(())
     }
 
     fn abort_unaccepted(&mut self) {
         let pending: Vec<(FlowKey, SocketHandle)> = self
-            .flows
+            .transition_candidates
             .iter()
-            .filter(|(_, record)| !record.accepted)
-            .map(|(flow, record)| (*flow, record.handle))
+            .filter_map(|flow| {
+                self.flows
+                    .get(flow)
+                    .filter(|record| !record.accepted)
+                    .map(|record| (*flow, record.handle))
+            })
             .collect();
         for (flow, handle) in pending {
             self.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
@@ -1569,8 +1576,9 @@ impl StackState {
     }
 
     fn transitions(&mut self, shared: &Arc<SharedStack>) -> Vec<TunAcceptedConnection> {
-        let flows: Vec<FlowKey> = self.flows.keys().copied().collect();
+        let flows: Vec<FlowKey> = self.transition_candidates.iter().copied().collect();
         let mut accepted = Vec::new();
+        let mut resolved = Vec::new();
         let mut remove = Vec::new();
         for flow in flows {
             let Some(record) = self.flows.get(&flow) else {
@@ -1610,13 +1618,18 @@ impl StackState {
                     destination: flow.destination,
                     permit,
                 });
+                resolved.push(flow);
             } else if (!record.accepted && closed)
                 || (record.owner_dropped && (record.abort_after_egress || closed))
             {
                 remove.push(flow);
             }
         }
+        for flow in resolved {
+            self.transition_candidates.remove(&flow);
+        }
         for flow in remove {
+            self.transition_candidates.remove(&flow);
             if let Some(record) = self.flows.remove(&flow) {
                 self.sockets.remove(record.handle);
             }
@@ -1788,6 +1801,7 @@ impl Drop for TunTcpStream {
         if let Some(record) = state.flows.get_mut(&self.flow) {
             record.owner_dropped = true;
             record.abort_after_egress = !self.write_shutdown;
+            state.transition_candidates.insert(self.flow);
         }
         drop(state);
         self.shared.notify.notify_one();
@@ -2634,6 +2648,7 @@ pub mod bench {
                         .get_mut(&flow)
                         .expect("benchmark flow was inserted")
                         .accepted = true;
+                    state.transition_candidates.remove(&flow);
                 }
             }
             Self { shared }
@@ -3261,6 +3276,34 @@ mod tests {
         };
         stack.add_listener(flow, permit).unwrap();
         assert!(stack.flows.contains_key(&flow));
+    }
+
+    #[test]
+    fn accepted_flow_reenters_transition_candidates_when_stream_drops() {
+        let shared = Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap());
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.try_acquire_owned().unwrap();
+        let flow = FlowKey {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.18.0.2:443".parse().unwrap(),
+        };
+        let handle = {
+            let mut state = shared.lock().unwrap();
+            state.add_listener(flow, permit).unwrap();
+            let record = state.flows.get_mut(&flow).unwrap();
+            record.accepted = true;
+            let handle = record.handle;
+            state.transition_candidates.remove(&flow);
+            handle
+        };
+
+        drop(TunTcpStream::new(Arc::clone(&shared), flow, handle));
+
+        let state = shared.lock().unwrap();
+        assert!(state.transition_candidates.contains(&flow));
+        let record = state.flows.get(&flow).unwrap();
+        assert!(record.owner_dropped);
+        assert!(record.abort_after_egress);
     }
 
     #[test]
