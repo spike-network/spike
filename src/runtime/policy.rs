@@ -292,6 +292,8 @@ impl LeafPolicy {
 pub struct PolicyTable {
     pub leaves: HashMap<String, LeafPolicy>,
     pub groups: HashMap<String, GroupDef>,
+    leaf_names_folded: HashMap<String, String>,
+    group_names_folded: HashMap<String, String>,
     /// Canonical group names in `[Proxy Group]` declaration order.
     pub group_order: Vec<String>,
     /// From `[General] proxy-test-url` / `internet-test-url`.
@@ -594,9 +596,19 @@ impl PolicyTable {
         let proxy_test_udp = general.proxy_test_udp.clone();
         let udp_policy_not_supported_behaviour = general.udp_policy_not_supported_behaviour;
 
+        let leaf_names_folded = leaves
+            .keys()
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect();
+        let group_names_folded = groups
+            .keys()
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect();
         let mut table = Self {
             leaves,
             groups,
+            leaf_names_folded,
+            group_names_folded,
             group_order,
             proxy_test_url,
             test_timeout,
@@ -620,27 +632,42 @@ impl PolicyTable {
         if let Some(group) = self.find_group(name) {
             return Some(group.name.clone());
         }
-        self.leaves
-            .keys()
-            .find(|candidate| candidate.eq_ignore_ascii_case(name))
+        self.leaf_names_folded
+            .get(&name.to_ascii_lowercase())
             .cloned()
+            .or_else(|| {
+                self.leaves
+                    .keys()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(name))
+                    .cloned()
+            })
     }
 
     pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
         self.leaves.get(name).or_else(|| {
-            self.leaves
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
+            self.leaf_names_folded
+                .get(&name.to_ascii_lowercase())
+                .and_then(|canonical| self.leaves.get(canonical))
+                .or_else(|| {
+                    self.leaves
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v)
+                })
         })
     }
 
     pub fn find_group(&self, name: &str) -> Option<&GroupDef> {
         self.groups.get(name).or_else(|| {
-            self.groups
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
+            self.group_names_folded
+                .get(&name.to_ascii_lowercase())
+                .and_then(|canonical| self.groups.get(canonical))
+                .or_else(|| {
+                    self.groups
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v)
+                })
         })
     }
 
