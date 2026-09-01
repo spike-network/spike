@@ -1244,10 +1244,11 @@ impl ControlPlane {
     }
 
     async fn surge_requests(&self, active: bool) -> Value {
-        let (_sequence, live, recent) = self.conn_log.snapshot().await;
         if active {
+            let (_sequence, live) = self.conn_log.snapshot_live().await;
             serde_json::json!({ "requests": live })
         } else {
+            let (_sequence, recent) = self.conn_log.snapshot_recent().await;
             serde_json::json!({ "requests": recent })
         }
     }

@@ -974,32 +974,7 @@ impl ConnectionLog {
     pub async fn snapshot(&self) -> (u64, Vec<ControlConnection>, Vec<ControlConnection>) {
         let state = self.state.read().await;
         let sequence = state.sequence;
-        let mut live: Vec<_> = state
-            .live
-            .values()
-            .map(|connection| ControlConnection {
-                id: connection.id,
-                peer: connection.peer.clone(),
-                host: connection.host.clone(),
-                port: connection.port,
-                policy: connection.policy.clone(),
-                kind: connection.kind.clone(),
-                ok: true,
-                error: None,
-                end_reason: None,
-                started_unix_ms: connection.started_unix_ms,
-                duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: matches!(
-                    connection.cancellation_reason,
-                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
-                ),
-                upload_bytes: connection.activity.bytes().0,
-                download_bytes: connection.activity.bytes().1,
-                process: connection.process.clone(),
-                client: connection.client.clone(),
-                decision_trace: connection.decision_trace.clone(),
-            })
-            .collect();
+        let mut live = snapshot_live_connections(&state);
         let recent = state.recent.iter().cloned().collect();
         drop(state);
         // The former Vec/BTreeMap storage exposed connections in start order.
@@ -1007,6 +982,20 @@ impl ConnectionLog {
         // sort after releasing the state lock so snapshots do not stall writes.
         live.sort_unstable_by_key(|connection| connection.id);
         (sequence, live, recent)
+    }
+
+    pub(crate) async fn snapshot_live(&self) -> (u64, Vec<ControlConnection>) {
+        let state = self.state.read().await;
+        let sequence = state.sequence;
+        let mut live = snapshot_live_connections(&state);
+        drop(state);
+        live.sort_unstable_by_key(|connection| connection.id);
+        (sequence, live)
+    }
+
+    pub(crate) async fn snapshot_recent(&self) -> (u64, Vec<ControlConnection>) {
+        let state = self.state.read().await;
+        (state.sequence, state.recent.iter().cloned().collect())
     }
 
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
@@ -1034,6 +1023,35 @@ impl ConnectionLog {
             active_download_bytes,
         }
     }
+}
+
+fn snapshot_live_connections(state: &ConnectionState) -> Vec<ControlConnection> {
+    state
+        .live
+        .values()
+        .map(|connection| ControlConnection {
+            id: connection.id,
+            peer: connection.peer.clone(),
+            host: connection.host.clone(),
+            port: connection.port,
+            policy: connection.policy.clone(),
+            kind: connection.kind.clone(),
+            ok: true,
+            error: None,
+            end_reason: None,
+            started_unix_ms: connection.started_unix_ms,
+            duration_ms: Some(connection.started.elapsed().as_millis()),
+            kill_requested: matches!(
+                connection.cancellation_reason,
+                ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+            ),
+            upload_bytes: connection.activity.bytes().0,
+            download_bytes: connection.activity.bytes().1,
+            process: connection.process.clone(),
+            client: connection.client.clone(),
+            decision_trace: connection.decision_trace.clone(),
+        })
+        .collect()
 }
 
 #[cfg(feature = "bench-internals")]
@@ -1097,6 +1115,20 @@ pub mod bench {
                 sequence
                     .saturating_add(live.len() as u64)
                     .saturating_add(recent.len() as u64)
+            })
+        }
+
+        pub fn live_snapshot_checksum(&self) -> u64 {
+            self.runtime.block_on(async {
+                let (sequence, live) = self.log.snapshot_live().await;
+                sequence.saturating_add(live.len() as u64)
+            })
+        }
+
+        pub fn recent_snapshot_checksum(&self) -> u64 {
+            self.runtime.block_on(async {
+                let (sequence, recent) = self.log.snapshot_recent().await;
+                sequence.saturating_add(recent.len() as u64)
             })
         }
     }
@@ -1534,6 +1566,46 @@ mod auth_tests {
             .await
             .unwrap_err();
         assert_eq!(active_error.to_string(), CONNECTION_KILLED_ERROR);
+    }
+
+    #[tokio::test]
+    async fn split_snapshots_match_the_atomic_full_view() {
+        let log = ConnectionLog::new(16);
+        let live = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "live.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let completed = log
+            .start(
+                "127.0.0.1:1001".into(),
+                "recent.example".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        log.finish(completed.id(), true, None).await;
+
+        let (full_sequence, full_live, full_recent) = log.snapshot().await;
+        let (live_sequence, live_only) = log.snapshot_live().await;
+        let (recent_sequence, recent_only) = log.snapshot_recent().await;
+
+        assert_eq!(live_sequence, full_sequence);
+        assert_eq!(recent_sequence, full_sequence);
+        assert_eq!(
+            live_only.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            full_live.iter().map(|entry| entry.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            recent_only.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            full_recent.iter().map(|entry| entry.id).collect::<Vec<_>>()
+        );
+        drop(live);
     }
 
     #[test]

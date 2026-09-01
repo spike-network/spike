@@ -142,9 +142,19 @@ fn connection_log_snapshot(c: &mut Criterion) {
     for live_count in [200usize, 2_000, 10_000] {
         let fixture = connection_log::ConnectionLogFixture::new(live_count, 200);
         group.bench_with_input(
-            BenchmarkId::new("live_with_recent_200", live_count),
+            BenchmarkId::new("full_with_recent_200", live_count),
             &fixture,
             |b, fixture| b.iter(|| black_box(fixture.snapshot_checksum())),
+        );
+        group.bench_with_input(
+            BenchmarkId::new("live_only", live_count),
+            &fixture,
+            |b, fixture| b.iter(|| black_box(fixture.live_snapshot_checksum())),
+        );
+        group.bench_with_input(
+            BenchmarkId::new("recent_200_only", live_count),
+            &fixture,
+            |b, fixture| b.iter(|| black_box(fixture.recent_snapshot_checksum())),
         );
     }
     group.finish();
