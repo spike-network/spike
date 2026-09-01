@@ -294,10 +294,7 @@ impl GroupTestTaskManager {
                     match joined {
                         Some(Ok((index, result))) => {
                             indexed_results.push((index, result.clone()));
-                            let progress = self.update(id, |task| {
-                                task.completed = task.completed.saturating_add(1);
-                                task.results.push(result);
-                            });
+                            let progress = self.record_progress(id, result);
                             if let Some(progress) = progress {
                                 self.events.publish("group-test.progress", &progress);
                             }
@@ -350,6 +347,18 @@ impl GroupTestTaskManager {
         }
     }
 
+    fn record_progress(
+        &self,
+        id: u64,
+        result: ControlGroupTestResult,
+    ) -> Option<ControlGroupTestTask> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = state.tasks.get_mut(&id)?;
+        entry.task.completed = entry.task.completed.saturating_add(1);
+        entry.task.results.push(result);
+        should_publish_progress(entry.task.completed, entry.task.total).then(|| entry.task.clone())
+    }
+
     fn update(
         &self,
         id: u64,
@@ -381,6 +390,28 @@ impl GroupTestTaskManager {
         if let Some(failed) = failed {
             self.events.publish("group-test.failed", &failed);
         }
+    }
+}
+
+const GROUP_TEST_PROGRESS_EVENT_INTERVAL: usize = 32;
+
+fn should_publish_progress(completed: usize, total: usize) -> bool {
+    completed == 1
+        || completed == total
+        || completed.is_multiple_of(GROUP_TEST_PROGRESS_EVENT_INTERVAL)
+}
+
+#[cfg(test)]
+mod progress_event_tests {
+    use super::should_publish_progress;
+
+    #[test]
+    fn large_group_tests_publish_bounded_progress_snapshots() {
+        let published = (1..=1_000)
+            .filter(|completed| should_publish_progress(*completed, 1_000))
+            .count();
+
+        assert_eq!(published, 33);
     }
 }
 
