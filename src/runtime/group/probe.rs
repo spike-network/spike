@@ -1,0 +1,1118 @@
+use super::*;
+
+pub(super) fn expand_probe_target(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    name: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
+    depth: u8,
+) {
+    if depth > MAX_POLICY_CHAIN_HOPS {
+        return;
+    }
+    if let Some(nested) = table.find_group(name) {
+        let identity = policy_identity_key(&nested.name);
+        if !visiting.insert(identity.clone()) {
+            return;
+        }
+        if matches!(
+            nested.kind,
+            GroupKind::Select | GroupKind::Subnet | GroupKind::Other
+        ) {
+            if let Some(member) = current_probe_choice(nested, state) {
+                expand_probe_target(
+                    table,
+                    state,
+                    &member,
+                    out,
+                    seen,
+                    visiting,
+                    depth.saturating_add(1),
+                );
+            }
+        } else {
+            for member in nested.members.iter().chain(nested.default_member.iter()) {
+                expand_probe_target(
+                    table,
+                    state,
+                    member,
+                    out,
+                    seen,
+                    visiting,
+                    depth.saturating_add(1),
+                );
+            }
+        }
+        visiting.remove(&identity);
+        return;
+    }
+    if seen.insert(policy_identity_key(name)) {
+        out.push(name.to_string());
+    }
+}
+
+pub(super) fn is_auto_group_kind(kind: GroupKind) -> bool {
+    matches!(
+        kind,
+        GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance | GroupKind::Smart
+    )
+}
+
+#[derive(Clone)]
+pub(super) struct EffectiveGroupProbeHealth {
+    pub(super) alive: bool,
+    pub(super) rtt_ms: Option<u64>,
+    pub(super) checked_at: Option<Instant>,
+    pub(super) last_probe: Option<GroupProbeSnapshot>,
+    pub(super) last_udp_probe: Option<GroupUdpProbeSnapshot>,
+}
+
+pub(super) fn effective_group_probe_health(
+    group: &GroupDef,
+    state: &GroupRuntimeState,
+) -> Option<EffectiveGroupProbeHealth> {
+    if let Some(selected) = state.selected.get(&group.name)
+        && let Some(health) = state.health.get(&health_key(&group.name, selected))
+    {
+        return Some(EffectiveGroupProbeHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe.clone(),
+            last_udp_probe: health.last_udp_probe.clone(),
+        });
+    }
+    if group.kind != GroupKind::LoadBalance {
+        let member = current_probe_choice(group, state)?;
+        let health = state.health.get(&health_key(&group.name, &member))?;
+        return Some(EffectiveGroupProbeHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe.clone(),
+            last_udp_probe: health.last_udp_probe.clone(),
+        });
+    }
+
+    let available = group
+        .members
+        .iter()
+        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter(|health| {
+            health.checked_at.is_some()
+                && health.alive
+                && health
+                    .rtt_ms
+                    .is_none_or(|rtt| group_accepts_probe_score(group, rtt))
+        })
+        .collect::<Vec<_>>();
+    let checked_at = group
+        .members
+        .iter()
+        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter_map(|health| health.checked_at)
+        .max()?;
+    let rtts = available
+        .iter()
+        .filter_map(|health| health.rtt_ms)
+        .collect::<Vec<_>>();
+    let rtt_ms = (!rtts.is_empty()).then(|| {
+        let total = rtts.iter().map(|rtt| u128::from(*rtt)).sum::<u128>();
+        u64::try_from(total / rtts.len() as u128).unwrap_or(u64::MAX)
+    });
+    let checked_at_unix_ms = available
+        .iter()
+        .filter_map(|health| health.last_probe.as_ref())
+        .map(|snapshot| snapshot.checked_at_unix_ms)
+        .max()
+        .unwrap_or_else(unix_time_ms);
+    let udp_rtts = available
+        .iter()
+        .filter_map(|health| health.last_udp_probe.as_ref())
+        .filter(|snapshot| snapshot.ok)
+        .filter_map(|snapshot| snapshot.latency_ms)
+        .collect::<Vec<_>>();
+    let udp_latency_ms = (!udp_rtts.is_empty()).then(|| {
+        let total = udp_rtts.iter().map(|rtt| u128::from(*rtt)).sum::<u128>();
+        u64::try_from(total / udp_rtts.len() as u128).unwrap_or(u64::MAX)
+    });
+    Some(EffectiveGroupProbeHealth {
+        alive: !available.is_empty(),
+        rtt_ms,
+        checked_at: Some(checked_at),
+        last_probe: Some(GroupProbeSnapshot {
+            ok: !available.is_empty(),
+            latency_ms: rtt_ms,
+            checked_at_unix_ms,
+        }),
+        last_udp_probe: (!udp_rtts.is_empty()).then_some(GroupUdpProbeSnapshot {
+            ok: true,
+            latency_ms: udp_latency_ms,
+            checked_at_unix_ms,
+        }),
+    })
+}
+
+/// Nested groups under `root`, children before parents (post-order).
+pub(super) fn collect_nested_groups(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    root: &GroupDef,
+) -> Vec<GroupDef> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for member in root.members.iter().chain(root.default_member.iter()) {
+        collect_nested_groups_into(table, state, member, &mut out, &mut seen, 0);
+    }
+    out
+}
+
+pub(super) fn collect_nested_groups_into(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    name: &str,
+    out: &mut Vec<GroupDef>,
+    seen: &mut HashSet<String>,
+    depth: u8,
+) {
+    if depth > MAX_POLICY_CHAIN_HOPS {
+        return;
+    }
+    let Some(group) = table.find_group(name) else {
+        return;
+    };
+    let key = group.name.to_ascii_lowercase();
+    if !seen.insert(key) {
+        return;
+    }
+    if matches!(
+        group.kind,
+        GroupKind::Select | GroupKind::Subnet | GroupKind::Other
+    ) {
+        if let Some(member) = current_probe_choice(group, state) {
+            collect_nested_groups_into(table, state, &member, out, seen, depth.saturating_add(1));
+        }
+    } else {
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            collect_nested_groups_into(table, state, member, out, seen, depth.saturating_add(1));
+        }
+    }
+    out.push(group.clone());
+}
+
+pub(super) fn group_has_probe_samples(group: &GroupDef, state: &GroupRuntimeState) -> bool {
+    group.members.iter().any(|member| {
+        state
+            .health
+            .get(&health_key(&group.name, member))
+            .is_some_and(|health| health.checked_at.is_some())
+    })
+}
+
+/// Pick the best member for smart reselection from probe health.
+/// Returns `None` when no member has a real probe sample yet.
+pub(super) fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
+    let mut scored: Vec<(u64, &str)> = Vec::new();
+    let mut alive_without_rtt: Vec<&str> = Vec::new();
+    let mut any_checked = false;
+    for member in &group.members {
+        let health = state.health.get(&health_key(&group.name, member));
+        if let Some(snapshot) = health.and_then(|health| health.last_probe.as_ref()) {
+            any_checked = true;
+            if !snapshot.ok {
+                continue;
+            }
+            if let Some(rtt) = snapshot.latency_ms {
+                let priority = group.smart_priority_adjustment(member);
+                let adjusted = ((rtt as f64) * priority).round() as u64;
+                scored.push((adjusted, member.as_str()));
+            } else {
+                alive_without_rtt.push(member.as_str());
+            }
+            continue;
+        }
+        match health {
+            Some(h) if h.checked_at.is_some() && !h.alive => {
+                any_checked = true;
+            }
+            Some(h) if h.checked_at.is_some() && h.rtt_ms.is_some() => {
+                any_checked = true;
+                let priority = group.smart_priority_adjustment(member);
+                let rtt = h.rtt_ms.unwrap_or(u64::MAX);
+                let adjusted = ((rtt as f64) * priority).round() as u64;
+                scored.push((adjusted, member.as_str()));
+            }
+            Some(h) if h.checked_at.is_some() => {
+                any_checked = true;
+                if h.alive {
+                    alive_without_rtt.push(member.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any_checked {
+        return None;
+    }
+    scored.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    scored
+        .first()
+        .map(|(_, member)| (*member).to_string())
+        .or_else(|| {
+            alive_without_rtt
+                .first()
+                .map(|member| (*member).to_string())
+        })
+        .or_else(|| group.members.first().cloned())
+}
+
+/// Flat global leaf pool: up to [`GROUP_PROBE_CONCURRENCY`] probes in flight.
+///
+/// When `on_result` is set it is invoked as each leaf finishes (unordered).
+pub(crate) async fn probe_leaves_pooled(
+    engine: &Arc<PolicyEngine>,
+    group: &Arc<GroupDef>,
+    leaves: Vec<String>,
+    resolver: Option<Arc<DnsResolver>>,
+    mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
+) -> Result<Vec<GroupProbeResult>> {
+    if leaves.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut pending = leaves.into_iter().enumerate();
+    let mut probes = tokio::task::JoinSet::new();
+    let mut indexed_results = Vec::new();
+
+    for _ in 0..GROUP_PROBE_CONCURRENCY {
+        let Some((index, member)) = pending.next() else {
+            break;
+        };
+        spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
+    }
+
+    while let Some(joined) = probes.join_next().await {
+        let (index, result) =
+            joined.map_err(|error| anyhow::anyhow!("group probe task failed: {error}"))?;
+        if let Some(cb) = on_result.as_mut() {
+            cb(result.clone());
+        }
+        indexed_results.push((index, result));
+        if let Some((index, member)) = pending.next() {
+            spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
+        }
+    }
+
+    indexed_results.sort_by_key(|(index, _)| *index);
+    Ok(indexed_results
+        .into_iter()
+        .map(|(_, result)| result)
+        .collect())
+}
+
+fn spawn_indexed_probe(
+    probes: &mut tokio::task::JoinSet<(usize, GroupProbeResult)>,
+    engine: &Arc<PolicyEngine>,
+    group: &Arc<GroupDef>,
+    index: usize,
+    member: String,
+    resolver: Option<Arc<DnsResolver>>,
+) {
+    let engine = Arc::clone(engine);
+    let group = Arc::clone(group);
+    probes.spawn(async move {
+        let started = Instant::now();
+        let (outcome, udp) = engine
+            .probe_member_health(group.as_ref(), &member, resolver)
+            .await;
+        let result = match outcome {
+            Ok(latency_ms) => GroupProbeResult {
+                member,
+                ok: true,
+                latency_ms: Some(latency_ms),
+                error: None,
+                udp,
+            },
+            Err(error) => GroupProbeResult {
+                member,
+                ok: false,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                error: Some(probe_error_detail(&error)),
+                udp,
+            },
+        };
+        (index, result)
+    });
+}
+
+pub(super) fn probe_error_detail(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
+}
+
+pub(super) fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(super) fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+pub(super) fn instant_from_unix_ms(saved: u64, now: Instant, now_unix_ms: u64) -> Option<Instant> {
+    now.checked_sub(Duration::from_millis(now_unix_ms.saturating_sub(saved)))
+}
+
+pub(super) fn unix_ms_for_instant(at: Instant, now: Instant, now_unix_ms: u64) -> u64 {
+    now_unix_ms.saturating_sub(now.saturating_duration_since(at).as_millis() as u64)
+}
+
+pub(super) fn configured_group_member<'a>(group: &'a GroupDef, member: &str) -> Option<&'a str> {
+    group
+        .members
+        .iter()
+        .chain(group.default_member.iter())
+        .find(|candidate| candidate.eq_ignore_ascii_case(member))
+        .map(String::as_str)
+}
+
+pub(super) fn restore_group_choice(
+    choices: &mut HashMap<String, String>,
+    group: &GroupDef,
+    saved: Option<&str>,
+) {
+    if let Some(member) = saved.and_then(|member| configured_group_member(group, member)) {
+        choices.insert(group.name.clone(), member.to_string());
+    }
+}
+
+pub(super) fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSource {
+    match value {
+        "linux-tcp-info" => TcpRetransmissionSource::LinuxTcpInfo,
+        "unsupported-platform" => TcpRetransmissionSource::UnsupportedPlatform,
+        "unsupported-transport" => TcpRetransmissionSource::UnsupportedTransport,
+        "sampling-error" => TcpRetransmissionSource::SamplingError,
+        _ => TcpRetransmissionSource::NotObserved,
+    }
+}
+
+pub(super) fn health_key(group: &str, member: &str) -> String {
+    format!("{group}\\0{member}")
+}
+
+pub(super) fn resolve_member_probe_snapshot(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    group: &GroupDef,
+    member: &str,
+    visited: &mut HashSet<String>,
+    depth: u8,
+) -> Option<GroupProbeSnapshot> {
+    if let Some(snapshot) = state
+        .health
+        .get(&health_key(&group.name, member))
+        .and_then(|health| health.last_probe.clone())
+    {
+        return Some(snapshot);
+    }
+    if depth >= MAX_POLICY_CHAIN_HOPS {
+        return None;
+    }
+
+    let nested = table.find_group(member)?;
+    let identity = policy_identity_key(&nested.name);
+    if !visited.insert(identity.clone()) {
+        return None;
+    }
+
+    if let Some(selected) = current_probe_choice(nested, state)
+        && let Some(snapshot) = resolve_member_probe_snapshot(
+            table,
+            state,
+            nested,
+            &selected,
+            visited,
+            depth.saturating_add(1),
+        )
+    {
+        visited.remove(&identity);
+        return Some(snapshot);
+    }
+
+    let mut best = None;
+    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
+        let Some(snapshot) = resolve_member_probe_snapshot(
+            table,
+            state,
+            nested,
+            candidate,
+            visited,
+            depth.saturating_add(1),
+        ) else {
+            continue;
+        };
+        if probe_snapshot_is_better(best.as_ref(), &snapshot) {
+            best = Some(snapshot);
+        }
+    }
+    visited.remove(&identity);
+    best
+}
+
+pub(super) fn resolve_member_udp_probe_snapshot(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    group: &GroupDef,
+    member: &str,
+    visited: &mut HashSet<String>,
+    depth: u8,
+) -> Option<GroupUdpProbeSnapshot> {
+    if let Some(snapshot) = state
+        .health
+        .get(&health_key(&group.name, member))
+        .and_then(|health| health.last_udp_probe.clone())
+    {
+        return Some(snapshot);
+    }
+    if depth >= MAX_POLICY_CHAIN_HOPS {
+        return None;
+    }
+
+    let nested = table.find_group(member)?;
+    let identity = policy_identity_key(&nested.name);
+    if !visited.insert(identity.clone()) {
+        return None;
+    }
+    if let Some(selected) = current_probe_choice(nested, state)
+        && let Some(snapshot) = resolve_member_udp_probe_snapshot(
+            table,
+            state,
+            nested,
+            &selected,
+            visited,
+            depth.saturating_add(1),
+        )
+    {
+        visited.remove(&identity);
+        return Some(snapshot);
+    }
+
+    let mut best = None;
+    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
+        let Some(snapshot) = resolve_member_udp_probe_snapshot(
+            table,
+            state,
+            nested,
+            candidate,
+            visited,
+            depth.saturating_add(1),
+        ) else {
+            continue;
+        };
+        if udp_probe_snapshot_is_better(best.as_ref(), &snapshot) {
+            best = Some(snapshot);
+        }
+    }
+    visited.remove(&identity);
+    best
+}
+
+fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
+    if let Some(selected) = state.selected.get(&group.name) {
+        return Some(selected.clone());
+    }
+    match group.kind {
+        GroupKind::Select | GroupKind::Other => group
+            .default_member
+            .clone()
+            .or_else(|| group.members.first().cloned()),
+        GroupKind::Subnet => subnet_group_member(group),
+        GroupKind::Fallback => group
+            .members
+            .iter()
+            .find(|member| {
+                state
+                    .health
+                    .get(&health_key(&group.name, member))
+                    .is_none_or(|health| health.alive)
+            })
+            .cloned()
+            .or_else(|| group.members.first().cloned())
+            .or_else(|| group.default_member.clone()),
+        GroupKind::UrlTest => url_test_order(group, state)
+            .into_iter()
+            .next()
+            .or_else(|| group.default_member.clone()),
+        GroupKind::Smart => state
+            .smart_last_selected
+            .get(&group.name)
+            .cloned()
+            .or_else(|| group.members.first().cloned())
+            .or_else(|| group.default_member.clone()),
+        GroupKind::LoadBalance => None,
+    }
+}
+
+fn probe_snapshot_is_better(
+    current: Option<&GroupProbeSnapshot>,
+    candidate: &GroupProbeSnapshot,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match (current.ok, candidate.ok) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => {
+            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
+        }
+        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
+    }
+}
+
+fn udp_probe_snapshot_is_better(
+    current: Option<&GroupUdpProbeSnapshot>,
+    candidate: &GroupUdpProbeSnapshot,
+) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match (current.ok, candidate.ok) {
+        (false, true) => true,
+        (true, false) => false,
+        (true, true) => {
+            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
+        }
+        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
+    }
+}
+
+pub(super) fn migrate_group_choice(
+    previous_choices: &HashMap<String, String>,
+    choices: &mut HashMap<String, String>,
+    previous_group: &GroupDef,
+    group: &GroupDef,
+) {
+    let Some(previous_choice) = previous_choices.get(&previous_group.name) else {
+        return;
+    };
+    let Some(choice) = group
+        .members
+        .iter()
+        .chain(group.default_member.iter())
+        .find(|candidate| candidate.eq_ignore_ascii_case(previous_choice))
+    else {
+        return;
+    };
+    choices.insert(group.name.clone(), choice.clone());
+}
+
+pub(super) fn probe_test_url<'a>(leaf: &'a LeafPolicy, global: &'a str) -> &'a str {
+    leaf.test_url.as_deref().unwrap_or(global)
+}
+
+pub(super) fn uses_native_tailscale_probe(leaf: &LeafPolicy) -> bool {
+    matches!(
+        &leaf.outbound,
+        Outbound::Tailscale(config) if leaf.test_url.is_none() && config.uses_native_probe()
+    )
+}
+
+pub(super) fn uses_native_wireguard_probe(leaf: &LeafPolicy) -> bool {
+    matches!(
+        &leaf.outbound,
+        Outbound::WireGuard(config) if leaf.test_url.is_none() && config.uses_native_probe()
+    )
+}
+
+pub(super) fn probe_timeout(leaf: &LeafPolicy, global: Duration) -> Duration {
+    // Group `timeout=` filters candidates by their measured score; it never
+    // changes the wall-clock budget of an individual probe.
+    leaf.test_timeout.unwrap_or(global)
+}
+
+pub(super) fn fnv_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub(super) fn choose_random_load_balance_member(
+    pool: &[String],
+    mut sample_index: impl FnMut(usize) -> usize,
+) -> Option<String> {
+    if pool.is_empty() {
+        return None;
+    }
+    let index = sample_index(pool.len());
+    debug_assert!(
+        index < pool.len(),
+        "random source returned an invalid index"
+    );
+    pool.get(index).cloned()
+}
+
+/// Probe through the same policy resolution path as real traffic, including
+/// nested groups and `underlying-proxy`. A direct HTTP proxy keeps its native
+/// absolute-form request behavior for plain HTTP test URLs.
+///
+/// Timing matches Surge `SGProxyTest` standard URL test (policy list /
+/// “重新测速”), recovered from 6.8.0:
+///
+/// 1. Dial/TLS/protocol handshake (connector setup) — **not** scored.
+/// 2. **First** `HEAD` on the ready connector (warm-up / `round-one-total`).
+/// 3. If the response allows keep-alive reuse → **“Start second test”**:
+///    second `HEAD` on the same stream; score = that exchange only.
+/// 4. If reuse is impossible → fall back to the first HEAD timing (Surge also
+///    warns the result is inaccurate without reuse).
+/// 5. Any HTTP status counts; floor 1 ms.
+///
+/// See `docs/notes/024-proxy-test-rtt-alignment.md`.
+pub(super) async fn probe_policy_url(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    if engine
+        .table
+        .find_leaf(policy)
+        .is_some_and(|leaf| leaf.outbound.is_reject())
+    {
+        bail!("reject");
+    }
+    probe_policy_without_group(engine, policy, test_url, resolver).await
+}
+
+pub(super) async fn probe_policy_without_group(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let resolved_addresses = resolver.clone().map_or_else(
+        || ResolvedAddresses::Unresolved,
+        ResolvedAddresses::deferred,
+    );
+    let (mut stream, forward) = if is_https_url {
+        let stream = engine
+            .dial_with_resolution(
+                policy,
+                &host,
+                port,
+                resolved_addresses,
+                resolver.clone(),
+                None,
+            )
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (stream, None)
+    } else {
+        let dial = engine
+            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { test_url } else { &path };
+    let req = build_probe_request(target, &host, forward.as_ref());
+    let round1_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let round1_headers = read_http_response_headers(&mut stream).await?;
+    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
+    if !response_allows_connection_reuse(&round1_headers) {
+        return Ok(round1_ms);
+    }
+    let round2_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let _ = read_http_response_headers(&mut stream).await?;
+    Ok((round2_start.elapsed().as_millis() as u64).max(1))
+}
+
+pub(super) async fn probe_policy(
+    engine: &Arc<PolicyEngine>,
+    group: &GroupDef,
+    policy: &str,
+    test_url: &str,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let resolved_addresses = resolver.clone().map_or_else(
+        || ResolvedAddresses::Unresolved,
+        ResolvedAddresses::deferred,
+    );
+    let group_underlying = group
+        .members
+        .iter()
+        .any(|member| member.eq_ignore_ascii_case(policy))
+        .then_some(group.underlying.as_deref())
+        .flatten();
+    // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
+    let (mut stream, forward) = if is_https_url {
+        let stream = if group_underlying.is_some() {
+            engine
+                .dial_group_member(
+                    policy,
+                    group_underlying,
+                    &host,
+                    port,
+                    vec![group.name.clone()],
+                    DialContext {
+                        target_addresses: resolved_addresses,
+                        probe_resolver: resolver.clone(),
+                        proxy_target: None,
+                        group_underlying: None,
+                    },
+                )
+                .await
+        } else {
+            engine
+                .dial_with_resolution(
+                    policy,
+                    &host,
+                    port,
+                    resolved_addresses,
+                    resolver.clone(),
+                    None,
+                )
+                .await
+        };
+        (
+            stream.with_context(|| format!("probe policy `{policy}`"))?,
+            None,
+        )
+    } else {
+        let dial = if group_underlying.is_some() {
+            engine
+                .dial_http_group_member(
+                    policy,
+                    group_underlying,
+                    &host,
+                    port,
+                    vec![group.name.clone()],
+                    DialContext {
+                        target_addresses: resolved_addresses,
+                        probe_resolver: resolver,
+                        proxy_target: None,
+                        group_underlying: None,
+                    },
+                )
+                .await
+        } else {
+            engine
+                .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
+                .await
+        }
+        .with_context(|| format!("probe policy `{policy}`"))?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { test_url } else { &path };
+    let req = build_probe_request(target, &host, forward.as_ref());
+
+    // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
+    let round1_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let round1_headers = read_http_response_headers(&mut stream).await?;
+    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
+    if !response_allows_connection_reuse(&round1_headers) {
+        debug!(%policy, "probe: no keep-alive after first HEAD; using round-1 RTT");
+        return Ok(round1_ms);
+    }
+
+    // Round 2: Surge "Start second test" on the reused connector — reported score.
+    // Bound reuse tightly: some tunnels advertise keep-alive but hang on a second
+    // request; burning the whole test-timeout would mark a healthy node dead.
+    let round2_budget = Duration::from_millis(round1_ms.saturating_mul(5).clamp(800, 5_000));
+    let round2 = timeout(round2_budget, async {
+        let started = Instant::now();
+        stream.write_all(req.as_bytes()).await?;
+        let _ = stream.flush().await;
+        read_http_response_headers(&mut stream).await?;
+        Ok::<u64, anyhow::Error>((started.elapsed().as_millis() as u64).max(1))
+    })
+    .await;
+    match round2 {
+        Ok(Ok(ms)) => Ok(ms),
+        Ok(Err(error)) => {
+            debug!(%policy, %error, "probe: second HEAD failed; using round-1 RTT");
+            Ok(round1_ms)
+        }
+        Err(_) => {
+            debug!(
+                %policy,
+                round1_ms,
+                budget_ms = round2_budget.as_millis(),
+                "probe: second HEAD timed out; using round-1 RTT"
+            );
+            Ok(round1_ms)
+        }
+    }
+}
+
+pub(super) async fn probe_udp_policy(
+    engine: &Arc<PolicyEngine>,
+    group: &GroupDef,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    probe_udp_policy_at_port(
+        engine,
+        Some(group),
+        policy,
+        target,
+        53,
+        probe_timeout,
+        resolver,
+    )
+    .await
+}
+
+pub(super) async fn probe_udp_policy_at_port(
+    engine: &Arc<PolicyEngine>,
+    group: Option<&GroupDef>,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    server_port: u16,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let server = target.server.to_string();
+    let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
+    let override_leaf = group.and_then(|group| {
+        group
+            .members
+            .iter()
+            .any(|member| member.eq_ignore_ascii_case(policy))
+            .then(|| engine.concrete_member_with_underlying(policy, group.underlying.as_deref()))
+            .flatten()
+            .map(|leaf| (group.name.clone(), leaf))
+    });
+    let datagram = if let Some((group_name, (leaf_name, leaf))) = override_leaf {
+        crate::runtime::udp_relay::open_leaf_probe_datagram(
+            engine,
+            &leaf_name,
+            leaf,
+            vec![group_name],
+            probe_timeout,
+            engine.dial_options(),
+            resolver,
+        )
+        .await
+    } else {
+        crate::runtime::udp_relay::open_policy_probe_datagram(
+            engine,
+            policy,
+            &server,
+            Vec::new(),
+            probe_timeout,
+            engine.dial_options(),
+            resolver,
+        )
+        .await
+    };
+    let mut datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
+
+    let started = Instant::now();
+    datagram
+        .send(server, server_port, query.clone())
+        .await
+        .with_context(|| format!("send UDP DNS probe through policy `{policy}`"))?;
+    loop {
+        let (_, port, response) = datagram
+            .recv()
+            .await
+            .with_context(|| format!("receive UDP DNS probe through policy `{policy}`"))?;
+        if port != server_port {
+            continue;
+        }
+        crate::runtime::dns::validate_probe_response(&query, &response)
+            .with_context(|| format!("invalid UDP DNS response through policy `{policy}`"))?;
+        return Ok((started.elapsed().as_millis() as u64).max(1));
+    }
+}
+
+pub(super) fn build_probe_request(
+    target: &str,
+    host: &str,
+    forward: Option<&HttpForwardMetadata>,
+) -> String {
+    let configured_headers = forward.map_or(&[][..], |forward| forward.headers.as_slice());
+    let replaces = |name: &str| {
+        configured_headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(name))
+    };
+    // Surge binary CFStrings: `HEAD %@ HTTP/1.1\r\n`, `Host: %@\r\n`,
+    // `Accept: */*\r\n`, `Connection: keep-alive\r\n`.
+    let mut req = format!("HEAD {target} HTTP/1.1\r\n");
+    if !replaces("host") {
+        req.push_str(&format!("Host: {host}\r\n"));
+    }
+    if !replaces("user-agent") {
+        // Keep a short UA; Surge uses CFNetwork on Apple platforms.
+        req.push_str("User-Agent: Surge iOS/3020\r\n");
+    }
+    if !replaces("accept") {
+        req.push_str("Accept: */*\r\n");
+    }
+    if !replaces("connection") {
+        req.push_str("Connection: keep-alive\r\n");
+    }
+    if !replaces("proxy-authorization")
+        && let Some(forward) = forward
+        && let (Some(u), Some(p)) = (forward.username.as_deref(), forward.password.as_deref())
+    {
+        // reuse outbound base64 via simple inline
+        let token = {
+            use crate::runtime::outbound::base64_encode_basic;
+            base64_encode_basic(&format!("{u}:{p}"))
+        };
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    for header in configured_headers {
+        req.push_str(&header.name);
+        req.push_str(": ");
+        req.push_str(&header.value);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    req
+}
+
+/// Read a full HTTP/1.x response header block (through CRLFCRLF) and validate
+/// the status line. Required so keep-alive reuse can issue a second HEAD.
+pub(super) async fn read_http_response_headers<S>(stream: &mut S) -> Result<String>
+where
+    S: AsyncRead + Unpin,
+{
+    const MAX_HEADERS: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte).await?;
+        if read == 0 {
+            bail!("probe response ended before complete headers");
+        }
+        buf.push(byte[0]);
+        if buf.len() > MAX_HEADERS {
+            bail!("probe HTTP headers too large");
+        }
+        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+        // Also accept bare LF-separated headers from lenient test servers.
+        if buf.len() >= 2 && &buf[buf.len() - 2..] == b"\n\n" {
+            break;
+        }
+    }
+    let headers = String::from_utf8(buf).context("probe headers are not UTF-8")?;
+    let status_line = headers
+        .lines()
+        .next()
+        .context("probe response missing status line")?;
+    validate_http_status_line(status_line)?;
+    Ok(headers)
+}
+
+/// Whether the origin/proxy response permits a second HEAD on the same stream.
+/// Surge only starts the scored second test when connection reuse is available.
+pub(super) fn response_allows_connection_reuse(headers: &str) -> bool {
+    let mut connection_close = false;
+    let mut http10 = false;
+    for (idx, line) in headers.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if idx == 0 {
+            http10 = line.starts_with("HTTP/1.0");
+            continue;
+        }
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("connection")
+        {
+            let value = value.trim();
+            if value.eq_ignore_ascii_case("close") {
+                connection_close = true;
+            }
+            // explicit keep-alive always allows reuse when not close
+            if value.eq_ignore_ascii_case("keep-alive") {
+                return true;
+            }
+        }
+    }
+    // HTTP/1.1 defaults to persistent connections unless Connection: close.
+    !connection_close && !http10
+}
+
+pub(super) fn validate_http_status_line(line: &str) -> Result<()> {
+    let mut parts = line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let version = parts.next().context("probe status line missing version")?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        bail!("invalid probe HTTP version `{version}`");
+    }
+    let raw_status = parts.next().context("probe status line missing status")?;
+    if raw_status.len() != 3 || !raw_status.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid probe HTTP status `{raw_status}`");
+    }
+    // Parse for shape only. Surge accepts any HTTP response, including errors:
+    // "The test only cares about whether receiving a response data, even if
+    // the response is an HTTP error."
+    let _status: u16 = raw_status.parse()?;
+    Ok(())
+}
+
+pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
+    let url = url.trim();
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        ("http", url)
+    };
+    let is_https = scheme == "https";
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some((h, p)) = hostport.rsplit_once(':')
+        && p.chars().all(|c| c.is_ascii_digit())
+    {
+        return Ok((
+            h.to_string(),
+            p.parse().unwrap_or(default_port),
+            path.to_string(),
+            is_https,
+        ));
+    }
+    Ok((
+        hostport.to_string(),
+        default_port,
+        path.to_string(),
+        is_https,
+    ))
+}
