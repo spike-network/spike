@@ -29,9 +29,10 @@ use crate::profile::{
     Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
+use crate::runtime::capture::tproxy::TproxyUdpReplyPool;
 #[cfg(target_os = "linux")]
 use crate::runtime::capture::tproxy::{
-    recv_tproxy_udp, send_tproxy_udp_reply, send_udp_reply_from, set_bool_socket_option,
+    recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option,
 };
 use crate::runtime::control::client::ControlDnsStep;
 use crate::runtime::domain_pattern::DomainWildcardPattern;
@@ -1611,6 +1612,7 @@ async fn run_hijack_udp(
         .local_addr()
         .context("read hijack-dns UDP listener address")?
         .port();
+    let transparent_reply_pool = Arc::new(TproxyUdpReplyPool::default());
     let sock = Arc::new(sock);
     let mut buf = vec![0u8; MAX_DNS_MESSAGE_SIZE];
     let mut tasks = tokio::task::JoinSet::new();
@@ -1632,6 +1634,7 @@ async fn run_hijack_udp(
                 };
                 let resolver = Arc::clone(&resolver);
                 let sock = Arc::clone(&sock);
+                let transparent_reply_pool = Arc::clone(&transparent_reply_pool);
                 tasks.spawn(
                     async move {
                         let _permit = permit;
@@ -1647,6 +1650,7 @@ async fn run_hijack_udp(
                                 if let Err(error) = send_hijack_udp_response(
                                     &sock,
                                     listener_port,
+                                    &transparent_reply_pool,
                                     local_destination,
                                     peer,
                                     &resp,
@@ -1713,6 +1717,7 @@ async fn recv_hijack_udp(
 async fn send_hijack_udp_response(
     socket: &UdpSocket,
     listener_port: u16,
+    transparent_reply_pool: &TproxyUdpReplyPool,
     destination: Option<HijackUdpDestination>,
     peer: SocketAddr,
     response: &[u8],
@@ -1722,13 +1727,20 @@ async fn send_hijack_udp_response(
     {
         let destination = destination.context("hijack DNS UDP response omitted its destination")?;
         if transparent {
-            return send_tproxy_udp_reply(destination.original, peer, response).await;
+            return transparent_reply_pool
+                .send(destination.original, peer, response)
+                .await;
         }
         return send_udp_reply_from(socket, listener_port, destination.local, peer, response).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (listener_port, destination, transparent);
+        let _ = (
+            listener_port,
+            transparent_reply_pool,
+            destination,
+            transparent,
+        );
         socket.send_to(response, peer).await?;
         Ok(())
     }

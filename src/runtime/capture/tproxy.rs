@@ -5,12 +5,16 @@ use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
 use crate::runtime::dns::has_wildcard_hijack_binds;
 use crate::runtime::general::GeneralSettings;
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 #[cfg(not(target_os = "linux"))]
 use anyhow::bail;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::net::IpAddr;
@@ -21,6 +25,8 @@ use std::net::{SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
 use tokio::net::{TcpListener, UdpSocket};
@@ -414,8 +420,17 @@ pub(crate) async fn recv_tproxy_udp(
 }
 
 pub(crate) struct TproxyUdpReplySocket {
-    source: SocketAddr,
+    #[cfg(target_os = "linux")]
+    socket: Arc<TproxyUdpSourceSocket>,
+    #[cfg(target_os = "linux")]
     client: SocketAddr,
+    #[cfg(not(target_os = "linux"))]
+    _private: (),
+}
+
+#[cfg(target_os = "linux")]
+struct TproxyUdpSourceSocket {
+    source: SocketAddr,
     socket: UdpSocket,
 }
 
@@ -432,60 +447,138 @@ impl TproxyUdpReplySocket {
                 source.is_ipv4() == client.is_ipv4(),
                 "transparent UDP reply source and client address families differ"
             );
-            let socket = transparent_socket(
-                if source.is_ipv4() {
-                    Domain::IPV4
-                } else {
-                    Domain::IPV6
-                },
-                Type::DGRAM,
-                Protocol::UDP,
-            )?;
-            socket
-                .set_reuse_port(true)
-                .context("set SO_REUSEPORT on transparent UDP reply socket")?;
-            socket
-                .bind(&SockAddr::from(source))
-                .with_context(|| format!("bind transparent UDP reply source {source}"))?;
-            let socket = UdpSocket::from_std(socket.into())
-                .context("register transparent UDP reply socket with Tokio")?;
             Ok(Self {
-                source,
+                socket: Arc::new(TproxyUdpSourceSocket::bind(source)?),
                 client,
-                socket,
             })
         }
     }
 
     pub(crate) async fn send(&self, payload: &[u8]) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, payload);
+            bail!("TPROXY UDP is supported only on Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.socket.send_to(self.client, payload).await
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TproxyUdpSourceSocket {
+    fn bind(source: SocketAddr) -> Result<Self> {
+        let socket = transparent_socket(
+            if source.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            },
+            Type::DGRAM,
+            Protocol::UDP,
+        )?;
+        socket
+            .set_reuse_port(true)
+            .context("set SO_REUSEPORT on transparent UDP reply socket")?;
+        socket
+            .bind(&SockAddr::from(source))
+            .with_context(|| format!("bind transparent UDP reply source {source}"))?;
+        let socket = UdpSocket::from_std(socket.into())
+            .context("register transparent UDP reply socket with Tokio")?;
+        Ok(Self { source, socket })
+    }
+
+    async fn send_to(&self, client: SocketAddr, payload: &[u8]) -> Result<()> {
         self.socket
-            .send_to(payload, self.client)
+            .send_to(payload, client)
             .await
             .with_context(|| {
                 format!(
                     "send transparent UDP reply from {} to {}",
-                    self.source, self.client
+                    self.source, client
                 )
             })?;
         Ok(())
     }
 }
 
-pub(crate) async fn send_tproxy_udp_reply(
-    source: SocketAddr,
-    client: SocketAddr,
-    payload: &[u8],
-) -> Result<()> {
+#[cfg(target_os = "linux")]
+const MAX_TPROXY_UDP_REPLY_SOURCES: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct TproxyUdpReplyPool {
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (source, client, payload);
-        bail!("TPROXY UDP is supported only on Linux");
-    }
+    _private: (),
     #[cfg(target_os = "linux")]
-    {
-        TproxyUdpReplySocket::bind(source, client)?
-            .send(payload)
-            .await
+    state: Mutex<TproxyUdpReplyPoolState>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TproxyUdpReplyPoolState {
+    sequence: u64,
+    sockets: HashMap<SocketAddr, CachedTproxyUdpReplySocket>,
+}
+
+#[cfg(target_os = "linux")]
+struct CachedTproxyUdpReplySocket {
+    socket: Arc<TproxyUdpSourceSocket>,
+    last_used: u64,
+}
+
+impl TproxyUdpReplyPool {
+    pub(crate) async fn send(
+        &self,
+        source: SocketAddr,
+        client: SocketAddr,
+        payload: &[u8],
+    ) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, client, payload);
+            bail!("TPROXY UDP is supported only on Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(
+                source.is_ipv4() == client.is_ipv4(),
+                "transparent UDP reply source and client address families differ"
+            );
+            let socket = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.sequence = state.sequence.saturating_add(1);
+                let sequence = state.sequence;
+                if let Some(cached) = state.sockets.get_mut(&source) {
+                    cached.last_used = sequence;
+                    Arc::clone(&cached.socket)
+                } else {
+                    if state.sockets.len() >= MAX_TPROXY_UDP_REPLY_SOURCES
+                        && let Some(oldest) = state
+                            .sockets
+                            .iter()
+                            .min_by_key(|(_, cached)| cached.last_used)
+                            .map(|(source, _)| *source)
+                    {
+                        state.sockets.remove(&oldest);
+                    }
+                    let socket = Arc::new(TproxyUdpSourceSocket::bind(source)?);
+                    state.sockets.insert(
+                        source,
+                        CachedTproxyUdpReplySocket {
+                            socket: Arc::clone(&socket),
+                            last_used: sequence,
+                        },
+                    );
+                    socket
+                }
+            };
+            socket.send_to(client, payload).await
+        }
     }
 }
 

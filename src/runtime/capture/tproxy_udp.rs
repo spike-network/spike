@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::capture::tproxy::{
-    TproxyUdpDatagram, TproxyUdpReplySocket, recv_tproxy_udp, send_tproxy_udp_reply,
+    TproxyUdpDatagram, TproxyUdpReplyPool, TproxyUdpReplySocket, recv_tproxy_udp,
 };
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, prune_closed_sessions, retire_closed_flow,
@@ -212,6 +212,7 @@ async fn run_manager(
     let mut establishing: JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)> = JoinSet::new();
     let mut reapers = JoinSet::new();
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
+    let dns_reply_pool = Arc::new(TproxyUdpReplyPool::default());
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
@@ -300,6 +301,7 @@ async fn run_manager(
                         }
                     };
                     let resolver = Arc::clone(&snapshot.dns);
+                    let reply_pool = Arc::clone(&dns_reply_pool);
                     reapers.spawn(async move {
                         let _permit = permit;
                         match crate::runtime::dns::answer_udp_query_for_client(
@@ -309,7 +311,7 @@ async fn run_manager(
                             datagram.source,
                         ).await {
                             Ok(Some(response)) => {
-                                if let Err(error) = send_tproxy_udp_reply(
+                                if let Err(error) = reply_pool.send(
                                     datagram.destination,
                                     datagram.source,
                                     &response,
