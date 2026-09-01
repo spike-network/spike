@@ -454,7 +454,7 @@ impl TproxyUdpReplySocket {
         }
     }
 
-    pub(crate) async fn send(&self, payload: &[u8]) -> Result<()> {
+    pub(crate) fn try_send(&self, payload: &[u8]) -> Result<bool> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (self, payload);
@@ -462,7 +462,22 @@ impl TproxyUdpReplySocket {
         }
         #[cfg(target_os = "linux")]
         {
-            self.socket.send_to(self.client, payload).await
+            match self.socket.socket.try_send_to(payload, self.client) {
+                Ok(written) if written == payload.len() => Ok(true),
+                Ok(written) => bail!(
+                    "short transparent UDP reply from {} to {}: wrote {written} of {} bytes",
+                    self.socket.source,
+                    self.client,
+                    payload.len()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+                Err(error) => Err(error).with_context(|| {
+                    format!(
+                        "send transparent UDP reply from {} to {}",
+                        self.socket.source, self.client
+                    )
+                }),
+            }
         }
     }
 }

@@ -522,16 +522,68 @@ impl UdpReplySink {
         match self {
             Self::Socks5 { socket, client } => {
                 let packet = encode_socks5_udp(host, port, payload);
-                socket.send_to(&packet, client).await?;
+                match socket.try_send_to(&packet, *client) {
+                    Ok(written) if written == packet.len() => {}
+                    Ok(written) => bail!(
+                        "short SOCKS5 UDP reply: wrote {written} of {} bytes",
+                        packet.len()
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        debug!(%host, port, "dropping SOCKS5 UDP reply because the socket is full");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             Self::Channel(sender) => {
-                sender
-                    .send((host.to_string(), port, payload.to_vec()))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("udp reply channel closed"))?;
+                match sender.try_send((host.to_string(), port, payload.to_vec())) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!(%host, port, "dropping UDP reply because the bounded channel is full");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        bail!("udp reply channel closed");
+                    }
+                }
             }
-            Self::Transparent(socket) => socket.send(payload).await?,
+            Self::Transparent(socket) => {
+                if !socket.try_send(payload)? {
+                    debug!(%host, port, "dropping transparent UDP reply because the socket is full");
+                }
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reply_sink_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_reply_channel_drops_without_blocking() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(("first.example.test".into(), 53, vec![1]))
+            .unwrap();
+        let sink = UdpReplySink::Channel(sender);
+
+        sink.send("second.example.test", 53, &[2]).await.unwrap();
+
+        assert_eq!(
+            receiver.recv().await.unwrap(),
+            ("first.example.test".into(), 53, vec![1])
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_reply_channel_remains_an_error() {
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let error = UdpReplySink::Channel(sender)
+            .send("closed.example.test", 53, &[1])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("channel closed"));
     }
 }
