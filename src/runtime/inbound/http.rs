@@ -1,5 +1,7 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
+mod origin_pool;
+
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
 use crate::runtime::http_inspect::{
@@ -19,7 +21,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use origin_pool::MitmOriginPool;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;
@@ -37,7 +39,7 @@ const MAX_MITM_H2_STREAMS: usize = 32;
 type OriginRequestBody = UnsyncBoxBody<Bytes, io::Error>;
 type InspectOriginStream = BufferedStream<ActivityStream<AnyStream>>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct InspectOriginKey {
     host: String,
     port: u16,
@@ -48,7 +50,7 @@ struct InspectOriginKey {
     skip_cert_verify: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum InspectResolvedAddressesKey {
     Unresolved,
     Deferred(usize),
@@ -2578,15 +2580,28 @@ async fn mitm_h2_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let origin_pool = Arc::new(MitmOriginPool::new());
     let mut connection = h2::server::Builder::new()
         .max_concurrent_streams(MAX_MITM_H2_STREAMS as u32)
         .handshake::<_, bytes::Bytes>(tls)
         .await
         .context("MITM HTTP/2 handshake")?;
-    serve_mitm_h2_streams(&mut connection, |request, respond| async move {
-        if let Err(error) = handle_h2_stream(ctx, engine, request, respond, peer, host, port).await
-        {
-            warn!(%peer, %host, port, error = %error, "MITM HTTP/2 stream failed");
+    serve_mitm_h2_streams(&mut connection, |request, respond| {
+        let origin_pool = Arc::clone(&origin_pool);
+        async move {
+            if let Err(error) = handle_h2_stream(
+                ctx,
+                engine,
+                &origin_pool,
+                request,
+                respond,
+                peer,
+                (host, port),
+            )
+            .await
+            {
+                warn!(%peer, %host, port, error = %error, "MITM HTTP/2 stream failed");
+            }
         }
     })
     .await
@@ -2623,12 +2638,13 @@ where
 async fn handle_h2_stream(
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
+    origin_pool: &MitmOriginPool,
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
     peer: SocketAddr,
-    default_host: &str,
-    default_port: u16,
+    default_origin: (&str, u16),
 ) -> Result<()> {
+    let (default_host, default_port) = default_origin;
     let (parts, mut recv_body) = request.into_parts();
     let method = parts.method.as_str().to_string();
     if method.eq_ignore_ascii_case("CONNECT") {
@@ -2744,41 +2760,25 @@ async fn handle_h2_stream(
         .and_then(|value| split_host_port(value, dest_port).ok())
         .map(|(host, _)| host);
     let route = ctx.resolve_policy(meta).await;
-    let stream = engine
-        .dial_with_resolution(
-            &route.policy,
-            &dest_host,
-            dest_port,
-            route.resolved_addresses,
-            Some(Arc::clone(&ctx.dns)),
-            route.proxy_target,
-        )
-        .await?;
     let skip = ctx
         .http_inspect
         .mitm
         .as_ref()
         .is_some_and(|mitm| mitm.skip_server_cert_verify);
-    let (stream, negotiated) = crate::runtime::outbound::trojan::wrap_tls_stream_negotiated(
-        stream,
-        &dest_host,
-        Some(&dest_host),
-        skip,
-        &["h2".into(), "http/1.1".into()],
-    )
-    .await?;
-    let stream = ActivityStream::remote(stream, ctx.activity.clone());
-    let (origin_response, _driver) = if negotiated.as_deref() == Some(b"h2") {
-        fetch_origin_http2(
-            stream, &method, &dest_host, dest_port, &path, &headers, body,
-        )
-        .await?
-    } else {
-        fetch_origin_http1(
-            stream, &method, &dest_host, dest_port, &path, &headers, body,
-        )
-        .await?
+    let origin_key = InspectOriginKey {
+        host: dest_host.clone(),
+        port: dest_port,
+        policy: route.policy.clone(),
+        resolved_addresses: InspectResolvedAddressesKey::from_resolved(&route.resolved_addresses),
+        proxy_target: route.proxy_target,
+        tls: true,
+        skip_cert_verify: skip,
     };
+    let request =
+        build_hyper_origin_request(&method, &dest_host, dest_port, &path, &headers, body, true)?;
+    let origin_response = origin_pool
+        .send(ctx, engine, origin_key, route.resolved_addresses, request)
+        .await?;
     let (parts, mut origin_body) = origin_response.into_parts();
     let status = parts.status.as_u16();
     let fields = response_fields(&parts.headers);
@@ -2865,62 +2865,6 @@ async fn handle_h2_stream(
         )
         .await
     }
-}
-
-async fn fetch_origin_http1<S>(
-    stream: S,
-    method: &str,
-    dest_host: &str,
-    dest_port: u16,
-    path: &str,
-    headers: &ParsedRequestHeaders,
-    body: OriginRequestBody,
-) -> Result<(http::Response<hyper::body::Incoming>, AbortOnDrop)>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .handshake(TokioIo::new(stream))
-        .await
-        .context("MITM origin HTTP/1.1 handshake")?;
-    let driver = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let request =
-        build_hyper_origin_request(method, dest_host, dest_port, path, headers, body, false)?;
-    let response = sender
-        .send_request(request)
-        .await
-        .context("MITM origin HTTP/1.1 request")?;
-    Ok((response, driver))
-}
-
-async fn fetch_origin_http2<S>(
-    stream: S,
-    method: &str,
-    dest_host: &str,
-    dest_port: u16,
-    path: &str,
-    headers: &ParsedRequestHeaders,
-    body: OriginRequestBody,
-) -> Result<(http::Response<hyper::body::Incoming>, AbortOnDrop)>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .context("MITM origin HTTP/2 handshake")?;
-    let driver = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let request =
-        build_hyper_origin_request(method, dest_host, dest_port, path, headers, body, true)?;
-    let response = sender
-        .send_request(request)
-        .await
-        .context("MITM origin HTTP/2 request")?;
-    Ok((response, driver))
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);

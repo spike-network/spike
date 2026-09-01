@@ -700,6 +700,111 @@ async fn mitm_http2_origin_uses_h2_when_server_offers_it() {
 }
 
 #[tokio::test]
+async fn mitm_http2_reuses_origin_connection() {
+    spike_core::runtime::ensure_rustls_provider();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(origin_server_tls(&[b"h2"])));
+        let (socket, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(socket).await.unwrap();
+        let mut first = h2::server::handshake(tls).await.unwrap();
+        let (_, mut respond) = first.accept().await.unwrap().unwrap();
+        respond
+            .send_response(
+                http::Response::builder().status(200).body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        tokio::select! {
+            request = first.accept() => {
+                if let Some(Ok((_, mut respond))) = request {
+                    respond
+                        .send_response(http::Response::builder().status(200).body(()).unwrap(), true)
+                        .unwrap();
+                    let _ = tokio::time::timeout(Duration::from_millis(50), first.accept()).await;
+                    1usize
+                } else {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let tls = acceptor.accept(socket).await.unwrap();
+                    let mut second = h2::server::handshake(tls).await.unwrap();
+                    let (_, mut respond) = second.accept().await.unwrap().unwrap();
+                    respond
+                        .send_response(http::Response::builder().status(200).body(()).unwrap(), true)
+                        .unwrap();
+                    let _ = tokio::time::timeout(Duration::from_millis(50), second.accept()).await;
+                    2usize
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, _) = accepted.unwrap();
+                let tls = acceptor.accept(socket).await.unwrap();
+                let mut second = h2::server::handshake(tls).await.unwrap();
+                let (_, mut respond) = second.accept().await.unwrap().unwrap();
+                respond
+                    .send_response(http::Response::builder().status(200).body(()).unwrap(), true)
+                    .unwrap();
+                let _ = tokio::time::timeout(Duration::from_millis(50), second.accept()).await;
+                2usize
+            }
+        }
+    });
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = 127.0.0.1:0\nh2 = true\nskip-server-cert-verify = true\n\
+         ca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                origin.port(),
+                origin.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let established = read_http1_head(&mut client).await.unwrap();
+    assert!(established.contains("200 Connection Established"));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der)).unwrap();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = TlsConnector::from(Arc::new(tls));
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let tls = connector.connect(name, client).await.unwrap();
+    let (mut h2, connection) = h2::client::handshake(tls).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut responses = Vec::new();
+    for path in ["/one", "/two"] {
+        h2 = h2.ready().await.unwrap();
+        let request = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://127.0.0.1:{}{path}", origin.port()))
+            .body(())
+            .unwrap();
+        let (response, _) = h2.send_request(request, true).unwrap();
+        responses.push(response);
+    }
+    for response in responses {
+        let mut response = response.await.unwrap();
+        assert_eq!(response.status(), 200);
+        while response.body_mut().data().await.is_some() {}
+    }
+    assert_eq!(origin_task.await.unwrap(), 1);
+    driver.abort();
+}
+
+#[tokio::test]
 async fn mitm_http2_origin_falls_back_to_http1_without_h2() {
     spike_core::runtime::ensure_rustls_provider();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
