@@ -1,0 +1,1494 @@
+
+use super::*;
+use crate::profile::{ParseOptions, parse_str};
+
+#[test]
+fn builtin_reject_aliases_preserve_their_variant() {
+    let profile = parse_str(
+            "[Proxy]\nOff = reject\nSilent = reject-drop\nRetry = reject-no-drop\nPixel = reject-tinygif\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    for (name, expected) in [
+        ("Off", crate::runtime::reject::RejectPolicy::Reject),
+        ("Silent", crate::runtime::reject::RejectPolicy::Drop),
+        ("Retry", crate::runtime::reject::RejectPolicy::NoDrop),
+        ("Pixel", crate::runtime::reject::RejectPolicy::TinyGif),
+    ] {
+        assert!(matches!(
+            table.find_leaf(name).unwrap().outbound,
+            Outbound::Reject(actual) if actual == expected
+        ));
+    }
+}
+
+#[test]
+fn vmess_parsed() {
+    let leaf = leaf_from_proxy_body(
+            "vmess, 1.2.3.4, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, encrypt-method=auto, sni=www.example.com, skip-cert-verify=true",
+        )
+        .unwrap();
+    match leaf.outbound {
+        Outbound::Vmess {
+            server,
+            port,
+            uuid,
+            tls,
+            sni,
+            skip_cert_verify,
+            ..
+        } => {
+            assert_eq!(server, "1.2.3.4");
+            assert_eq!(port, 443);
+            assert!(uuid.contains("0233d11c"));
+            assert!(tls);
+            assert_eq!(sni.as_deref(), Some("www.example.com"));
+            assert!(skip_cert_verify);
+        }
+        _ => panic!("expected vmess"),
+    }
+}
+
+#[test]
+fn vmess_websocket_does_not_imply_tls_and_aead_is_opt_in() {
+    match outbound_from_proxy_body(
+            "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, vmess-aead=true",
+        )
+        .unwrap()
+        {
+            Outbound::Vmess { tls, ws, .. } => {
+                assert!(!tls);
+                assert!(ws);
+            }
+            _ => panic!("expected vmess"),
+        }
+
+    // vmess-aead=false selects the legacy alterId handshake.
+    match outbound_from_proxy_body(
+        "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=false",
+    )
+    .unwrap()
+    {
+        Outbound::Vmess { aead, .. } => assert!(!aead),
+        _ => panic!("expected vmess"),
+    }
+    // Omitted vmess-aead defaults to legacy (Surge semantics).
+    match outbound_from_proxy_body(
+        "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119",
+    )
+    .unwrap()
+    {
+        Outbound::Vmess { aead, .. } => assert!(!aead),
+        _ => panic!("expected vmess"),
+    }
+    assert!(
+        outbound_from_proxy_body(
+            "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, vmess-aead=maybe"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid boolean")
+    );
+}
+
+#[test]
+fn common_tls_parameters_are_parsed_and_dangerous_gaps_fail_closed() {
+    let fingerprint = "11:".repeat(31) + "11";
+    let outbound = outbound_from_proxy_body(&format!(
+        "https, proxy.example, 443, server-cert-fingerprint-sha256={fingerprint}, alpn=http/1.1"
+    ))
+    .unwrap();
+    match outbound {
+        Outbound::Http {
+            server_cert_fingerprint_sha256,
+            alpn,
+            ..
+        } => {
+            assert_eq!(server_cert_fingerprint_sha256, Some([0x11; 32]));
+            assert_eq!(alpn, ["http/1.1"]);
+        }
+        _ => panic!("expected HTTPS outbound"),
+    }
+
+    let outbound = outbound_from_proxy_body(
+            "https, proxy.example, 443, sni=cdn.example.com, server-cert-verify-name=origin.example.com",
+        )
+        .unwrap();
+    match outbound {
+        Outbound::Http {
+            sni,
+            server_cert_verify_name,
+            ..
+        } => {
+            assert_eq!(sni.as_deref(), Some("cdn.example.com"));
+            assert_eq!(
+                server_cert_verify_name.as_deref(),
+                Some("origin.example.com")
+            );
+        }
+        _ => panic!("expected HTTPS outbound"),
+    }
+
+    assert!(
+        outbound_from_proxy_body("https, proxy.example, 443, server-cert-fingerprint-sha256=abcd")
+            .unwrap_err()
+            .to_string()
+            .contains("must contain 32 bytes")
+    );
+    assert!(
+        outbound_from_proxy_body("https, proxy.example, 443, client-cert=my-cert")
+            .unwrap_err()
+            .to_string()
+            .contains("client-cert")
+    );
+    let shadow = leaf_from_proxy_body(
+            "snell, proxy.example, 443, psk=mock-secret, version=4, shadow-tls-password=mock-shadow-secret, shadow-tls-version=3, shadow-tls-sni=camouflage.example.test",
+        )
+        .unwrap();
+    assert_eq!(
+        shadow.shadow_tls.as_ref().unwrap().version(),
+        ShadowTlsVersion::V3
+    );
+    let debug = format!("{:?}", shadow.shadow_tls);
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("mock-shadow-secret"));
+    assert!(
+            leaf_from_proxy_body(
+                "snell, proxy.example, 443, psk=mock-secret, version=4, shadow-tls-password=mock-shadow-secret, shadow-tls-version=3"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("requires a hostname")
+        );
+    assert!(
+            leaf_from_proxy_body(
+                "hysteria2, proxy.example, 443, password=mock-secret, shadow-tls-password=mock-shadow-secret"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("no TCP proxy endpoint")
+        );
+}
+
+#[test]
+fn client_cert_loads_pkcs12_from_keystore_and_builds_tls_config() {
+    let encoded = test_client_pkcs12("mock-pass");
+    let profile = parse_str(
+            &format!(
+                "[Proxy]\nSecure = https, proxy.example.test, 443, skip-cert-verify=true, client-cert=Client Identity\n\
+                 [Keystore]\nClient Identity = base64={encoded}, password=mock-pass\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let identity = match &table.find_leaf("Secure").unwrap().outbound {
+        Outbound::Http {
+            client_identity: Some(identity),
+            ..
+        } => identity,
+        other => panic!("expected HTTPS client identity, got {other:?}"),
+    };
+    crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+        true,
+        None,
+        &[],
+        None,
+        false,
+        Some(identity),
+    )
+    .unwrap();
+    let debug = format!("{:?}", table.find_leaf("Secure").unwrap().outbound);
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains(&encoded));
+}
+
+#[test]
+fn client_cert_rejects_wrong_keystore_type_password_and_plain_transport() {
+    let encoded = test_client_pkcs12("mock-pass");
+    for (source, expected) in [
+        (
+            format!(
+                "[Proxy]\nSecure = https, proxy.example.test, 443, client-cert=Client\n\
+                     [Keystore]\nClient = type=openssh-private-key, base64={encoded}\n"
+            ),
+            "must reference a p12",
+        ),
+        (
+            format!(
+                "[Proxy]\nSecure = https, proxy.example.test, 443, client-cert=Client\n\
+                     [Keystore]\nClient = type=p12, base64={encoded}, password=wrong-pass\n"
+            ),
+            "PKCS#12 data or password is invalid",
+        ),
+        (
+            format!(
+                "[Proxy]\nPlain = http, proxy.example.test, 80, client-cert=Client\n\
+                     [Keystore]\nClient = type=p12, base64={encoded}, password=mock-pass\n"
+            ),
+            "only valid for a TLS or QUIC policy",
+        ),
+    ] {
+        let profile = parse_str(
+            &source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "unexpected error: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn ssh_password_and_private_key_profiles_build_runtime_outbounds() {
+    let password = outbound_from_proxy_body(
+        "ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, idle-timeout=45",
+    )
+    .unwrap();
+    match password {
+        Outbound::Ssh(config) => {
+            assert_eq!(config.username, "mock-user");
+            assert_eq!(config.idle_timeout, Duration::from_secs(45));
+            assert!(matches!(config.auth, SshAuth::Password(_)));
+            let debug = format!("{config:?}");
+            assert!(debug.contains("<redacted>"));
+            assert!(!debug.contains("mock-pass"));
+        }
+        other => panic!("expected SSH outbound, got {other:?}"),
+    }
+
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    );
+    let profile = parse_str(
+            &format!(
+                "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Client Key\n\
+                 [Keystore]\nClient Key = type=openssh-private-key, base64={encoded}\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    match &table.find_leaf("Secure Shell").unwrap().outbound {
+        Outbound::Ssh(config) => {
+            assert!(matches!(config.auth, SshAuth::PrivateKey(_)));
+            assert_eq!(config.idle_timeout, Duration::from_secs(180));
+        }
+        other => panic!("expected SSH outbound, got {other:?}"),
+    }
+}
+
+#[test]
+fn ssh_rejects_invalid_key_timeout_and_fingerprint_configuration() {
+    for (source, expected) in [
+        (
+            "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Missing\n",
+            "unknown keystore item",
+        ),
+        (
+            "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, private-key=Client\n[Keystore]\nClient = type=p12, base64=bW9jaw==, password=mock-pass\n",
+            "must reference an openssh-private-key",
+        ),
+        (
+            "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, idle-timeout=0\n",
+            "must be greater than zero",
+        ),
+        (
+            "[Proxy]\nSecure Shell = ssh, proxy.example.test, 22, username=mock-user, password=mock-pass, server-fingerprint=ssh-ed25519 invalid\n",
+            "invalid public key",
+        ),
+    ] {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "unexpected error: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn tuic_token_parsed() {
+    let leaf =
+        leaf_from_proxy_body("tuic, 1.2.3.4, 443, token=secret, alpn=h3, skip-cert-verify=true")
+            .unwrap();
+    match leaf.outbound {
+        Outbound::Tuic {
+            token,
+            alpn,
+            skip_cert_verify,
+            ..
+        } => {
+            assert_eq!(token.as_deref(), Some("secret"));
+            assert_eq!(alpn, vec!["h3".to_string()]);
+            assert!(skip_cert_verify);
+        }
+        _ => panic!("expected tuic"),
+    }
+
+    assert!(
+        outbound_from_proxy_body(
+            "tuic, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("requires token")
+    );
+    match outbound_from_proxy_body(
+        "tuic-v5, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret",
+    )
+    .unwrap()
+    {
+        Outbound::Tuic {
+            token,
+            uuid,
+            password,
+            ..
+        } => {
+            assert!(token.is_none());
+            assert!(uuid.is_some());
+            assert_eq!(password.as_deref(), Some("secret"));
+        }
+        _ => panic!("expected tuic-v5"),
+    }
+}
+
+#[test]
+fn hysteria2_parsed() {
+    let leaf = leaf_from_proxy_body(
+            "hysteria2, 1.2.3.4, 443, password=secret, skip-cert-verify=true, sni=www.example.com, port-hopping=28000;29000-29001, port-hopping-interval=15",
+        )
+        .unwrap();
+    match leaf.outbound {
+        Outbound::Hysteria2 {
+            server,
+            port,
+            password,
+            sni,
+            skip_cert_verify,
+            port_hopping,
+            ..
+        } => {
+            assert_eq!(server, "1.2.3.4");
+            assert_eq!(port, 443);
+            assert_eq!(password, "secret");
+            assert_eq!(sni.as_deref(), Some("www.example.com"));
+            assert!(skip_cert_verify);
+            let port_hopping = port_hopping.expect("port hopping");
+            assert_eq!(port_hopping.ports(), &[28000, 29000, 29001]);
+            assert_eq!(port_hopping.interval(), Duration::from_secs(15));
+        }
+        _ => panic!("expected hysteria2"),
+    }
+    let error = outbound_from_proxy_body(
+            "hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret, gecko-password=mock-secret",
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("mutually exclusive"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn quic_port_hopping_rejects_underlying_proxy() {
+    for body in [
+        "hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
+        "tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay",
+        "tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay",
+        "masque, proxy.example.test, 443, port-hopping=8443;9443, underlying-proxy=Relay",
+    ] {
+        let error = leaf_from_proxy_body(body).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot be combined"),
+            "{body}: {error:#}"
+        );
+    }
+    assert!(
+        leaf_from_proxy_body(
+            "hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443"
+        )
+        .is_ok()
+    );
+    assert!(
+        leaf_from_proxy_body("tuic, 192.0.2.1, 443, token=mock-token, underlying-proxy=Relay")
+            .is_ok()
+    );
+    assert!(
+        leaf_from_proxy_body("masque, proxy.example.test, 443, port-hopping=8443;9443").is_ok()
+    );
+    assert!(
+        leaf_from_proxy_body("masque, proxy.example.test, 443, underlying-proxy=Relay").is_ok()
+    );
+}
+
+#[test]
+fn anytls_parsed() {
+    let leaf =
+        leaf_from_proxy_body("anytls, example.com, 443, password=secret, skip-cert-verify=true")
+            .unwrap();
+    match leaf.outbound {
+        Outbound::AnyTls {
+            server,
+            port,
+            password,
+            skip_cert_verify,
+            reuse,
+            ..
+        } => {
+            assert_eq!(server, "example.com");
+            assert_eq!(port, 443);
+            assert_eq!(password, "secret");
+            assert!(skip_cert_verify);
+            assert!(reuse);
+        }
+        _ => panic!("expected anytls"),
+    }
+
+    match outbound_from_proxy_body("anytls, example.com, 443, password=secret, reuse=false")
+        .unwrap()
+    {
+        Outbound::AnyTls { reuse, .. } => assert!(!reuse),
+        _ => panic!("expected anytls"),
+    }
+}
+
+#[test]
+fn snell_parsed() {
+    let leaf = leaf_from_proxy_body(
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage, udp-port=11281",
+        )
+        .unwrap();
+    match leaf.outbound {
+        Outbound::Snell {
+            server,
+            port,
+            udp_port,
+            psk,
+            version,
+            reuse,
+            obfs,
+            obfs_host,
+            obfs_uri,
+        } => {
+            assert_eq!(server, "1.2.3.4");
+            assert_eq!(port, 11280);
+            assert_eq!(udp_port, Some(11281));
+            assert_eq!(psk, "secret");
+            assert_eq!(version, 4);
+            assert!(reuse);
+            assert_eq!(obfs.as_deref(), Some("http"));
+            assert_eq!(obfs_host.as_deref(), Some("cdn.example.com"));
+            assert_eq!(obfs_uri.as_deref(), Some("/camouflage"));
+        }
+        _ => panic!("expected snell"),
+    }
+
+    assert!(matches!(
+        outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=5").unwrap(),
+        Outbound::Snell { version: 5, .. }
+    ));
+    assert!(matches!(
+        outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret").unwrap(),
+        Outbound::Snell {
+            version: 1,
+            reuse: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn snell_rejects_incompatible_versions_and_options() {
+    // Surge allows v5+reuse; Spike runtime shares the v4/v5 wire path.
+    let v5_reuse =
+        outbound_from_proxy_body("snell, 1.2.3.4, 11280, psk=secret, version=5, reuse=true")
+            .unwrap();
+    assert!(matches!(
+        v5_reuse,
+        Outbound::Snell {
+            version: 5,
+            reuse: true,
+            ..
+        }
+    ));
+
+    // v6 resolves to the SnellV6 outbound with mode/user-key.
+    let v6 = outbound_from_proxy_body(
+        "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=unshaped, udp-port=11281",
+    )
+    .unwrap();
+    assert!(matches!(
+        v6,
+        Outbound::SnellV6 {
+            mode: crate::runtime::outbound::snell::v6::Mode::Unshaped,
+            udp_port: Some(11281),
+            ..
+        }
+    ));
+
+    for (body, expected) in [
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=latest",
+            "invalid Snell version",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=6, mode=bogus",
+            "must be `default`, `unshaped` or `unsafe-raw`",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, mode=unshaped",
+            "only supported by v6",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=5, mode=unshaped",
+            "only supported by v6",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, obfs=ws",
+            "expects `http` or `tls`",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=6, obfs=http",
+            "does not support obfuscation parameters",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=6, obfs-host=cdn.example.com",
+            "does not support obfuscation parameters",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, udp-port=0",
+            "must be between 1 and 65535",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=tls",
+            "does not support TLS obfuscating",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=5, obfs=tls",
+            "does not support TLS obfuscating",
+        ),
+        (
+            "snell, 1.2.3.4, 11280, psk=secret, version=4, obfs=ws",
+            "only supports `http`",
+        ),
+    ] {
+        let error = outbound_from_proxy_body(body).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "unexpected error for `{body}`: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn unknown_leaf_underlying_policy_is_rejected() {
+    let profile = parse_str(
+        "[Proxy]\nEntry = socks5, proxy.example.test, 1080, underlying-proxy=Missing\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let error = PolicyTable::from_profile(&profile).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("references unknown underlying policy `Missing`"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[test]
+fn conditional_underlying_cycle_is_rejected_for_the_group_member_only() {
+    let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080, underlying-proxy=Relay\nExit = socks5, exit.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, Exit\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let error = table
+        .validate_group_member_underlying("Relay", "Entry")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Relay -> Entry -> Relay"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[test]
+fn conditional_underlying_cycle_does_not_reject_safe_nested_group_route() {
+    let profile = parse_str(
+            "[Proxy]\nExit = snell, exit.example.test, 443, psk=mock-secret, version=5, underlying-proxy=Relay\nLoop = socks5, loop.example.test, 1080, underlying-proxy=Relay\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Loop, Entry\nDestination = select, Exit\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    table
+        .validate_group_member_underlying("Destination", "Exit")
+        .unwrap();
+    let error = table
+        .validate_group_member_underlying("Relay", "Loop")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Relay -> Loop -> Relay"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[test]
+fn group_underlying_cycle_is_rejected_for_the_group_member_only() {
+    let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, underlying-proxy=Relay\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let error = table
+        .validate_group_member_underlying("Relay", "Entry")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Relay -> Entry -> Relay"),
+        "unexpected error: {error:#}"
+    );
+}
+
+#[test]
+fn underlying_validation_preserves_pure_group_cycle_contract() {
+    let profile = parse_str(
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080, underlying-proxy=Outer\n[Proxy Group]\nOuter = select, First\nFirst = select, Second\nSecond = select, First\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(PolicyTable::from_profile(&profile).is_ok());
+}
+
+#[test]
+fn underlying_proxy_parsed() {
+    let leaf = leaf_from_proxy_body(
+            "ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=x, udp-port=8389, underlying-proxy=Relay",
+        )
+        .unwrap();
+    assert_eq!(leaf.underlying.as_deref(), Some("Relay"));
+    match leaf.outbound {
+        Outbound::Shadowsocks {
+            server,
+            port,
+            udp_port,
+            ..
+        } => {
+            assert_eq!(server, "1.2.3.4");
+            assert_eq!(port, 8388);
+            assert_eq!(udp_port, Some(8389));
+        }
+        _ => panic!("expected ss"),
+    }
+}
+
+#[test]
+fn interface_binding_parameters_are_compiled() {
+    let leaf = leaf_from_proxy_body(
+        "direct, interface=eth0, allow-other-interface=true, dns-follow-interface=true",
+    )
+    .unwrap();
+    let binding = leaf.interface.unwrap();
+    assert_eq!(binding.name(), "eth0");
+    assert!(binding.allow_other());
+    assert!(binding.dns_follow());
+
+    let error = leaf_from_proxy_body("direct, dns-follow-interface=true").unwrap_err();
+    assert!(error.to_string().contains("require interface"));
+}
+
+#[test]
+fn ip_version_parameter_is_compiled_per_policy() {
+    let leaf =
+        leaf_from_proxy_body("http, proxy.example.test, 8080, ip-version=prefer-v6").unwrap();
+    assert_eq!(
+        leaf.ip_version,
+        crate::runtime::outbound::IpVersion::PreferV6
+    );
+    assert_eq!(
+        leaf_from_proxy_body("direct").unwrap().ip_version,
+        crate::runtime::outbound::IpVersion::Dual
+    );
+}
+
+#[test]
+fn tcp_socket_parameters_are_compiled() {
+    let leaf = leaf_from_proxy_body("direct, tfo=true, tos=0xb8").unwrap();
+    assert!(leaf.tfo);
+    assert_eq!(leaf.tos, Some(184));
+    assert_eq!(
+        leaf_from_proxy_body("direct, tos=255").unwrap().tos,
+        Some(255)
+    );
+    for body in ["direct, tos=256", "direct, tos=-1", "direct, tos=0x100"] {
+        assert!(leaf_from_proxy_body(body).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn leaf_socket_settings_apply_only_to_its_physical_dial() {
+    let outer = leaf_from_proxy_body(
+        "http, proxy.example.test, 8080, underlying-proxy=Entry, interface=en1, tfo=true, tos=16",
+    )
+    .unwrap();
+    let entry = leaf_from_proxy_body("direct, tfo=false, tos=32").unwrap();
+    let capture_interface =
+        crate::runtime::outbound::InterfaceBinding::new("en0", false, true).unwrap();
+    let base =
+        crate::runtime::outbound::DialOptions::default().with_interface(Some(capture_interface));
+    let outer_options = outer.physical_dial_options(base);
+    let entry_options = entry.physical_dial_options(base);
+    assert!(outer_options.tfo);
+    assert_eq!(outer_options.tos, Some(16));
+    assert_eq!(outer_options.interface.unwrap().name(), "en1");
+    assert!(!entry_options.tfo);
+    assert_eq!(entry_options.tos, Some(32));
+    assert_eq!(entry_options.interface, Some(capture_interface));
+}
+
+#[test]
+fn trust_tunnel_requires_credentials_while_h2_connect_does_not() {
+    for body in [
+        "trust-tunnel, 192.0.2.1, 443",
+        "trust-tunnel, 192.0.2.1, 443, username=mock-user",
+        "trust-tunnel, 192.0.2.1, 443, password=mock-pass",
+        "trust-tunnel, 192.0.2.1, 443, username=, password=mock-pass",
+        "trust-tunnel, 192.0.2.1, 443, username=mock-user, password=",
+    ] {
+        assert!(outbound_from_proxy_body(body).is_err(), "{body}");
+    }
+
+    assert!(matches!(
+        outbound_from_proxy_body(
+            "trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass"
+        )
+        .unwrap(),
+        Outbound::H2Connect {
+            username: Some(ref username),
+            password: Some(ref password),
+            trust_tunnel: true,
+            h3: false,
+            ..
+        } if username == "mock-user" && password == "mock-pass"
+    ));
+    assert!(matches!(
+        outbound_from_proxy_body("h2-connect, 192.0.2.1, 443").unwrap(),
+        Outbound::H2Connect {
+            username: None,
+            password: None,
+            trust_tunnel: false,
+            h3: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn h2_connect_udp_relay_is_explicit_and_excludes_trust_tunnel() {
+    assert!(matches!(
+        outbound_from_proxy_body("h2-connect, proxy.example.test, 443, udp-relay=true").unwrap(),
+        Outbound::H2Connect {
+            udp_relay: true,
+            trust_tunnel: false,
+            h3: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        outbound_from_proxy_body("h2-connect, proxy.example.test, 443").unwrap(),
+        Outbound::H2Connect {
+            udp_relay: false,
+            trust_tunnel: false,
+            h3: false,
+            ..
+        }
+    ));
+    assert!(outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, udp-relay=true"
+        )
+        .is_err());
+    assert!(leaf_from_proxy_body(
+            "h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test"
+        )
+        .is_err());
+}
+
+#[test]
+fn trust_tunnel_h3_is_explicit_and_type_scoped() {
+    assert!(matches!(
+        outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=true"
+        )
+        .unwrap(),
+        Outbound::H2Connect {
+            trust_tunnel: true,
+            h3: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass"
+        )
+        .unwrap(),
+        Outbound::H2Connect {
+            trust_tunnel: true,
+            h3: false,
+            ..
+        }
+    ));
+    assert!(outbound_from_proxy_body(
+            "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=maybe"
+        )
+        .is_err());
+    assert!(outbound_from_proxy_body("h2-connect, proxy.example.test, 443, h3=true").is_err());
+}
+
+#[test]
+fn sip003_plugin_is_parsed_and_rejects_unsupported_stacking() {
+    let leaf = leaf_from_proxy_body(
+            "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws",
+        )
+        .unwrap();
+    match leaf.outbound {
+        Outbound::Shadowsocks {
+            plugin,
+            plugin_opts,
+            ..
+        } => {
+            assert_eq!(plugin.as_deref(), Some("mock-plugin"));
+            assert_eq!(plugin_opts.as_deref(), Some("mode=ws"));
+        }
+        _ => panic!("expected Shadowsocks"),
+    }
+
+    for body in [
+        "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin-opts=mode=ws",
+        "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, obfs=http",
+        "ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, udp-relay=true",
+    ] {
+        assert!(outbound_from_proxy_body(body).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn per_policy_probe_settings_are_parsed() {
+    let leaf = leaf_from_proxy_body(
+            "http, 1.2.3.4, 8080, test-url=https://probe.example.test/204, test-timeout=45, test-udp=dns.example.test@203.0.113.53",
+        )
+        .unwrap();
+    assert_eq!(
+        leaf.test_url.as_deref(),
+        Some("https://probe.example.test/204")
+    );
+    assert_eq!(leaf.test_timeout, Some(Duration::from_secs(45)));
+    assert_eq!(
+        leaf.test_udp
+            .as_ref()
+            .map(|target| target.hostname.as_str()),
+        Some("dns.example.test")
+    );
+}
+
+#[test]
+fn invalid_per_policy_probe_timeout_is_rejected() {
+    let error = leaf_from_proxy_body("http, 1.2.3.4, 8080, test-timeout=eventually").unwrap_err();
+    assert!(error.to_string().contains("invalid test-timeout"));
+}
+
+#[test]
+fn layer3_test_url_requires_plain_http() {
+    for (url, accepted) in [
+        ("http://probe.example.test/", true),
+        ("https://probe.example.test/", false),
+    ] {
+        let profile = parse_str(
+                &format!(
+                    "[Proxy]\nTailnet = tailscale, section-name=mock-tailnet, test-url={url}\n[Tailscale mock-tailnet]\nauth-key=mock-secret\n"
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            PolicyTable::from_profile(&profile).is_ok(),
+            accepted,
+            "{url}"
+        );
+
+        let profile = parse_str(
+                &format!(
+                    "[Proxy]\nTunnel = wireguard, section-name=mock-tunnel, test-url={url}\n\
+                     [WireGuard mock-tunnel]\n\
+                     private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+                     self-ip=192.0.2.2\n\
+                     peer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint=203.0.113.2:51820)\n"
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            PolicyTable::from_profile(&profile).is_ok(),
+            accepted,
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn invalid_per_policy_udp_probe_target_is_rejected() {
+    let error = leaf_from_proxy_body("http, 1.2.3.4, 8080, test-udp=dns.example.test@2001:db8::53")
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid test-udp"));
+}
+
+#[test]
+fn policy_table_rejects_case_insensitive_name_collisions() {
+    for (source, expected_names) in [
+        (
+            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nShared = select, DIRECT\n",
+            ("Shared", "Shared"),
+        ),
+        (
+            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
+            ("Shared", "shared"),
+        ),
+        (
+            "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
+            ("Node", "node"),
+        ),
+        (
+            "[Proxy Group]\nGroup = select, DIRECT\ngroup = select, DIRECT\n",
+            ("Group", "group"),
+        ),
+        (
+            "[Proxy]\ndirect = http, 127.0.0.1, 8000\n",
+            ("DIRECT", "direct"),
+        ),
+    ] {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile).unwrap_err().to_string();
+        assert!(error.contains("policy name collision"), "{error}");
+        assert!(error.contains(expected_names.0), "{error}");
+        assert!(error.contains(expected_names.1), "{error}");
+        assert!(error.contains("ASCII case-insensitive"), "{error}");
+    }
+}
+
+#[test]
+fn exact_same_namespace_names_keep_existing_last_wins_behavior() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Node = http, first.example, 8000
+Node = http, second.example, 8001
+[Proxy Group]
+Group = select, DIRECT
+Group = select, Node
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert!(matches!(
+        &table.find_leaf("Node").unwrap().outbound,
+        Outbound::Http { server, port, .. }
+            if server == "second.example" && *port == 8001
+    ));
+    assert_eq!(table.find_group("Group").unwrap().members, ["Node"]);
+    assert_eq!(table.group_order, ["Group"]);
+}
+
+#[test]
+fn compile_select_group() {
+    let p = parse_str(
+        r#"
+[Proxy]
+A = http, 1.1.1.1, 80
+B = socks5, 1.1.1.1, 1080
+[Proxy Group]
+G = select, A, B
+[Rule]
+FINAL,G
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&p).unwrap();
+    let g = table.find_group("G").unwrap();
+    assert_eq!(g.kind, GroupKind::Select);
+    assert_eq!(g.members, vec!["A", "B"]);
+}
+
+#[test]
+fn compile_subnet_group_preserves_condition_order_and_members() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Wifi = http, wifi.example.test, 8080
+Office = http, office.example.test, 8080
+Mobile = http, mobile.example.test, 8080
+Fallback = http, fallback.example.test, 8080
+[Proxy Group]
+Network = subnet, default=Fallback, cellular=Mobile, TYPE:WIFI=Wifi, SSID:Office-*=Office
+[Rule]
+FINAL,Network
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let group = table.find_group("Network").unwrap();
+    assert_eq!(group.kind, GroupKind::Subnet);
+    assert_eq!(group.members, ["Mobile", "Wifi", "Office", "Fallback"]);
+    assert_eq!(group.default_member.as_deref(), Some("Fallback"));
+    assert!(matches!(
+        group.subnet_conditions[0].0,
+        NetworkExpression::Type(crate::runtime::network::NetworkType::Cellular)
+    ));
+    assert!(matches!(
+        group.subnet_conditions[1].0,
+        NetworkExpression::Type(crate::runtime::network::NetworkType::Wifi)
+    ));
+    assert!(matches!(
+        &group.subnet_conditions[2].0,
+        NetworkExpression::Ssid(pattern) if pattern == "Office-*"
+    ));
+}
+
+#[test]
+fn include_all_proxies() {
+    let p = parse_str(
+        r#"
+[Proxy]
+HK = http, 1.1.1.1, 80
+US = http, 1.1.1.1, 81
+[Proxy Group]
+Auto = url-test, include-all-proxies=true, interval=60, tolerance=50
+[Rule]
+FINAL,Auto
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&p).unwrap();
+    let g = table.find_group("Auto").unwrap();
+    assert_eq!(g.kind, GroupKind::UrlTest);
+    assert!(g.members.iter().any(|m| m == "HK"));
+    assert!(g.members.iter().any(|m| m == "US"));
+    assert_eq!(g.interval, Duration::from_secs(60));
+    assert_eq!(g.tolerance_ms, 50);
+}
+
+#[test]
+fn smart_group_parses_ordered_policy_filter_priorities() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+HK Premium = http, 127.0.0.1, 8080
+US Standard = http, 127.0.0.1, 8081
+[Proxy Group]
+Adaptive = smart, HK Premium, US Standard, policy-priority="^(?!US)HK:0.5;(?i)Standard$:1.5"
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let group = table.find_group("Adaptive").unwrap();
+    assert_eq!(group.kind, GroupKind::Smart);
+    assert_eq!(group.smart_priorities.len(), 2);
+    assert_eq!(group.smart_priority_adjustment("HK Premium"), 0.5);
+    assert_eq!(group.smart_priority_adjustment("US STANDARD"), 1.5);
+    assert_eq!(group.smart_priority_adjustment("hk premium"), 1.0);
+    assert_eq!(group.smart_priority_adjustment("other"), 1.0);
+
+    let cloned = group.smart_priorities[0].clone();
+    assert!(Arc::ptr_eq(
+        &group.smart_priorities[0].matcher,
+        &cloned.matcher
+    ));
+}
+
+#[test]
+fn smart_include_other_group_flattens_forward_references_and_filters_members() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+🇯🇵 FCLD 01 = http, 127.0.0.1, 8080
+🇺🇸 FCLD 01 = http, 127.0.0.1, 8081
+[Proxy Group]
+🇯🇵 All = smart, include-other-group="🇯🇵 FCLD"
+🇯🇵 FCLD = smart, include-other-group="☁️ FCLD", policy-regex-filter=🇯🇵
+☁️ FCLD = select, 🇯🇵 FCLD 01, 🇺🇸 FCLD 01
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(table.find_group("🇯🇵 FCLD").unwrap().members, ["🇯🇵 FCLD 01"]);
+    assert_eq!(table.find_group("🇯🇵 All").unwrap().members, ["🇯🇵 FCLD 01"]);
+}
+
+#[test]
+fn smart_include_other_group_leaves_pending_provider_empty() {
+    let profile = parse_str(
+        r#"
+[Proxy Group]
+🇯🇵 FCLD = smart, include-other-group="☁️ FCLD", policy-regex-filter=🇯🇵
+☁️ FCLD = select, policy-path=https://provider.example.test/fcld.list
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert!(table.find_group("🇯🇵 FCLD").unwrap().members.is_empty());
+}
+
+#[tokio::test]
+async fn smart_include_other_group_expands_members_after_policy_path_load() {
+    let profile = parse_str(
+        r#"
+[Proxy Group]
+Filtered = smart, include-other-group=Provider, policy-regex-filter=NodeA
+Provider = select, policy-path=policy-path/nodes.list
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    assert!(table.find_group("Filtered").unwrap().members.is_empty());
+
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: fixture_dir,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.ok());
+    assert_eq!(report.proxies_added, 2);
+    assert_eq!(table.find_group("Filtered").unwrap().members, ["NodeA"]);
+}
+
+#[tokio::test]
+async fn policy_paths_load_concurrently_before_ordered_injection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(Notify::new());
+    tokio::spawn({
+        let arrived = arrived.clone();
+        let notify = notify.clone();
+        async move {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let arrived = arrived.clone();
+                let notify = notify.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_waiters();
+                    loop {
+                        let notified = notify.notified();
+                        if arrived.load(Ordering::SeqCst) == 2 {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    let body =
+                        format!("Mock Node {index} = http, proxy-{index}.example.test, 8080\n");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        }
+    });
+
+    let profile = parse_str(
+        &format!(
+            "[Proxy Group]\nOne = select, policy-path=http://{address}/one.list\n\
+                 Two = select, policy-path=http://{address}/two.list\n"
+        ),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+        cache_dir: std::env::temp_dir().join(format!(
+            "spike-policy-path-parallel-{}",
+            rand::random::<u64>()
+        )),
+        force_refresh: true,
+        allow_stale_on_error: false,
+        timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(3),
+        table.load_policy_paths(&profile, opts),
+    )
+    .await
+    .expect("parallel policy-path loading stalled")
+    .unwrap();
+    assert!(report.ok());
+    assert_eq!(report.groups_loaded, 2);
+    assert_eq!(report.proxies_added, 2);
+    assert_eq!(arrived.load(Ordering::SeqCst), 2);
+    assert!(table.find_leaf("Mock Node 0").is_some());
+    assert!(table.find_leaf("Mock Node 1").is_some());
+}
+
+#[tokio::test]
+async fn policy_path_names_are_scoped_away_from_case_insensitive_group_collisions() {
+    let profile = parse_str(
+        r#"
+[Proxy Group]
+nodea = select, DIRECT
+Provider = select, policy-path=policy-path/nodes.list
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: fixture_dir,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.ok());
+    assert!(table.find_leaf("Provider/NodeA").is_some());
+    assert!(
+        table
+            .find_group("Provider")
+            .unwrap()
+            .members
+            .iter()
+            .any(|member| member == "Provider/NodeA")
+    );
+    table.validate_compiled_policy_names().unwrap();
+}
+
+#[test]
+fn include_other_group_preserves_separately_declared_group_member() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+[Proxy Group]
+Source = select, A
+Target = select, Source, include-other-group=Source
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(table.find_group("Target").unwrap().members, ["Source", "A"]);
+}
+
+#[test]
+fn smart_group_ignores_internal_and_nested_members() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+[Proxy Group]
+Child = select, A
+Adaptive = smart, DIRECT, Child, REJECT, A
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(table.find_group("Adaptive").unwrap().members, ["A"]);
+}
+
+#[test]
+fn smart_group_still_rejects_unknown_members() {
+    let profile = parse_str(
+        "[Proxy]\nA = http, 127.0.0.1, 8080\n[Proxy Group]\nAdaptive = smart, A, Missing\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = PolicyTable::from_profile(&profile).unwrap_err();
+    assert!(error.to_string().contains("unknown leaf policy `Missing`"));
+}
+
+#[test]
+fn masque_parses_tcp_and_udp_transport_parameters() {
+    let outbound = outbound_from_proxy_body(
+            "masque, proxy.example.test, 443, username=mock-user, password=mock-pass, alpn=h3, port-hopping=5443;6443, port-hopping-interval=15",
+        )
+        .unwrap();
+    match &outbound {
+        Outbound::Masque {
+            server,
+            port,
+            username,
+            password,
+            alpn,
+            port_hopping: Some(hopping),
+            ..
+        } => {
+            assert_eq!(server, "proxy.example.test");
+            assert_eq!(*port, 443);
+            assert_eq!(username.as_deref(), Some("mock-user"));
+            assert_eq!(password.as_deref(), Some("mock-pass"));
+            assert_eq!(alpn, &["h3"]);
+            assert_eq!(hopping.ports(), &[5443, 6443]);
+            assert_eq!(hopping.interval(), std::time::Duration::from_secs(15));
+        }
+        _ => panic!("expected MASQUE outbound"),
+    }
+    assert!(outbound.udp_capable());
+}
+
+#[test]
+fn automatic_groups_reject_smart_children() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+A = http, 127.0.0.1, 8080
+B = http, 127.0.0.1, 8081
+[Proxy Group]
+Adaptive = smart, A, B
+Automatic = fallback, Adaptive
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = PolicyTable::from_profile(&profile).unwrap_err();
+    assert!(error.to_string().contains("automatic testing group"));
+}
