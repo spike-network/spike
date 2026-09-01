@@ -1,0 +1,2328 @@
+
+use super::*;
+use crate::profile::{ParseOptions, parse_str};
+
+fn router(conf: &str) -> Router {
+    let profile = parse_str(
+        conf,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    Router::from_profile(&profile, PathBuf::from("."))
+}
+
+#[test]
+fn outbound_mode_bypasses_pre_matching_and_normal_rules() {
+    let router =
+        router("[Rule]\nDOMAIN,blocked.example.test,REJECT-DROP,pre-matching\nFINAL,REJECT\n");
+    let meta = RequestMeta {
+        host: "blocked.example.test".into(),
+        port: 443,
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+
+    router.set_outbound_mode(OutboundMode::Direct, None);
+    assert!(router.match_pre_matching(&meta, None).is_none());
+    let direct = router.match_detail(&meta, None);
+    assert_eq!(direct.policy, "DIRECT");
+    assert_eq!(direct.rule_type, "OUTBOUND-MODE");
+    assert_eq!(direct.rule_value.as_deref(), Some("direct"));
+
+    router.set_outbound_mode(OutboundMode::Global, Some("Preferred".into()));
+    assert!(router.match_pre_matching(&meta, None).is_none());
+    let global = router.match_detail(&meta, None);
+    assert_eq!(global.policy, "Preferred");
+    assert_eq!(global.rule_value.as_deref(), Some("global"));
+
+    router.set_outbound_mode(OutboundMode::Rule, Some("Preferred".into()));
+    assert_eq!(
+        router.match_pre_matching(&meta, None).unwrap().policy,
+        "REJECT-DROP"
+    );
+    assert_eq!(router.match_policy(&meta), "REJECT");
+}
+
+#[test]
+fn logical_pre_matching_uses_available_branches_without_dns() {
+    let router = router(
+        "[Rule]\n\
+             OR,((DOMAIN,blocked.example.test),(IP-CIDR,203.0.113.0/24)),REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+    );
+
+    let matched = router
+        .match_pre_matching(
+            &RequestMeta {
+                host: "blocked.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("the domain branch should decide the OR expression");
+    assert_eq!(matched.policy, "REJECT");
+    assert!(matched.resolved_addresses.is_unresolved());
+
+    assert!(
+        router
+            .match_pre_matching(
+                &RequestMeta {
+                    host: "allowed.example.test".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_none(),
+        "an unavailable IP branch must not match by itself"
+    );
+}
+
+#[tokio::test]
+async fn logical_rules_resolve_only_when_short_circuiting_cannot_decide() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "target.example.test".into(),
+        vec!["203.0.113.9".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let meta = RequestMeta {
+        host: "target.example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+
+    let domain_or_ip = router(
+        "[Rule]\n\
+             OR,((DOMAIN,target.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+    )
+    .match_meta_async(meta.clone(), Some(dns.as_ref()), None)
+    .await;
+    assert_eq!(domain_or_ip.policy, "MATCH");
+    assert!(domain_or_ip.resolved_addresses.is_unresolved());
+
+    let domain_and_ip = router(
+        "[Rule]\n\
+             AND,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+    )
+    .match_meta_async(meta.clone(), Some(dns.as_ref()), None)
+    .await;
+    assert_eq!(domain_and_ip.policy, "DIRECT");
+    assert!(domain_and_ip.resolved_addresses.is_unresolved());
+
+    let unresolved_or_ip = router(
+        "[Rule]\n\
+             OR,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24)),MATCH\n\
+             FINAL,DIRECT\n",
+    )
+    .match_meta_async(meta, Some(dns.as_ref()), None)
+    .await;
+    assert_eq!(unresolved_or_ip.policy, "MATCH");
+    assert_eq!(unresolved_or_ip.resolved_ip.as_deref(), Some("203.0.113.9"));
+}
+
+#[tokio::test]
+async fn ruleset_no_resolve_reaches_nested_logical_ip_conditions() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "target.example.test".into(),
+        vec!["203.0.113.9".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router(
+        "[Ruleset Nested]\n\
+             OR,((DOMAIN,other.example.test),(IP-CIDR,203.0.113.0/24))\n\
+             [Rule]\n\
+             RULE-SET,Nested,MATCH,no-resolve\n\
+             FINAL,DIRECT\n",
+    )
+    .match_meta_async(
+        RequestMeta {
+            host: "target.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        Some(dns.as_ref()),
+        None,
+    )
+    .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert!(detail.resolved_addresses.is_unresolved());
+}
+
+#[test]
+fn outbound_mode_reload_inheritance_drops_missing_global_policy() {
+    let old_profile = parse_str(
+        "[Proxy]\nPreferred = direct\n[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let old = Router::from_profile(&old_profile, PathBuf::from("."));
+    old.set_outbound_mode(OutboundMode::Global, Some("Preferred".into()));
+
+    let retained = Router::from_profile(&old_profile, PathBuf::from("."));
+    let old_table = crate::runtime::policy::PolicyTable::from_profile(&old_profile).unwrap();
+    assert_eq!(retained.inherit_outbound_mode(&old, &old_table), None);
+    assert_eq!(
+        retained.outbound_mode(),
+        (OutboundMode::Global, Some("Preferred".into()))
+    );
+
+    let new_profile = parse_str(
+        "[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dropped = Router::from_profile(&new_profile, PathBuf::from("."));
+    let new_table = crate::runtime::policy::PolicyTable::from_profile(&new_profile).unwrap();
+    assert_eq!(
+        dropped.inherit_outbound_mode(&old, &new_table).as_deref(),
+        Some("Preferred")
+    );
+    assert_eq!(dropped.outbound_mode(), (OutboundMode::Rule, None));
+}
+
+#[test]
+fn dynamic_policy_routes_precede_profile_rules_but_follow_outbound_mode() {
+    let router = router("[Rule]\nFINAL,REJECT\n");
+    let routes = DynamicPolicyRoutes {
+        domain_suffixes: vec!["tailnet.example.test".into()],
+        addresses: vec![
+            "100.64.0.9".parse().unwrap(),
+            "fd7a:115c:a1e0::9".parse().unwrap(),
+        ],
+    };
+    router.replace_dynamic_policy_routes("Tailnet", 7, routes);
+
+    let domain = router.match_detail(
+        &RequestMeta {
+            host: "peer.tailnet.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(domain.policy, "Tailnet");
+    assert_eq!(domain.rule_type, "DYNAMIC-POLICY");
+    for host in ["100.64.0.9", "fd7a:115c:a1e0::9"] {
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "Tailnet"
+        );
+    }
+
+    router.set_outbound_mode(OutboundMode::Direct, None);
+    assert_eq!(
+        router.match_policy(&RequestMeta {
+            host: "peer.tailnet.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+
+    router.clear_dynamic_policy_routes("Tailnet", 6);
+    router.set_outbound_mode(OutboundMode::Rule, None);
+    assert_eq!(
+        router.match_policy(&RequestMeta {
+            host: "100.64.0.9".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "Tailnet"
+    );
+    router.clear_dynamic_policy_routes("Tailnet", 7);
+    assert_eq!(
+        router.match_policy(&RequestMeta {
+            host: "100.64.0.9".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "REJECT"
+    );
+}
+
+#[test]
+fn pre_matching_is_extracted_in_order_and_skipped_by_normal_matching() {
+    let router = router(
+        "[Rule]\nDOMAIN-SUFFIX,example.test,REJECT-DROP,pre-matching\nDOMAIN,blocked.example.test,DIRECT\nFINAL,REJECT\n",
+    );
+    let meta = RequestMeta {
+        host: "blocked.example.test".into(),
+        port: 443,
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+
+    let early = router.match_pre_matching(&meta, None).unwrap();
+    assert_eq!(early.policy, "REJECT-DROP");
+    assert_eq!(early.rule_index, Some(0));
+    let normal = router.match_policy(&meta);
+    assert_eq!(normal, "DIRECT");
+}
+
+#[test]
+fn pre_matching_uses_only_metadata_available_at_the_early_stage() {
+    let router = router(
+        "[Rule]\nIP-CIDR,203.0.113.0/24,REJECT,pre-matching\nDEST-PORT,443,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n",
+    );
+    let unresolved = RequestMeta {
+        host: "service.example.test".into(),
+        port: 443,
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        router.match_pre_matching(&unresolved, None).unwrap().policy,
+        "REJECT-NO-DROP"
+    );
+    let resolved = RequestMeta {
+        ip: Some("203.0.113.7".parse().unwrap()),
+        ..unresolved
+    };
+    assert_eq!(
+        router.match_pre_matching(&resolved, None).unwrap().policy,
+        "REJECT"
+    );
+}
+
+#[tokio::test]
+async fn skip_proxy_precedes_pre_matching_rules() {
+    let profile = parse_str(
+        "[Rule]\nDOMAIN,blocked.example.test,REJECT,pre-matching\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let general = crate::runtime::general::GeneralSettings {
+        skip_proxy: vec![crate::runtime::general::SkipPattern::Exact(
+            "blocked.example.test".into(),
+        )],
+        ..Default::default()
+    };
+    let route = crate::runtime::inbound::resolve_policy_meta(
+        &general,
+        &router,
+        &resolver,
+        &GeoDb::empty(),
+        RequestMeta {
+            host: "blocked.example.test".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(route.policy, "DIRECT");
+    assert_eq!(route.rule, "SKIP-PROXY");
+}
+
+#[tokio::test]
+async fn skip_proxy_bypasses_rules_but_simple_hostnames_do_not() {
+    let profile = parse_str(
+            "[General]\nskip-proxy = *.example.test\nexclude-simple-hostnames = true\n[Rule]\nFINAL,REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let general = crate::runtime::general::GeneralSettings::from_profile(&profile);
+
+    for (host, policy, rule) in [
+        ("service.example.test", "DIRECT", "SKIP-PROXY"),
+        ("router", "REJECT", "FINAL#0"),
+    ] {
+        let route = crate::runtime::inbound::resolve_policy_meta(
+            &general,
+            &router,
+            &resolver,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: host.into(),
+                port: 443,
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(route.policy, policy, "{host}");
+        assert_eq!(route.rule, rule, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn disabled_skip_proxy_preserves_ordered_rules() {
+    let profile = parse_str(
+        "[General]\nskip-proxy = *.example.test\n[Rule]\nFINAL,REJECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let mut general = crate::runtime::general::GeneralSettings::from_profile(&profile);
+    general.skip_proxy_enabled = false;
+
+    let route = crate::runtime::inbound::resolve_policy_meta(
+        &general,
+        &router,
+        &resolver,
+        &GeoDb::empty(),
+        RequestMeta {
+            host: "service.example.test".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(route.policy, "REJECT");
+    assert_eq!(route.rule, "FINAL#0");
+}
+
+#[test]
+fn domain_suffix_and_final() {
+    let r = router(
+        r#"
+[Rule]
+DOMAIN-SUFFIX,example.com,REJECT
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "www.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "REJECT"
+    );
+    let detail = r.match_detail(
+        &RequestMeta {
+            host: "www.example.com".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(detail.rule_index, Some(0));
+    assert_eq!(detail.rule_type, "DOMAIN-SUFFIX");
+    assert_eq!(detail.rule_value.as_deref(), Some("example.com"));
+}
+
+#[test]
+fn domain_wildcard_matches_full_hostname() {
+    let r = router(
+        "[Rule]\n\
+             DOMAIN-WILDCARD,api-*.example.test,STAR\n\
+             DOMAIN-WILDCARD,cdn?.example.test,QUESTION\n\
+             DOMAIN-WILDCARD,img[1-3].example.test,CLASS\n\
+             FINAL,DIRECT\n",
+    );
+
+    for (host, policy) in [
+        ("API-v2.Example.Test.", "STAR"),
+        ("cdn7.example.test", "QUESTION"),
+        ("img2.example.test", "CLASS"),
+    ] {
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            policy
+        );
+    }
+    for host in [
+        "prefix-api-v2.example.test",
+        "cdn12.example.test",
+        "img4.example.test",
+    ] {
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+    }
+}
+
+#[test]
+fn domain_wildcard_preserves_order_with_indexed_rules() {
+    let wildcard_first = router(
+        "[Rule]\n\
+             DOMAIN-WILDCARD,api-*.example.test,WILDCARD\n\
+             DOMAIN,api-v1.example.test,EXACT\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        wildcard_first.match_policy(&RequestMeta {
+            host: "api-v1.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "WILDCARD"
+    );
+
+    let exact_first = router(
+        "[Rule]\n\
+             DOMAIN,api-v1.example.test,EXACT\n\
+             DOMAIN-WILDCARD,api-*.example.test,WILDCARD\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        exact_first.match_policy(&RequestMeta {
+            host: "api-v1.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "EXACT"
+    );
+}
+
+#[test]
+fn domain_wildcard_works_in_logical_rules_and_inline_sets() {
+    let r = router(
+        "[Ruleset Media]\n\
+             DOMAIN-WILDCARD,media[1-4].example.test\n\
+             [Rule]\n\
+             AND,((DOMAIN-WILDCARD,api-*.example.test),(DEST-PORT,443)),LOGICAL\n\
+             RULE-SET,Media,SET\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "api-v3.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "LOGICAL"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "media2.example.test".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "SET"
+    );
+}
+
+#[test]
+fn domain_wildcard_supports_pre_matching() {
+    let r = router(
+        "[Rule]\n\
+             DOMAIN-WILDCARD,blocked-*.example.test,REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+    );
+    let detail = r
+        .match_pre_matching(
+            &RequestMeta {
+                host: "blocked-api.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("wildcard pre-matching rule should match");
+    assert_eq!(detail.policy, "REJECT");
+    assert_eq!(detail.rule_type, "DOMAIN-WILDCARD");
+}
+
+#[test]
+fn extended_domain_wildcard_considers_available_alternate_hosts() {
+    let r = router(
+        "[Rule]\n\
+             DOMAIN-WILDCARD,secure-*.example.test,EXTENDED,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("SECURE-api.example.test.".into()),
+            ..Default::default()
+        }),
+        "EXTENDED"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 80,
+            http_host: Some("secure-web.example.test".into()),
+            ..Default::default()
+        }),
+        "EXTENDED"
+    );
+
+    let plain = router(
+        "[Rule]\n\
+             DOMAIN-WILDCARD,secure-*.example.test,PLAIN\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        plain.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("secure-api.example.test".into()),
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+
+    let logical = router(
+        "[Rule]\n\
+             AND,((DOMAIN-WILDCARD,secure-*.example.test,extended-matching),(DEST-PORT,443)),LOGICAL\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        logical.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            http_host: Some("secure-api.example.test".into()),
+            ..Default::default()
+        }),
+        "LOGICAL"
+    );
+}
+
+#[test]
+fn extended_domain_rules_match_alternate_hosts_without_changing_rule_semantics() {
+    let exact = router(
+        "[Rule]\n\
+             DOMAIN,exact.example.test,EXACT,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        exact.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("EXACT.EXAMPLE.TEST.".into()),
+            ..Default::default()
+        }),
+        "EXACT"
+    );
+    assert_eq!(
+        exact.match_policy(&RequestMeta {
+            host: "not-exact.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT",
+        "extended matching must not turn DOMAIN into a substring rule"
+    );
+
+    let suffix = router(
+        "[Rule]\n\
+             DOMAIN-SUFFIX,suffix.example.test,SUFFIX,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        suffix.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            http_host: Some("api.suffix.example.test".into()),
+            ..Default::default()
+        }),
+        "SUFFIX"
+    );
+    assert_eq!(
+        suffix.match_policy(&RequestMeta {
+            host: "not-suffix.example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT",
+        "DOMAIN-SUFFIX must retain its label boundary"
+    );
+
+    let keyword = router(
+        "[Rule]\n\
+             DOMAIN-KEYWORD,needle,KEYWORD,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        keyword.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("cdn-needle-edge.example.test".into()),
+            ..Default::default()
+        }),
+        "KEYWORD"
+    );
+    assert_eq!(
+        keyword.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
+fn extended_url_regex_replaces_only_the_url_host() {
+    let r = router(
+        r#"[Rule]
+URL-REGEX,^https://alternate\.example\.test:8443/path\?q=1$,EXTENDED,extended-matching
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 8443,
+            url: Some("https://192.0.2.10:8443/path?q=1".into()),
+            http_host: Some("ALTERNATE.EXAMPLE.TEST.".into()),
+            ..Default::default()
+        }),
+        "EXTENDED"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "alternate.example.test".into(),
+            port: 8443,
+            http_host: Some("alternate.example.test".into()),
+            ..Default::default()
+        }),
+        "DIRECT",
+        "URL-REGEX must not fabricate a URL when none was observed"
+    );
+
+    let original = router(
+        r#"[Rule]
+URL-REGEX,^http://original\.example\.test/resource$,ORIGINAL
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        original.match_policy(&RequestMeta {
+            host: "original.example.test".into(),
+            port: 80,
+            url: Some("http://original.example.test/resource".into()),
+            ..Default::default()
+        }),
+        "ORIGINAL"
+    );
+}
+
+#[test]
+fn alternate_hostname_matches_preserve_first_rule_order() {
+    let alternate_first = router(
+        "[Rule]\n\
+             DOMAIN-KEYWORD,video,FIRST,extended-matching\n\
+             DOMAIN,video.example.test,SECOND,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        alternate_first.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            http_host: Some("video.example.test".into()),
+            ..Default::default()
+        }),
+        "FIRST"
+    );
+
+    let indexed_first = router(
+        "[Rule]\n\
+             DOMAIN,requested.example.test,FIRST\n\
+             DOMAIN,alternate.example.test,SECOND,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        indexed_first.match_policy(&RequestMeta {
+            host: "requested.example.test".into(),
+            port: 443,
+            tls_sni: Some("alternate.example.test".into()),
+            ..Default::default()
+        }),
+        "FIRST"
+    );
+}
+
+#[test]
+fn logical_and_set_rules_propagate_extended_matching() {
+    let logical = router(
+        "[Rule]\n\
+             AND,((DOMAIN-KEYWORD,needle,extended-matching),(DEST-PORT,443)),LOGICAL\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        logical.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("needle.example.test".into()),
+            ..Default::default()
+        }),
+        "LOGICAL"
+    );
+
+    let rule_set = router(
+        "[Ruleset Alternate]\n\
+             DOMAIN,first.example.test\n\
+             DOMAIN-KEYWORD,trigger,extended-matching\n\
+             [Rule]\n\
+             RULE-SET,Alternate,SET\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        rule_set.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            http_host: Some("first.example.test".into()),
+            ..Default::default()
+        }),
+        "SET",
+        "one flagged domain rule must enable alternate matching for the set"
+    );
+
+    let domain_set = router(
+        "[Ruleset Domains]\n\
+             first.example.test\n\
+             [Rule]\n\
+             DOMAIN-SET,Domains,SET,extended-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        domain_set.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("first.example.test".into()),
+            ..Default::default()
+        }),
+        "SET"
+    );
+}
+
+#[test]
+fn builtin_lan_ruleset_matches_local_names_and_addresses() {
+    let r = router("[Rule]\nRULE-SET,LAN,PRIVATE\nFINAL,PROXY\n");
+
+    for host in [
+        "printer.local",
+        "0.0.0.1",
+        "192.168.1.10",
+        "10.42.0.1",
+        "172.31.255.254",
+        "127.0.0.1",
+        "100.127.0.1",
+        "169.254.20.10",
+        "192.0.0.42",
+        "192.0.2.42",
+        "224.0.0.251",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+    ] {
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "PRIVATE",
+            "built-in LAN ruleset did not match {host}"
+        );
+    }
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+}
+
+#[tokio::test]
+async fn builtin_lan_ruleset_resolves_domains_unless_disabled() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "router.example".into(),
+        vec!["192.168.50.1".parse().unwrap(), "10.0.0.2".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+
+    let resolved = router("[Rule]\nRULE-SET,LAN,PRIVATE\nFINAL,PROXY\n")
+        .match_meta_async(
+            RequestMeta {
+                host: "router.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(resolved.policy, "PRIVATE");
+    assert_eq!(resolved.rule_type, "IP-CIDR");
+    assert_eq!(resolved.resolved_ip.as_deref(), Some("192.168.50.1"));
+    assert_eq!(
+        resolved.resolved_addresses.addresses(),
+        Some(["192.168.50.1".parse().unwrap(), "10.0.0.2".parse().unwrap(),].as_slice())
+    );
+
+    let not_resolved = router("[Rule]\nRULE-SET,LAN,PRIVATE,no-resolve\nFINAL,PROXY\n")
+        .match_meta_async(
+            RequestMeta {
+                host: "router.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(not_resolved.policy, "PROXY");
+    assert_eq!(not_resolved.resolved_ip, None);
+    assert!(not_resolved.resolved_addresses.is_unresolved());
+}
+
+#[tokio::test]
+async fn failed_configured_resolution_is_not_unresolved() {
+    let dns = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let detail = router("[Rule]\nIP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY,dns-failed\n")
+        .match_meta_async(
+            RequestMeta {
+                host: "must-not-leak.invalid".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+    assert_eq!(detail.policy, "PROXY");
+    assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
+}
+
+#[tokio::test]
+async fn failed_resolution_stops_before_later_non_final_rules() {
+    let dns = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let detail = router(
+        "[Rule]\n\
+             IP-CIDR,203.0.113.0/24,IP\n\
+             DOMAIN,must-not-leak.invalid,LATE-DOMAIN\n\
+             DEST-PORT,443,LATE-PORT\n\
+             FINAL,LATE-FINAL\n",
+    )
+    .match_meta_async(
+        RequestMeta {
+            host: "must-not-leak.invalid".into(),
+            port: 443,
+            ..Default::default()
+        },
+        Some(dns.as_ref()),
+        None,
+    )
+    .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_type, "DEFAULT");
+    assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
+}
+
+#[tokio::test]
+async fn carried_addresses_cannot_change_the_selected_ip_policy() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "mixed.example".into(),
+        vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router("[Rule]\nIP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n")
+        .match_meta_async(
+            RequestMeta {
+                host: "mixed.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(
+        detail.resolved_addresses.addresses(),
+        Some(["10.0.0.1".parse().unwrap()].as_slice())
+    );
+}
+
+#[tokio::test]
+async fn compatibility_scan_does_not_revisit_no_resolve_rules() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "mixed.example".into(),
+        vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router(
+        "[Rule]\nIP-CIDR,192.0.2.0/24,DIRECT,no-resolve\n\
+             IP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n",
+    )
+    .match_meta_async(
+        RequestMeta {
+            host: "mixed.example".into(),
+            port: 443,
+            ..Default::default()
+        },
+        Some(dns.as_ref()),
+        None,
+    )
+    .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_index, Some(1));
+    assert_eq!(
+        detail.resolved_addresses.addresses(),
+        Some(["10.0.0.1".parse().unwrap()].as_slice())
+    );
+}
+
+#[tokio::test]
+async fn compatibility_scan_always_retains_the_selected_first_address() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "first.example".into(),
+        vec!["10.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router(
+        "[Rule]\nIP-CIDR,10.0.0.0/8,PROXY,no-resolve\n\
+             IP-CIDR,10.0.0.0/8,DIRECT\nFINAL,PROXY\n",
+    )
+    .match_meta_async(
+        RequestMeta {
+            host: "first.example".into(),
+            port: 443,
+            ..Default::default()
+        },
+        Some(dns.as_ref()),
+        None,
+    )
+    .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_index, Some(1));
+    assert_eq!(
+        detail.resolved_addresses.addresses(),
+        Some(["10.0.0.1".parse().unwrap()].as_slice())
+    );
+}
+
+#[test]
+fn compatibility_plan_bounds_borrowed_policy_rule_evaluations() {
+    let r = router(
+        r#"[Rule]
+URL-REGEX,^http://,URL_MISS
+IP-CIDR,10.0.0.0/8,PRE_RESOLVE,no-resolve
+IP-CIDR,192.0.2.0/24,RESOLVED
+DEST-PORT,80,PORT_MISS
+AND,((DOMAIN,scan.example),(IP-CIDR,10.0.0.0/8)),AND_MISS
+OR,((DOMAIN,nope.example),(IP-CIDR,10.0.0.0/8)),OR_MISS
+NOT,((IP-CIDR,0.0.0.0/0)),NOT_MISS
+DOMAIN,scan.example,FALLBACK
+IP-CIDR,203.0.113.0/24,AFTER_CUTOFF
+FINAL,DIRECT
+"#,
+    );
+    let meta = RequestMeta {
+        host: "scan.example".into(),
+        port: 443,
+        ip: Some("203.0.113.1".parse().unwrap()),
+        url: Some("https://scan.example/path".into()),
+        ..Default::default()
+    };
+    let host = normalize_host(&meta.host);
+    let ctx = MatchCtx::new(
+        &meta,
+        None,
+        &r.scripts,
+        r.current_script_runtime(),
+        meta.ip,
+        &host,
+    );
+    let plan = r.address_compatibility_plan(&ctx, 2);
+
+    // Index 1 is before resolution, index 8 is after the invariant cutoff,
+    // and AND/OR/NOT remain dependent when any child uses destination IP.
+    assert_eq!(plan.dependent_rule_indices, &[2, 4, 5, 6]);
+    assert_eq!(plan.fallback_policy, "FALLBACK");
+
+    let mut evaluations = 0;
+    let policy = r.match_policy_borrowed(
+        &ctx,
+        plan.dependent_rule_indices
+            .iter()
+            .copied()
+            .inspect(|_| evaluations += 1),
+        plan.fallback_policy,
+    );
+    assert_eq!(policy, "FALLBACK");
+    assert_eq!(evaluations, 4);
+}
+
+#[tokio::test]
+async fn route_compatibility_scan_is_bounded() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "many.example".into(),
+        (1..=64)
+            .map(|suffix| std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, suffix)))
+            .collect(),
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router("[Rule]\nIP-CIDR,192.0.2.0/24,DIRECT\nFINAL,PROXY\n")
+        .match_meta_async(
+            RequestMeta {
+                host: "many.example".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(
+        detail.resolved_addresses.addresses().unwrap().len(),
+        crate::runtime::outbound::MAX_TCP_DIAL_CANDIDATES
+    );
+}
+
+#[test]
+fn builtin_system_ruleset_matches_published_entries() {
+    let r = router("[Rule]\nRULE-SET,SYSTEM,SYSTEM_DIRECT\nFINAL,PROXY\n");
+
+    for meta in [
+        RequestMeta {
+            host: "captive.apple.com".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "courier.push.apple.com".into(),
+            port: 5223,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "unrelated.example".into(),
+            port: 443,
+            process_name: Some("trustd".into()),
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "unrelated.example".into(),
+            port: 445,
+            process_name: Some("netbiosd".into()),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(r.match_policy(&meta), "SYSTEM_DIRECT");
+    }
+
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "unrelated.example".into(),
+            port: 80,
+            user_agent: Some("WeatherFoundation/1.0".into()),
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+}
+
+#[test]
+fn unmatched_route_reports_the_default_action() {
+    let r = router(
+        r#"
+[Rule]
+DOMAIN,only.example,REJECT
+"#,
+    );
+    let detail = r.match_detail(
+        &RequestMeta {
+            host: "other.example".into(),
+            port: 443,
+            protocol: Some("TCP".into()),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_index, None);
+    assert_eq!(detail.rule_type, "DEFAULT");
+    assert_eq!(detail.rule_value, None);
+}
+
+#[test]
+fn dest_port() {
+    let r = router("[Rule]\nDEST-PORT,443,PROXY\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "x.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "x.com".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
+fn protocol_tcp_covers_https() {
+    let r = router("[Rule]\nPROTOCOL,TCP,PROXY\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "a.com".into(),
+            port: 443,
+            protocol: Some("HTTPS".into()),
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+}
+
+#[test]
+fn udp_protocol_classifier_identifies_stun_and_quic_conservatively() {
+    let mut stun = vec![0u8; 20];
+    stun[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    assert_eq!(classify_udp_protocol(&stun, 3478), "STUN");
+    stun[2..4].copy_from_slice(&4u16.to_be_bytes());
+    assert_eq!(classify_udp_protocol(&stun, 3478), "UDP");
+
+    let quic_long = [0xc0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0x02, 5, 6];
+    assert_eq!(classify_udp_protocol(&quic_long, 8443), "QUIC");
+    let version_negotiation = [0xc0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(classify_udp_protocol(&version_negotiation, 443), "UDP");
+
+    assert_eq!(classify_udp_protocol(&[0x41, 0x01], 443), "QUIC");
+    assert_eq!(classify_udp_protocol(&[0x41, 0x01], 8443), "UDP");
+    assert_eq!(classify_udp_protocol(&[0x00; 32], 443), "UDP");
+}
+
+#[test]
+fn udp_rule_covers_classified_quic_and_stun() {
+    let r = router(
+        "[Rule]\n\
+             PROTOCOL,STUN,STUN\n\
+             PROTOCOL,QUIC,QUIC\n\
+             PROTOCOL,UDP,UDP\n\
+             FINAL,DIRECT\n",
+    );
+    for (protocol, expected) in [("STUN", "STUN"), ("QUIC", "QUIC"), ("UDP", "UDP")] {
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                protocol: Some(protocol.into()),
+                ..Default::default()
+            }),
+            expected
+        );
+    }
+
+    let umbrella = router("[Rule]\nPROTOCOL,UDP,UDP\nFINAL,DIRECT\n");
+    for protocol in ["UDP", "QUIC", "STUN"] {
+        assert_eq!(
+            umbrella.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                protocol: Some(protocol.into()),
+                ..Default::default()
+            }),
+            "UDP"
+        );
+    }
+}
+
+#[test]
+fn user_agent_glob() {
+    let r = router("[Rule]\nUSER-AGENT,*Chrome*,REJECT\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "a.com".into(),
+            port: 80,
+            user_agent: Some("Mozilla Chrome/120".into()),
+            ..Default::default()
+        }),
+        "REJECT"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "a.com".into(),
+            port: 80,
+            user_agent: Some("Mozilla chrome/120".into()),
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
+fn and_or_not() {
+    let r = router(
+        r#"
+[Rule]
+AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),SPECIAL
+OR,((DOMAIN,a.test),(DOMAIN,b.test)),ORHIT
+AND,((DOMAIN-KEYWORD,media),(NOT, (DOMAIN-SUFFIX,video.example.test))),MEDIA
+DOMAIN-SUFFIX,video.example.test,VIDEO
+NOT,((DOMAIN-SUFFIX,blocked.com)),OK
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "www.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "SPECIAL"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "b.test".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "ORHIT"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "media.example.test".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "MEDIA"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "media.video.example.test".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "VIDEO"
+    );
+    // NOT matches when domain is NOT blocked.com
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "ok.com".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "OK"
+    );
+}
+
+#[test]
+fn src_ip() {
+    let r = router("[Rule]\nSRC-IP,10.0.0.0/8,LAN\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "x.com".into(),
+            port: 80,
+            src_ip: Some("10.1.2.3".parse().unwrap()),
+            ..Default::default()
+        }),
+        "LAN"
+    );
+}
+
+#[test]
+fn mac_address_matches_only_canonical_client_metadata() {
+    let r = router("[Rule]\nMAC-ADDRESS,02:00:00:00:00:10,DEVICE\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            source_mac: Some("02:00:00:00:00:10".into()),
+            ..Default::default()
+        }),
+        "DEVICE"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
+fn logical_mac_address_condition_uses_gateway_metadata() {
+    let r = router(
+        "[Rule]\nAND,((MAC-ADDRESS,02:00:00:00:00:10),(DEST-PORT,443)),MATCH\nFINAL,DIRECT\n",
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            source_mac: Some("02:00:00:00:00:10".into()),
+            ..Default::default()
+        }),
+        "MATCH"
+    );
+}
+
+#[test]
+fn device_name_matches_case_sensitive_globs() {
+    let r = router("[Rule]\nDEVICE-NAME,Living *,DEVICE\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            source_device: Some("Living Room".into()),
+            ..Default::default()
+        }),
+        "DEVICE"
+    );
+    for source_device in [None, Some("living room".into())] {
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                source_device,
+                ..Default::default()
+            }),
+            "DIRECT"
+        );
+    }
+}
+
+#[test]
+fn logical_device_name_condition_uses_gateway_metadata() {
+    let r = router("[Rule]\nAND,((DEVICE-NAME,Living *),(DEST-PORT,443)),MATCH\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            source_device: Some("Living Room".into()),
+            ..Default::default()
+        }),
+        "MATCH"
+    );
+}
+
+#[test]
+fn source_port_matches_all_supported_expressions() {
+    for (expression, source_port, expected) in [
+        ("50000", Some(50000), true),
+        ("49152-65535", Some(50000), true),
+        (">50000", Some(50001), true),
+        (">=50000", Some(50000), true),
+        ("<1024", Some(443), true),
+        ("<=443", Some(443), true),
+        (">50000", Some(50000), false),
+        ("<443", Some(443), false),
+        (">=1", None, false),
+    ] {
+        let r = router(&format!(
+            "[Rule]\nSRC-PORT,{expression},MATCH\nFINAL,DIRECT\n"
+        ));
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                src_port: source_port,
+                ..Default::default()
+            }),
+            if expected { "MATCH" } else { "DIRECT" },
+            "expression {expression} with source port {source_port:?}"
+        );
+    }
+}
+
+#[test]
+fn source_port_works_in_logical_and_pre_matching_rules() {
+    let logical = router(
+        "[Rule]\n\
+             AND,((SRC-PORT,>=50000),(DEST-PORT,443)),MATCH\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        logical.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            src_port: Some(50000),
+            ..Default::default()
+        }),
+        "MATCH"
+    );
+
+    let early = router(
+        "[Rule]\n\
+             SRC-PORT,>=50000,REJECT,pre-matching\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        early
+            .match_pre_matching(
+                &RequestMeta {
+                    host: "example.test".into(),
+                    port: 443,
+                    src_port: Some(50000),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("source-port pre-matching rule should match")
+            .rule_type,
+        "SRC-PORT"
+    );
+}
+
+#[test]
+fn hostname_type_distinguishes_literals_domains_and_simple_names() {
+    for (value, host) in [
+        ("IPv4", "192.0.2.1"),
+        ("IPv6", "[2001:db8::1]"),
+        ("DOMAIN", "service.example.test."),
+        ("SIMPLE", "localhost"),
+    ] {
+        let r = router(&format!(
+            "[Rule]\nHOSTNAME-TYPE,{value},MATCH\nFINAL,DIRECT\n"
+        ));
+        assert_eq!(
+            r.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            "MATCH",
+            "{value} did not match {host}"
+        );
+    }
+}
+
+#[test]
+fn hostname_type_uses_recovered_fake_ip_hostname() {
+    let r = router(
+        "[Rule]\n\
+             HOSTNAME-TYPE,IPv4,IP\n\
+             HOSTNAME-TYPE,DOMAIN,NAME\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "restored.example.test".into(),
+            port: 443,
+            // Transparent capture keeps the original destination address
+            // out of `ip` once fake-IP recovery supplies a hostname.
+            ip: None,
+            ..Default::default()
+        }),
+        "NAME"
+    );
+}
+
+#[test]
+fn hostname_type_works_in_logical_rules() {
+    let r = router(
+        "[Rule]\n\
+             AND,((HOSTNAME-TYPE,SIMPLE),(DEST-PORT,80)),MATCH\n\
+             FINAL,DIRECT\n",
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "localhost".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "MATCH"
+    );
+}
+
+#[test]
+fn process_name_supports_filename_path_and_bundle_modes() {
+    let meta = RequestMeta {
+        host: "x.com".into(),
+        port: 80,
+        process_name: Some("curl".into()),
+        process_path: Some("/usr/bin/curl".into()),
+        ..Default::default()
+    };
+    let r = router(
+        "[Rule]\nPROCESS-NAME,Curl*,WRONG_CASE\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/usr/bin/,PREFIX\nFINAL,DIRECT\n",
+    );
+    assert_eq!(r.match_policy(&meta), "PREFIX");
+
+    let exact_path = router("[Rule]\nPROCESS-NAME,/usr/*/curl,PATH\nFINAL,DIRECT\n");
+    assert_eq!(exact_path.match_policy(&meta), "PATH");
+
+    let filename = router("[Rule]\nPROCESS-NAME,cu?l,NAME\nFINAL,DIRECT\n");
+    assert_eq!(filename.match_policy(&meta), "NAME");
+}
+
+#[test]
+fn process_cgroup_extension() {
+    let r = router("[Rule]\nPROCESS-CGROUP,/workloads/mock*.scope,PROXY\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            process_cgroup: Some("/workloads/mock.scope".into()),
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            process_cgroup: Some("/workloads/Mock.scope".into()),
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
+fn url_regex() {
+    let r = router(
+        r#"[Rule]
+URL-REGEX,^https?://evil\.,REJECT
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "evil.example".into(),
+            port: 80,
+            url: Some("http://evil.example/x".into()),
+            ..Default::default()
+        }),
+        "REJECT"
+    );
+}
+
+#[test]
+fn final_dns_failed_option_does_not_restrict_normal_final_match() {
+    let r = router("[Rule]\nGEOIP,CN,DIRECT\nFINAL, 🌐 Proxy, dns-failed\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "bbc.com".into(),
+            port: 80,
+            dns_failed: false,
+            ..Default::default()
+        }),
+        "🌐 Proxy"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "bbc.com".into(),
+            port: 80,
+            dns_failed: true,
+            ..Default::default()
+        }),
+        "🌐 Proxy"
+    );
+}
+
+#[test]
+fn last_final_rule_is_the_effective_fallback() {
+    let r = router(
+        "[Rule]\n\
+             FINAL,FIRST\n\
+             DOMAIN,between.example.test,BETWEEN\n\
+             FINAL,LAST\n",
+    );
+    let between = r.match_detail(
+        &RequestMeta {
+            host: "between.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(between.policy, "BETWEEN");
+    assert_eq!(between.rule_index, Some(1));
+
+    let fallback = r.match_detail(
+        &RequestMeta {
+            host: "unmatched.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(fallback.policy, "LAST");
+    assert_eq!(fallback.rule_index, Some(2));
+}
+
+#[test]
+fn script_spike_eval() {
+    let r = router(
+        r#"
+[Script]
+hit = spike-eval:host=*.example.com
+[Rule]
+SCRIPT,hit,PROXY
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "a.example.com".into(),
+            port: 80,
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+}
+
+#[tokio::test]
+async fn script_requires_resolve_populates_dns_result() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "script-target.example.test".into(),
+        vec!["203.0.113.19".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let detail = router(
+            "[Script]\nroute-check = true\n[Rule]\nSCRIPT,route-check,PROXY,requires-resolve\nFINAL,DIRECT\n",
+        )
+        .match_meta_async(
+            RequestMeta {
+                host: "script-target.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+
+    assert_eq!(detail.policy, "PROXY");
+    assert_eq!(detail.rule_type, "SCRIPT");
+    assert_eq!(detail.resolved_ip.as_deref(), Some("203.0.113.19"));
+}
+
+#[test]
+fn quoted_url_regex_with_comma_matches_request_url() {
+    let r = router(
+        r#"[Rule]
+URL-REGEX,"^http://example\.test/(a|b),?c$",PROXY
+FINAL,DIRECT
+"#,
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            port: 80,
+            url: Some("http://example.test/a,c".into()),
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+}
+
+#[test]
+fn cellular_rules_match_injected_network_metadata() {
+    let network = crate::runtime::network::NetworkSnapshot {
+        network_type: Some(crate::runtime::network::NetworkType::Cellular),
+        mccmnc: Some("310260".into()),
+        cellular_radio: Some("LTE".into()),
+        ..Default::default()
+    };
+    let meta = RequestMeta {
+        host: "service.example.test".into(),
+        port: 443,
+        network: Some(network.clone()),
+        ..Default::default()
+    };
+
+    let carrier =
+        router("[Rule]\nCELLULAR-CARRIER,310260,CARRIER\nCELLULAR-RADIO,LTE,RADIO\nFINAL,DIRECT\n");
+    assert_eq!(carrier.match_policy(&meta), "CARRIER");
+
+    let radio = router("[Rule]\nCELLULAR-RADIO,LTE,RADIO\nFINAL,DIRECT\n");
+    assert_eq!(radio.match_policy(&meta), "RADIO");
+
+    let logical =
+        router("[Rule]\nAND,((CELLULAR-RADIO,LTE),(CELLULAR-CARRIER,310260)),BOTH\nFINAL,DIRECT\n");
+    assert_eq!(logical.match_policy(&meta), "BOTH");
+
+    let early = router("[Rule]\nCELLULAR-CARRIER,310260,REJECT,pre-matching\nFINAL,DIRECT\n");
+    assert_eq!(
+        early.match_pre_matching(&meta, None).unwrap().rule_type,
+        "CELLULAR-CARRIER"
+    );
+
+    let wifi = RequestMeta {
+        network: Some(crate::runtime::network::NetworkSnapshot {
+            network_type: Some(crate::runtime::network::NetworkType::Wifi),
+            ..network
+        }),
+        ..meta
+    };
+    assert_eq!(carrier.match_policy(&wifi), "DIRECT");
+}
+
+#[test]
+fn port_range() {
+    let r = router("[Rule]\nDEST-PORT,8000-9000,P\nFINAL,DIRECT\n");
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "x".into(),
+            port: 8080,
+            ..Default::default()
+        }),
+        "P"
+    );
+}
+
+#[tokio::test]
+async fn async_router_rejects_missing_local_ruleset() {
+    let profile = parse_str(
+        "[Rule]\nRULE-SET,missing.list,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let result = Router::from_profile_async(
+        &profile,
+        std::env::temp_dir().join("spike-router-missing-ruleset"),
+        RemoteCacheOptions::default(),
+        Duration::from_secs(60),
+    )
+    .await;
+    let err = match result {
+        Ok(_) => panic!("router accepted a missing ruleset"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("local path not found"));
+}
+
+#[tokio::test]
+async fn async_router_rejects_remote_fetch_failure() {
+    let profile = parse_str(
+        "[Rule]\nDOMAIN-SET,http://,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opts = RemoteCacheOptions {
+        cache_dir: std::env::temp_dir().join("spike-router-remote-cache-test"),
+        timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+
+    let result =
+        Router::from_profile_async(&profile, PathBuf::from("."), opts, Duration::from_secs(60))
+            .await;
+    let err = match result {
+        Ok(_) => panic!("router accepted an unfetched remote domain set"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("failed to load 1 remote ruleset"));
+}
+
+#[tokio::test]
+async fn async_router_loads_remote_rulesets_concurrently() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(Notify::new());
+    tokio::spawn({
+        let arrived = arrived.clone();
+        let notify = notify.clone();
+        async move {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let arrived = arrived.clone();
+                let notify = notify.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_waiters();
+                    loop {
+                        let notified = notify.notified();
+                        if arrived.load(Ordering::SeqCst) == 2 {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    let body = format!("DOMAIN,source-{index}.example.test\n");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        }
+    });
+
+    let profile = parse_str(
+        &format!(
+            "[Rule]\nRULE-SET,http://{address}/one.list,REJECT\n\
+                 RULE-SET,http://{address}/two.list,DIRECT\nFINAL,DIRECT\n"
+        ),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opts = RemoteCacheOptions {
+        cache_dir: std::env::temp_dir().join("spike-router-parallel-rulesets"),
+        force_refresh: true,
+        cache_writes: false,
+        allow_stale_on_error: false,
+        timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+
+    let (_, loaded) = tokio::time::timeout(
+        Duration::from_secs(3),
+        Router::from_profile_async(&profile, PathBuf::from("."), opts, Duration::ZERO),
+    )
+    .await
+    .expect("parallel ruleset loading stalled")
+    .unwrap();
+    assert_eq!(loaded, 2);
+    assert_eq!(arrived.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn indexed_domain_hit_keeps_first_match_ordering() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "api.example.com".into(),
+        vec!["203.0.113.9".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+
+    let r = router(
+        r#"
+[Rule]
+IP-CIDR,203.0.113.0/24,BLOCKED
+DOMAIN-SUFFIX,example.com,PROXY
+FINAL,DIRECT
+"#,
+    );
+    // The resolved address hits the earlier IP rule, so the indexed
+    // suffix hit at index 1 must not shadow it.
+    let detail = r
+        .match_meta_async(
+            RequestMeta {
+                host: "api.example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(detail.policy, "BLOCKED");
+    assert_eq!(detail.rule_type, "IP-CIDR");
+    assert_eq!(detail.rule_index, Some(0));
+}
+
+#[test]
+fn indexed_cidr_hit_keeps_first_match_ordering() {
+    let cidr_first = router(
+        r#"
+[Rule]
+IP-CIDR,203.0.113.0/24,CIDR,no-resolve
+DOMAIN,api.example.com,DOMAIN
+FINAL,DIRECT
+"#,
+    );
+    let meta = RequestMeta {
+        host: "api.example.com".into(),
+        port: 443,
+        ip: Some("203.0.113.9".parse().unwrap()),
+        ..Default::default()
+    };
+    let detail = cidr_first.match_detail(&meta, None);
+    assert_eq!(detail.policy, "CIDR");
+    assert_eq!(detail.rule_index, Some(0));
+
+    let domain_first = router(
+        r#"
+[Rule]
+DOMAIN,api.example.com,DOMAIN
+IP-CIDR,203.0.113.0/24,CIDR,no-resolve
+FINAL,DIRECT
+"#,
+    );
+    let detail = domain_first.match_detail(&meta, None);
+    assert_eq!(detail.policy, "DOMAIN");
+    assert_eq!(detail.rule_index, Some(0));
+}
+
+#[tokio::test]
+async fn cidr_index_does_not_retroactively_match_no_resolve_rules() {
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "api.example.com".into(),
+        vec!["203.0.113.9".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    let r = router(
+        r#"
+[Rule]
+IP-CIDR,203.0.113.0/24,NO-RESOLVE,no-resolve
+IP-CIDR,203.0.113.0/24,RESOLVED
+FINAL,DIRECT
+"#,
+    );
+    let detail = r
+        .match_meta_async(
+            RequestMeta {
+                host: "api.example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(detail.policy, "RESOLVED");
+    assert_eq!(detail.rule_index, Some(1));
+}
+
+#[test]
+fn large_cidr_table_skips_nonmatching_exact_rules() {
+    let cidr_count = 10_000;
+    let mut config = String::from("[Rule]\nDEST-PORT,8443,EARLY\n");
+    for index in 0..cidr_count {
+        let high = index >> 16;
+        let low = index & 0xffff;
+        config.push_str(&format!(
+            "IP-CIDR6,2001:db8:{high:x}:{low:x}::1/128,CIDR-{index},no-resolve\n"
+        ));
+    }
+    config.push_str("FINAL,FALLBACK\n");
+    let router = router(&config);
+
+    assert_eq!(router.rules.len(), cidr_count + 2);
+    assert_eq!(router.unindexed_rules, [0, cidr_count + 1]);
+    let address = format!("2001:db8:0:{:x}::1", cidr_count - 1)
+        .parse::<IpAddr>()
+        .unwrap();
+    let detail = router.match_detail(
+        &RequestMeta {
+            host: address.to_string(),
+            port: 443,
+            ip: Some(address),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(detail.policy, format!("CIDR-{}", cidr_count - 1));
+    assert_eq!(detail.rule_index, Some(cidr_count));
+}
+
+#[tokio::test]
+async fn indexed_domain_hit_skips_resolution() {
+    let dns = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let r = router(
+        r#"
+[Rule]
+DOMAIN-SUFFIX,example.com,PROXY
+IP-CIDR,203.0.113.0/24,BLOCKED
+FINAL,DIRECT
+"#,
+    );
+    let detail = r
+        .match_meta_async(
+            RequestMeta {
+                host: "no-such-host.example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(detail.policy, "PROXY");
+    assert_eq!(detail.rule_index, Some(0));
+    // The domain hit must short-circuit before the IP rule triggers DNS.
+    assert!(detail.resolved_addresses.is_unresolved());
+    assert!(detail.resolved_ip.is_none());
+}
+
+#[test]
+fn indexed_domain_hit_picks_lowest_rule_index() {
+    let r = router(
+        r#"
+[Rule]
+DOMAIN,api.example.com,EXACT-POLICY
+DOMAIN-SUFFIX,example.com,SUFFIX-POLICY
+FINAL,DIRECT
+"#,
+    );
+    // Both indexed rules match; the earlier exact rule must win.
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "api.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "EXACT-POLICY"
+    );
+    // Only the suffix rule matches this host.
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "other.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "SUFFIX-POLICY"
+    );
+}
+
+#[test]
+fn large_domain_table_scans_only_non_indexed_candidates() {
+    let domain_count = 10_000;
+    let mut config = String::from("[Rule]\nDEST-PORT,8443,EARLY\n");
+    for index in 0..domain_count {
+        config.push_str(&format!(
+            "DOMAIN,host-{index}.example.test,DOMAIN-{index}\n"
+        ));
+    }
+    config.push_str("FINAL,FALLBACK\n");
+    let router = router(&config);
+
+    assert_eq!(router.rules.len(), domain_count + 2);
+    assert_eq!(router.unindexed_rules, [0, domain_count + 1]);
+    let early = router.match_detail(
+        &RequestMeta {
+            host: format!("host-{}.example.test", domain_count - 1),
+            port: 8443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(early.policy, "EARLY");
+    assert_eq!(early.rule_index, Some(0));
+
+    let indexed = router.match_detail(
+        &RequestMeta {
+            host: format!("host-{}.example.test", domain_count - 1),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(indexed.policy, format!("DOMAIN-{}", domain_count - 1));
+    assert_eq!(indexed.rule_index, Some(domain_count));
+
+    let fallback = router.match_detail(
+        &RequestMeta {
+            host: "missing.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(fallback.policy, "FALLBACK");
+    assert_eq!(fallback.rule_index, Some(domain_count + 1));
+}
+
+#[test]
+fn dotted_suffix_rule_falls_through_to_final() {
+    let r = router(
+        r#"
+[Rule]
+DOMAIN-SUFFIX,.example.com,BLOCKED
+FINAL,PROXY
+"#,
+    );
+    // ".example.com" does not literally match a normal subdomain; the
+    // index must not shadow the FINAL rule.
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "www.example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "PROXY"
+    );
+    // A host with an empty label matches the literal suffix.
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "www..example.com".into(),
+            port: 443,
+            ..Default::default()
+        }),
+        "BLOCKED"
+    );
+}
+
+#[tokio::test]
+async fn async_match_resumes_past_a_failed_index_hit() {
+    let r = router(
+        r#"
+[Rule]
+DOMAIN-SUFFIX,.example.com,BLOCKED
+FINAL,PROXY
+"#,
+    );
+    let detail = r
+        .match_meta_async(
+            RequestMeta {
+                host: "www.example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(detail.policy, "PROXY");
+    let detail = r
+        .match_meta_async(
+            RequestMeta {
+                host: "www..example.com".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(detail.policy, "BLOCKED");
+}
+
+#[test]
+fn subnet_rule_uses_network_expression_semantics() {
+    let router = router(
+        "[Rule]\nSUBNET,SSID:Office-*,Proxy\nSUBNET,ROUTER:not-an-ip,REJECT\nFINAL,DIRECT\n",
+    );
+    assert_eq!(
+        router.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            network_ssid: Some("Office-WiFi".into()),
+            ..Default::default()
+        }),
+        "Proxy"
+    );
+    assert_eq!(
+        router.match_policy(&RequestMeta {
+            host: "example.test".into(),
+            network_ssid: Some("office-WiFi".into()),
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
