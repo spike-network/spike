@@ -132,6 +132,25 @@ pub(crate) struct TransparentControl {
     reload_config: ReloadRuntimeConfig,
 }
 
+async fn run_blocking_manager<T, F>(
+    manager: Arc<StdMutex<T>>,
+    manager_name: &'static str,
+    operation: F,
+) -> Result<()>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut T) -> Result<()> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut manager = manager
+            .lock()
+            .map_err(|_| anyhow::anyhow!("{manager_name} lock is poisoned"))?;
+        operation(&mut manager)
+    })
+    .await
+    .with_context(|| format!("{manager_name} blocking task failed"))?
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupSettings {
     data_listeners: Vec<String>,
@@ -1959,11 +1978,13 @@ impl ControlPlane {
             let gateway = candidate_gateway
                 .as_ref()
                 .context("TUN route reload lost its gateway policy")?;
-            routes
-                .lock()
-                .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
-                .reconcile(&snap.profile, gateway.plan())
-                .context("apply reloaded TUN route plan")?;
+            let profile = Arc::clone(&snap.profile);
+            let gateway = gateway.plan().clone();
+            run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
+                manager.reconcile(&profile, &gateway)
+            })
+            .await
+            .context("apply reloaded TUN route plan")?;
             routes_applied = true;
         }
         let mut tproxy_applied = false;
@@ -1971,13 +1992,18 @@ impl ControlPlane {
             let gateway = candidate_gateway
                 .as_ref()
                 .context("Linux TPROXY reload lost its gateway policy")?;
-            let result = tproxy
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))?
-                .reconcile(&snap.profile, gateway.plan())
+            let profile = Arc::clone(&snap.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
                 .context("apply reloaded Linux TPROXY plan");
             if let Err(error) = result {
-                let rollback = self.rollback_reload_network(&current, false, routes_applied);
+                let rollback = self
+                    .rollback_reload_network(&current, false, routes_applied)
+                    .await;
                 return Err(reload_activation_failure(error, rollback));
             }
             tproxy_applied = true;
@@ -2006,11 +2032,10 @@ impl ControlPlane {
                     rollback.push(rollback_error);
                 }
                 drop(listeners);
-                rollback.extend(self.rollback_reload_network(
-                    &current,
-                    tproxy_applied,
-                    routes_applied,
-                ));
+                rollback.extend(
+                    self.rollback_reload_network(&current, tproxy_applied, routes_applied)
+                        .await,
+                );
                 return Err(reload_activation_failure(error, rollback));
             }
         }
@@ -2080,7 +2105,7 @@ impl ControlPlane {
         Ok(reload)
     }
 
-    fn rollback_reload_network(
+    async fn rollback_reload_network(
         &self,
         current: &RuntimeSnapshot,
         tproxy_applied: bool,
@@ -2096,20 +2121,26 @@ impl ControlPlane {
             return errors;
         };
         if tproxy_applied && let Some(tproxy) = &self.transparent.tproxy {
-            let result = tproxy
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Linux TPROXY manager lock is poisoned"))
-                .and_then(|mut manager| manager.reconcile(&current.profile, gateway.plan()))
+            let profile = Arc::clone(&current.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
                 .context("restore previous Linux TPROXY plan");
             if let Err(error) = result {
                 errors.push(error);
             }
         }
         if routes_applied && let Some(routes) = &self.transparent.routes {
-            let result = routes
-                .lock()
-                .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))
-                .and_then(|mut manager| manager.reconcile(&current.profile, gateway.plan()))
+            let profile = Arc::clone(&current.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
                 .context("restore previous TUN route plan");
             if let Err(error) = result {
                 errors.push(error);
