@@ -497,6 +497,7 @@ pub struct MtprotoRuntime {
     map: Mutex<DcMap>,
     failures: Mutex<FailureMarks>,
     cache_path: PathBuf,
+    next_cache_refresh_check: Mutex<std::time::Instant>,
     /// Guards against parallel background updates (Surge §6).
     refresh_in_flight: AtomicBool,
     /// Present once the data-plane snapshot is live (required for policy-aware fetch).
@@ -523,6 +524,7 @@ impl MtprotoRuntime {
             map: Mutex::new(map),
             failures: Mutex::new(FailureMarks::new()),
             cache_path,
+            next_cache_refresh_check: Mutex::new(std::time::Instant::now()),
             refresh_in_flight: AtomicBool::new(false),
             policy: Mutex::new(policy),
         });
@@ -578,6 +580,9 @@ impl MtprotoRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .is_none()
         {
+            return;
+        }
+        if !claim_cache_refresh_check(&self.next_cache_refresh_check, std::time::Instant::now()) {
             return;
         }
         if !cache_needs_refresh(&self.cache_path, &self.config.dc_config_url) {
@@ -643,6 +648,45 @@ impl MtprotoRuntime {
             "MTProto DC config updated (via profile policy)"
         );
         Ok(())
+    }
+}
+
+const CACHE_REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+fn claim_cache_refresh_check(
+    next_check: &Mutex<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let mut next_check = next_check
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if now < *next_check {
+        return false;
+    }
+    *next_check = now + CACHE_REFRESH_CHECK_INTERVAL;
+    true
+}
+
+#[cfg(test)]
+mod cache_refresh_check_tests {
+    use super::{CACHE_REFRESH_CHECK_INTERVAL, claim_cache_refresh_check};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cache_refresh_check_is_claimed_once_per_interval() {
+        let started = Instant::now();
+        let next_check = Mutex::new(started);
+
+        assert!(claim_cache_refresh_check(&next_check, started));
+        assert!(!claim_cache_refresh_check(
+            &next_check,
+            started + Duration::from_millis(1)
+        ));
+        assert!(claim_cache_refresh_check(
+            &next_check,
+            started + CACHE_REFRESH_CHECK_INTERVAL
+        ));
     }
 }
 
@@ -1711,6 +1755,7 @@ mod tests {
             map: Mutex::new(DcMap { endpoints }),
             failures: Mutex::new(FailureMarks::new()),
             cache_path: PathBuf::from("/tmp/spike-mtproto-test-cache.json"),
+            next_cache_refresh_check: Mutex::new(std::time::Instant::now()),
             // Prevent background refresh during unit tests.
             refresh_in_flight: AtomicBool::new(true),
             policy: Mutex::new(None),
