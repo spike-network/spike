@@ -173,6 +173,27 @@ fn tun_flow_transitions(c: &mut Criterion) {
     group.finish();
 }
 
+fn connection_log_lifecycle(c: &mut Criterion) {
+    let mut group = c.benchmark_group("connection_log_lifecycle");
+    const CONNECTIONS_PER_WORKER: usize = 64;
+    for workers in [1usize, 8] {
+        let fixture = connection_log::ConnectionLifecycleFixture::new(workers);
+        group.throughput(Throughput::Elements(
+            (workers * CONNECTIONS_PER_WORKER) as u64,
+        ));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(workers),
+            &fixture,
+            |b, fixture| {
+                b.iter(|| {
+                    black_box(fixture.churn(workers, CONNECTIONS_PER_WORKER));
+                })
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     ss_tcp,
@@ -184,6 +205,7 @@ criterion_group!(
     policy_lookup,
     smart_priority,
     connection_log_snapshot,
-    tun_flow_transitions
+    tun_flow_transitions,
+    connection_log_lifecycle
 );
 criterion_main!(benches);

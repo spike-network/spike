@@ -1132,6 +1132,59 @@ pub mod bench {
             })
         }
     }
+
+    pub struct ConnectionLifecycleFixture {
+        runtime: tokio::runtime::Runtime,
+        log: Arc<ConnectionLog>,
+    }
+
+    impl ConnectionLifecycleFixture {
+        pub fn new(worker_threads: usize) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .enable_all()
+                .build()
+                .expect("build connection lifecycle benchmark runtime");
+            Self {
+                runtime,
+                log: ConnectionLog::new_inner(200, None, RuntimeMetrics::new()),
+            }
+        }
+
+        pub fn churn(&self, workers: usize, connections_per_worker: usize) -> u64 {
+            self.runtime.block_on(async {
+                let barrier = Arc::new(tokio::sync::Barrier::new(workers));
+                let mut tasks = tokio::task::JoinSet::new();
+                for worker in 0..workers {
+                    let barrier = Arc::clone(&barrier);
+                    let log = Arc::clone(&self.log);
+                    tasks.spawn(async move {
+                        barrier.wait().await;
+                        let mut checksum = 0_u64;
+                        for connection in 0..connections_per_worker {
+                            let tracked = log
+                                .start(
+                                    format!("127.0.0.1:{}", 10_000 + worker),
+                                    format!("lifecycle-{worker}-{connection}.example.test"),
+                                    443,
+                                    "DIRECT".into(),
+                                    "benchmark",
+                                )
+                                .await;
+                            checksum = checksum.saturating_add(tracked.id());
+                            log.finish(tracked.id(), true, None).await;
+                        }
+                        checksum
+                    });
+                }
+                let mut checksum = 0_u64;
+                while let Some(result) = tasks.join_next().await {
+                    checksum = checksum.saturating_add(result.expect("lifecycle benchmark task"));
+                }
+                checksum
+            })
+        }
+    }
 }
 
 /// Validate one HTTP Authorization header for the control API.
