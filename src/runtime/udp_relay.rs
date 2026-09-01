@@ -51,6 +51,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument, debug, info, warn};
 
 const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
+const SOCKS5_ASSOCIATE_INGRESS_QUEUE_SIZE: usize = 256;
 const MAX_ROUTE_CACHE_ENTRIES: usize = 512;
 // Short TTL keeps rule matching off the hot path while still refreshing
 // time-dependent routing inputs. Group state uses an explicit generation.
@@ -85,14 +86,55 @@ where
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
-    let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
-    let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
-    let mut pending_policy_sweeps = HashSet::new();
     let mut client_source =
         (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
+    let (packet_tx, mut packet_rx) =
+        mpsc::channel::<(Vec<u8>, SocketAddr)>(SOCKS5_ASSOCIATE_INGRESS_QUEUE_SIZE);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let worker_socket = Arc::clone(&sock);
+    let mut worker = tokio::spawn(async move {
+        let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
+        let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
+        let mut pending_policy_sweeps = HashSet::new();
+        loop {
+            let packet = tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                packet = packet_rx.recv() => {
+                    let Some(packet) = packet else { break; };
+                    packet
+                }
+            };
+            let (packet, from) = packet;
+            ctx.activity.mark();
+            let handled = tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                handled = handle_client_udp(
+                    &worker_socket,
+                    &packet,
+                    from,
+                    &ctx,
+                    &engine,
+                    &conn_log,
+                    &mut sessions,
+                    &mut route_cache,
+                    &mut pending_policy_sweeps,
+                ) => handled,
+            };
+            if let Err(error) = handled {
+                debug!(error = %error, "socks5 udp packet drop");
+            }
+        }
+        abort_udp_sessions(&mut sessions).await;
+    });
 
     loop {
         tokio::select! {
+            result = &mut worker => {
+                result.context("SOCKS5 UDP association worker failed")?;
+                bail!("SOCKS5 UDP association worker stopped unexpectedly");
+            }
             r = control.read(&mut ctrl_buf) => {
                 if matches!(r, Ok(0) | Err(_)) {
                     debug!(%peer, "socks5 udp control closed");
@@ -111,24 +153,23 @@ where
                     warn!(%peer, %from, "drop UDP packet outside SOCKS5 association");
                     continue;
                 }
-                ctx.activity.mark();
-                if let Err(e) = handle_client_udp(
-                    &sock,
-                    &buf[..n],
-                    from,
-                    &ctx,
-                    &engine,
-                    &conn_log,
-                    &mut sessions,
-                    &mut route_cache,
-                    &mut pending_policy_sweeps,
-                ).await {
-                    debug!(error = %e, "socks5 udp packet drop");
+                match packet_tx.try_send((buf[..n].to_vec(), from)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!(%from, "dropping SOCKS5 UDP packet because the association queue is full");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        bail!("SOCKS5 UDP association worker stopped unexpectedly");
+                    }
                 }
             }
         }
     }
-    abort_udp_sessions(&mut sessions).await;
+    drop(packet_tx);
+    let _ = stop_tx.send(());
+    worker
+        .await
+        .context("SOCKS5 UDP association worker failed")?;
     Ok(())
 }
 
