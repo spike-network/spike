@@ -362,6 +362,7 @@ fn expand_one(
                     &rule.flags,
                     idx + 1,
                     None,
+                    false,
                     options,
                     depth,
                     stack,
@@ -446,6 +447,7 @@ fn expand_one(
                 &rule.flags,
                 sub_line,
                 file,
+                true,
                 options,
                 depth,
                 stack,
@@ -521,6 +523,7 @@ fn expand_one(
             &rule.flags,
             line_no,
             Some(path.as_path()),
+            true,
             options,
             depth,
             stack,
@@ -575,6 +578,7 @@ fn expand_set_body_line(
     flags: &[String],
     line: usize,
     file: Option<&Path>,
+    allow_local_references: bool,
     options: &ExpandOptions,
     depth: usize,
     stack: &mut HashSet<String>,
@@ -585,6 +589,27 @@ fn expand_set_body_line(
     let full = format_set_body_line(body, policy);
     match parse_rule_line(&full) {
         Ok(sub) => {
+            let is_set_reference = sub.rtype.eq_ignore_ascii_case("RULE-SET")
+                || sub.rtype.eq_ignore_ascii_case("DOMAIN-SET");
+            if !allow_local_references
+                && is_set_reference
+                && sub
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| !looks_like_url(value))
+            {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "remote {set_type} cannot reference local set `{}`",
+                        sub.value.as_deref().unwrap_or_default()
+                    ),
+                    line: Some(line),
+                    file: None,
+                    section: Some("Rule".into()),
+                });
+                return;
+            }
             expand_one(
                 profile,
                 &sub,
