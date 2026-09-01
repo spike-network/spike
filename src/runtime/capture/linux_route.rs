@@ -13,7 +13,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
 
 pub const DEFAULT_LINUX_ROUTE_TABLE: u32 = 20_260;
@@ -522,6 +522,29 @@ trait RouteOps: Send + Sync {
     ) -> Result<()>;
     fn add(&self, object: &ManagedObject) -> Result<()>;
     fn delete(&self, object: &ManagedObject) -> Result<()>;
+
+    fn add_all(&self, objects: &[ManagedObject]) -> Result<()> {
+        for object in objects {
+            self.add(object)?;
+        }
+        Ok(())
+    }
+
+    fn delete_all(&self, objects: &[ManagedObject]) -> Result<()> {
+        let mut first_error = None;
+        for object in objects.iter().rev() {
+            if let Err(error) = self.delete(object)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        if let Some(error) = first_error {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub(crate) struct LinuxRouteManager {
@@ -731,10 +754,7 @@ impl LinuxRouteManager {
     }
 
     fn add_objects(&self, objects: &[ManagedObject]) -> Result<()> {
-        for object in objects {
-            self.ops.add(object)?;
-        }
-        Ok(())
+        self.ops.add_all(objects)
     }
 
     fn delete_objects(&self, objects: &[ManagedObject]) -> Result<()> {
@@ -801,19 +821,7 @@ fn recover_route_state(
 }
 
 fn delete_route_objects(ops: &dyn RouteOps, objects: &[ManagedObject]) -> Result<()> {
-    let mut first_error = None;
-    for object in objects.iter().rev() {
-        if let Err(error) = ops.delete(object)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-        }
-    }
-    if let Some(error) = first_error {
-        Err(error)
-    } else {
-        Ok(())
-    }
+    ops.delete_all(objects)
 }
 
 fn union_objects(left: &[ManagedObject], right: &[ManagedObject]) -> Vec<ManagedObject> {
@@ -1096,6 +1104,73 @@ impl RouteOps for IpRouteOps {
             display_object(object)
         )
     }
+
+    fn add_all(&self, objects: &[ManagedObject]) -> Result<()> {
+        let existing = existing_managed_objects(objects)?;
+        let missing = objects
+            .iter()
+            .filter(|object| !existing.contains(*object))
+            .cloned()
+            .collect::<Vec<_>>();
+        run_ip_batch(&missing, add_arguments, "add")
+    }
+
+    fn delete_all(&self, objects: &[ManagedObject]) -> Result<()> {
+        for _ in 0..MAX_DELETE_ATTEMPTS {
+            let existing = existing_managed_objects(objects)?;
+            if existing.is_empty() {
+                return Ok(());
+            }
+            let existing = objects
+                .iter()
+                .rev()
+                .filter(|object| existing.contains(*object))
+                .cloned()
+                .collect::<Vec<_>>();
+            run_ip_batch(&existing, delete_arguments, "delete")?;
+        }
+        let remaining = existing_managed_objects(objects)?;
+        bail!(
+            "{} managed route objects still exist after {MAX_DELETE_ATTEMPTS} delete attempts",
+            remaining.len()
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn existing_managed_objects(objects: &[ManagedObject]) -> Result<BTreeSet<ManagedObject>> {
+    let route_tables = objects
+        .iter()
+        .filter_map(|object| match object {
+            ManagedObject::Route { family, table, .. } => Some((*family, *table)),
+            ManagedObject::Rule { .. } | ManagedObject::UidRule { .. } => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut routes = Vec::new();
+    for (family, table) in route_tables {
+        routes.extend(list_routes(family, table)?);
+    }
+    let rule_families = objects
+        .iter()
+        .filter_map(|object| match object {
+            ManagedObject::Rule { family, .. } | ManagedObject::UidRule { family, .. } => {
+                Some(*family)
+            }
+            ManagedObject::Route { .. } => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut rules = Vec::new();
+    for family in rule_families {
+        rules.extend(list_rules(family)?);
+    }
+    Ok(objects
+        .iter()
+        .filter(|object| {
+            routes.iter().any(|route| route.matches(object))
+                || rules.iter().any(|rule| rule.matches(object))
+        })
+        .cloned()
+        .collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -1275,6 +1350,64 @@ fn run_ip_json(arguments: &[String]) -> Result<Vec<serde_json::Value>> {
     let output = run_ip(arguments)?;
     serde_json::from_slice(&output.stdout)
         .with_context(|| format!("parse ip {} JSON", arguments.join(" ")))
+}
+
+#[cfg(target_os = "linux")]
+fn run_ip_batch(
+    objects: &[ManagedObject],
+    arguments: fn(&ManagedObject) -> Vec<String>,
+    operation: &str,
+) -> Result<()> {
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut script = String::new();
+    for object in objects {
+        let line = arguments(object)
+            .into_iter()
+            .map(|argument| quote_ip_batch_argument(&argument))
+            .collect::<Result<Vec<_>>>()?
+            .join(" ");
+        script.push_str(&line);
+        script.push('\n');
+    }
+    let mut child = Command::new("ip")
+        .env("LC_ALL", "C")
+        .args(["-force", "-batch", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run ip batch {operation} (install iproute2)"))?;
+    child
+        .stdin
+        .take()
+        .context("ip batch stdin is unavailable")?
+        .write_all(script.as_bytes())
+        .with_context(|| format!("write ip batch {operation}"))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("wait for ip batch {operation}"))?;
+    ensure!(
+        output.status.success(),
+        "ip batch {operation} failed ({}): stdout={} stderr={}",
+        output.status,
+        bounded_output(&output.stdout),
+        bounded_output(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn quote_ip_batch_argument(argument: &str) -> Result<String> {
+    ensure!(
+        !argument.contains(['\n', '\r', '\0']),
+        "ip batch argument contains a line delimiter"
+    );
+    Ok(format!(
+        "\"{}\"",
+        argument.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 #[cfg(target_os = "linux")]
