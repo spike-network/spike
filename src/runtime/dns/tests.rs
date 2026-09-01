@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::geoip::GeoDb;
