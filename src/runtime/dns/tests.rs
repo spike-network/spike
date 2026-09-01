@@ -1,0 +1,3750 @@
+
+use super::*;
+use crate::profile::{ParseOptions, parse_str};
+use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::policy::PolicyTable;
+use crate::runtime::router::Router;
+use std::path::PathBuf;
+
+fn empty_response(query: &[u8]) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..12].fill(0);
+    response
+}
+
+fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
+    a_response_with_ttl(query, address, 60)
+}
+
+fn a_response_with_ttl(query: &[u8], address: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let mut response = empty_response(query);
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[
+        0xc0, 0x0c, // question-name pointer
+        0x00, 0x01, // A
+        0x00, 0x01, // IN
+    ]);
+    response.extend_from_slice(&ttl.to_be_bytes());
+    response.extend_from_slice(&[0x00, 0x04]);
+    response.extend_from_slice(&address.octets());
+    response
+}
+
+fn append_a_answer(response: &mut Vec<u8>, address: Ipv4Addr, ttl: u32) {
+    response.extend_from_slice(&[
+        0xc0, 0x0c, // question-name pointer
+        0x00, 0x01, // A
+        0x00, 0x01, // IN
+    ]);
+    response.extend_from_slice(&ttl.to_be_bytes());
+    response.extend_from_slice(&[0x00, 0x04]);
+    response.extend_from_slice(&address.octets());
+}
+
+fn aaaa_response(query: &[u8], address: Ipv6Addr) -> Vec<u8> {
+    let mut response = empty_response(query);
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[
+        0xc0, 0x0c, // question-name pointer
+        0x00, 0x1c, // AAAA
+        0x00, 0x01, // IN
+        0x00, 0x00, 0x00, 0x3c, // 60s TTL
+        0x00, 0x10,
+    ]);
+    response.extend_from_slice(&address.octets());
+    response
+}
+
+fn txt_response(query: &[u8], text: &[u8]) -> Vec<u8> {
+    assert!(text.len() <= u8::MAX as usize);
+    let mut response = empty_response(query);
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[
+        0xc0, 0x0c, // question-name pointer
+        0x00, 0x10, // TXT
+        0x00, 0x01, // IN
+        0x00, 0x00, 0x00, 0x3c, // 60s TTL
+    ]);
+    let data_length = u16::try_from(text.len() + 1).unwrap();
+    response.extend_from_slice(&data_length.to_be_bytes());
+    response.push(text.len() as u8);
+    response.extend_from_slice(text);
+    response
+}
+
+fn dot_test_acceptor() -> tokio_rustls::TlsAcceptor {
+    let certified = rcgen::generate_simple_self_signed(vec!["dot.test".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+fn encrypted_quic_test_endpoint(server_name: &str, alpn: &[u8]) -> quinn::Endpoint {
+    use quinn::crypto::rustls::QuicServerConfig;
+
+    let certified = rcgen::generate_simple_self_signed(vec![server_name.into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let server =
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
+async fn serve_doh3_queries(
+    endpoint: quinn::Endpoint,
+    count: usize,
+) -> (
+    Vec<String>,
+    quinn::Endpoint,
+    quinn::Connection,
+    h3::server::Connection<h3_quinn::Connection, Bytes>,
+) {
+    let incoming = endpoint
+        .accept()
+        .await
+        .expect("DoH3 client did not connect");
+    let connection = incoming.await.expect("DoH3 handshake failed");
+    let connection_guard = connection.clone();
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+        .await
+        .unwrap();
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let resolver = h3.accept().await.unwrap().expect("missing DoH3 request");
+        let (request, mut stream) = resolver.resolve_request().await.unwrap();
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().scheme_str(), Some("https"));
+        assert_eq!(request.uri().path(), "/dns-query");
+        assert_eq!(
+            request.headers()[hyper::header::CONTENT_TYPE],
+            "application/dns-message"
+        );
+        let mut query = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let bytes = chunk.chunk();
+                query.extend_from_slice(bytes);
+                let length = bytes.len();
+                chunk.advance(length);
+            }
+        }
+        names.push(parse_dns_question(&query).unwrap().name);
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 55));
+        stream
+            .send_response(
+                http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        stream.send_data(Bytes::from(response)).await.unwrap();
+        stream.finish().await.unwrap();
+    }
+    (names, endpoint, connection_guard, h3)
+}
+
+async fn serve_doq_queries(endpoint: quinn::Endpoint, count: usize) -> Vec<String> {
+    let incoming = endpoint.accept().await.expect("DoQ client did not connect");
+    let connection = incoming.await.expect("DoQ handshake failed");
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+        let length = receive.read_u16().await.unwrap() as usize;
+        let mut query = vec![0; length];
+        receive.read_exact(&mut query).await.unwrap();
+        assert!(receive.read_to_end(1).await.unwrap().is_empty());
+        assert_eq!(&query[0..2], &[0, 0], "DoQ query ID must be zero");
+        names.push(parse_dns_question(&query).unwrap().name);
+
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 54));
+        send.write_all(&(response.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        send.write_all(&response).await.unwrap();
+        send.finish().unwrap();
+        send.stopped().await.unwrap();
+    }
+    names
+}
+
+async fn read_dot_query<S>(stream: &mut S) -> Vec<u8>
+where
+    S: AsyncRead + Unpin,
+{
+    let length = stream.read_u16().await.unwrap() as usize;
+    let mut query = vec![0; length];
+    stream.read_exact(&mut query).await.unwrap();
+    query
+}
+
+async fn write_dot_response<S>(stream: &mut S, query: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = a_response(query, Ipv4Addr::new(203, 0, 113, 53));
+    stream.write_u16(response.len() as u16).await.unwrap();
+    stream.write_all(&response).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn outbound_resolver(
+    config: DnsConfig,
+    rules: &str,
+    selection: Option<(&str, &str)>,
+) -> Arc<DnsResolver> {
+    let profile = parse_str(
+        rules,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+    let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+    if let Some((group, member)) = selection {
+        engine.select_member(group, member).await.unwrap();
+    }
+    DnsResolver::new_with_outbound(config, router, engine, GeoDb::empty())
+}
+
+async fn serve_bootstrap_query(socket: UdpSocket, expected: &str) -> String {
+    let mut request = [0u8; 512];
+    let (length, peer) = socket.recv_from(&mut request).await.unwrap();
+    let question = parse_dns_question(&request[..length]).unwrap();
+    assert_eq!(question.name, expected);
+    let response = a_response(&request[..length], Ipv4Addr::LOCALHOST);
+    socket.send_to(&response, peer).await.unwrap();
+    question.name
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    let (header_end, content_length) = loop {
+        let mut chunk = [0u8; 1024];
+        let length = stream.read(&mut chunk).await.unwrap();
+        assert!(length > 0, "HTTP request closed before headers");
+        request.extend_from_slice(&chunk[..length]);
+        assert!(
+            request.len() <= 16 * 1024,
+            "HTTP request headers are too large"
+        );
+        if let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+            let header_end = header_end + 4;
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            break (header_end, content_length);
+        }
+    };
+    while request.len() < header_end + content_length {
+        let mut chunk = [0u8; 1024];
+        let length = stream.read(&mut chunk).await.unwrap();
+        assert!(length > 0, "HTTP request closed before body");
+        request.extend_from_slice(&chunk[..length]);
+    }
+    request[header_end..header_end + content_length].to_vec()
+}
+
+#[test]
+fn host_section_parsed() {
+    let p = parse_str(
+        "[Host]\nexample.com = 1.2.3.4\nfoo.bar = 10.0.0.1, 10.0.0.2\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = DnsConfig::from_profile(&p, true, false, None);
+    assert_eq!(
+        cfg.static_hosts.get("example.com").unwrap()[0],
+        "1.2.3.4".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[test]
+fn host_server_directive() {
+    let p = parse_str(
+        "[Host]\ncorp.internal = server:10.0.0.53\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = DnsConfig::from_profile(&p, true, false, None);
+    assert!(cfg.domain_servers.contains_key("corp.internal"));
+    assert_eq!(
+        cfg.domain_servers["corp.internal"][0].ip(),
+        "10.0.0.53".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[test]
+fn advanced_host_resolvers_are_parsed_atomically() {
+    let profile = parse_str(
+            "[Host]\n\
+             plain.test = server:192.0.2.53, [2001:db8::53]:5353\n\
+             encrypted.test = server:tcp://dns.example.test:5353, https://dns.example.test/dns-query, h3://dns.example.test/dns-query, tls://[2001:db8::53]:8853, quic://dns.example.test:8853\n\
+             system.test = server:system, syslib, force-syslib\n\
+             invalid.test = server:https://dns.example.test/dns-query#fragment\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let config = DnsConfig::from_profile(&profile, false, true, None);
+
+    assert!(matches!(
+        config.host_mappings[0].action,
+        HostMappingAction::Resolvers(ref endpoints)
+            if endpoints == &[
+                HostResolverEndpoint::Plain("192.0.2.53:53".parse().unwrap()),
+                HostResolverEndpoint::Plain("[2001:db8::53]:5353".parse().unwrap()),
+            ]
+    ));
+    assert!(matches!(
+        config.host_mappings[1].action,
+        HostMappingAction::Resolvers(ref endpoints)
+            if endpoints.len() == 5
+                && matches!(endpoints[0], HostResolverEndpoint::Encrypted(EncryptedUpstream::Tcp { ref host, port: 5353 }) if host == "dns.example.test")
+                && matches!(endpoints[1], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doh { .. }))
+                && matches!(endpoints[2], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doh3 { .. }))
+                && matches!(endpoints[3], HostResolverEndpoint::Encrypted(EncryptedUpstream::Dot { addr, ref sni }) if addr == "[2001:db8::53]:8853".parse().unwrap() && sni == "2001:db8::53")
+                && matches!(endpoints[4], HostResolverEndpoint::Encrypted(EncryptedUpstream::Doq { .. }))
+    ));
+    assert!(matches!(
+        config.host_mappings[2].action,
+        HostMappingAction::Resolvers(ref endpoints)
+            if endpoints == &[
+                HostResolverEndpoint::System,
+                HostResolverEndpoint::System,
+                HostResolverEndpoint::ForceSystem,
+            ]
+    ));
+    assert!(matches!(
+        config.host_mappings[3].action,
+        HostMappingAction::Invalid
+    ));
+}
+
+#[test]
+fn host_sets_expand_domain_rules_in_declaration_order() {
+    let profile = parse_str(
+        "[Ruleset Local]\n\
+             DOMAIN,exact.set.test\n\
+             DOMAIN-SUFFIX,suffix.set.test\n\
+             DOMAIN-KEYWORD,needle\n\
+             IP-CIDR,192.0.2.0/24\n\
+             [Host]\n\
+             first.test = 192.0.2.1\n\
+             RULE-SET:Local = server:192.0.2.53\n\
+             *.suffix.set.test = 192.0.2.2\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let base = std::env::temp_dir();
+    let mappings = expand_host_set_mappings(&profile, base, &HashMap::new()).unwrap();
+
+    assert_eq!(
+        mappings
+            .iter()
+            .map(|mapping| mapping.pattern.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "first.test",
+            "exact.set.test",
+            "suffix.set.test",
+            "*.suffix.set.test",
+            "*needle*",
+            "*.suffix.set.test",
+        ]
+    );
+    let resolver = DnsResolver::new(
+        DnsConfig::from_profile(&profile, false, false, None)
+            .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new())
+            .unwrap(),
+    );
+    assert!(matches!(
+        resolver.host_lookup("suffix.set.test"),
+        HostLookup::Resolvers { .. }
+    ));
+    assert!(matches!(
+        resolver.host_lookup("child.suffix.set.test"),
+        HostLookup::Resolvers { .. }
+    ));
+    assert!(matches!(
+        resolver.host_lookup("child.exact.set.test"),
+        HostLookup::None { .. }
+    ));
+}
+
+#[test]
+fn host_set_expansion_uses_remote_text_and_ignores_ip_rules() {
+    let profile = parse_str(
+        "[Host]\n\
+             RULE-SET:https://sets.example.test/hosts.list = 192.0.2.20\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut remote = HashMap::new();
+    remote.insert(
+        "https://sets.example.test/hosts.list".to_string(),
+        "DOMAIN,remote.set.test\nIP-CIDR,192.0.2.0/24\n".to_string(),
+    );
+
+    let mappings = expand_host_set_mappings(&profile, std::env::temp_dir(), &remote).unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].pattern, "remote.set.test");
+    assert!(matches!(
+        mappings[0].action,
+        HostMappingAction::Addresses(ref addresses)
+            if addresses == &["192.0.2.20".parse::<IpAddr>().unwrap()]
+    ));
+}
+
+#[test]
+fn invalid_host_set_candidate_fails_closed() {
+    let profile = parse_str(
+        "[Host]\n\
+             DOMAIN-SET:https://sets.example.test/missing.list = 192.0.2.30\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error =
+        expand_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new()).unwrap_err();
+    assert!(error.to_string().contains("remote source is unavailable"));
+    assert!(!error.to_string().contains("https://"));
+}
+
+#[test]
+fn resolver_suffix_matching_prefers_the_longest_item() {
+    let profile = parse_str(
+        "[Host]\n\
+             example.test = server:192.0.2.1\n\
+             child.example.test = server:192.0.2.2\n\
+             *.wild.test = server:192.0.2.3\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = DnsConfig::from_profile(&profile, false, false, None);
+    let endpoint = |host| match matching_host_mapping(&config.host_mappings, host) {
+        Some(mapping) => match &mapping.action {
+            HostMappingAction::Resolvers(endpoints) => endpoints[0].clone(),
+            _ => panic!("missing resolver mapping for {host}"),
+        },
+        None => panic!("missing resolver mapping for {host}"),
+    };
+
+    assert_eq!(
+        endpoint("deep.child.example.test"),
+        HostResolverEndpoint::Plain("192.0.2.2:53".parse().unwrap())
+    );
+    assert_eq!(
+        endpoint("other.example.test"),
+        HostResolverEndpoint::Plain("192.0.2.1:53".parse().unwrap())
+    );
+    assert_eq!(
+        endpoint("one.wild.test"),
+        HostResolverEndpoint::Plain("192.0.2.3:53".parse().unwrap())
+    );
+}
+
+#[test]
+fn proxy_target_uses_only_direct_ip_mappings() {
+    let profile = parse_str(
+        "[Host]\n\
+             multi.example.test = 192.0.2.10, 192.0.2.11, 2001:db8::10\n\
+             alias.example.test = multi.example.test\n\
+             resolver.example.test = server:192.0.2.53\n\
+             *.wild.example.test = 192.0.2.20\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+    let selected = resolver.local_proxy_target("multi.example.test").unwrap();
+    assert!(
+        ["192.0.2.10", "192.0.2.11"]
+            .into_iter()
+            .any(|address| address.parse::<IpAddr>().unwrap() == selected)
+    );
+    assert_eq!(
+        resolver.local_proxy_target("one.wild.example.test"),
+        Some("192.0.2.20".parse().unwrap())
+    );
+    assert_eq!(resolver.local_proxy_target("alias.example.test"), None);
+    assert_eq!(resolver.local_proxy_target("resolver.example.test"), None);
+    assert_eq!(resolver.local_proxy_target("192.0.2.99"), None);
+}
+
+#[test]
+fn proxy_target_random_choice_respects_ip_family() {
+    let addresses = [
+        "192.0.2.1".parse().unwrap(),
+        "2001:db8::1".parse().unwrap(),
+        "192.0.2.2".parse().unwrap(),
+    ];
+    assert_eq!(
+        choose_local_proxy_address(&addresses, false, |len| len - 1),
+        Some("192.0.2.2".parse().unwrap())
+    );
+    assert_eq!(
+        choose_local_proxy_address(&addresses, true, |_| 1),
+        Some("2001:db8::1".parse().unwrap())
+    );
+}
+
+#[test]
+fn explicit_wildcard_keeps_declaration_order_over_suffix_fallback() {
+    let profile = parse_str(
+        "[Host]\n\
+             *.example.test = server:192.0.2.10\n\
+             child.example.test = server:192.0.2.11\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = DnsConfig::from_profile(&profile, false, false, None);
+    let mapping = matching_host_mapping(&config.host_mappings, "child.example.test").unwrap();
+    assert_eq!(mapping.pattern, "*.example.test");
+}
+
+#[tokio::test]
+async fn multiple_host_resolvers_race_for_the_first_address_answer() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_address = silent.local_addr().unwrap();
+    let working = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let working_address = working.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = working.recv_from(&mut query).await.unwrap();
+        let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 23));
+        working.send_to(&response, peer).await.unwrap();
+    });
+    let profile = parse_str(
+        &format!("[Host]\nrace.test = server:{silent_address}, {working_address}\n"),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+    assert_eq!(
+        resolver.resolve("race.test").await,
+        vec!["203.0.113.23".parse::<IpAddr>().unwrap()]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn host_doh_resolver_reuses_the_encrypted_exchange_path() {
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_address = doh.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = doh.accept().await.unwrap();
+        let query = read_http_request(&mut stream).await;
+        assert_eq!(parse_dns_question(&query).unwrap().name, "mapped.test");
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 24));
+        stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+    let profile = parse_str(
+        &format!("[Host]\nmapped.test = server:http://{doh_address}/dns-query\n"),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+    assert_eq!(
+        resolver.resolve("mapped.test").await,
+        vec!["203.0.113.24".parse::<IpAddr>().unwrap()]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn host_mappings_preserve_order_wildcards_addresses_and_aliases() {
+    let profile = parse_str(
+        "[Host]\n\
+             *.example = 203.0.113.1\n\
+             exact.example = 203.0.113.2\n\
+             single?.test = 203.0.113.3, 2001:db8::3\n\
+             alias.test = target.test\n\
+             target.test = 203.0.113.4, 2001:db8::4\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = DnsConfig::from_profile(&profile, false, true, None);
+    config.use_system_resolvers = false;
+    let resolver = DnsResolver::new(config);
+
+    assert_eq!(
+        resolver.resolve("exact.example").await,
+        vec!["203.0.113.1".parse::<IpAddr>().unwrap()],
+        "the first wildcard wins over a later exact item"
+    );
+    assert_eq!(
+        resolver.resolve("single1.test").await,
+        vec![
+            "203.0.113.3".parse::<IpAddr>().unwrap(),
+            "2001:db8::3".parse::<IpAddr>().unwrap(),
+        ]
+    );
+    assert_eq!(
+        resolver.resolve("alias.test").await,
+        vec![
+            "203.0.113.4".parse::<IpAddr>().unwrap(),
+            "2001:db8::4".parse::<IpAddr>().unwrap(),
+        ]
+    );
+    assert!(resolver.resolve("single12.test").await.is_empty());
+    assert!(resolver.resolve("unmatched.invalid").await.is_empty());
+}
+
+#[tokio::test]
+async fn host_alias_cycle_depth_and_invalid_targets_fail_closed() {
+    let mut profile = String::from(
+        "[Host]\ncycle-a.test = cycle-b.test\ncycle-b.test = cycle-a.test\ninvalid.test = bad alias\n",
+    );
+    for depth in 0..MAX_HOST_ALIAS_DEPTH {
+        profile.push_str(&format!(
+            "allowed-{depth}.test = allowed-{}.test\n",
+            depth + 1
+        ));
+    }
+    profile.push_str(&format!(
+        "allowed-{MAX_HOST_ALIAS_DEPTH}.test = 203.0.113.16\n"
+    ));
+    for depth in 0..=MAX_HOST_ALIAS_DEPTH {
+        profile.push_str(&format!(
+            "too-deep-{depth}.test = too-deep-{}.test\n",
+            depth + 1
+        ));
+    }
+    profile.push_str(&format!(
+        "too-deep-{}.test = 203.0.113.17\n",
+        MAX_HOST_ALIAS_DEPTH + 1
+    ));
+    let profile = parse_str(
+        &profile,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+
+    assert!(resolver.resolve("cycle-a.test").await.is_empty());
+    assert!(resolver.resolve("invalid.test").await.is_empty());
+    assert_eq!(
+        resolver.resolve("allowed-0.test").await,
+        vec!["203.0.113.16".parse::<IpAddr>().unwrap()]
+    );
+    assert!(resolver.resolve("too-deep-0.test").await.is_empty());
+}
+
+#[tokio::test]
+async fn proxy_server_resolution_bypasses_host_mappings() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        let question = parse_dns_question(&query[..length]).unwrap();
+        assert_eq!(question.name, "proxy.example.test");
+        let response = a_response(&query[..length], Ipv4Addr::new(192, 0, 2, 53));
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let profile = parse_str(
+        "[Host]\nproxy.example.test = 203.0.113.53\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = DnsConfig::from_profile(&profile, false, false, None);
+    config.servers = vec![upstream_address];
+    let resolver = DnsResolver::new(config);
+
+    assert_eq!(
+        resolver.resolve("proxy.example.test").await,
+        vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        resolver.resolve_proxy_server("proxy.example.test").await,
+        vec!["192.0.2.53".parse::<IpAddr>().unwrap()]
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn host_wildcards_match_the_whole_hostname() {
+    assert!(DomainWildcardPattern::new("*google.com").is_match("google.com"));
+    assert!(DomainWildcardPattern::new("*google.com").is_match("foo.google.com"));
+    assert!(DomainWildcardPattern::new("*google.com").is_match("bargoogle.com"));
+    assert!(!DomainWildcardPattern::new("*.google.com").is_match("google.com"));
+    assert!(DomainWildcardPattern::new("host?.test").is_match("host1.test"));
+    assert!(!DomainWildcardPattern::new("host?.test").is_match("host12.test"));
+}
+
+#[test]
+fn encrypted_parse_doh_doh3_dot_and_doq() {
+    let list = parse_encrypted_list(Some(
+        "tcp://dns.example:5353, https://cloudflare-dns.com/dns-query, tls://1.1.1.1, 8.8.8.8, quic://dns.example:8853, h3://dns.example/dns-query",
+    ));
+    assert_eq!(list.len(), 6);
+    assert!(matches!(
+        &list[0],
+        EncryptedUpstream::Tcp { host, port }
+            if host == "dns.example" && *port == 5353
+    ));
+    assert!(matches!(list[1], EncryptedUpstream::Doh { .. }));
+    assert!(matches!(list[2], EncryptedUpstream::Dot { .. }));
+    assert!(matches!(list[3], EncryptedUpstream::Dot { .. }));
+    assert!(matches!(
+        &list[4],
+        EncryptedUpstream::Doq { host, port }
+            if host == "dns.example" && *port == 8853
+    ));
+    assert!(matches!(
+        &list[5],
+        EncryptedUpstream::Doh3 { url }
+            if url == "h3://dns.example/dns-query"
+    ));
+    assert!(matches!(
+        parse_encrypted_list(Some("quic://[2001:db8::53]"))[0],
+        EncryptedUpstream::Doq { ref host, port }
+            if host == "2001:db8::53" && port == 853
+    ));
+    assert!(parse_encrypted_list(Some("quic://dns.example/path")).is_empty());
+    assert!(parse_encrypted_list(Some("h3://mock-user@dns.example/dns-query")).is_empty());
+}
+
+#[test]
+fn dns_server_parse_separates_udp_and_tcp_endpoints() {
+    let (plain, tcp, configured, use_system) = parse_dns_server_list(
+        Some(
+            "192.0.2.53, tcp://dns.example:5353, tcp://[2001:db8::53], https://doh.example.test/dns-query, h3://doh3.example.test/dns-query, tls://dot.example.test, quic://doq.example.test, system, [2001:db8::54]:53",
+        ),
+        false,
+    );
+    assert!(configured);
+    assert!(use_system);
+    assert_eq!(plain, ["192.0.2.53:53".parse().unwrap()]);
+    assert!(matches!(
+        &tcp[0],
+        EncryptedUpstream::Tcp { host, port }
+            if host == "dns.example" && *port == 5353
+    ));
+    assert!(matches!(
+        &tcp[1],
+        EncryptedUpstream::Tcp { host, port }
+            if host == "2001:db8::53" && *port == 53
+    ));
+    assert!(
+        matches!(&tcp[2], EncryptedUpstream::Doh { url } if url == "https://doh.example.test/dns-query")
+    );
+    assert!(
+        matches!(&tcp[3], EncryptedUpstream::Doh3 { url } if url == "h3://doh3.example.test/dns-query")
+    );
+    assert!(matches!(&tcp[4], EncryptedUpstream::Dot { sni, .. } if sni == "dot.example.test"));
+    assert!(
+        matches!(&tcp[5], EncryptedUpstream::Doq { host, port } if host == "doq.example.test" && *port == 853)
+    );
+    let (_, invalid, configured, use_system) =
+        parse_dns_server_list(Some("tcp://dns.example/path"), false);
+    assert!(configured, "invalid TCP intent must remain fail-closed");
+    assert!(invalid.is_empty());
+    assert!(!use_system);
+    assert!(parse_dns_server_list(None, false).3);
+
+    let profile = parse_str(
+        "[General]\ndns-server = 192.0.2.53, tcp://dns.example:5353\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let general = GeneralSettings::from_profile(&profile);
+    let config = DnsConfig::from_general(&profile, &general);
+    assert!(config.encrypted_configured);
+    assert!(!config.use_system_resolvers);
+    assert_eq!(config.servers, ["192.0.2.53:53".parse().unwrap()]);
+    assert!(matches!(
+        &config.encrypted[0],
+        EncryptedUpstream::Tcp { host, port }
+            if host == "dns.example" && *port == 5353
+    ));
+}
+
+#[tokio::test]
+async fn explicit_dns_servers_do_not_fall_back_to_the_system_resolver() {
+    let resolver = DnsResolver::new(DnsConfig {
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    assert!(resolver.resolve("unresolved.example.test").await.is_empty());
+
+    let resolver = DnsResolver::new(DnsConfig {
+        use_system_resolvers: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    assert!(!resolver.resolve("localhost").await.is_empty());
+}
+
+#[tokio::test]
+async fn system_address_lookup_is_bounded_and_deduplicated() {
+    let answer = query_system_addresses("localhost", true).await.unwrap();
+    assert!(!answer.ips.is_empty());
+    for (index, address) in answer.ips.iter().enumerate() {
+        assert!(!answer.ips[..index].contains(address));
+    }
+}
+
+#[tokio::test]
+async fn tcp_dns_uses_rfc_framing_and_reuses_one_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let query = read_dot_query(&mut stream).await;
+            names.push(parse_dns_question(&query).unwrap().name);
+            write_dot_response(&mut stream, &query).await;
+        }
+        names
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Tcp {
+            host: "tcp-dns.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("tcp-dns.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+
+    for name in ["tcp-first.test", "tcp-second.test"] {
+        let query = build_query(name, 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap(),
+        ["tcp-first.test", "tcp-second.test"]
+    );
+}
+
+#[tokio::test]
+async fn tcp_dns_makes_udp_peer_bootstrap_only() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let bootstrap_task = tokio::spawn(async move {
+        let mut packet = [0u8; 512];
+        let (length, peer) = bootstrap.recv_from(&mut packet).await.unwrap();
+        let question = parse_dns_question(&packet[..length]).unwrap();
+        let response = a_response(&packet[..length], Ipv4Addr::LOCALHOST);
+        bootstrap.send_to(&response, peer).await.unwrap();
+        let leaked =
+            tokio::time::timeout(Duration::from_millis(150), bootstrap.recv_from(&mut packet))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|(length, _)| parse_dns_question(&packet[..length]).ok())
+                .map(|question| question.name);
+        (question.name, leaked)
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for _ in 0..2 {
+            let query = read_dot_query(&mut stream).await;
+            write_dot_response(&mut stream, &query).await;
+        }
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![bootstrap_address],
+        encrypted: vec![EncryptedUpstream::Tcp {
+            host: "tcp-dns.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    for name in ["tcp-target-first.test", "tcp-target-second.test"] {
+        let result = resolver.query_diagnostic(name, 1, false).await.unwrap();
+        assert_eq!(
+            result.addresses,
+            ["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
+    }
+    server.await.unwrap();
+    let (bootstrap_name, leaked) = bootstrap_task.await.unwrap();
+    assert_eq!(bootstrap_name, "tcp-dns.test");
+    assert_eq!(leaked, None, "target query leaked to UDP DNS: {leaked:?}");
+}
+
+#[tokio::test]
+async fn tcp_dns_follow_outbound_uses_dns_protocol_rule() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+        parse_dns_question(&query).unwrap().name
+    });
+    let resolver = outbound_resolver(
+        DnsConfig {
+            encrypted: vec![EncryptedUpstream::Tcp {
+                host: "tcp-dns.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            follow_outbound: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "tcp-dns.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DNS,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+    let query = build_query("tcp-policy.test", 1).unwrap();
+    let addresses = resolver
+        .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        addresses.ips,
+        vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(server.await.unwrap(), "tcp-policy.test");
+}
+
+#[tokio::test]
+async fn doh3_posts_dns_messages_and_reuses_one_connection() {
+    let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doh3_queries(endpoint, 2));
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doh3 {
+            url: format!("h3://doh3.test:{port}/dns-query"),
+        }],
+        encrypted_configured: true,
+        skip_cert_verify: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("doh3.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+
+    for name in ["doh3-first.test", "doh3-second.test"] {
+        let query = build_query(name, 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.55".parse::<IpAddr>().unwrap()]
+        );
+    }
+    let (names, _endpoint, _connection, _h3) = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(names, ["doh3-first.test", "doh3-second.test"]);
+}
+
+#[tokio::test]
+async fn doh3_follow_outbound_uses_doh3_protocol_rule() {
+    let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doh3_queries(endpoint, 1));
+    let resolver = outbound_resolver(
+        DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doh3 {
+                url: format!("h3://doh3.test:{port}/dns-query"),
+            }],
+            encrypted_configured: true,
+            follow_outbound: true,
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("doh3.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DOH3,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+    let query = build_query("doh3-policy.test", 1).unwrap();
+    let addresses = resolver
+        .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        addresses.ips,
+        vec!["203.0.113.55".parse::<IpAddr>().unwrap()]
+    );
+    let (names, _endpoint, _connection, _h3) = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(names, ["doh3-policy.test"]);
+}
+
+#[tokio::test]
+async fn doq_uses_rfc_framing_and_reuses_one_connection() {
+    let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doq_queries(endpoint, 2));
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doq {
+            host: "doq.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        skip_cert_verify: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+
+    for name in ["doq-first.test", "doq-second.test"] {
+        let query = build_query(name, 1).unwrap();
+        let addresses = resolver
+            .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses.ips,
+            vec!["203.0.113.54".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap(),
+        ["doq-first.test", "doq-second.test"]
+    );
+}
+
+#[tokio::test]
+async fn doq_rejects_an_untrusted_certificate() {
+    let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.unwrap();
+        incoming.await
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doq {
+            host: "doq.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+    let query = build_query("doq-cert.test", 1).unwrap();
+    let error = resolver
+        .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("DoQ QUIC handshake"),
+        "{error:#}"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn doq_follow_outbound_uses_doq_protocol_rule() {
+    let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doq_queries(endpoint, 1));
+    let resolver = outbound_resolver(
+        DnsConfig {
+            encrypted: vec![EncryptedUpstream::Doq {
+                host: "doq.test".into(),
+                port,
+            }],
+            encrypted_configured: true,
+            follow_outbound: true,
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DOQ,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+    let query = build_query("doq-policy.test", 1).unwrap();
+    let addresses = resolver
+        .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        addresses.ips,
+        vec!["203.0.113.54".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap(),
+        ["doq-policy.test"]
+    );
+}
+
+#[test]
+fn encrypted_off_does_not_enable_fail_closed_mode() {
+    assert!(!encrypted_dns_is_explicitly_enabled("off"));
+    assert!(!encrypted_dns_is_explicitly_enabled("  "));
+    assert!(encrypted_dns_is_explicitly_enabled("quic://dns.example"));
+}
+
+#[tokio::test]
+async fn encrypted_failure_never_falls_back_to_plain_or_system_dns() {
+    let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let plain_address = plain.local_addr().unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_address = closed.local_addr().unwrap();
+    drop(closed);
+
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        servers: vec![plain_address],
+        failed_servers: vec![DnsFallbackUpstream::Udp(plain_address)],
+        encrypted: vec![EncryptedUpstream::Doh {
+            url: format!("http://{closed_address}/dns-query"),
+        }],
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic("no-plaintext-leak.invalid", 1, false)
+        .await
+        .unwrap();
+
+    assert!(result.addresses.is_empty());
+    assert!(
+        result
+            .steps
+            .iter()
+            .any(|step| step.stage == "encrypted" && step.status == "failed")
+    );
+    for stage in ["plain", "system", "failed-server"] {
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+        );
+    }
+    let mut packet = [0u8; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), plain.recv_from(&mut packet))
+            .await
+            .is_err(),
+        "target query leaked to the configured plain DNS server"
+    );
+}
+
+#[tokio::test]
+async fn failed_server_runs_after_normal_chain_and_is_diagnostic() {
+    let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback_address = fallback.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = fallback.recv_from(&mut query).await.unwrap();
+        let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 90));
+        fallback.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+
+    let result = resolver
+        .query_diagnostic("fallback-only.invalid", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.addresses,
+        ["203.0.113.90".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(result.source, "failed-server");
+    assert!(
+        result
+            .steps
+            .iter()
+            .any(|step| { step.stage == "failed-server" && step.status == "success" })
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn normal_dns_success_skips_failed_server() {
+    let normal = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let normal_address = normal.local_addr().unwrap();
+    let normal_task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = normal.recv_from(&mut query).await.unwrap();
+        let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 91));
+        normal.send_to(&response, peer).await.unwrap();
+    });
+    let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback_address = fallback.local_addr().unwrap();
+    let fallback_task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        tokio::time::timeout(Duration::from_millis(250), fallback.recv_from(&mut query)).await
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![normal_address],
+        failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+        read_etc_hosts: false,
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+
+    let result = resolver
+        .query_diagnostic("normal-first.invalid", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "plain");
+    assert!(
+        result
+            .steps
+            .iter()
+            .any(|step| { step.stage == "failed-server" && step.status == "skipped" })
+    );
+    normal_task.await.unwrap();
+    assert!(fallback_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn invalid_only_encrypted_config_never_leaks_to_plain_dns() {
+    let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let plain_address = plain.local_addr().unwrap();
+    let profile = parse_str(
+            &format!(
+                "[General]\ndns-server = {plain_address}\n\
+                 encrypted-dns-server = quic://dns.example/dns-query, h3://dns.example/dns-query#fragment\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let general = GeneralSettings::from_profile(&profile);
+    let config = DnsConfig::from_general(&profile, &general);
+    assert!(config.encrypted_configured);
+    assert!(config.encrypted.is_empty());
+    let resolver = DnsResolver::new(config);
+
+    let result = resolver
+        .query_diagnostic("unsupported-only.invalid", 1, false)
+        .await
+        .unwrap();
+    assert!(result.addresses.is_empty());
+    assert!(
+        result
+            .steps
+            .iter()
+            .any(|step| step.stage == "encrypted" && step.status == "unavailable")
+    );
+    for stage in ["plain", "system"] {
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+        );
+    }
+    let mut packet = [0u8; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), plain.recv_from(&mut packet))
+            .await
+            .is_err(),
+        "invalid encrypted endpoint leaked the target query to plain DNS"
+    );
+}
+
+#[tokio::test]
+async fn doh_endpoint_bootstrap_is_plain_but_target_query_follows_rules() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh.local_addr().unwrap().port();
+    let doh_task = tokio::spawn(async move {
+        let (mut stream, _) = doh.accept().await.unwrap();
+        let query = read_http_request(&mut stream).await;
+        assert_eq!(parse_dns_question(&query).unwrap().name, "answer.test");
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 19));
+        stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Doh {
+                url: format!("http://doh.test:{doh_port}/dns-query"),
+            }],
+            follow_outbound: true,
+            ..Default::default()
+        },
+        "[Proxy Group]\nDnsRoute = select, REJECT, DIRECT\n\
+             [Rule]\nPROTOCOL,DOH,DnsRoute\nFINAL,REJECT\n",
+        Some(("DnsRoute", "DIRECT")),
+    )
+    .await;
+    let result = resolver
+        .query_diagnostic("answer.test", 1, false)
+        .await
+        .unwrap();
+
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.19".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+    // Dropping the resolver closes the pooled DoH connection, which lets
+    // the server-side connection finish.
+    drop(resolver);
+    doh_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn doh_over_policy_negotiates_h2_with_an_h2_only_server() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+    let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh.local_addr().unwrap().port();
+    let doh_task = tokio::spawn(async move {
+        let (stream, _) = doh.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config))
+            .accept(stream)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let service = hyper::service::service_fn(
+            |request: hyper::Request<hyper::body::Incoming>| async move {
+                let query = request.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(parse_dns_question(&query).unwrap().name, "h2-answer.test");
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 20));
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(hyper::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(Bytes::from(response)))
+                        .unwrap(),
+                )
+            },
+        );
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(tls), service)
+            .await
+            .unwrap();
+    });
+
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Doh {
+                url: format!("https://doh.test:{doh_port}/dns-query"),
+            }],
+            follow_outbound: true,
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+    let result = resolver
+        .query_diagnostic("h2-answer.test", 1, false)
+        .await
+        .unwrap();
+
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+    // Dropping the resolver closes the pooled DoH connection, which lets
+    // the server-side connection finish.
+    drop(resolver);
+    doh_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn pooled_dot_stall_reconnects_within_the_query_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (primary, _) = listener.accept().await.unwrap();
+        let mut primary = acceptor.accept(primary).await.unwrap();
+
+        let first = read_dot_query(&mut primary).await;
+        write_dot_response(&mut primary, &first).await;
+
+        // Accept the reused query but deliberately leave it unanswered,
+        // modelling a connection that became half-open while pooled.
+        let second = read_dot_query(&mut primary).await;
+        let (retry, _) = listener.accept().await.unwrap();
+        let mut retry = acceptor.accept(retry).await.unwrap();
+        let retried = read_dot_query(&mut retry).await;
+        assert_eq!(retried, second);
+        write_dot_response(&mut retry, &retried).await;
+    });
+
+    let pool = DotPool::default();
+    let first = build_query("first.test", 1).unwrap();
+    let response = query_dot(&pool, address, "dot.test", &first, true)
+        .await
+        .unwrap();
+    validate_dns_response(&first, &response).unwrap();
+
+    let second = build_query("second.test", 1).unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(6),
+        query_dot(&pool, address, "dot.test", &second, true),
+    )
+    .await
+    .expect("pooled DoT retry exhausted the query budget")
+    .unwrap();
+    validate_dns_response(&second, &response).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dot_endpoint_uses_every_resolved_address_candidate() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+
+    let query = build_query("happy-eyeballs.test", 1).unwrap();
+    let response = query_dot_endpoint(
+        &DotPool::default(),
+        "dot.test",
+        port,
+        "dot.test",
+        &query,
+        true,
+        DialOptions {
+            ipv6: true,
+            timeout: Duration::from_secs(2),
+            ..DialOptions::default()
+        },
+        ResolvedAddresses::resolved(["::1".parse::<IpAddr>().unwrap(), Ipv4Addr::LOCALHOST.into()]),
+    )
+    .await
+    .unwrap();
+
+    validate_dns_response(&query, &response).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dot_bootstrap_queries_both_address_families() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let mut query = [0_u8; 512];
+            let (length, peer) = socket.recv_from(&mut query).await.unwrap();
+            let query = &query[..length];
+            let question = parse_dns_question(query).unwrap();
+            let response = match question.qtype {
+                1 => a_response(query, Ipv4Addr::new(203, 0, 113, 9)),
+                28 => aaaa_response(query, "2001:db8::9".parse().unwrap()),
+                other => panic!("unexpected bootstrap qtype {other}"),
+            };
+            socket.send_to(&response, peer).await.unwrap();
+        }
+    });
+
+    let started = Instant::now();
+    let addresses = query_endpoint_addresses(address, "dot.test", true)
+        .await
+        .unwrap();
+    let query_elapsed = started.elapsed();
+    let server_result = server.await;
+    assert!(
+        server_result.is_ok(),
+        "bootstrap test server failed: {server_result:?}"
+    );
+    assert_eq!(
+        addresses.addresses().unwrap(),
+        [
+            "203.0.113.9".parse::<IpAddr>().unwrap(),
+            "2001:db8::9".parse::<IpAddr>().unwrap(),
+        ]
+    );
+    assert!(
+        query_elapsed < Duration::from_secs(1),
+        "dual-stack bootstrap took {query_elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn dot_follow_outbound_preserves_same_policy_candidates() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+
+    let resolver = outbound_resolver(
+        DnsConfig {
+            encrypted: vec![EncryptedUpstream::Dot {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+                sni: "dot.test".into(),
+            }],
+            encrypted_configured: true,
+            follow_outbound: true,
+            read_etc_hosts: false,
+            ipv6: true,
+            static_hosts: HashMap::from([(
+                "dot.test".into(),
+                vec!["::1".parse().unwrap(), Ipv4Addr::LOCALHOST.into()],
+            )]),
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        "[Rule]\nFINAL,DIRECT\n",
+        None,
+    )
+    .await;
+    let query = build_query("dot-answer.test", 1).unwrap();
+    let result = resolver
+        .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
+        .await;
+    let server_result = server.await;
+    assert!(
+        server_result.is_ok(),
+        "DoT test server failed: {server_result:?}"
+    );
+    let addresses = result.unwrap();
+
+    assert_eq!(
+        addresses.ips,
+        vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+    );
+    drop(resolver);
+}
+
+#[test]
+fn outbound_dns_pool_entries_are_isolated_by_policy_and_generation() {
+    fn pooled_conn() -> OutboundDnsConn {
+        let (local, _peer) = tokio::io::duplex(8);
+        OutboundDnsConn::Dot(AnyStream::new(local))
+    }
+    let pool = OutboundDnsConnPool::default();
+    // A routing change must not hand back a connection dialed through
+    // the old outbound policy.
+    pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+    assert!(pool.take("endpoint", "PROXY-B", 1).is_none());
+    // Same policy but bumped group state (member switch) is stale too.
+    pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+    assert!(pool.take("endpoint", "PROXY-A", 2).is_none());
+    // Matching policy and generation reuses the connection.
+    pool.put("endpoint".into(), pooled_conn(), "PROXY-A".into(), 1);
+    assert!(pool.take("endpoint", "PROXY-A", 1).is_some());
+}
+
+#[tokio::test]
+async fn ip_routed_doh_endpoint_reuses_the_pooled_connection() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    // Answers exactly one bootstrap: a redial would need a second one.
+    let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+
+    let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh.local_addr().unwrap().port();
+    // A single connection serves both queries; a redial would hang on
+    // the never-accepted second connection and trip the timeout below.
+    let doh_task = tokio::spawn(async move {
+        let (stream, _) = doh.accept().await.unwrap();
+        let tls = acceptor.accept(stream).await.unwrap();
+        let service = hyper::service::service_fn(
+            |request: hyper::Request<hyper::body::Incoming>| async move {
+                let query = request.into_body().collect().await.unwrap().to_bytes();
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 30));
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(hyper::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(Bytes::from(response)))
+                        .unwrap(),
+                )
+            },
+        );
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(tls), service)
+            .await
+    });
+
+    // The endpoint is routed by an IP rule: the bootstrap-free pool
+    // lookup must reuse the recorded bootstrap IP to land on the same
+    // policy the connection was pooled under.
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Doh {
+                url: format!("https://doh.test:{doh_port}/dns-query"),
+            }],
+            follow_outbound: true,
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        "[Rule]\nIP-CIDR,127.0.0.0/8,DIRECT,no-resolve\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+
+    for name in ["ip-routed-first.test", "ip-routed-second.test"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            resolver.query_diagnostic(name, 1, false),
+        )
+        .await
+        .expect("IP-routed DoH query must reuse the pooled connection")
+        .unwrap();
+        assert_eq!(
+            result.addresses,
+            vec!["203.0.113.30".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+    drop(resolver);
+    doh_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pooled_doh_outbound_stall_redials_a_fresh_connection() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    // One bootstrap answer per dial: initial dial plus the redial.
+    let bootstrap_task = tokio::spawn(async move {
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            let mut request = [0u8; 512];
+            let (length, peer) = bootstrap.recv_from(&mut request).await.unwrap();
+            let question = parse_dns_question(&request[..length]).unwrap();
+            let response = a_response(&request[..length], Ipv4Addr::LOCALHOST);
+            bootstrap.send_to(&response, peer).await.unwrap();
+            names.push(question.name);
+        }
+        names
+    });
+
+    let certified = rcgen::generate_simple_self_signed(vec!["doh.test".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doh_port = doh.local_addr().unwrap().port();
+    let doh_task = tokio::spawn(async move {
+        // First connection answers one request, then stalls: a half-open
+        // pooled connection.
+        let (stream, _) = doh.accept().await.unwrap();
+        let tls = acceptor.accept(stream).await.unwrap();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service =
+            hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let query = request.into_body().collect().await.unwrap().to_bytes();
+                        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 20));
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(hyper::StatusCode::OK)
+                                .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                                .body(Full::new(Bytes::from(response)))
+                                .unwrap(),
+                        )
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            });
+        drop(tokio::spawn(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service),
+        ));
+
+        // The redialed connection answers normally.
+        let (stream, _) = doh.accept().await.unwrap();
+        let tls = acceptor.accept(stream).await.unwrap();
+        let service = hyper::service::service_fn(
+            |request: hyper::Request<hyper::body::Incoming>| async move {
+                let query = request.into_body().collect().await.unwrap().to_bytes();
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 21));
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(hyper::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(Full::new(Bytes::from(response)))
+                        .unwrap(),
+                )
+            },
+        );
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(tls), service)
+            .await
+    });
+
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Doh {
+                url: format!("https://doh.test:{doh_port}/dns-query"),
+            }],
+            follow_outbound: true,
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+
+    let first = resolver
+        .query_diagnostic("stall-first.test", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.addresses,
+        vec!["203.0.113.20".parse::<IpAddr>().unwrap()]
+    );
+    // Different name (cache miss) reuses the pooled endpoint connection,
+    // hits the stall, and must redial within the budget.
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        resolver.query_diagnostic("stall-second.test", 1, false),
+    )
+    .await
+    .expect("the stalled pooled DoH connection was not redialed in time")
+    .unwrap();
+    assert_eq!(
+        second.addresses,
+        vec!["203.0.113.21".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        bootstrap_task.await.unwrap(),
+        vec!["doh.test".to_string(), "doh.test".to_string()],
+        "bootstrap runs on the initial dial and the redial only"
+    );
+    drop(resolver);
+    doh_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn dropping_dot_pool_closes_its_idle_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+        let mut byte = [0u8; 1];
+        stream.read(&mut byte).await
+    });
+
+    let pool = DotPool::default();
+    let query = build_query("drop.test", 1).unwrap();
+    query_dot(&pool, address, "dot.test", &query, true)
+        .await
+        .unwrap();
+    drop(pool);
+
+    let read = tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .expect("dropping the DoT pool left its connection open")
+        .unwrap();
+    assert!(
+        matches!(read, Ok(0))
+            || read.is_err_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+}
+
+#[tokio::test]
+async fn dot_endpoint_uses_dot_rule_without_recursive_dns_fallback() {
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "dot.test"));
+
+    let dot = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dot_port = dot.local_addr().unwrap().port();
+    let dot_task = tokio::spawn(async move {
+        let (mut stream, _) = dot.accept().await.unwrap();
+        let mut first = [0u8; 1];
+        stream.read_exact(&mut first).await.unwrap();
+        stream.write_all(b"not tls").await.unwrap();
+        first[0]
+    });
+
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            servers: vec![bootstrap_address],
+            encrypted: vec![EncryptedUpstream::Dot {
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dot_port),
+                sni: "dot.test".into(),
+            }],
+            follow_outbound: true,
+            skip_cert_verify: true,
+            ..Default::default()
+        },
+        "[Rule]\nPROTOCOL,DOT,DIRECT\nFINAL,REJECT\n",
+        None,
+    )
+    .await;
+    let result = resolver
+        .query_diagnostic("dot-answer.test", 1, false)
+        .await
+        .unwrap();
+
+    assert!(result.addresses.is_empty());
+    assert_eq!(bootstrap_task.await.unwrap(), "dot.test");
+    assert_eq!(dot_task.await.unwrap(), 22, "expected a TLS ClientHello");
+    for stage in ["plain", "system"] {
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| { step.stage == stage && step.status == "blocked-encrypted" })
+        );
+    }
+}
+
+#[test]
+fn hijack_true_binds_53() {
+    let config = parse_hijack_config(Some("true"));
+    assert_eq!(config.binds.len(), 1);
+    assert_eq!(config.binds[0].port(), 53);
+    assert!(config.rules[0].matches("8.8.8.8:53".parse().unwrap()));
+    assert!(!config.rules[0].matches("8.8.8.8:853".parse().unwrap()));
+}
+
+#[test]
+fn hijack_wildcard_and_exact_destinations_are_distinct() {
+    let config = parse_hijack_config(Some("*:53,1.1.1.1:5353"));
+    assert_eq!(config.binds.len(), 2);
+    assert!(
+        config
+            .rules
+            .iter()
+            .any(|rule| rule.matches("9.9.9.9:53".parse().unwrap()))
+    );
+    assert!(
+        config
+            .rules
+            .iter()
+            .any(|rule| rule.matches("1.1.1.1:5353".parse().unwrap()))
+    );
+    assert!(
+        !config
+            .rules
+            .iter()
+            .any(|rule| rule.matches("9.9.9.9:5353".parse().unwrap()))
+    );
+}
+
+#[test]
+fn hijack_concurrency_slots_are_bounded_and_released() {
+    let permits = Arc::new(Semaphore::new(1));
+    let first = try_hijack_permit(&permits).unwrap();
+    assert!(try_hijack_permit(&permits).is_none());
+    drop(first);
+    assert!(try_hijack_permit(&permits).is_some());
+}
+
+#[tokio::test]
+async fn tcp_hijack_rejects_connections_at_the_limit_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let permits = Arc::new(Semaphore::new(1));
+    let mut config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "limit.test".into(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))],
+    );
+    let resolver = DnsResolver::new(config);
+    let server = tokio::spawn(run_hijack_tcp(
+        listener,
+        Arc::clone(&resolver),
+        Arc::clone(&permits),
+    ));
+
+    let first = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while permits.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut overflow = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut byte = [0u8; 1];
+    let overflow_read = tokio::time::timeout(
+        Duration::from_secs(1),
+        AsyncReadExt::read(&mut overflow, &mut byte),
+    )
+    .await
+    .expect("over-limit DNS connection remained open");
+    assert!(
+        matches!(overflow_read, Ok(0))
+            || overflow_read.is_err_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                )
+            })
+    );
+
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while permits.available_permits() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut recovered = tokio::net::TcpStream::connect(address).await.unwrap();
+    let query = build_query("limit.test", 1).unwrap();
+    recovered
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    recovered.write_all(&query).await.unwrap();
+    let response_length = recovered.read_u16().await.unwrap() as usize;
+    let mut response = vec![0u8; response_length];
+    recovered.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response[response.len() - 4..], &[192, 0, 2, 9]);
+
+    drop(recovered);
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn build_query_has_header() {
+    let q = build_query("example.com", 1).unwrap();
+    assert!(q.len() > 12);
+    assert_eq!(&q[2..4], &0x0100u16.to_be_bytes());
+}
+
+fn large_static_resolver() -> Arc<DnsResolver> {
+    let mut config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "large.test".into(),
+        (1..=80)
+            .map(|last| IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)))
+            .collect(),
+    );
+    DnsResolver::new(config)
+}
+
+fn add_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
+    query[10..12].copy_from_slice(&1u16.to_be_bytes());
+    query.push(0);
+    query.extend_from_slice(&41u16.to_be_bytes());
+    query.extend_from_slice(&payload_size.to_be_bytes());
+    query.extend_from_slice(&0u32.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query
+}
+
+#[tokio::test]
+async fn udp_hijack_truncates_large_legacy_answers_but_honors_edns() {
+    let resolver = large_static_resolver();
+    let query = build_query("large.test", 1).unwrap();
+    let truncated = answer_udp_query(&resolver, &query, MAX_UDP_DNS_PAYLOAD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(truncated.len() <= 512);
+    assert_ne!(u16::from_be_bytes([truncated[2], truncated[3]]) & 0x0200, 0);
+    assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
+
+    let edns = add_edns(query, MAX_UDP_DNS_PAYLOAD as u16);
+    let full = answer_udp_query(&resolver, &edns, MAX_UDP_DNS_PAYLOAD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(full.len() > 512);
+    assert_eq!(u16::from_be_bytes([full[2], full[3]]) & 0x0200, 0);
+    assert_eq!(u16::from_be_bytes([full[6], full[7]]), 80);
+}
+
+#[tokio::test]
+async fn tcp_hijack_frames_large_responses_and_reuses_connection() {
+    let resolver = large_static_resolver();
+    let (mut client, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(async move { serve_hijack_tcp_stream(server, &resolver).await });
+    let query = build_query("large.test", 1).unwrap();
+    for _ in 0..2 {
+        client
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&query).await.unwrap();
+        let length = client.read_u16().await.unwrap() as usize;
+        let mut response = vec![0u8; length];
+        client.read_exact(&mut response).await.unwrap();
+        assert!(response.len() > 512);
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 80);
+    }
+    client.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn plain_dns_retries_truncated_udp_response_over_tcp() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind(server).await.unwrap();
+    let upstream = tokio::spawn(async move {
+        let mut udp_query = [0_u8; 512];
+        let (length, peer) = udp.recv_from(&mut udp_query).await.unwrap();
+        let udp_query = udp_query[..length].to_vec();
+        let mut truncated = empty_response(&udp_query);
+        let flags = u16::from_be_bytes([truncated[2], truncated[3]]) | 0x0200;
+        truncated[2..4].copy_from_slice(&flags.to_be_bytes());
+        udp.send_to(&truncated, peer).await.unwrap();
+
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        let tcp_length = stream.read_u16().await.unwrap() as usize;
+        let mut tcp_query = vec![0_u8; tcp_length];
+        stream.read_exact(&mut tcp_query).await.unwrap();
+        assert_eq!(tcp_query, udp_query);
+        let response = a_response(&tcp_query, Ipv4Addr::new(203, 0, 113, 64));
+        stream.write_u16(response.len() as u16).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+
+    assert_eq!(
+        query_udp(server, "fallback.test", false).await.unwrap().ips,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))]
+    );
+    upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_dns_retries_truncated_non_address_response_over_tcp() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind(server).await.unwrap();
+    let upstream = tokio::spawn(async move {
+        let mut udp_query = [0_u8; 512];
+        let (length, peer) = udp.recv_from(&mut udp_query).await.unwrap();
+        let udp_query = udp_query[..length].to_vec();
+        let mut truncated = empty_response(&udp_query);
+        let flags = u16::from_be_bytes([truncated[2], truncated[3]]) | 0x0200;
+        truncated[2..4].copy_from_slice(&flags.to_be_bytes());
+        udp.send_to(&truncated, peer).await.unwrap();
+
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        let tcp_length = stream.read_u16().await.unwrap() as usize;
+        let mut tcp_query = vec![0_u8; tcp_length];
+        stream.read_exact(&mut tcp_query).await.unwrap();
+        assert_eq!(tcp_query, udp_query);
+        let mut response = empty_response(&tcp_query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x10, // TXT
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+            0x00, 0x04, // RDLENGTH
+            0x03, b'o', b'k', b'!',
+        ]);
+        stream.write_u16(response.len() as u16).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+        response
+    });
+
+    let query = build_query("relay.test", 16).unwrap();
+    let response = udp_exchange_message(server, &query).await.unwrap();
+    assert_eq!(response, upstream.await.unwrap());
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
+    assert_eq!(&response[response.len() - 4..], &[3, b'o', b'k', b'!']);
+}
+
+#[tokio::test]
+async fn domain_server_overrides_normal_upstream_for_non_address_queries() {
+    let domain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let domain_address = domain.local_addr().unwrap();
+    let domain_task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = domain.recv_from(&mut query).await.unwrap();
+        let response = txt_response(&query[..length], b"domain-server");
+        domain.send_to(&response, peer).await.unwrap();
+        response
+    });
+    let normal = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let normal_address = normal.local_addr().unwrap();
+    let normal_task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        tokio::time::timeout(Duration::from_millis(250), normal.recv_from(&mut query)).await
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![normal_address],
+        domain_servers: HashMap::from([("example.test".into(), vec![domain_address])]),
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+
+    let query = build_query("child.example.test", 16).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(response, domain_task.await.unwrap());
+    assert!(normal_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn address_query_transport_failure_returns_servfail() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        let mut response = empty_response(&query[..length]);
+        response[0] ^= 1;
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        fake_ip_enabled: false,
+        read_etc_hosts: false,
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+
+    let query = build_query("transport-failure.example.test", 1).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn address_query_empty_upstream_answer_remains_nodata() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        let response = empty_response(&query[..length]);
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        fake_ip_enabled: false,
+        read_etc_hosts: false,
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+
+    let query = build_query("nodata.example.test", 1).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 0);
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_upstream_preserves_non_address_rcode_and_sections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let length = stream.read_u16().await.unwrap() as usize;
+        let mut query = vec![0; length];
+        stream.read_exact(&mut query).await.unwrap();
+        let mut response = empty_response(&query);
+        response[3] = (response[3] & 0xf0) | 3;
+        response[8..10].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x02, // NS
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+            0x00, 0x02, // compressed owner target
+            0xc0, 0x0c,
+        ]);
+        stream.write_u16(response.len() as u16).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+        response
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Tcp {
+            host: address.ip().to_string(),
+            port: address.port(),
+        }],
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+
+    let query = build_query("missing.example.test", 15).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(response, server.await.unwrap());
+    assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 3);
+    assert_eq!(u16::from_be_bytes([response[8], response[9]]), 1);
+}
+
+#[test]
+fn validates_dns_response_identity_and_question() {
+    let query = build_query("example.com", 1).unwrap();
+    let response = empty_response(&query);
+    assert!(validate_dns_response(&query, &response).is_ok());
+
+    let mut wrong_id = response.clone();
+    wrong_id[0] ^= 1;
+    assert!(validate_dns_response(&query, &wrong_id).is_err());
+
+    let mut not_a_response = response.clone();
+    not_a_response[2] &= 0x7f;
+    assert!(validate_dns_response(&query, &not_a_response).is_err());
+
+    let mut server_error = response.clone();
+    server_error[3] = (server_error[3] & 0xf0) | 2;
+    assert!(validate_dns_response(&query, &server_error).is_err());
+
+    let mut wrong_question = empty_response(&build_query("attacker.example", 1).unwrap());
+    wrong_question[0..2].copy_from_slice(&query[0..2]);
+    assert!(validate_dns_response(&query, &wrong_question).is_err());
+
+    let mut truncated = response;
+    truncated[2] |= 0x02;
+    assert!(validate_dns_response(&query, &truncated).is_err());
+    assert!(validate_dns_response_message(&query, &truncated, true).unwrap());
+}
+
+#[test]
+fn malformed_dns_answers_are_rejected() {
+    let query = build_query("example.com", 1).unwrap();
+    let mut response = empty_response(&query);
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&[0xc0, 0x0c, 0, 1]);
+    assert!(parse_answers(&response, 1).is_err());
+}
+
+#[test]
+fn address_answers_use_the_record_set_minimum_ttl() {
+    let query = build_query("ttl.example", 1).unwrap();
+    let mut response = empty_response(&query);
+    response[6..8].copy_from_slice(&2u16.to_be_bytes());
+    append_a_answer(&mut response, Ipv4Addr::new(203, 0, 113, 10), 120);
+    append_a_answer(&mut response, Ipv4Addr::new(203, 0, 113, 11), 15);
+
+    let answer = parse_answers(&response, 1).unwrap();
+    assert_eq!(answer.ips.len(), 2);
+    assert_eq!(answer.ttl, Some(Duration::from_secs(15)));
+}
+
+#[tokio::test]
+async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let queries = Arc::new(AtomicU64::new(0));
+    let server_queries = Arc::clone(&queries);
+    let server = tokio::spawn(async move {
+        let mut request = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+        server_queries.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let response = a_response_with_ttl(&request[..length], Ipv4Addr::new(203, 0, 113, 22), 30);
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    resolver.cache.write().await.insert(
+        "stale.example".into(),
+        CacheEntry {
+            ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))],
+            expires: Instant::now() - Duration::from_secs(1),
+            last_access: AtomicU64::new(1),
+        },
+    );
+
+    let (first, second) = tokio::join!(
+        resolver.query_diagnostic("stale.example", 1, false),
+        resolver.query_diagnostic("stale.example", 1, false),
+    );
+    for result in [first.unwrap(), second.unwrap()] {
+        assert_eq!(result.source, "cache-stale");
+        assert_eq!(
+            result.addresses,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))]
+        );
+    }
+    assert_eq!(resolver.metrics().await.refreshing_entries, 1);
+    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if resolver.metrics().await.refresh_successes_total == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
+    let refreshed = resolver
+        .query_diagnostic("stale.example", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.source, "cache");
+    assert_eq!(
+        refreshed.addresses,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 22))]
+    );
+    let metrics = resolver.metrics().await;
+    assert_eq!(metrics.stale_cache_entries, 0);
+    assert_eq!(metrics.refreshing_entries, 0);
+    assert_eq!(metrics.refresh_successes_total, 1);
+    assert_eq!(metrics.refresh_failures_total, 0);
+}
+
+#[tokio::test]
+async fn failed_dns_refresh_retains_the_stale_answer() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut request = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+        upstream
+            .send_to(&empty_response(&request[..length]), peer)
+            .await
+            .unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        domain_servers: HashMap::from([("failed-refresh.example".into(), vec![upstream_address])]),
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let stale_address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 23));
+    resolver.cache.write().await.insert(
+        "failed-refresh.example".into(),
+        CacheEntry {
+            ips: vec![stale_address],
+            expires: Instant::now() - Duration::from_secs(1),
+            last_access: AtomicU64::new(1),
+        },
+    );
+
+    let stale = resolver
+        .query_diagnostic("failed-refresh.example", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(stale.addresses, vec![stale_address]);
+    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if resolver.metrics().await.refresh_failures_total == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let retained = resolver.cache.read().await;
+    assert_eq!(
+        retained.get("failed-refresh.example").unwrap().ips,
+        vec![stale_address]
+    );
+    drop(retained);
+    let metrics = resolver.metrics().await;
+    assert_eq!(metrics.stale_cache_entries, 1);
+    assert_eq!(metrics.refreshing_entries, 0);
+    assert_eq!(metrics.refresh_successes_total, 0);
+    assert_eq!(metrics.refresh_failures_total, 1);
+}
+
+#[test]
+fn fake_ip_pool_is_bounded_and_recycles_expired_leases() {
+    let now = Instant::now();
+    let lease = Duration::from_secs(60);
+    let mut pool = FakeIpPool::with_limits(2, lease);
+    let first = pool
+        .alloc_at("one.example", FakeIpFamily::Ipv4, now)
+        .unwrap();
+    let first_again = pool
+        .alloc_at("one.example", FakeIpFamily::Ipv4, now)
+        .unwrap();
+    let second = pool
+        .alloc_at("two.example", FakeIpFamily::Ipv4, now)
+        .unwrap();
+
+    assert!(matches!(first, FakeIpAllocation::New(_)));
+    assert!(matches!(first_again, FakeIpAllocation::Existing(_)));
+    assert_eq!(
+        match first {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        },
+        match first_again {
+            FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+        }
+    );
+    assert_ne!(first, second);
+    assert!(
+        pool.alloc_at("three.example", FakeIpFamily::Ipv4, now)
+            .is_none()
+    );
+    assert_eq!(pool.by_name.len(), 2);
+
+    let later = now + lease + Duration::from_secs(1);
+    let third = pool
+        .alloc_at("three.example", FakeIpFamily::Ipv4, later)
+        .unwrap();
+    assert_eq!(pool.by_name.len(), 1);
+    let third = match third {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+    let first = match first {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+    assert_eq!(pool.lookup_domain(third, later).unwrap(), "three.example");
+    assert!(pool.lookup_domain(first, later).is_none());
+}
+
+#[test]
+fn fake_ip_pool_reallocates_expired_same_name_lease() {
+    let now = Instant::now();
+    let lease = Duration::from_secs(60);
+    let mut pool = FakeIpPool::with_limits(2, lease);
+    let first = pool
+        .alloc_at("same.example.test", FakeIpFamily::Ipv4, now)
+        .unwrap();
+    let first = match first {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+
+    let later = now + lease + Duration::from_secs(1);
+    let second = pool
+        .alloc_at("same.example.test", FakeIpFamily::Ipv4, later)
+        .unwrap();
+    assert!(matches!(second, FakeIpAllocation::New(_)));
+    let second = match second {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+
+    assert_ne!(first, second);
+    assert!(pool.lookup_domain(first, later).is_none());
+    assert_eq!(pool.lookup_domain(second, later), Some("same.example.test"));
+    assert_eq!(pool.by_name.len(), 1);
+    assert_eq!(pool.by_ip.len(), 1);
+    assert_eq!(pool.expires.len(), 1);
+}
+
+#[test]
+fn fake_ip_pool_keeps_independent_ipv4_and_ipv6_leases() {
+    let now = Instant::now();
+    let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+    let ipv4 = match pool
+        .alloc_at("dual.example", FakeIpFamily::Ipv4, now)
+        .unwrap()
+    {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+    let ipv6 = match pool
+        .alloc_at("dual.example", FakeIpFamily::Ipv6, now)
+        .unwrap()
+    {
+        FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
+    };
+    assert_eq!(ipv4, "198.18.1.1".parse::<IpAddr>().unwrap());
+    assert_eq!(ipv6, "fd00:6152::2".parse::<IpAddr>().unwrap());
+    assert_eq!(pool.lookup_domain(ipv4, now), Some("dual.example"));
+    assert_eq!(pool.lookup_domain(ipv6, now), Some("dual.example"));
+    assert_eq!(pool.by_name.len(), 2);
+}
+
+#[test]
+fn fake_ip_pool_restores_legacy_lease_without_reusing_reserved_range() {
+    let now = Instant::now();
+    let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+    let legacy = "198.18.0.2".parse::<IpAddr>().unwrap();
+    pool.restore(
+        vec![PersistedFakeIpLease {
+            name: "legacy.example.test".into(),
+            address: legacy,
+            expires_at_unix: 160,
+        }],
+        now,
+        100,
+    );
+    assert_eq!(pool.lookup_domain(legacy, now), Some("legacy.example.test"));
+
+    let allocated = pool
+        .alloc_at("fresh.example.test", FakeIpFamily::Ipv4, now)
+        .unwrap();
+    assert_eq!(
+        allocated,
+        FakeIpAllocation::New("198.18.1.1".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn fake_ip_answers_are_stable_per_query_family() {
+    let resolver = DnsResolver::new(DnsConfig {
+        ipv6: true,
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+    let ipv4 = resolver.resolve_for_client("dual.example", 1).await;
+    let ipv6 = resolver.resolve_for_client("dual.example", 28).await;
+    assert_eq!(ipv4, vec!["198.18.1.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(ipv6, vec!["fd00:6152::2".parse::<IpAddr>().unwrap()]);
+    assert_eq!(resolver.resolve_for_client("dual.example", 1).await, ipv4);
+    assert_eq!(resolver.resolve_for_client("dual.example", 28).await, ipv6);
+}
+
+#[tokio::test]
+async fn fake_ip_responder_limits_answers_to_client_transport_family() {
+    let resolver = DnsResolver::new(DnsConfig {
+        ipv6: true,
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+
+    let a_query = build_query("family.example.test", 1).unwrap();
+    let a_over_ipv6 = answer_query_for_family(&resolver, &a_query, Some(FakeIpFamily::Ipv6))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u16::from_be_bytes([a_over_ipv6[6], a_over_ipv6[7]]), 0);
+
+    let a_over_ipv4 = answer_query_for_family(&resolver, &a_query, Some(FakeIpFamily::Ipv4))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(u16::from_be_bytes([a_over_ipv4[6], a_over_ipv4[7]]), 1);
+    let answer_offset = parse_dns_question(&a_over_ipv4).unwrap().end;
+    assert_eq!(
+        u32::from_be_bytes(
+            a_over_ipv4[answer_offset + 6..answer_offset + 10]
+                .try_into()
+                .unwrap()
+        ),
+        30
+    );
+
+    let aaaa_query = build_query("family.example.test", 28).unwrap();
+    let aaaa_over_ipv4 = answer_query_for_family(&resolver, &aaaa_query, Some(FakeIpFamily::Ipv4))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        u16::from_be_bytes([aaaa_over_ipv4[6], aaaa_over_ipv4[7]]),
+        0
+    );
+
+    let aaaa_over_ipv6 = answer_query_for_family(&resolver, &aaaa_query, Some(FakeIpFamily::Ipv6))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        u16::from_be_bytes([aaaa_over_ipv6[6], aaaa_over_ipv6[7]]),
+        1
+    );
+}
+
+#[test]
+fn dns_cache_evicts_least_recently_used_entries() {
+    let now = Instant::now();
+    let mut cache = HashMap::new();
+    let mut eviction = CacheEvictionIndex::default();
+    for (name, seconds, access) in [("one", 10, 1), ("two", 20, 2)] {
+        insert_cache_entry(
+            &mut cache,
+            &mut eviction,
+            name.to_string(),
+            CacheEntry {
+                ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                expires: now + Duration::from_secs(seconds),
+                last_access: AtomicU64::new(access),
+            },
+            2,
+        );
+    }
+    for access in 3..100 {
+        cache["one"].last_access.store(access, Ordering::Relaxed);
+        eviction.record(&cache, "one", access, 2);
+    }
+    assert!(eviction.oldest.len() <= 8);
+    insert_cache_entry(
+        &mut cache,
+        &mut eviction,
+        "three".into(),
+        CacheEntry {
+            ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            expires: now + Duration::from_secs(30),
+            last_access: AtomicU64::new(100),
+        },
+        2,
+    );
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains_key("one"));
+    assert!(!cache.contains_key("two"));
+    assert!(cache.contains_key("three"));
+}
+
+#[tokio::test]
+async fn diagnostic_reports_static_host_then_cache_without_upstream_details() {
+    let mut config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config
+        .static_hosts
+        .insert("cached.test".into(), vec!["203.0.113.7".parse().unwrap()]);
+    config.servers.push("192.0.2.53:53".parse().unwrap());
+    let resolver = DnsResolver::new(config);
+
+    let first = resolver
+        .query_diagnostic("CACHED.TEST.", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(first.name, "cached.test");
+    assert_eq!(first.source, "static-host");
+    assert!(!first.cached);
+    assert_eq!(
+        first.addresses,
+        vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
+    );
+    assert!(
+        first
+            .steps
+            .iter()
+            .any(|step| step.stage == "static-host" && step.status == "hit")
+    );
+    let serialized_steps = serde_json::to_string(&first.steps).unwrap();
+    assert!(!serialized_steps.contains("192.0.2.53"));
+
+    let second = resolver
+        .query_diagnostic("cached.test", 1, false)
+        .await
+        .unwrap();
+    assert_eq!(second.source, "cache");
+    assert!(second.cached);
+    assert!(
+        second
+            .steps
+            .iter()
+            .any(|step| step.stage == "cache" && step.status == "hit")
+    );
+}
+
+#[tokio::test]
+async fn flush_clears_dns_cache_and_fake_ip_mappings() {
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+    resolver.cache.write().await.insert(
+        "fake.test".into(),
+        CacheEntry {
+            ips: vec!["203.0.113.8".parse().unwrap()],
+            expires: Instant::now() + DEFAULT_TTL,
+            last_access: AtomicU64::new(1),
+        },
+    );
+
+    let query = resolver
+        .query_diagnostic("fake.test", 1, true)
+        .await
+        .unwrap();
+    assert_eq!(query.source, "fake-ip");
+    assert_eq!(
+        query.addresses,
+        vec!["198.18.1.1".parse::<IpAddr>().unwrap()]
+    );
+    let fake = query.addresses[0];
+    assert_eq!(
+        resolver.fake_ip_domain(fake).await.as_deref(),
+        Some("fake.test")
+    );
+
+    let flushed = resolver.flush().await.expect("flush succeeds");
+    assert_eq!(flushed.cache_entries_removed, 1);
+    assert_eq!(flushed.fake_ip_entries_removed, 1);
+    assert!(resolver.fake_ip_domain(fake).await.is_none());
+    assert!(resolver.cache.read().await.is_empty());
+
+    let aaaa = resolver
+        .query_diagnostic("fake.test", 28, true)
+        .await
+        .unwrap();
+    assert!(aaaa.addresses.is_empty());
+    assert_eq!(aaaa.steps[0].stage, "fake-ip");
+    assert_eq!(aaaa.steps[0].status, "aaaa-suppressed");
+}
+
+#[tokio::test]
+async fn network_change_clears_real_cache_but_preserves_fake_ip_leases() {
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+    resolver.cache.write().await.insert(
+        "cached.example.test".into(),
+        CacheEntry {
+            ips: vec!["203.0.113.1".parse().unwrap()],
+            expires: Instant::now() + Duration::from_secs(60),
+            last_access: AtomicU64::new(1),
+        },
+    );
+    let fake = resolver
+        .allocate_fake_ip("fake.example.test", FakeIpFamily::Ipv4)
+        .await
+        .unwrap();
+    let removed = resolver.invalidate_network_state().await;
+
+    assert_eq!(removed, 1);
+    assert!(resolver.cache.read().await.is_empty());
+    assert_eq!(
+        resolver.fake_ip_domain(fake).await.as_deref(),
+        Some("fake.example.test")
+    );
+}
+
+#[tokio::test]
+async fn fake_ip_answer_defers_upstream_until_real_resolution_is_needed() {
+    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let queries = Arc::new(AtomicU64::new(0));
+    let server_queries = Arc::clone(&queries);
+    let server = tokio::spawn(async move {
+        let mut request = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
+        server_queries.fetch_add(1, Ordering::Relaxed);
+        let response = a_response(&request[..length], Ipv4Addr::new(203, 0, 113, 41));
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+
+    let fake = resolver.resolve_for_client("deferred.example", 1).await;
+    assert_eq!(fake, vec!["198.18.1.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(queries.load(Ordering::Relaxed), 0);
+    assert!(resolver.cache.read().await.is_empty());
+    assert_eq!(
+        resolver.fake_ip_domain(fake[0]).await.as_deref(),
+        Some("deferred.example")
+    );
+
+    let real = resolver.resolve("deferred.example").await;
+    assert_eq!(real, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 41))]);
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_mapping_survives_resolver_restart_and_flush_removes_state() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-fake-ip-resolver-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let profile = root.join("profile.conf");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let store = FakeIpStore::open(&profile, &state_root).await;
+    let config = DnsConfig {
+        ipv6: true,
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    };
+    let first = DnsResolver::new_inner_persistent(config.clone(), None, Arc::clone(&store)).await;
+    let allocated = first.resolve_for_client("persisted.example", 1).await;
+    let allocated_ipv6 = first.resolve_for_client("persisted.example", 28).await;
+    assert_eq!(allocated.len(), 1);
+    assert_eq!(allocated_ipv6.len(), 1);
+    drop(first);
+
+    let restored = DnsResolver::new_inner_persistent(config, None, Arc::clone(&store)).await;
+    assert_eq!(
+        restored.resolve_for_client("persisted.example", 1).await,
+        allocated
+    );
+    assert_eq!(
+        restored.resolve_for_client("persisted.example", 28).await,
+        allocated_ipv6
+    );
+    assert_eq!(
+        restored.fake_ip_domain(allocated[0]).await.as_deref(),
+        Some("persisted.example")
+    );
+    assert_eq!(
+        restored
+            .flush()
+            .await
+            .expect("flush succeeds")
+            .fake_ip_entries_removed,
+        2
+    );
+    assert!(store.snapshot().await.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_flush_reports_persistent_state_removal_failure() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-fake-ip-flush-failure-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let profile = root.join("profile.conf");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let store = FakeIpStore::open(&profile, &state_root).await;
+    std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+    std::fs::create_dir(&store.path).unwrap();
+    let resolver = DnsResolver::new_inner_persistent(
+        DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        },
+        None,
+        Arc::clone(&store),
+    )
+    .await;
+
+    let error = match resolver.flush().await {
+        Ok(_) => panic!("persistent removal failure must be visible"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("clear persisted fake-IP state"));
+
+    drop(resolver);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_fake_ip_state_is_discarded_safely() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-fake-ip-corrupt-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let profile = root.join("profile.conf");
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let store = FakeIpStore::open(&profile, &state_root).await;
+    std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+    std::fs::write(&store.path, b"corrupt").unwrap();
+    let store = FakeIpStore::open(&profile, &state_root).await;
+
+    let resolver = DnsResolver::new_inner_persistent(
+        DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        },
+        None,
+        store,
+    )
+    .await;
+    assert_eq!(resolver.metrics().await.fake_ip_entries, 0);
+    assert_eq!(
+        resolver.resolve_for_client("fresh.example", 1).await.len(),
+        1
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_diagnostic_reports_deferred_resolution() {
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+
+    let query = resolver
+        .query_diagnostic("deferred.example", 1, true)
+        .await
+        .unwrap();
+    assert_eq!(query.source, "fake-ip");
+    assert_eq!(query.addresses, ["198.18.1.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(query.steps.len(), 1);
+    assert_eq!(query.steps[0].stage, "fake-ip");
+    assert_eq!(query.steps[0].status, "allocated-deferred");
+    assert!(resolver.cache.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_same_name_misses_share_one_upstream_flight() {
+    let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let dns_address = dns.local_addr().unwrap();
+    let counter = Arc::new(AtomicU64::new(0));
+    let server_counter = Arc::clone(&counter);
+    let server = tokio::spawn(async move {
+        let mut query = [0u8; 512];
+        loop {
+            let Ok((length, peer)) = dns.recv_from(&mut query).await else {
+                break;
+            };
+            server_counter.fetch_add(1, Ordering::Relaxed);
+            // Hold the flight open long enough for all concurrent resolvers
+            // to join the single in-flight resolution.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut response = query[..length].to_vec();
+            response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[0xc0, 0x0c]);
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&60u32.to_be_bytes());
+            response.extend_from_slice(&4u16.to_be_bytes());
+            response.extend_from_slice(&[203, 0, 113, 9]);
+            dns.send_to(&response, peer).await.unwrap();
+        }
+    });
+    let mut config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config
+        .domain_servers
+        .insert("shared.test".into(), vec![dns_address]);
+    let resolver = DnsResolver::new(config);
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let resolver = Arc::clone(&resolver);
+        tasks.push(tokio::spawn(async move {
+            resolver.resolve("shared.test").await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(
+            task.await.unwrap(),
+            vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
+        );
+    }
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    drop(resolver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_singleflight_leader_frees_its_inflight_entry() {
+    // Socket stays open but nothing answers: the flight hangs until the
+    // caller gives up.
+    let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let dns_address = dns.local_addr().unwrap();
+    let mut config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config
+        .domain_servers
+        .insert("leak.test".into(), vec![dns_address]);
+    let resolver = DnsResolver::new(config);
+
+    let query = resolver.resolve("leak.test");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), query)
+            .await
+            .is_err(),
+        "the silent upstream must keep the flight in progress"
+    );
+    // The drop guard cleans up asynchronously; a later query must be
+    // able to start a fresh flight instead of joining a dead one.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(resolver.inflight.lock().await.is_empty());
+    drop(resolver);
+    drop(dns);
+}
+
+#[tokio::test]
+async fn closed_singleflight_joiner_retries_under_flight_limit() {
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    resolver.inflight.lock().await.insert(
+        "closed-flight.test".into(),
+        InflightEntry {
+            slot: receiver,
+            id: 11,
+        },
+    );
+    drop(sender);
+
+    let permits = Arc::clone(&resolver.inflight_permits)
+        .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
+        .await
+        .unwrap();
+    let task_resolver = Arc::clone(&resolver);
+    let task = tokio::spawn(async move {
+        task_resolver
+            .resolve_upstream_singleflight("closed-flight.test")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !task.is_finished(),
+        "a joiner recovering from a closed flight must reacquire a permit"
+    );
+    assert!(resolver.inflight.lock().await.is_empty());
+
+    drop(permits);
+    let (_, joined) = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("recovered flight should finish after admission")
+        .unwrap();
+    assert!(!joined);
+}
+
+#[tokio::test]
+async fn stale_singleflight_cleanup_does_not_remove_a_successor_entry() {
+    let config = DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    let resolver = DnsResolver::new(config);
+    // A successor flight has already taken over the entry (id 7).
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    resolver.inflight.lock().await.insert(
+        "successor.test".into(),
+        InflightEntry {
+            slot: receiver,
+            id: 7,
+        },
+    );
+    // A late cleanup from the replaced flight (id 6) must leave it alone.
+    drop(InflightCleanup {
+        inflight: Arc::clone(&resolver.inflight),
+        host: "successor.test".into(),
+        id: 6,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        resolver
+            .inflight
+            .lock()
+            .await
+            .get("successor.test")
+            .map(|entry| entry.id),
+        Some(7),
+        "a stale cleanup must not evict the successor flight"
+    );
+    // The successor's own cleanup still removes it.
+    drop(InflightCleanup {
+        inflight: Arc::clone(&resolver.inflight),
+        host: "successor.test".into(),
+        id: 7,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(resolver.inflight.lock().await.is_empty());
+    drop(sender);
+}
+
+#[tokio::test]
+async fn query_started_before_flush_cannot_repopulate_real_ip_cache() {
+    let dns = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let dns_address = dns.local_addr().unwrap();
+    let (query_seen_tx, query_seen_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut query = [0u8; 512];
+        let (length, peer) = dns.recv_from(&mut query).await.unwrap();
+        query_seen_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        let mut response = query[..length].to_vec();
+        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c]);
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&60u32.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&[192, 0, 2, 77]);
+        dns.send_to(&response, peer).await.unwrap();
+    });
+    let mut config = DnsConfig {
+        encrypted_configured: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config
+        .domain_servers
+        .insert("racing.test".into(), vec![dns_address]);
+    let resolver = DnsResolver::new(config);
+    let old_token = resolver.cache_token();
+    let querying = {
+        let resolver = Arc::clone(&resolver);
+        tokio::spawn(async move { resolver.resolve("racing.test").await })
+    };
+
+    query_seen_rx.await.unwrap();
+    resolver.flush().await.expect("flush succeeds");
+    assert_ne!(resolver.cache_token(), old_token);
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        querying.await.unwrap(),
+        vec!["192.0.2.77".parse::<IpAddr>().unwrap()]
+    );
+    assert!(resolver.cache.read().await.is_empty());
+    server.await.unwrap();
+}
+
+#[test]
+fn diagnostic_query_name_validation_is_bounded_and_single_line() {
+    assert_eq!(
+        validate_query_name(" Example.COM. ").unwrap(),
+        "example.com"
+    );
+    assert_eq!(validate_query_name("[2001:db8::1]").unwrap(), "2001:db8::1");
+    for invalid in [
+        "",
+        ".",
+        "bad/name.test",
+        "bad\nname.test",
+        "-bad.test",
+        "bad-.test",
+    ] {
+        assert!(
+            validate_query_name(invalid).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+    assert!(validate_query_name(&format!("{}.test", "a".repeat(64))).is_err());
+    assert!(validate_query_name(&format!("{}.test", "a".repeat(250))).is_err());
+}
+
+#[test]
+fn special_system_hostnames_preserve_absolute_name_boundaries() {
+    for host in ["printer", "service.local", "service.local."] {
+        assert!(
+            uses_system_hostname_resolver(host),
+            "expected system resolution for {host:?}"
+        );
+    }
+    for host in [
+        "printer.",
+        "service.example.test",
+        "192.0.2.1",
+        "2001:db8::1",
+    ] {
+        assert!(
+            !uses_system_hostname_resolver(host),
+            "unexpected system-only resolution for {host:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn simple_hostname_uses_system_resolver_before_explicit_upstream() {
+    let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![trap.local_addr().unwrap()],
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+
+    let addresses = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver.resolve_for_client("localhost", 1),
+    )
+    .await
+    .unwrap();
+    assert!(addresses.iter().any(IpAddr::is_loopback));
+
+    let mut query = [0_u8; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), trap.recv_from(&mut query))
+            .await
+            .is_err(),
+        "simple hostname leaked to the explicit upstream"
+    );
+}
+
+#[tokio::test]
+async fn trailing_dot_suppresses_simple_hostname_system_resolution() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        assert_eq!(
+            parse_dns_question(&query[..length]).unwrap().name,
+            "single-label"
+        );
+        let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 61));
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![address],
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+
+    assert_eq!(
+        resolver.resolve("single-label.").await,
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61))]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dual_stack_query_returns_partial_answer_after_family_grace() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        query_address_families(
+            async {
+                Ok(AddressAnswer {
+                    ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))],
+                    ttl: Some(Duration::from_secs(60)),
+                })
+            },
+            std::future::pending::<Result<AddressAnswer>>(),
+        ),
+    )
+    .await
+    .expect("a successful family must not wait for the full query timeout")
+    .unwrap();
+
+    assert_eq!(result.ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))]);
+    assert_eq!(result.ttl, Some(Duration::from_secs(60)));
+}
+
+#[tokio::test]
+async fn dual_stack_query_keeps_success_when_other_family_fails() {
+    let result = query_address_families(async { Err(anyhow::anyhow!("A lookup failed")) }, async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        Ok(AddressAnswer {
+            ips: vec![IpAddr::V6("2001:db8::62".parse().unwrap())],
+            ttl: Some(Duration::from_secs(30)),
+        })
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(result.ips, vec!["2001:db8::62".parse::<IpAddr>().unwrap()]);
+}
+
+#[tokio::test]
+async fn hijack_non_address_failure_returns_servfail() {
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted_configured: true,
+        ..Default::default()
+    });
+    let query = build_query("example.com", 15).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 2);
+}
+
+#[tokio::test]
+async fn dns_guards_block_svcb_and_application_dns_canary_without_upstream() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        tokio::time::timeout(Duration::from_millis(250), upstream.recv_from(&mut query)).await
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+
+    let svcb = build_query("service.example.test", 65).unwrap();
+    let svcb_response = answer_query(&resolver, &svcb).await.unwrap().unwrap();
+    assert_eq!(
+        u16::from_be_bytes([svcb_response[2], svcb_response[3]]) & 0xf,
+        4
+    );
+    assert_eq!(&svcb_response[6..12], &[0; 6]);
+
+    for qtype in [1, 28, 65] {
+        let canary = build_query("USE-APPLICATION-DNS.NET.", qtype).unwrap();
+        let canary_response = answer_query(&resolver, &canary).await.unwrap().unwrap();
+        assert_eq!(
+            u16::from_be_bytes([canary_response[2], canary_response[3]]) & 0xf,
+            3
+        );
+        assert_eq!(&canary_response[6..12], &[0; 6]);
+    }
+    assert!(upstream_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn allow_dns_svcb_relays_type_65_response() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        let query = &query[..length];
+        let mut response = empty_response(query);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x41, // HTTPS / type 65
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+            0x00, 0x03, // priority + root target
+            0x00, 0x01, 0x00,
+        ]);
+        upstream.send_to(&response, peer).await.unwrap();
+        response
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![upstream_address],
+        read_etc_hosts: false,
+        fake_ip_enabled: true,
+        allow_svcb: true,
+        ..Default::default()
+    });
+
+    let query = build_query("service.example.test", 65).unwrap();
+    let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+    assert_eq!(response, server.await.unwrap());
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
+}
+
+#[tokio::test]
+async fn dns_pre_matching_distinguishes_reject_drop_and_no_drop() {
+    let rules = "[Rule]\nDOMAIN,no-record.example.test,REJECT,pre-matching\nDOMAIN,drop.example.test,REJECT-DROP,pre-matching\nDOMAIN,sink.example.test,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n";
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        },
+        rules,
+        None,
+    )
+    .await;
+
+    let no_record = build_query("no-record.example.test", 1).unwrap();
+    let response = answer_query(&resolver, &no_record).await.unwrap().unwrap();
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+
+    let dropped = build_query("drop.example.test", 1).unwrap();
+    assert!(answer_query(&resolver, &dropped).await.unwrap().is_none());
+
+    let sink = build_query("sink.example.test", 1).unwrap();
+    let response = answer_query(&resolver, &sink).await.unwrap().unwrap();
+    assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 244]);
+    assert!(resolver.fake.read().await.by_name.is_empty());
+
+    let sink_txt = build_query("sink.example.test", 16).unwrap();
+    let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+}
+
+#[tokio::test]
+async fn dns_pre_matching_receives_client_address_metadata() {
+    let rules = "[Rule]\n\
+                     AND,((DOMAIN,source.example.test),(SRC-IP,192.0.2.0/24)),REJECT,pre-matching\n\
+                     AND,((DOMAIN,port.example.test),(SRC-PORT,53000)),REJECT,pre-matching\n\
+                     FINAL,DIRECT\n";
+    let resolver = outbound_resolver(
+        DnsConfig {
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            ..Default::default()
+        },
+        rules,
+        None,
+    )
+    .await;
+
+    let source_query = build_query("source.example.test", 1).unwrap();
+    let response = answer_udp_query_for_client(
+        &resolver,
+        &source_query,
+        MAX_UDP_DNS_PAYLOAD,
+        "192.0.2.55:5353".parse().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+
+    let allowed = answer_udp_query_for_client(
+        &resolver,
+        &source_query,
+        MAX_UDP_DNS_PAYLOAD,
+        "198.51.100.55:5353".parse().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(u16::from_be_bytes([allowed[6], allowed[7]]), 1);
+
+    let port_query = build_query("port.example.test", 1).unwrap();
+    let response = answer_udp_query_for_client(
+        &resolver,
+        &port_query,
+        MAX_UDP_DNS_PAYLOAD,
+        "198.51.100.55:53000".parse().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+}
+
+#[tokio::test]
+async fn dns_reject_storm_upgrades_to_silent_drop_but_no_drop_does_not() {
+    let rules = "[Rule]\nDOMAIN,storm.example.test,REJECT,pre-matching\nDOMAIN,retry.example.test,REJECT-NO-DROP,pre-matching\nFINAL,DIRECT\n";
+    let resolver = outbound_resolver(DnsConfig::default(), rules, None).await;
+
+    let storm = build_query("storm.example.test", 1).unwrap();
+    for _ in 0..49 {
+        assert!(answer_query(&resolver, &storm).await.unwrap().is_some());
+    }
+    assert!(answer_query(&resolver, &storm).await.unwrap().is_none());
+
+    let retry = build_query("retry.example.test", 1).unwrap();
+    for _ in 0..100 {
+        let response = answer_query(&resolver, &retry).await.unwrap().unwrap();
+        assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 244]);
+    }
+}
+
+#[tokio::test]
+async fn redir_host_answers_restore_real_targets_per_client() {
+    let address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 17));
+    let client = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 53000));
+    let other_client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("redir.example.test".into(), vec![address])]),
+        ..Default::default()
+    });
+    let request = build_query("redir.example.test", 1).unwrap();
+    let response =
+        answer_query_for_client(&resolver, &request, Some(FakeIpFamily::Ipv4), Some(client))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&response[response.len() - 4..], &[203, 0, 113, 17]);
+
+    let target = resolver.transparent_target(client.ip(), address).await;
+    assert_eq!(target.host, "redir.example.test");
+    assert_eq!(target.ip, Some(address));
+    let unrelated = resolver.transparent_target(other_client, address).await;
+    assert_eq!(unrelated.host, address.to_string());
+    assert_eq!(resolver.metrics().await.real_ip_mappings, 1);
+    assert_eq!(resolver.flush().await.unwrap().real_ip_mappings_removed, 1);
+}
+
+#[test]
+fn real_ip_domain_map_expires_and_evicts_oldest_entries() {
+    let now = Instant::now();
+    let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+    let mut mappings = RealIpDomainMap::default();
+    let first = IpAddr::V6(Ipv6Addr::from(1_u128));
+    mappings.remember(client, "first.example.test", &[first], now);
+    assert_eq!(
+        mappings.lookup(client, first, now).as_deref(),
+        Some("first.example.test")
+    );
+    assert!(
+        mappings
+            .lookup(client, first, now + REAL_IP_MAPPING_TTL)
+            .is_none()
+    );
+
+    for index in 1..=MAX_REAL_IP_MAPPINGS + 1 {
+        mappings.remember(
+            client,
+            "bounded.example.test",
+            &[IpAddr::V6(Ipv6Addr::from(index as u128))],
+            now,
+        );
+    }
+    assert_eq!(mappings.len(now), MAX_REAL_IP_MAPPINGS);
+    assert!(
+        mappings
+            .lookup(client, IpAddr::V6(Ipv6Addr::from(1_u128)), now)
+            .is_none()
+    );
+}
+
+#[test]
+fn always_real_ip_respected() {
+    let p = parse_str(
+        "[General]\nalways-real-ip = *.local, example.com\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let g = crate::runtime::general::GeneralSettings::from_profile(&p);
+    let cfg = DnsConfig::from_general(&p, &g);
+    let dns = DnsResolver::new(cfg);
+    assert!(dns.must_real_ip("foo.local", 0));
+    assert!(dns.must_real_ip("example.com", 443));
+    assert!(!dns.must_real_ip("google.com", 443));
+
+    let all = parse_str(
+        "[General]\nhijack-dns = *:53\nalways-real-ip = *\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let general = crate::runtime::general::GeneralSettings::from_profile(&all);
+    let config = DnsConfig::from_general(&all, &general);
+    assert_eq!(config.enhanced_mode(), "redir-host");
+    assert!(!config.fake_ip_enabled);
+}
+
+#[test]
+fn domain_server_suffix_match() {
+    let mut map = HashMap::new();
+    map.insert(
+        "corp.internal".into(),
+        vec!["10.0.0.53:53".parse().unwrap()],
+    );
+    let s = domain_servers_for(&map, "app.svc.corp.internal").unwrap();
+    assert_eq!(s[0].ip(), "10.0.0.53".parse::<IpAddr>().unwrap());
+    assert!(domain_servers_for(&map, "example.com").is_none());
+}
+
+#[test]
+fn from_general_wires_encrypted_and_hijack() {
+    let p = parse_str(
+        "[General]\n\
+             encrypted-dns-server = https://dns.example/dns-query, tls://1.1.1.1\n\
+             encrypted-dns-skip-cert-verification = true\n\
+             always-real-ip = *.lan\n\
+             hijack-dns = 127.0.0.1:5353\n\
+             dns-server = 8.8.8.8\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let g = crate::runtime::general::GeneralSettings::from_profile(&p);
+    assert!(g.encrypted_dns_skip_cert_verify);
+    let cfg = DnsConfig::from_general(&p, &g);
+    assert_eq!(cfg.encrypted.len(), 2);
+    assert!(cfg.encrypted_configured);
+    assert!(cfg.skip_cert_verify);
+    assert_eq!(cfg.hijack_binds.len(), 1);
+    assert_eq!(cfg.hijack_binds[0].port(), 5353);
+    assert!(cfg.fake_ip_enabled);
+    assert!(cfg.always_real_ip.matches("a.lan", 0));
+}
