@@ -7,9 +7,7 @@ use crate::runtime::dns::has_wildcard_hijack_binds;
 use crate::runtime::general::GeneralSettings;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
-#[cfg(not(target_os = "linux"))]
-use anyhow::bail;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
