@@ -9,9 +9,11 @@ use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request,
 };
+use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::script::ScriptKind;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
+use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
@@ -24,7 +26,7 @@ use std::future::Future;
 use std::io;
 #[cfg(test)]
 use std::io::Cursor;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tracing::{info, warn};
@@ -33,6 +35,44 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_MITM_H2_STREAMS: usize = 32;
 
 type OriginRequestBody = UnsyncBoxBody<Bytes, io::Error>;
+type InspectOriginStream = BufferedStream<ActivityStream<AnyStream>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InspectOriginKey {
+    host: String,
+    port: u16,
+    policy: String,
+    resolved_addresses: InspectResolvedAddressesKey,
+    proxy_target: Option<IpAddr>,
+    tls: bool,
+    skip_cert_verify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InspectResolvedAddressesKey {
+    Unresolved,
+    Deferred(usize),
+    Resolved {
+        addresses: Vec<IpAddr>,
+        allow_selected_ipv6: bool,
+    },
+}
+
+impl InspectResolvedAddressesKey {
+    fn from_resolved(addresses: &ResolvedAddresses) -> Self {
+        match addresses {
+            ResolvedAddresses::Unresolved => Self::Unresolved,
+            ResolvedAddresses::Deferred(resolver) => Self::Deferred(Arc::as_ptr(resolver) as usize),
+            ResolvedAddresses::Resolved {
+                addresses,
+                allow_selected_ipv6,
+            } => Self::Resolved {
+                addresses: addresses.to_vec(),
+                allow_selected_ipv6: *allow_selected_ipv6,
+            },
+        }
+    }
+}
 
 struct BufferedStream<S> {
     inner: S,
@@ -469,9 +509,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             &forward,
                         )
                     }
-                    None => {
-                        build_origin_request_head(&method, &path, &version, &host, port, &headers)
-                    }
+                    None => build_origin_request_head(
+                        &method, &path, &version, &host, port, &headers, false,
+                    ),
                 };
                 let response: Result<HttpResponseOutcome> = connection
                     .run(async {
@@ -495,8 +535,11 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             &method,
                             &version,
                             &headers,
-                            Some(target.as_str()),
-                            Some(&ctx),
+                            ForwardResponseOptions {
+                                request_url: Some(target.as_str()),
+                                ctx: Some(&ctx),
+                                preserve_origin: false,
+                            },
                         )
                         .await
                     })
@@ -518,10 +561,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         }
                         return Ok(());
                     }
-                    Ok(HttpResponseOutcome::Complete { keep_alive }) => {
+                    Ok(HttpResponseOutcome::Complete {
+                        downstream_keep_alive,
+                        ..
+                    }) => {
                         let _ = remote.shutdown().await;
                         conn_log.finish(cid, true, None).await;
-                        keep_alive
+                        downstream_keep_alive
                     }
                     Err(error) => {
                         let _ = remote.shutdown().await;
@@ -624,8 +670,18 @@ struct ParsedResponseHead {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpResponseOutcome {
-    Complete { keep_alive: bool },
+    Complete {
+        downstream_keep_alive: bool,
+        origin_keep_alive: bool,
+    },
     Upgrade,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ForwardResponseOptions<'a> {
+    request_url: Option<&'a str>,
+    ctx: Option<&'a InboundCtx>,
+    preserve_origin: bool,
 }
 
 impl ParsedRequestHeaders {
@@ -690,6 +746,14 @@ fn request_allows_persistence(version: &str, headers: &ParsedRequestHeaders) -> 
         return false;
     }
     version == "HTTP/1.1" || headers.connection_tokens.contains("keep-alive")
+}
+
+fn response_allows_persistence(response: &ParsedResponseHead) -> bool {
+    if response.connection_tokens.contains("close") {
+        return false;
+    }
+    response.status_line.starts_with("HTTP/1.1 ")
+        || response.connection_tokens.contains("keep-alive")
 }
 
 fn parse_response_head(bytes: &[u8], request_method: &str) -> Result<ParsedResponseHead> {
@@ -912,13 +976,14 @@ async fn forward_http_response<R, S>(
     request_method: &str,
     request_version: &str,
     request_headers: &ParsedRequestHeaders,
-    request_url: Option<&str>,
-    ctx: Option<&InboundCtx>,
+    options: ForwardResponseOptions<'_>,
 ) -> Result<HttpResponseOutcome>
 where
     R: AsyncRead + Unpin,
     S: AsyncWrite + Unpin,
 {
+    let request_url = options.request_url;
+    let ctx = options.ctx;
     let mut informational = 0usize;
     loop {
         let response_bytes = remote
@@ -959,13 +1024,21 @@ where
                 rewritten
             };
             let self_delimited = true;
-            let keep_alive =
+            let downstream_keep_alive =
                 request_allows_persistence(request_version, request_headers) && self_delimited;
+            let origin_keep_alive =
+                options.preserve_origin && self_delimited && response_allows_persistence(&response);
             client
-                .write_all(build_downstream_response_head(&response, Some(keep_alive)).as_bytes())
+                .write_all(
+                    build_downstream_response_head(&response, Some(downstream_keep_alive))
+                        .as_bytes(),
+                )
                 .await?;
             client.write_all(&rewritten).await?;
-            return Ok(HttpResponseOutcome::Complete { keep_alive });
+            return Ok(HttpResponseOutcome::Complete {
+                downstream_keep_alive,
+                origin_keep_alive,
+            });
         }
         if response.status == 101 {
             validate_upgrade_response(&response, request_headers)?;
@@ -976,10 +1049,14 @@ where
         }
 
         let self_delimited = response.body != ResponseBodyKind::UntilEof;
-        let keep_alive =
+        let downstream_keep_alive =
             request_allows_persistence(request_version, request_headers) && self_delimited;
+        let origin_keep_alive =
+            options.preserve_origin && self_delimited && response_allows_persistence(&response);
         client
-            .write_all(build_downstream_response_head(&response, Some(keep_alive)).as_bytes())
+            .write_all(
+                build_downstream_response_head(&response, Some(downstream_keep_alive)).as_bytes(),
+            )
             .await?;
         match response.body {
             ResponseBodyKind::None => {}
@@ -994,7 +1071,10 @@ where
                 tokio::io::copy(remote, client).await?;
             }
         }
-        return Ok(HttpResponseOutcome::Complete { keep_alive });
+        return Ok(HttpResponseOutcome::Complete {
+            downstream_keep_alive,
+            origin_keep_alive,
+        });
     }
 }
 
@@ -1172,6 +1252,7 @@ fn build_origin_request_head(
     host: &str,
     port: u16,
     headers: &ParsedRequestHeaders,
+    preserve_origin: bool,
 ) -> String {
     let mut out = format!("{method} {path} {version}\r\n");
     for field in &headers.fields {
@@ -1209,6 +1290,10 @@ fn build_origin_request_head(
     }
     if headers.upgrade_requested {
         append_upgrade_request_headers(&mut out, headers);
+    } else if preserve_origin {
+        if version == "HTTP/1.0" {
+            out.push_str("Connection: keep-alive\r\n");
+        }
     } else {
         out.push_str("Connection: close\r\n");
     }
@@ -3192,6 +3277,7 @@ where
     let protocol = if origin_tls { "HTTPS" } else { "HTTP" };
     let mut client = BufferedStream::new(client, &[]);
     let mut first_request = true;
+    let mut reusable_origin: Option<(InspectOriginKey, InspectOriginStream)> = None;
     loop {
         let Some(header_bytes) = client.read_header_block().await? else {
             if first_request && origin_tls {
@@ -3273,34 +3359,44 @@ where
             .and_then(|value| split_host_port(value, dest_port).ok())
             .map(|(host, _)| host);
         let route = ctx.resolve_policy(meta).await;
-        let stream = engine
-            .dial_with_resolution(
-                &route.policy,
-                &dest_host,
-                dest_port,
-                route.resolved_addresses,
-                Some(Arc::clone(&ctx.dns)),
-                route.proxy_target,
-            )
-            .await?;
-        let stream = if origin_tls {
-            crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
-                stream,
-                &dest_host,
-                Some(&dest_host),
-                skip,
-                None,
-                &["http/1.1".into()],
-                None,
-            )
-            .await?
-        } else {
-            stream
+        let origin_key = InspectOriginKey {
+            host: dest_host.clone(),
+            port: dest_port,
+            policy: route.policy.clone(),
+            resolved_addresses: InspectResolvedAddressesKey::from_resolved(
+                &route.resolved_addresses,
+            ),
+            proxy_target: route.proxy_target,
+            tls: origin_tls,
+            skip_cert_verify: skip,
         };
-        let mut remote =
-            BufferedStream::new(ActivityStream::remote(stream, ctx.activity.clone()), &[]);
-        let out =
-            build_origin_request_head(&method, &path, &version, &dest_host, dest_port, &headers);
+        let mut remote = match reusable_origin.take() {
+            Some((existing_key, remote)) if existing_key == origin_key => remote,
+            Some((_, mut remote)) => {
+                let _ = remote.shutdown().await;
+                dial_inspect_origin(
+                    ctx,
+                    engine,
+                    &origin_key,
+                    route.resolved_addresses,
+                    route.proxy_target,
+                )
+                .await?
+            }
+            None => {
+                dial_inspect_origin(
+                    ctx,
+                    engine,
+                    &origin_key,
+                    route.resolved_addresses,
+                    route.proxy_target,
+                )
+                .await?
+            }
+        };
+        let out = build_origin_request_head(
+            &method, &path, &version, &dest_host, dest_port, &headers, true,
+        );
         remote.write_all(out.as_bytes()).await?;
         write_or_forward_request_body(
             ctx,
@@ -3318,8 +3414,11 @@ where
             &method,
             &version,
             &headers,
-            Some(request_url.as_str()),
-            Some(ctx),
+            ForwardResponseOptions {
+                request_url: Some(request_url.as_str()),
+                ctx: Some(ctx),
+                preserve_origin: true,
+            },
         )
         .await?
         {
@@ -3327,14 +3426,58 @@ where
                 tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
                 return Ok(());
             }
-            HttpResponseOutcome::Complete { keep_alive } => {
-                let _ = remote.shutdown().await;
-                if !keep_alive {
+            HttpResponseOutcome::Complete {
+                downstream_keep_alive,
+                origin_keep_alive,
+            } => {
+                if origin_keep_alive {
+                    reusable_origin = Some((origin_key, remote));
+                } else {
+                    let _ = remote.shutdown().await;
+                }
+                if !downstream_keep_alive {
                     return Ok(());
                 }
             }
         }
     }
+}
+
+async fn dial_inspect_origin(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    key: &InspectOriginKey,
+    resolved_addresses: ResolvedAddresses,
+    proxy_target: Option<IpAddr>,
+) -> Result<InspectOriginStream> {
+    let stream = engine
+        .dial_with_resolution(
+            &key.policy,
+            &key.host,
+            key.port,
+            resolved_addresses,
+            Some(Arc::clone(&ctx.dns)),
+            proxy_target,
+        )
+        .await?;
+    let stream = if key.tls {
+        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+            stream,
+            &key.host,
+            Some(&key.host),
+            key.skip_cert_verify,
+            None,
+            &["http/1.1".into()],
+            None,
+        )
+        .await?
+    } else {
+        stream
+    };
+    Ok(BufferedStream::new(
+        ActivityStream::remote(stream, ctx.activity.clone()),
+        &[],
+    ))
 }
 
 fn unbracket_uri_host(host: &str) -> &str {

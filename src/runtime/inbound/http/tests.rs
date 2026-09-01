@@ -495,6 +495,7 @@ fn origin_head_rewrites_authority_and_hop_headers() {
         "origin.example",
         8080,
         &headers,
+        false,
     );
 
     assert!(head.starts_with("POST /submit?x=1 HTTP/1.1\r\n"));
@@ -638,17 +639,20 @@ async fn forwarded_response(
         method,
         version,
         &headers,
-        None,
-        None,
+        ForwardResponseOptions::default(),
     )
     .await?;
-    let HttpResponseOutcome::Complete { keep_alive } = outcome else {
+    let HttpResponseOutcome::Complete {
+        downstream_keep_alive,
+        ..
+    } = outcome
+    else {
         bail!("test expected an ordinary HTTP response");
     };
     drop(client);
     let mut output = Vec::new();
     client_reader.read_to_end(&mut output).await?;
-    Ok((keep_alive, output))
+    Ok((downstream_keep_alive, output))
 }
 
 #[tokio::test]
@@ -775,6 +779,7 @@ fn upgrade_request_head_keeps_only_required_hop_headers() {
         "origin.example.test",
         80,
         &headers,
+        false,
     );
 
     assert!(head.contains("Upgrade: websocket\r\n"));
@@ -808,8 +813,7 @@ async fn valid_switching_protocols_preserves_early_remote_bytes() {
         "GET",
         "HTTP/1.1",
         &headers,
-        None,
-        None,
+        ForwardResponseOptions::default(),
     )
     .await
     .unwrap();
@@ -848,8 +852,7 @@ async fn invalid_switching_protocols_response_is_rejected() {
                 "GET",
                 "HTTP/1.1",
                 &headers,
-                None,
-                None,
+                ForwardResponseOptions::default(),
             )
             .await
             .is_err()

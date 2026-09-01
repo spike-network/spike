@@ -174,6 +174,48 @@ async fn mitm_get(stream: TcpStream, ca_der: &[u8], server_name: &str, path: &st
     String::from_utf8_lossy(&response).into_owned()
 }
 
+async fn read_http1_head<S>(stream: &mut S) -> Option<String>
+where
+    S: AsyncReadExt + Unpin,
+{
+    let mut head = Vec::new();
+    while head.len() < 64 * 1024 {
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte).await.unwrap();
+        if read == 0 {
+            return if head.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8(head).unwrap())
+            };
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Some(String::from_utf8(head).unwrap());
+        }
+    }
+    panic!("HTTP/1 headers exceeded test limit");
+}
+
+async fn read_http1_response<S>(stream: &mut S) -> String
+where
+    S: AsyncReadExt + Unpin,
+{
+    let head = read_http1_head(stream).await.unwrap();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Content-Length: ")
+                .or_else(|| line.strip_prefix("content-length: "))
+        })
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await.unwrap();
+    format!("{head}{}", String::from_utf8(body).unwrap())
+}
+
 async fn origin_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -686,6 +728,89 @@ async fn mitm_http2_origin_falls_back_to_http1_without_h2() {
     let seen = seen_rx.await.unwrap();
     assert_eq!(response.status(), 200, "{seen}");
     assert!(seen.starts_with("GET /item "), "{seen}");
+}
+
+#[tokio::test]
+async fn mitm_http1_reuses_origin_connection() {
+    spike_core::runtime::ensure_rustls_provider();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(origin_server_tls(&[b"http/1.1"])));
+        let mut accepted = 0usize;
+        let mut requests = 0usize;
+        while requests < 2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepted += 1;
+            let mut tls = acceptor.accept(socket).await.unwrap();
+            loop {
+                let Some(request) = read_http1_head(&mut tls).await else {
+                    break;
+                };
+                requests += 1;
+                assert!(!request.to_ascii_lowercase().contains("connection: close"));
+                let connection = if requests == 2 { "close" } else { "keep-alive" };
+                tls.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: {connection}\r\n\r\nok"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                if requests == 2 {
+                    break;
+                }
+            }
+        }
+        accepted
+    });
+    let (encoded, ca_der) = test_ca();
+    let spike = start_spike(format!(
+        "[General]\nloglevel = error\n\
+         [MITM]\nhostname = 127.0.0.1:0\nskip-server-cert-verify = true\n\
+         ca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ))
+    .await;
+    let mut client = TcpStream::connect(spike.address).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                origin.port(),
+                origin.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let established = read_http1_head(&mut client).await.unwrap();
+    assert!(established.contains("200 Connection Established"));
+    let connector = mitm_connector(&ca_der);
+    let name = ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = connector.connect(name, client).await.unwrap();
+    tls.write_all(
+        format!(
+            "GET /one HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
+            origin.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert!(read_http1_response(&mut tls).await.ends_with("ok"));
+    tls.write_all(
+        format!(
+            "GET /two HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            origin.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert!(read_http1_response(&mut tls).await.ends_with("ok"));
+    assert_eq!(origin_task.await.unwrap(), 1);
 }
 
 #[tokio::test]
