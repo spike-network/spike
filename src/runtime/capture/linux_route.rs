@@ -629,22 +629,30 @@ impl LinuxRouteManager {
             .check_available(&desired.objects, &old.objects)
             .context("preflight reloaded Linux route plan")?;
         let cleanup = union_objects(&old.objects, &desired.objects);
+        let removed = difference_objects(&old.objects, &desired.objects);
+        let added = difference_objects(&desired.objects, &old.objects);
         self.write_journal(&cleanup)?;
 
-        if let Err(error) = self.delete_objects(&old.objects) {
+        if let Err(error) = self.delete_objects(&removed) {
             return self.restore_previous(&old, &cleanup, error);
         }
-        if let Err(error) = self.add_objects(&desired.objects) {
+        if let Err(error) = self.add_objects(&added) {
             return self.restore_previous(&old, &cleanup, error);
         }
         if let Err(error) = self.write_journal(&desired.objects) {
             return self.restore_previous(&old, &cleanup, error);
         }
+        let removed_count = removed.len();
+        let added_count = added.len();
+        let unchanged_count = desired.objects.len().saturating_sub(added_count);
         self.current = Some(desired);
         tracing::info!(
             interface = %self.tun.name,
             table = self.config.table,
             priority = self.config.priority,
+            removed = removed_count,
+            added = added_count,
+            unchanged = unchanged_count,
             "Linux TUN route plan reloaded"
         );
         Ok(())
@@ -813,6 +821,14 @@ fn union_objects(left: &[ManagedObject], right: &[ManagedObject]) -> Vec<Managed
     left.iter()
         .chain(right)
         .filter(|object| seen.insert((*object).clone()))
+        .cloned()
+        .collect()
+}
+
+fn difference_objects(left: &[ManagedObject], right: &[ManagedObject]) -> Vec<ManagedObject> {
+    let right = right.iter().collect::<BTreeSet<_>>();
+    left.iter()
+        .filter(|object| !right.contains(object))
         .cloned()
         .collect()
 }
@@ -1931,6 +1947,27 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("restored previous plan"));
         assert_eq!(ops.0.lock().unwrap().objects, previous);
+        manager.rollback().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn successful_reload_only_mutates_changed_route_objects() {
+        let root = temp_root("incremental-reload");
+        let ops = FakeOps::default();
+        let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
+        let (initial_adds, initial_deletes) = {
+            let state = ops.0.lock().unwrap();
+            (state.add_calls, state.delete_calls)
+        };
+
+        let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
+        manager.reconcile(&reloaded, &gateway(&reloaded)).unwrap();
+
+        let state = ops.0.lock().unwrap();
+        assert_eq!(state.delete_calls - initial_deletes, 1);
+        assert_eq!(state.add_calls - initial_adds, 2);
+        drop(state);
         manager.rollback().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
