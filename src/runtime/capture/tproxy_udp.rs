@@ -216,6 +216,10 @@ async fn run_manager(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     let mut recv_buf = vec![0_u8; u16::MAX as usize];
+    let listener_port = socket
+        .local_addr()
+        .context("read transparent UDP listener address")?
+        .port();
     tracing::info!("Linux TPROXY UDP session manager started");
 
     let outcome = loop {
@@ -253,7 +257,7 @@ async fn run_manager(
                     None => {}
                 }
             }
-            datagram = recv_tproxy_udp(&socket, &mut recv_buf), if accepting => {
+            datagram = recv_tproxy_udp(&socket, &mut recv_buf, listener_port), if accepting => {
                 let datagram = match datagram {
                     Ok(datagram) => datagram,
                     Err(error) => {

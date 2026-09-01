@@ -394,21 +394,18 @@ pub(crate) struct TproxyUdpDatagram {
 pub(crate) async fn recv_tproxy_udp(
     socket: &UdpSocket,
     scratch: &mut [u8],
+    listener_port: u16,
 ) -> Result<TproxyUdpDatagram> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (socket, scratch);
+        let _ = (socket, scratch, listener_port);
         bail!("TPROXY UDP is supported only on Linux");
     }
     #[cfg(target_os = "linux")]
     {
-        let local_port = socket
-            .local_addr()
-            .context("read transparent UDP listener address")?
-            .port();
         let datagram = socket
             .async_io(Interest::READABLE, || {
-                recv_tproxy_udp_now(socket.as_raw_fd(), scratch, local_port)
+                recv_tproxy_udp_now(socket.as_raw_fd(), scratch, listener_port)
             })
             .await
             .context("receive transparent UDP datagram")?;
@@ -495,6 +492,7 @@ pub(crate) async fn send_tproxy_udp_reply(
 #[cfg(target_os = "linux")]
 pub(crate) async fn send_udp_reply_from(
     socket: &UdpSocket,
+    listener_port: u16,
     source: SocketAddr,
     client: SocketAddr,
     payload: &[u8],
@@ -504,7 +502,7 @@ pub(crate) async fn send_udp_reply_from(
         "UDP reply source and client address families differ"
     );
     ensure!(
-        source.port() == socket.local_addr()?.port(),
+        source.port() == listener_port,
         "UDP reply source port differs from listener port"
     );
     socket

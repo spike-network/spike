@@ -1607,12 +1607,16 @@ async fn run_hijack_udp(
     permits: Arc<Semaphore>,
     transparent: bool,
 ) -> Result<()> {
+    let listener_port = sock
+        .local_addr()
+        .context("read hijack-dns UDP listener address")?
+        .port();
     let sock = Arc::new(sock);
     let mut buf = vec![0u8; MAX_DNS_MESSAGE_SIZE];
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            received = recv_hijack_udp(&sock, &mut buf) => {
+            received = recv_hijack_udp(&sock, &mut buf, listener_port) => {
                 let (req, peer, local_destination) = received?;
                 let span = tracing::error_span!(
                     "data_plane",
@@ -1642,6 +1646,7 @@ async fn run_hijack_udp(
                             Ok(Some(resp)) => {
                                 if let Err(error) = send_hijack_udp_response(
                                     &sock,
+                                    listener_port,
                                     local_destination,
                                     peer,
                                     &resp,
@@ -1681,10 +1686,11 @@ type HijackUdpDestination = ();
 async fn recv_hijack_udp(
     socket: &UdpSocket,
     scratch: &mut [u8],
+    listener_port: u16,
 ) -> Result<(Vec<u8>, SocketAddr, Option<HijackUdpDestination>)> {
     #[cfg(target_os = "linux")]
     {
-        let datagram = recv_tproxy_udp(socket, scratch).await?;
+        let datagram = recv_tproxy_udp(socket, scratch, listener_port).await?;
         Ok((
             datagram.payload,
             datagram.source,
@@ -1698,6 +1704,7 @@ async fn recv_hijack_udp(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = listener_port;
         let (length, peer) = socket.recv_from(scratch).await?;
         Ok((scratch[..length].to_vec(), peer, None))
     }
@@ -1705,6 +1712,7 @@ async fn recv_hijack_udp(
 
 async fn send_hijack_udp_response(
     socket: &UdpSocket,
+    listener_port: u16,
     destination: Option<HijackUdpDestination>,
     peer: SocketAddr,
     response: &[u8],
@@ -1716,11 +1724,11 @@ async fn send_hijack_udp_response(
         if transparent {
             return send_tproxy_udp_reply(destination.original, peer, response).await;
         }
-        return send_udp_reply_from(socket, destination.local, peer, response).await;
+        return send_udp_reply_from(socket, listener_port, destination.local, peer, response).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (destination, transparent);
+        let _ = (listener_port, destination, transparent);
         socket.send_to(response, peer).await?;
         Ok(())
     }
