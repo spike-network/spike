@@ -1,0 +1,323 @@
+use super::*;
+
+#[derive(Debug, Clone)]
+pub(super) struct MemberHealth {
+    /// Last successful probe RTT in ms.
+    pub(super) rtt_ms: Option<u64>,
+    /// Last probe time (success or fail).
+    pub(super) checked_at: Option<Instant>,
+    /// Last explicit latency probe, kept separately from dial health so
+    /// successful real traffic cannot overwrite the controller result.
+    pub(super) last_probe: Option<GroupProbeSnapshot>,
+    /// Last explicit UDP DNS round-trip. This does not influence TCP health,
+    /// latency ordering, fail streaks, or automatic group selection.
+    pub(super) last_udp_probe: Option<GroupUdpProbeSnapshot>,
+    pub(super) alive: bool,
+    /// Consecutive failures (probe or dial).
+    pub(super) fail_streak: u32,
+    /// Smart-group EWMA of real-traffic first-response delay.
+    pub(super) first_data_delay_ms: Option<f64>,
+    /// Smart-group loss/failure EWMA in the 0.0..=1.0 range.
+    pub(super) packet_loss_avg: f64,
+    /// TCP retransmission EWMA sampled from Linux TCP_INFO. Kept separate
+    /// from application failures so unsupported transports never fake loss.
+    pub(super) tcp_retransmission_avg: Option<f64>,
+    pub(super) tcp_retransmission_source: TcpRetransmissionSource,
+    pub(super) tcp_retransmission_samples: u64,
+    pub(super) tcp_retransmitted_segments: u64,
+    pub(super) tcp_segments_out: u64,
+    /// Smart-group EWMA of connector handshake time.
+    pub(super) handshake_ms: Option<f64>,
+    /// Decaying recent-use counter and its update point.
+    pub(super) use_score: f64,
+    pub(super) use_score_updated_at: Option<Instant>,
+}
+
+impl Default for MemberHealth {
+    fn default() -> Self {
+        Self {
+            rtt_ms: None,
+            checked_at: None,
+            last_probe: None,
+            last_udp_probe: None,
+            alive: true, // optimistic until proven dead
+            fail_streak: 0,
+            first_data_delay_ms: None,
+            packet_loss_avg: 0.0,
+            tcp_retransmission_avg: None,
+            tcp_retransmission_source: TcpRetransmissionSource::NotObserved,
+            tcp_retransmission_samples: 0,
+            tcp_retransmitted_segments: 0,
+            tcp_segments_out: 0,
+            handshake_ms: None,
+            use_score: 0.0,
+            use_score_updated_at: None,
+        }
+    }
+}
+
+impl MemberHealth {
+    pub(super) fn in_cooldown(&self) -> bool {
+        if self.alive {
+            return false;
+        }
+        match self.checked_at {
+            Some(t) => t.elapsed() < FAIL_COOLDOWN.saturating_mul(self.fail_streak.clamp(1, 4)),
+            None => false,
+        }
+    }
+
+    pub(super) fn decayed_use_score(&self, now: Instant) -> f64 {
+        let Some(updated_at) = self.use_score_updated_at else {
+            return 0.0;
+        };
+        let factor = (1.0 - now.duration_since(updated_at).as_secs_f64() / 7_200.0).max(0.0);
+        self.use_score * factor
+    }
+
+    pub(super) fn smart_score(&self, priority_adjustment: f64) -> Option<f64> {
+        let delay = self.first_data_delay_ms.filter(|delay| *delay >= 1.0)?;
+        let loss_ratio =
+            (self.packet_loss_avg + self.tcp_retransmission_avg.unwrap_or(0.0)).clamp(0.0, 1.0);
+        let loss_penalty = if loss_ratio > 0.0 {
+            // Surge documents roughly 50 ms per 1% loss: ratio * 5_000 ms.
+            loss_ratio * 5_000.0
+        } else {
+            0.0
+        };
+        Some(((delay + loss_penalty) * priority_adjustment).max(1.0))
+    }
+
+    pub(super) fn score_loss_ratio(&self) -> f64 {
+        (self.packet_loss_avg + self.tcp_retransmission_avg.unwrap_or(0.0)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SmartSiteRecord {
+    pub(super) member: String,
+    pub(super) success: bool,
+    pub(super) delay_ms: Option<u64>,
+    pub(super) recorded_at: Instant,
+}
+
+pub(super) const MAX_STICKY_AFFINITIES: usize = 10_000;
+
+#[derive(Debug)]
+pub(super) struct StickyAffinity {
+    pub(super) member: String,
+    pub(super) last_access: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct StickyEvictionIndex {
+    pub(super) oldest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>>,
+}
+
+impl StickyEvictionIndex {
+    pub(super) fn record(
+        &mut self,
+        sticky: &HashMap<String, StickyAffinity>,
+        key: &str,
+        access: u64,
+        max_entries: usize,
+    ) {
+        self.oldest
+            .push(std::cmp::Reverse((access, key.to_string())));
+        if self.oldest.len() > max_entries.saturating_mul(4).max(1) {
+            self.oldest = sticky
+                .iter()
+                .map(|(key, affinity)| {
+                    std::cmp::Reverse((affinity.last_access.load(Ordering::Relaxed), key.clone()))
+                })
+                .collect();
+        }
+    }
+
+    pub(super) fn evict_oldest(&mut self, sticky: &mut HashMap<String, StickyAffinity>) {
+        while let Some(std::cmp::Reverse((access, key))) = self.oldest.pop() {
+            let current = sticky
+                .get(&key)
+                .map(|affinity| affinity.last_access.load(Ordering::Relaxed));
+            if current == Some(access) {
+                sticky.remove(&key);
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn insert_sticky_affinity(
+    sticky: &mut HashMap<String, StickyAffinity>,
+    eviction: &mut StickyEvictionIndex,
+    key: String,
+    member: String,
+    access: u64,
+    max_entries: usize,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    if !sticky.contains_key(&key) && sticky.len() >= max_entries {
+        eviction.evict_oldest(sticky);
+    }
+    let indexed_key = key.clone();
+    sticky.insert(
+        key,
+        StickyAffinity {
+            member,
+            last_access: AtomicU64::new(access),
+        },
+    );
+    eviction.record(sticky, &indexed_key, access, max_entries);
+}
+
+#[derive(Debug, Default)]
+pub(super) struct GroupRuntimeState {
+    /// select: currently chosen member
+    pub(super) selected: HashMap<String, String>,
+    /// url-test / fallback health keyed by "group\\0member"
+    pub(super) health: HashMap<String, MemberHealth>,
+    /// url-test: last full evaluation
+    pub(super) last_eval: HashMap<String, Instant>,
+    /// url-test: current winner
+    pub(super) url_test_winner: HashMap<String, String>,
+    /// load-balance sticky host -> member
+    pub(super) sticky: HashMap<String, StickyAffinity>,
+    /// Smart-group per-(group, protocol, hostname) affinity and feedback.
+    pub(super) smart_sites: HashMap<String, SmartSiteRecord>,
+    /// Smart destination keys ordered by feedback time for bounded eviction.
+    pub(super) smart_sites_by_age: BTreeSet<(Instant, String)>,
+    /// Last expired-record sweep; capacity eviction is enforced on every insert.
+    pub(super) last_smart_site_cleanup: Option<Instant>,
+    /// Smart-group exploration cursor per group; atomic so dials advance it
+    /// under the shared read lock.
+    pub(super) smart_cursor: HashMap<String, AtomicU64>,
+    /// Last connector selected successfully by each smart group.
+    pub(super) smart_last_selected: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GroupProbeCacheState {
+    Missing,
+    Fresh,
+    Due,
+}
+
+impl GroupProbeCacheState {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Fresh => "fresh",
+            Self::Due => "due",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GroupProbeCacheSnapshot {
+    pub(super) state: GroupProbeCacheState,
+    pub(super) age: Option<Duration>,
+    pub(super) due_in: Option<Duration>,
+}
+
+impl GroupProbeCacheSnapshot {
+    pub(super) fn new(last_eval: Option<Instant>, interval: Duration, now: Instant) -> Self {
+        let Some(last_eval) = last_eval else {
+            return Self {
+                state: GroupProbeCacheState::Missing,
+                age: None,
+                due_in: None,
+            };
+        };
+        let age = now.saturating_duration_since(last_eval);
+        if age >= interval {
+            Self {
+                state: GroupProbeCacheState::Due,
+                age: Some(age),
+                due_in: Some(Duration::ZERO),
+            }
+        } else {
+            Self {
+                state: GroupProbeCacheState::Fresh,
+                age: Some(age),
+                due_in: Some(interval.saturating_sub(age)),
+            }
+        }
+    }
+
+    pub(super) fn probe_mode(self, evaluate_before_use: bool) -> &'static str {
+        match (self.state, evaluate_before_use) {
+            (GroupProbeCacheState::Fresh, _) => "reuse_cached_health",
+            (_, true) => "wait_for_probe",
+            (_, false) => "request_background_probe",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct FallbackDecision {
+    pub(super) order: Vec<String>,
+    pub(super) available_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupSelectionSnapshot {
+    pub(crate) selected: Option<String>,
+    pub(crate) basis: &'static str,
+}
+
+impl GroupRuntimeState {
+    pub(super) fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
+        let recorded_at = record.recorded_at;
+        if let Some(previous) = self.smart_sites.insert(key.clone(), record) {
+            let removed = self
+                .smart_sites_by_age
+                .remove(&(previous.recorded_at, key.clone()));
+            debug_assert!(removed, "smart site age index missed an overwritten record");
+        }
+        self.smart_sites_by_age.insert((recorded_at, key));
+
+        while self.smart_sites.len() > MAX_SMART_SITE_RECORDS {
+            let Some((_, oldest_key)) = self.smart_sites_by_age.pop_first() else {
+                debug_assert!(false, "smart site age index is unexpectedly empty");
+                break;
+            };
+            let removed = self.smart_sites.remove(&oldest_key);
+            debug_assert!(
+                removed.is_some(),
+                "smart site age index contained a stale key"
+            );
+        }
+    }
+
+    pub(super) fn smart_site_prune_due(&self, now: Instant) -> bool {
+        self.last_smart_site_cleanup.is_none_or(|last_cleanup| {
+            now.duration_since(last_cleanup) >= SMART_SITE_CLEANUP_INTERVAL
+        })
+    }
+
+    pub(super) fn prune_expired_smart_sites_if_due(&mut self, now: Instant) {
+        if self.last_smart_site_cleanup.is_some_and(|last_cleanup| {
+            now.duration_since(last_cleanup) < SMART_SITE_CLEANUP_INTERVAL
+        }) {
+            return;
+        }
+        self.last_smart_site_cleanup = Some(now);
+
+        while self
+            .smart_sites_by_age
+            .first()
+            .is_some_and(|(recorded_at, _)| now.duration_since(*recorded_at) >= SMART_SITE_TTL)
+        {
+            let Some((_, expired_key)) = self.smart_sites_by_age.pop_first() else {
+                break;
+            };
+            let removed = self.smart_sites.remove(&expired_key);
+            debug_assert!(
+                removed.is_some(),
+                "smart site age index contained a stale key"
+            );
+        }
+    }
+}
