@@ -281,8 +281,11 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
             return (normalize_section_name(m), None);
         }
         let prefix = format!("{m} ");
-        if raw.len() > prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-            let arg = raw[prefix.len()..].trim();
+        if let Some((head, tail)) = raw.split_at_checked(prefix.len())
+            && !tail.is_empty()
+            && head.eq_ignore_ascii_case(&prefix)
+        {
+            let arg = tail.trim();
             return (
                 normalize_section_name(m),
                 if arg.is_empty() {
@@ -306,5 +309,19 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
         )
     } else {
         (normalize_section_name(raw), None)
+    }
+}
+
+#[cfg(test)]
+mod split_section_header_tests {
+    use super::split_section_header;
+
+    #[test]
+    fn non_ascii_header_does_not_split_at_an_invalid_utf8_boundary() {
+        let raw = "自定义章节";
+        let (name, argument) = split_section_header(raw);
+
+        assert_eq!(name, raw);
+        assert_eq!(argument, None);
     }
 }
