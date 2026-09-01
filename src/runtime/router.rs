@@ -32,8 +32,8 @@ pub struct Router {
     rules: Vec<CompiledMatchRule>,
     /// Extracted `pre-matching` rules, kept in original declaration order.
     pre_matching_rules: Vec<usize>,
-    /// Sorted indices of rules whose result can vary by destination address.
-    address_dependent_rules: Vec<usize>,
+    /// Address-dependent rules that cannot use the plain CIDR index.
+    address_dependent_unindexed_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
     scripts: HashMap<String, String>,
     /// Optional JavaScript runtime used by SCRIPT rules.
@@ -146,6 +146,8 @@ impl DomainSuffixTrie {
 struct IpCidrIndex {
     ipv4: Vec<HashMap<u32, Vec<usize>>>,
     ipv6: Vec<HashMap<u128, Vec<usize>>>,
+    ipv4_prefixes: Vec<u8>,
+    ipv6_prefixes: Vec<u8>,
 }
 
 impl IpCidrIndex {
@@ -155,7 +157,11 @@ impl IpCidrIndex {
                 if self.ipv4.is_empty() {
                     self.ipv4.resize_with(33, HashMap::new);
                 }
-                self.ipv4[usize::from(net.prefix)]
+                let networks = &mut self.ipv4[usize::from(net.prefix)];
+                if networks.is_empty() {
+                    self.ipv4_prefixes.push(net.prefix);
+                }
+                networks
                     .entry(mask_ipv4(address, net.prefix))
                     .or_default()
                     .push(idx);
@@ -164,7 +170,11 @@ impl IpCidrIndex {
                 if self.ipv6.is_empty() {
                     self.ipv6.resize_with(129, HashMap::new);
                 }
-                self.ipv6[usize::from(net.prefix)]
+                let networks = &mut self.ipv6[usize::from(net.prefix)];
+                if networks.is_empty() {
+                    self.ipv6_prefixes.push(net.prefix);
+                }
+                networks
                     .entry(mask_ipv6(address, net.prefix))
                     .or_default()
                     .push(idx);
@@ -176,8 +186,9 @@ impl IpCidrIndex {
         let mut best = None;
         match ip {
             IpAddr::V4(address) => {
-                for (prefix, networks) in self.ipv4.iter().enumerate() {
-                    let key = mask_ipv4(address, prefix as u8);
+                for &prefix in &self.ipv4_prefixes {
+                    let networks = &self.ipv4[usize::from(prefix)];
+                    let key = mask_ipv4(address, prefix);
                     if let Some(indices) = networks.get(&key)
                         && let Some(&idx) =
                             indices.get(indices.partition_point(|idx| *idx < start_idx))
@@ -187,8 +198,9 @@ impl IpCidrIndex {
                 }
             }
             IpAddr::V6(address) => {
-                for (prefix, networks) in self.ipv6.iter().enumerate() {
-                    let key = mask_ipv6(address, prefix as u8);
+                for &prefix in &self.ipv6_prefixes {
+                    let networks = &self.ipv6[usize::from(prefix)];
+                    let key = mask_ipv6(address, prefix);
                     if let Some(indices) = networks.get(&key)
                         && let Some(&idx) =
                             indices.get(indices.partition_point(|idx| *idx < start_idx))
@@ -1967,12 +1979,14 @@ impl Router {
             .enumerate()
             .filter_map(|(idx, compiled)| compiled.pre_matching.then_some(idx))
             .collect();
-        let address_dependent_rules = rules
+        let address_dependent_unindexed_rules = rules
             .iter()
             .enumerate()
             .filter_map(|(idx, compiled)| {
-                (!compiled.pre_matching && rule_depends_on_destination_ip(&compiled.matcher))
-                    .then_some(idx)
+                (!compiled.pre_matching
+                    && rule_depends_on_destination_ip(&compiled.matcher)
+                    && !is_indexed_rule(&compiled.matcher))
+                .then_some(idx)
             })
             .collect();
         let mut domain_exact = HashMap::new();
@@ -2017,7 +2031,7 @@ impl Router {
         Self {
             rules,
             pre_matching_rules,
-            address_dependent_rules,
+            address_dependent_unindexed_rules,
             scripts,
             script_runtime: Arc::new(std::sync::RwLock::new(None)),
             domain_exact,
@@ -2704,11 +2718,7 @@ impl Router {
         let compatible =
             std::iter::once(addresses[0]).chain(addresses[1..].iter().copied().filter(|address| {
                 let candidate_ctx = ctx.with_ip(*address);
-                self.match_policy_borrowed(
-                    &candidate_ctx,
-                    plan.dependent_rule_indices.iter().copied(),
-                    plan.fallback_policy,
-                ) == detail.policy
+                self.match_address_policy(&candidate_ctx, &plan, *address) == detail.policy
             }));
         detail.resolved_addresses = ResolvedAddresses::resolved(compatible);
         detail
@@ -2729,15 +2739,49 @@ impl Router {
             });
 
         let dependent_start = self
-            .address_dependent_rules
+            .address_dependent_unindexed_rules
             .partition_point(|idx| *idx < start_idx);
         let dependent_end = self
-            .address_dependent_rules
+            .address_dependent_unindexed_rules
             .partition_point(|idx| *idx < cutoff_idx);
         AddressCompatibilityPlan {
-            dependent_rule_indices: &self.address_dependent_rules[dependent_start..dependent_end],
+            start_idx,
+            cutoff_idx,
+            dependent_unindexed_rule_indices: &self.address_dependent_unindexed_rules
+                [dependent_start..dependent_end],
             fallback_policy,
         }
+    }
+
+    fn match_address_policy<'a>(
+        &'a self,
+        ctx: &MatchCtx<'_>,
+        plan: &AddressCompatibilityPlan<'a>,
+        address: IpAddr,
+    ) -> &'a str {
+        let cidr_hit = self
+            .cidr
+            .lowest_match_at_or_after(address, plan.start_idx)
+            .filter(|idx| *idx < plan.cutoff_idx);
+        let unindexed_end = cidr_hit.map_or(plan.dependent_unindexed_rule_indices.len(), |hit| {
+            plan.dependent_unindexed_rule_indices
+                .partition_point(|idx| *idx < hit)
+        });
+        if let Some(policy) = self.match_policy_borrowed(
+            ctx,
+            plan.dependent_unindexed_rule_indices[..unindexed_end]
+                .iter()
+                .copied(),
+        ) {
+            return policy;
+        }
+        if let Some(hit) = cidr_hit {
+            let rule = &self.rules[hit].matcher;
+            if ctx.rule(rule) {
+                return rule_policy(rule).expect("an indexed CIDR rule has a policy");
+            }
+        }
+        plan.fallback_policy
     }
 
     fn first_address_invariant_match<'a>(
@@ -2788,20 +2832,21 @@ impl Router {
         &'a self,
         ctx: &MatchCtx<'_>,
         rule_indices: impl IntoIterator<Item = usize>,
-        fallback_policy: &'a str,
-    ) -> &'a str {
+    ) -> Option<&'a str> {
         for idx in rule_indices {
             let rule = &self.rules[idx].matcher;
             if ctx.rule(rule) {
-                return rule_policy(rule).expect("a matching rule has a policy");
+                return Some(rule_policy(rule).expect("a matching rule has a policy"));
             }
         }
-        fallback_policy
+        None
     }
 }
 
 struct AddressCompatibilityPlan<'a> {
-    dependent_rule_indices: &'a [usize],
+    start_idx: usize,
+    cutoff_idx: usize,
+    dependent_unindexed_rule_indices: &'a [usize],
     fallback_policy: &'a str,
 }
 

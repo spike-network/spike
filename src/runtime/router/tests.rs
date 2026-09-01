@@ -1114,21 +1114,24 @@ FINAL,DIRECT
     let plan = r.address_compatibility_plan(&ctx, 2);
 
     // Index 1 is before resolution, index 8 is after the invariant cutoff,
-    // and AND/OR/NOT remain dependent when any child uses destination IP.
-    assert_eq!(plan.dependent_rule_indices, &[2, 4, 5, 6]);
+    // the indexed CIDR at index 2 is kept out of the linear scan, and
+    // AND/OR/NOT remain dependent when any child uses destination IP.
+    assert_eq!(plan.start_idx, 2);
+    assert_eq!(plan.cutoff_idx, 7);
+    assert_eq!(plan.dependent_unindexed_rule_indices, &[4, 5, 6]);
     assert_eq!(plan.fallback_policy, "FALLBACK");
-
-    let mut evaluations = 0;
-    let policy = r.match_policy_borrowed(
-        &ctx,
-        plan.dependent_rule_indices
-            .iter()
-            .copied()
-            .inspect(|_| evaluations += 1),
-        plan.fallback_policy,
+    assert_eq!(
+        r.match_address_policy(&ctx, &plan, meta.ip.unwrap()),
+        "FALLBACK"
     );
-    assert_eq!(policy, "FALLBACK");
-    assert_eq!(evaluations, 4);
+    assert_eq!(
+        r.match_address_policy(
+            &ctx.with_ip("192.0.2.1".parse().unwrap()),
+            &plan,
+            "192.0.2.1".parse().unwrap(),
+        ),
+        "RESOLVED"
+    );
 }
 
 #[tokio::test]
