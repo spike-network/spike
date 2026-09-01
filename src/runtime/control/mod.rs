@@ -3167,12 +3167,47 @@ fn control_provider_from_external(
     crate::runtime::ControlProvider {
         id: provider.id,
         type_name: provider.type_name,
-        source: provider.source,
+        source: control_provider_source(provider.source),
         source_kind: provider.source_kind,
         group: provider.group,
         status,
         last_updated_unix: provider.last_updated_unix,
         update_interval_seconds: provider.update_interval_seconds,
+    }
+}
+
+fn control_provider_source(source: String) -> String {
+    if crate::runtime::provider::remote_cache::looks_like_url(&source) {
+        crate::runtime::provider::remote_cache::redact_remote_url(&source)
+    } else {
+        source
+    }
+}
+
+#[cfg(test)]
+mod control_provider_source_tests {
+    use super::control_provider_source;
+
+    #[test]
+    fn remote_source_hides_credentials_path_and_query() {
+        let source = control_provider_source(
+            "https://mock-user:mock-pass@provider.example.test/private/list?token=mock-secret"
+                .into(),
+        );
+
+        assert!(source.starts_with("https://provider.example.test"));
+        for sensitive in ["mock-user", "mock-pass", "private", "token", "mock-secret"] {
+            assert!(
+                !source.contains(sensitive),
+                "source leaked {sensitive}: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_source_remains_actionable() {
+        let source = "rules/local.list";
+        assert_eq!(control_provider_source(source.into()), source);
     }
 }
 
