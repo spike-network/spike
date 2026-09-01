@@ -724,7 +724,7 @@ fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers)
             }
         }
         "GEOIP" => MatchRule::GeoIp {
-            code: value.to_ascii_uppercase(),
+            code: value.trim().to_ascii_uppercase(),
             policy,
             no_resolve,
         },
@@ -1321,17 +1321,16 @@ impl<'a> MatchCtx<'a> {
         self.ip.or(self.meta.ip)
     }
 
-    fn country_code(&self) -> Option<String> {
+    fn country_is(&self, expected: &str) -> bool {
         let mut cache = self.geo_country.borrow_mut();
-        if let Some(cached) = cache.as_ref() {
-            return cached.clone();
+        if cache.is_none() {
+            *cache = Some(
+                self.effective_ip()
+                    .zip(self.geoip)
+                    .and_then(|(ip, geo)| geo.country_code(ip)),
+            );
         }
-        let result = self
-            .effective_ip()
-            .zip(self.geoip)
-            .and_then(|(ip, geo)| geo.country_code(ip));
-        *cache = Some(result.clone());
-        result
+        cache.as_ref().and_then(|country| country.as_deref()) == Some(expected)
     }
 
     fn asn(&self) -> Option<u32> {
@@ -1367,10 +1366,9 @@ impl<'a> MatchCtx<'a> {
             MatchCond::IpCidr { net, no_resolve } => {
                 self.ip_match_state(*no_resolve, |ip| net.contains(ip))
             }
-            MatchCond::GeoIp { code, no_resolve } => self.ip_match_state(*no_resolve, |_| {
-                self.country_code()
-                    .is_some_and(|country| country == code.trim().to_ascii_uppercase())
-            }),
+            MatchCond::GeoIp { code, no_resolve } => {
+                self.ip_match_state(*no_resolve, |_| self.country_is(code))
+            }
             MatchCond::IpAsn { asn, no_resolve } => {
                 self.ip_match_state(*no_resolve, |_| self.asn() == Some(*asn))
             }
@@ -1504,10 +1502,7 @@ impl<'a> MatchCtx<'a> {
             } => self.ip_match_state(*no_resolve, |ip| net.contains(ip)),
             MatchRule::GeoIp {
                 code, no_resolve, ..
-            } => self.ip_match_state(*no_resolve, |_| {
-                self.country_code()
-                    .is_some_and(|country| country == code.trim().to_ascii_uppercase())
-            }),
+            } => self.ip_match_state(*no_resolve, |_| self.country_is(code)),
             MatchRule::IpAsn {
                 asn, no_resolve, ..
             } => self.ip_match_state(*no_resolve, |_| self.asn() == Some(*asn)),
@@ -1562,9 +1557,7 @@ impl<'a> MatchCtx<'a> {
                 .effective_ip()
                 .map(|ip| net.contains(ip))
                 .unwrap_or(false),
-            MatchRule::GeoIp { code, .. } => self
-                .country_code()
-                .is_some_and(|country| country == code.trim().to_ascii_uppercase()),
+            MatchRule::GeoIp { code, .. } => self.country_is(code),
             MatchRule::IpAsn { asn, .. } => self.asn() == Some(*asn),
             MatchRule::UserAgent { pattern, .. } => self
                 .meta
