@@ -1,0 +1,280 @@
+use super::*;
+
+pub(super) fn attach_outbound_route(
+    mut stream: AnyStream,
+    node: &str,
+    policy_chain: Vec<String>,
+) -> AnyStream {
+    stream.set_outbound_route(policy_chain, node.to_string());
+    stream
+}
+
+pub(super) fn finish_outbound_route(
+    result: Result<AnyStream>,
+    node: &str,
+    policy_chain: Vec<String>,
+) -> Result<AnyStream> {
+    match result {
+        Ok(stream) => Ok(attach_outbound_route(stream, node, policy_chain)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) type SmartDialOutcome = (
+    String,
+    Duration,
+    Result<AnyStream>,
+    TcpRetransmissionTelemetry,
+);
+pub(super) type SmartHttpDialOutcome = (
+    String,
+    Duration,
+    Result<HttpDial>,
+    TcpRetransmissionTelemetry,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_smart_dial(
+    attempts: &mut tokio::task::JoinSet<SmartDialOutcome>,
+    engine: &Arc<PolicyEngine>,
+    member: String,
+    target_host: &str,
+    target_port: u16,
+    chain: Vec<String>,
+    underlying: Option<String>,
+    attempt_timeout: Duration,
+    dial_context: DialContext,
+) {
+    let engine = Arc::clone(engine);
+    let target_host = target_host.to_string();
+    attempts.spawn(async move {
+        let started = Instant::now();
+        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+            timeout(
+                attempt_timeout,
+                engine.dial_group_member(
+                    &member,
+                    underlying.as_deref(),
+                    &target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
+            .and_then(|result| result)
+        })
+        .await;
+        (member, started.elapsed(), result, telemetry)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_smart_http_dial(
+    attempts: &mut tokio::task::JoinSet<SmartHttpDialOutcome>,
+    engine: &Arc<PolicyEngine>,
+    member: String,
+    target_host: &str,
+    target_port: u16,
+    chain: Vec<String>,
+    underlying: Option<String>,
+    attempt_timeout: Duration,
+    dial_context: DialContext,
+) {
+    let engine = Arc::clone(engine);
+    let target_host = target_host.to_string();
+    attempts.spawn(async move {
+        let started = Instant::now();
+        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+            match engine.table.find_leaf(&member) {
+                Some(_) => timeout(
+                    attempt_timeout,
+                    engine.dial_http_group_member(
+                        &member,
+                        underlying.as_deref(),
+                        &target_host,
+                        target_port,
+                        chain,
+                        dial_context,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
+                })
+                .and_then(|result| result),
+                None => Err(anyhow::anyhow!(
+                    "smart group member `{member}` is not a leaf policy"
+                )),
+            }
+        })
+        .await;
+        (member, started.elapsed(), result, telemetry)
+    });
+}
+
+pub(super) fn push_unique_member(
+    members: &mut Vec<String>,
+    ordered_members: &mut HashSet<String>,
+    member: String,
+) {
+    if ordered_members.insert(policy_identity_key(&member)) {
+        members.push(member);
+    }
+}
+
+pub(super) fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> String {
+    format!(
+        "{}\0{}\0{}",
+        group.to_ascii_lowercase(),
+        protocol.to_ascii_uppercase(),
+        target_host.to_ascii_lowercase()
+    )
+}
+
+pub(super) fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
+    previous.map_or(sample, |previous| previous * (1.0 - alpha) + sample * alpha)
+}
+
+pub(super) fn round_metric(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+pub(super) struct SmartObservedStream {
+    pub(super) inner: AnyStream,
+    pub(super) engine: std::sync::Weak<PolicyEngine>,
+    pub(super) group: String,
+    pub(super) member: String,
+    pub(super) target_host: String,
+    pub(super) protocol: &'static str,
+    pub(super) connected_at: Instant,
+    pub(super) first_write_at: Option<Instant>,
+    pub(super) silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    pub(super) feedback_reported: bool,
+    pub(super) telemetry: Option<TcpRetransmissionTelemetry>,
+}
+
+impl SmartObservedStream {
+    fn take_retransmission_observation(&mut self) -> Option<TcpRetransmissionObservation> {
+        self.telemetry
+            .take()
+            .map(|mut telemetry| telemetry.observe())
+    }
+
+    fn report_success(&mut self) {
+        if self.feedback_reported {
+            return;
+        }
+        self.feedback_reported = true;
+        let delay = self.first_write_at.unwrap_or(self.connected_at).elapsed();
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let group = self.group.clone();
+        let member = self.member.clone();
+        let target_host = self.target_host.clone();
+        let protocol = self.protocol;
+        let retransmission = self.take_retransmission_observation();
+        tokio::spawn(async move {
+            engine
+                .record_smart_first_rx(&group, &member, &target_host, protocol, delay)
+                .await;
+            if let Some(observation) = retransmission {
+                engine
+                    .record_smart_tcp_retransmission(&group, &member, observation)
+                    .await;
+            }
+        });
+    }
+
+    fn report_failure(&mut self) {
+        if self.feedback_reported {
+            return;
+        }
+        self.feedback_reported = true;
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let group = self.group.clone();
+        let member = self.member.clone();
+        let target_host = self.target_host.clone();
+        let protocol = self.protocol;
+        let retransmission = self.take_retransmission_observation();
+        tokio::spawn(async move {
+            engine
+                .record_smart_failure(&group, &member, &target_host, protocol)
+                .await;
+            if let Some(observation) = retransmission {
+                engine
+                    .record_smart_tcp_retransmission(&group, &member, observation)
+                    .await;
+            }
+        });
+    }
+}
+
+impl AsyncRead for SmartObservedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let filled_before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > filled_before {
+                    self.report_success();
+                } else if self.first_write_at.is_some() {
+                    self.report_failure();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.report_failure();
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => {
+                if !self.feedback_reported
+                    && let Some(deadline) = self.silent_deadline.as_mut()
+                    && deadline.as_mut().poll(cx).is_ready()
+                {
+                    self.report_failure();
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SmartObservedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 && self.first_write_at.is_none() {
+                    self.first_write_at = Some(Instant::now());
+                    self.silent_deadline =
+                        Some(Box::pin(tokio::time::sleep(SMART_SILENT_RESPONSE_TIMEOUT)));
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(error)) => {
+                self.report_failure();
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}

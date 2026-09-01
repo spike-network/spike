@@ -1,5 +1,6 @@
 use super::*;
 
+/// Recursively collect effective leaf policies for probing.
 pub(super) fn expand_probe_target(
     table: &PolicyTable,
     state: &GroupRuntimeState,
