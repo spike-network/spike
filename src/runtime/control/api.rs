@@ -1427,7 +1427,7 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
 }
 
 async fn control_profiles(State(state): State<ControlApiState>) -> Response {
-    control_json(StatusCode::OK, state.plane.surge_profile_list())
+    control_json(StatusCode::OK, state.plane.surge_profile_list().await)
 }
 
 async fn control_profiles_current(
@@ -1435,7 +1435,7 @@ async fn control_profiles_current(
     RawQuery(query): RawQuery,
 ) -> Response {
     let query = parse_http_api_query(query.as_deref());
-    match state.plane.surge_current_profile(&query) {
+    match state.plane.surge_current_profile(&query).await {
         Ok(value) => {
             if value.get("error").and_then(Value::as_str).is_some() {
                 control_json(StatusCode::BAD_REQUEST, value)
@@ -1452,7 +1452,7 @@ async fn control_profiles_check(State(state): State<ControlApiState>, body: Byte
         Ok(request) => request,
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid profile check JSON"),
     };
-    let value = state.plane.surge_profile_check(&request);
+    let value = state.plane.surge_profile_check(&request).await;
     if value.get("error").and_then(Value::as_str).is_some() {
         control_json(StatusCode::BAD_REQUEST, value)
     } else {

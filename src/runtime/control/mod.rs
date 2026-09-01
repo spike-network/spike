@@ -1109,10 +1109,10 @@ impl ControlPlane {
                 };
                 Ok(self.surge_request_kill(id).await)
             }
-            ("GET", "/profiles/current") => self.surge_current_profile(&query),
-            ("GET", "/profiles") => Ok(self.surge_profile_list()),
+            ("GET", "/profiles/current") => self.surge_current_profile(&query).await,
+            ("GET", "/profiles") => Ok(self.surge_profile_list().await),
             ("POST", "/profiles/switch") => self.surge_profile_switch(&body).await,
-            ("POST", "/profiles/check") => Ok(self.surge_profile_check(&body)),
+            ("POST", "/profiles/check") => Ok(self.surge_profile_check(&body).await),
             ("POST", "/profiles/reload") => match self.reload().await {
                 Ok(reload) => Ok(serde_json::to_value(reload)
                     .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
@@ -2625,29 +2625,36 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) fn list_profile_names(&self) -> Vec<String> {
+    pub(crate) async fn list_profile_names(&self) -> Vec<String> {
         let current = self.active_profile_path();
-        let dir = current.parent().unwrap_or_else(|| Path::new("."));
-        let mut names = std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let path = entry.path();
-                        if path.extension().and_then(|ext| ext.to_str()) == Some("conf") {
-                            path.file_stem()
-                                .and_then(|name| name.to_str())
-                                .map(ToOwned::to_owned)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names.dedup();
-        names
+        let dir = current
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut names = std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| {
+                            let path = entry.path();
+                            if path.extension().and_then(|ext| ext.to_str()) == Some("conf") {
+                                path.file_stem()
+                                    .and_then(|name| name.to_str())
+                                    .map(ToOwned::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names.dedup();
+            names
+        })
+        .await
+        .unwrap_or_default()
     }
 
     fn resolve_named_profile(&self, name: &str) -> Result<PathBuf> {
@@ -2664,50 +2671,58 @@ impl ControlPlane {
         Ok(path)
     }
 
-    pub(crate) fn check_named_profile(&self, name: &str) -> Result<()> {
+    pub(crate) async fn check_named_profile(&self, name: &str) -> Result<()> {
         let path = self.resolve_named_profile(name)?;
-        let profile = crate::profile::parse_file(
-            &path,
-            &crate::profile::ParseOptions {
-                expand_includes: true,
-                base_dir: path.parent().map(Path::to_path_buf),
-                ..Default::default()
-            },
-        )?;
-        let report = crate::profile::validate(
-            &profile,
-            &crate::profile::ValidateOptions {
-                ruleset_base_dir: path.parent().map(Path::to_path_buf),
-                ..Default::default()
-            },
-        );
-        if !report.ok() {
-            let first = report
-                .diagnostics
-                .iter()
-                .find(|diag| diag.severity == crate::profile::Severity::Error)
-                .map(|diag| diag.message.clone())
-                .unwrap_or_else(|| "profile check failed".into());
-            bail!("{first}");
-        }
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let profile = crate::profile::parse_file(
+                &path,
+                &crate::profile::ParseOptions {
+                    expand_includes: true,
+                    base_dir: path.parent().map(Path::to_path_buf),
+                    ..Default::default()
+                },
+            )?;
+            let report = crate::profile::validate(
+                &profile,
+                &crate::profile::ValidateOptions {
+                    ruleset_base_dir: path.parent().map(Path::to_path_buf),
+                    ..Default::default()
+                },
+            );
+            if !report.ok() {
+                let first = report
+                    .diagnostics
+                    .iter()
+                    .find(|diag| diag.severity == crate::profile::Severity::Error)
+                    .map(|diag| diag.message.clone())
+                    .unwrap_or_else(|| "profile check failed".into());
+                bail!("{first}");
+            }
+            Ok(())
+        })
+        .await
+        .context("profile check blocking task failed")?
     }
 
-    pub(crate) fn export_current_profile(&self, sensitive: bool) -> Result<String> {
-        let path = self.active_profile_path();
-        let text =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    pub(crate) async fn export_current_profile(&self, sensitive: bool) -> Result<String> {
         if sensitive {
             bail!("exporting unredacted profile text is not allowed");
         }
-        Ok(crate::runtime::control::effective::redact_profile_text(
-            &text,
-        ))
+        let path = self.active_profile_path();
+        tokio::task::spawn_blocking(move || {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            Ok(crate::runtime::control::effective::redact_profile_text(
+                &text,
+            ))
+        })
+        .await
+        .context("profile export blocking task failed")?
     }
 
     pub(crate) async fn switch_named_profile(&self, name: &str) -> Result<Value> {
         let _reload_guard = self.reload_lock.lock().await;
-        self.check_named_profile(name)?;
+        self.check_named_profile(name).await?;
         let next = self.resolve_named_profile(name)?;
         let previous = self.active_profile_path();
         {
@@ -2742,26 +2757,29 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) fn surge_profile_list(&self) -> Value {
-        serde_json::json!({ "profiles": self.list_profile_names() })
+    pub(crate) async fn surge_profile_list(&self) -> Value {
+        serde_json::json!({ "profiles": self.list_profile_names().await })
     }
 
-    pub(crate) fn surge_profile_check(&self, body: &Value) -> Value {
+    pub(crate) async fn surge_profile_check(&self, body: &Value) -> Value {
         let Some(name) = body.get("name").and_then(Value::as_str) else {
             return control_error_value("name is required");
         };
-        match self.check_named_profile(name) {
+        match self.check_named_profile(name).await {
             Ok(()) => serde_json::json!({ "error": serde_json::Value::Null }),
             Err(error) => control_error_value(format!("{error:#}")),
         }
     }
 
-    pub(crate) fn surge_current_profile(&self, query: &BTreeMap<String, String>) -> Result<Value> {
+    pub(crate) async fn surge_current_profile(
+        &self,
+        query: &BTreeMap<String, String>,
+    ) -> Result<Value> {
         let sensitive = query
             .get("sensitive")
             .map(|value| value != "0" && value != "false")
             .unwrap_or(false);
-        match self.export_current_profile(sensitive) {
+        match self.export_current_profile(sensitive).await {
             Ok(profile) => Ok(serde_json::json!({ "profile": profile })),
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
