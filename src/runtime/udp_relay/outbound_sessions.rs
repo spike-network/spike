@@ -720,6 +720,7 @@ async fn session_anytls(
             alpn,
             verify_name,
             client_identity,
+            opts.timeout,
             || async move {
                 let stream = dial_shadowable_stream(
                     transport.as_ref(),
@@ -761,7 +762,8 @@ async fn session_anytls(
             )
             .await
             .context("AnyTLS UDP TLS over underlying-proxy")?;
-        crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password).await?
+        crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password, opts.timeout)
+            .await?
     } else {
         crate::runtime::outbound::anytls::dial_anytls_udp(
             server,

@@ -3310,6 +3310,7 @@ impl PolicyEngine {
                     client_identity.as_deref(),
                     target_host,
                     target_port,
+                    leaf_dial_opts.timeout,
                     || async {
                         let transport = if let Some(underlying) = underlying.as_deref() {
                             self.dial_inner(

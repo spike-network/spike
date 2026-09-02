@@ -112,7 +112,7 @@ pub async fn dial_anytls(
     };
 
     let stream = session
-        .open_stream(target_host, target_port, reservation)
+        .open_stream(target_host, target_port, opts.timeout, reservation)
         .await?;
     Ok(AnyStream::new(stream))
 }
@@ -173,7 +173,9 @@ pub(crate) async fn dial_anytls_udp(
         (session, reservation)
     };
 
-    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
+    Ok(AnyStream::new(
+        session.open_uot_stream(opts.timeout, reservation).await?,
+    ))
 }
 
 /// Dial over an already-connected transport (underlying-proxy). No pooling.
@@ -182,24 +184,31 @@ pub async fn dial_anytls_over(
     password: &str,
     target_host: &str,
     target_port: u16,
+    open_timeout: Duration,
 ) -> Result<AnyStream> {
     let session = Session::from_raw(stream, password).await?;
     let reservation = session
         .try_reserve_stream()
         .context("reserve AnyTLS stream capacity")?;
     let s = session
-        .open_stream(target_host, target_port, reservation)
+        .open_stream(target_host, target_port, open_timeout, reservation)
         .await?;
     Ok(AnyStream::new(s))
 }
 
 /// Open a UoT v2 packet stream over an already TLS-wrapped transport.
-pub(crate) async fn dial_anytls_udp_over(stream: AnyStream, password: &str) -> Result<AnyStream> {
+pub(crate) async fn dial_anytls_udp_over(
+    stream: AnyStream,
+    password: &str,
+    open_timeout: Duration,
+) -> Result<AnyStream> {
     let session = Session::from_raw(stream, password).await?;
     let reservation = session
         .try_reserve_stream()
         .context("reserve AnyTLS UoT stream capacity")?;
-    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
+    Ok(AnyStream::new(
+        session.open_uot_stream(open_timeout, reservation).await?,
+    ))
 }
 
 /// Reuse an AnyTLS session established through an arbitrary underlying
@@ -219,6 +228,7 @@ pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     client_identity: Option<&TlsClientIdentity>,
     target_host: &str,
     target_port: u16,
+    open_timeout: Duration,
     connect: F,
 ) -> Result<AnyStream>
 where
@@ -241,7 +251,7 @@ where
     let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
     Ok(AnyStream::new(
         session
-            .open_stream(target_host, target_port, reservation)
+            .open_stream(target_host, target_port, open_timeout, reservation)
             .await?,
     ))
 }
@@ -260,6 +270,7 @@ pub(crate) async fn dial_anytls_udp_over_reused<F, Fut>(
     alpn: &[String],
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
+    open_timeout: Duration,
     connect: F,
 ) -> Result<AnyStream>
 where
@@ -280,7 +291,9 @@ where
         physical_dial: None,
     };
     let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
-    Ok(AnyStream::new(session.open_uot_stream(reservation).await?))
+    Ok(AnyStream::new(
+        session.open_uot_stream(open_timeout, reservation).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -784,18 +797,20 @@ impl Session {
         self: &Arc<Self>,
         host: &str,
         port: u16,
+        open_timeout: Duration,
         reservation: StreamReservation,
     ) -> Result<MuxStream> {
-        self.open_stream_with_early_data(host, port, &[], reservation)
+        self.open_stream_with_early_data(host, port, &[], open_timeout, reservation)
             .await
     }
 
     async fn open_uot_stream(
         self: &Arc<Self>,
+        open_timeout: Duration,
         reservation: StreamReservation,
     ) -> Result<MuxStream> {
         let request = encode_uot_request();
-        self.open_stream_with_early_data(UOT_V2_MAGIC_HOST, 0, &request, reservation)
+        self.open_stream_with_early_data(UOT_V2_MAGIC_HOST, 0, &request, open_timeout, reservation)
             .await
     }
 
@@ -804,6 +819,7 @@ impl Session {
         host: &str,
         port: u16,
         early_data: &[u8],
+        open_timeout: Duration,
         reservation: StreamReservation,
     ) -> Result<MuxStream> {
         if !self.alive() {
@@ -856,7 +872,7 @@ impl Session {
 
         // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
         // Early PSH from the remote also completes this wait (see dispatch).
-        match tokio::time::timeout(std::time::Duration::from_secs(8), ack_rx).await {
+        match tokio::time::timeout(open_timeout, ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => {
                 self.unregister(sid);
@@ -1385,7 +1401,7 @@ mod tests {
     #[tokio::test]
     async fn open_stream_sends_socks_addr_before_synack_wait() {
         // If the client waited for SYNACK before sending the address, this
-        // would hang until the 8s timeout. Completing quickly proves order.
+        // would hang until the configured timeout. Completing quickly proves order.
         let (client, server) = tokio::io::duplex(4096);
         tokio::spawn(run_fake_anytls_server(server));
         let session = Session::from_raw(AnyStream::new(client), "secret")
@@ -1395,12 +1411,45 @@ mod tests {
         let started = std::time::Instant::now();
         let stream = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            session.open_stream("example.com", 443, reservation),
+            session.open_stream("example.com", 443, Duration::from_secs(2), reservation),
         )
         .await
         .expect("open_stream must not deadlock waiting for SYNACK before SocksAddr")
         .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn open_stream_uses_caller_synack_timeout_for_v1_servers() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut authentication = [0_u8; 64];
+            server.read_exact(&mut authentication).await.unwrap();
+            let (command, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SETTINGS);
+            let (command, sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_SYN);
+            let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
+            assert_eq!(command, CMD_PSH);
+            assert_eq!(data_sid, sid);
+            assert!(!data.is_empty());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "secret")
+            .await
+            .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
+        let started = Instant::now();
+        let stream = tokio::time::timeout(
+            Duration::from_millis(250),
+            session.open_stream("example.com", 443, Duration::from_millis(20), reservation),
+        )
+        .await
+        .expect("v1 compatibility wait must use the caller timeout")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(250));
         drop(stream);
     }
 
@@ -1452,7 +1501,7 @@ mod tests {
         let reservation = session.try_reserve_stream().unwrap();
         tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            session.open_uot_stream(reservation),
+            session.open_uot_stream(Duration::from_millis(500), reservation),
         )
         .await
         .expect("UoT open must not wait for the optimistic SYNACK timeout")
@@ -1553,6 +1602,7 @@ mod tests {
             None,
             "first.test",
             80,
+            Duration::from_secs(1),
             move || async move {
                 first_connects.fetch_add(1, Ordering::Relaxed);
                 let (client, server) = tokio::io::duplex(4096);
@@ -1579,6 +1629,7 @@ mod tests {
             None,
             "second.test",
             443,
+            Duration::from_secs(1),
             move || async move {
                 second_connects.fetch_add(1, Ordering::Relaxed);
                 let (client, server) = tokio::io::duplex(4096);
@@ -1633,7 +1684,12 @@ mod tests {
             .unwrap();
         let reservation = session.try_reserve_stream().unwrap();
         let mut stream = session
-            .open_stream("large-response.example.test", 443, reservation)
+            .open_stream(
+                "large-response.example.test",
+                443,
+                Duration::from_secs(1),
+                reservation,
+            )
             .await
             .unwrap();
 

@@ -2021,7 +2021,7 @@ pub async fn dial_with_transport(
                 )
                 .await
                 .context("anytls TLS over underlying-proxy")?;
-                anytls::dial_anytls_over(t, password, target_host, target_port).await
+                anytls::dial_anytls_over(t, password, target_host, target_port, opts.timeout).await
             } else {
                 anytls::dial_anytls(
                     server,
