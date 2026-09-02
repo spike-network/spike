@@ -2144,18 +2144,19 @@ async fn session_snell_udp_over_tcp(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 let packet = encode_snell_udp(&host, port, &payload);
-                if let Err(error) = wr.write_all(&packet).await {
-                    debug!(error = %error, "snell udp write");
-                    break;
-                }
+                wr.write_all(&packet)
+                    .await
+                    .context("write Snell UDP-over-TCP packet")?;
             }
             result = rd.read(&mut buf) => {
                 match result {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) if rx.is_closed() && rx.is_empty() => break,
+                    Ok(0) => bail!("Snell UDP-over-TCP peer closed unexpectedly"),
+                    Err(error) => return Err(error).context("read Snell UDP-over-TCP reply"),
                     Ok(n) => {
-                        if let Some((host, port, payload)) = parse_snell_udp_reply(&buf[..n]) {
-                            reply_sink.send(&host, port, &payload).await?;
-                        }
+                        let (host, port, payload) = parse_snell_udp_reply(&buf[..n])
+                            .context("decode Snell UDP-over-TCP reply")?;
+                        reply_sink.send(&host, port, &payload).await?;
                     }
                 }
             }
@@ -2189,27 +2190,27 @@ fn encode_snell_udp(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
 
 /// Parse a Snell UDP response datagram (IPv4/IPv6 addresses only, as sent by
 /// the server).
-fn parse_snell_udp_reply(packet: &[u8]) -> Option<(String, u16, Vec<u8>)> {
-    match packet.first()? {
+fn parse_snell_udp_reply(packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
+    match packet.first().context("missing Snell UDP address type")? {
         0x04 => {
             if packet.len() < 1 + 4 + 2 {
-                return None;
+                bail!("truncated Snell UDP IPv4 reply");
             }
             let ip = std::net::Ipv4Addr::new(packet[1], packet[2], packet[3], packet[4]);
             let port = u16::from_be_bytes([packet[5], packet[6]]);
-            Some((ip.to_string(), port, packet[7..].to_vec()))
+            Ok((ip.to_string(), port, packet[7..].to_vec()))
         }
         0x06 => {
             if packet.len() < 1 + 16 + 2 {
-                return None;
+                bail!("truncated Snell UDP IPv6 reply");
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&packet[1..17]);
             let ip = std::net::Ipv6Addr::from(octets);
             let port = u16::from_be_bytes([packet[17], packet[18]]);
-            Some((ip.to_string(), port, packet[19..].to_vec()))
+            Ok((ip.to_string(), port, packet[19..].to_vec()))
         }
-        _ => None,
+        address_type => bail!("unsupported Snell UDP address type {address_type:#04x}"),
     }
 }
 
@@ -2442,7 +2443,15 @@ async fn session_snell_v6(
 
 #[cfg(test)]
 mod snell_v5_quic_proxy_tests {
-    use super::snell_v5_quic_proxy_wire;
+    use super::{parse_snell_udp_reply, snell_v5_quic_proxy_wire};
+
+    #[test]
+    fn udp_over_tcp_rejects_malformed_replies() {
+        assert!(parse_snell_udp_reply(&[]).is_err());
+        assert!(parse_snell_udp_reply(&[0x04, 127, 0, 0]).is_err());
+        assert!(parse_snell_udp_reply(&[0x06; 18]).is_err());
+        assert!(parse_snell_udp_reply(&[0xff]).is_err());
+    }
 
     #[test]
     fn unconfirmed_retries_remain_enveloped() {
