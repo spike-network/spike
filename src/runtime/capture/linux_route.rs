@@ -338,6 +338,14 @@ enum ManagedObject {
 }
 
 impl ManagedObject {
+    fn family(&self) -> AddressFamily {
+        match self {
+            Self::Route { family, .. }
+            | Self::Rule { family, .. }
+            | Self::UidRule { family, .. } => *family,
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         match self {
             Self::Route {
@@ -1355,16 +1363,43 @@ fn run_ip_json(arguments: &[String]) -> Result<Vec<serde_json::Value>> {
 #[cfg(target_os = "linux")]
 fn run_ip_batch(
     objects: &[ManagedObject],
-    arguments: fn(&ManagedObject) -> Vec<String>,
+    build_arguments: fn(&ManagedObject) -> Vec<String>,
     operation: &str,
 ) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
+
+    let mut start = 0;
+    while start < objects.len() {
+        let family = objects[start].family();
+        let end = objects[start..]
+            .iter()
+            .position(|object| object.family() != family)
+            .map_or(objects.len(), |offset| start + offset);
+        run_ip_family_batch(family, &objects[start..end], build_arguments, operation)?;
+        start = end;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_ip_family_batch(
+    family: AddressFamily,
+    objects: &[ManagedObject],
+    build_arguments: fn(&ManagedObject) -> Vec<String>,
+    operation: &str,
+) -> Result<()> {
     let mut script = String::new();
     for object in objects {
-        let line = arguments(object)
+        let arguments = build_arguments(object);
+        ensure!(
+            arguments.first().map(String::as_str) == Some(family.ip_flag()),
+            "ip batch contains mixed address families"
+        );
+        let line = arguments
             .into_iter()
+            .skip(1)
             .map(|argument| quote_ip_batch_argument(&argument))
             .collect::<Result<Vec<_>>>()?
             .join(" ");
@@ -1373,7 +1408,7 @@ fn run_ip_batch(
     }
     let mut child = Command::new("ip")
         .env("LC_ALL", "C")
-        .args(["-force", "-batch", "-"])
+        .args([family.ip_flag(), "-force", "-batch", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
