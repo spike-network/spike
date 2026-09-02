@@ -813,6 +813,31 @@ async fn probe_entry_points_share_the_engine_wide_limit() {
 }
 
 #[tokio::test]
+async fn nested_probe_groups_do_not_deadlock_when_permits_are_saturated() {
+    let inner_groups = (0..GROUP_PROBE_CONCURRENCY)
+        .map(|index| {
+            format!("Inner{index} = url-test, REJECT, interval=60, evaluate-before-use=true")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let members = (0..GROUP_PROBE_CONCURRENCY)
+        .map(|index| format!("Inner{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let engine = engine_from_profile(&format!(
+        "[Proxy Group]\n{inner_groups}\nOuter = url-test, {members}, interval=60, evaluate-before-use=true\n"
+    ));
+    let outer = engine.table().find_group("Outer").unwrap().clone();
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.run_probes_parallel(&outer, None),
+    )
+    .await
+    .expect("nested group probes exhausted the engine-wide permit pool");
+}
+
+#[tokio::test]
 async fn large_probe_batch_shares_one_group_snapshot() {
     const MEMBERS: usize = 64;
     let mut source = String::from("[Proxy]\n");
