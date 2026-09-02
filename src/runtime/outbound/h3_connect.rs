@@ -1206,10 +1206,7 @@ fn policy_peer(
 }
 
 enum WriteMessage {
-    Data {
-        data: Bytes,
-        acknowledge: oneshot::Sender<Result<(), String>>,
-    },
+    Data(Bytes),
     Flush(oneshot::Sender<Result<(), String>>),
     Finish(oneshot::Sender<Result<(), String>>),
 }
@@ -1220,7 +1217,6 @@ pub(crate) struct H3ConnectStream {
     read_buffer: Bytes,
     write_task: tokio::task::JoinHandle<()>,
     read_task: tokio::task::JoinHandle<()>,
-    write_ack: Option<(usize, oneshot::Receiver<Result<(), String>>)>,
     flush_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_complete: bool,
@@ -1235,14 +1231,8 @@ impl H3ConnectStream {
         let write_task = tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
                 match message {
-                    WriteMessage::Data { data, acknowledge } => {
-                        let result = send
-                            .send_data(data)
-                            .await
-                            .map_err(|error| error.to_string());
-                        let failed = result.is_err();
-                        let _ = acknowledge.send(result);
-                        if failed {
+                    WriteMessage::Data(data) => {
+                        if send.send_data(data).await.is_err() {
                             return;
                         }
                     }
@@ -1286,7 +1276,6 @@ impl H3ConnectStream {
             read_buffer: Bytes::new(),
             write_task,
             read_task,
-            write_ack: None,
             flush_ack: None,
             shutdown_ack: None,
             shutdown_complete: false,
@@ -1345,30 +1334,26 @@ impl Drop for H3SessionLease {
     }
 }
 
-fn poll_data_write_ack(
-    acknowledge: &mut Option<(usize, oneshot::Receiver<Result<(), String>>)>,
+fn poll_buffered_write(
+    writer: &mut PollSender<WriteMessage>,
     cx: &mut TaskContext<'_>,
+    buffer: &[u8],
 ) -> Poll<io::Result<usize>> {
-    let (length, receiver) = acknowledge
-        .as_mut()
-        .expect("HTTP/3 DATA acknowledgment must be pending");
-    let length = *length;
-    match Pin::new(receiver).poll(cx) {
-        Poll::Ready(Ok(Ok(()))) => {
-            *acknowledge = None;
-            Poll::Ready(Ok(length))
-        }
-        Poll::Ready(Ok(Err(error))) => {
-            *acknowledge = None;
-            Poll::Ready(Err(io::Error::other(error)))
-        }
-        Poll::Ready(Err(_)) => {
-            *acknowledge = None;
-            Poll::Ready(Err(io::Error::new(
+    let length = buffer.len().min(MAX_STREAM_WRITE_CHUNK);
+    match writer.poll_reserve(cx) {
+        Poll::Ready(Ok(())) => match writer.send_item(WriteMessage::Data(Bytes::copy_from_slice(
+            &buffer[..length],
+        ))) {
+            Ok(()) => Poll::Ready(Ok(length)),
+            Err(_) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "HTTP/3 CONNECT writer stopped",
-            )))
-        }
+            ))),
+        },
+        Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "HTTP/3 CONNECT writer stopped",
+        ))),
         Poll::Pending => Poll::Pending,
     }
 }
@@ -1437,9 +1422,6 @@ impl AsyncWrite for H3ConnectStream {
         cx: &mut TaskContext<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_ack.is_some() {
-            return poll_data_write_ack(&mut self.write_ack, cx);
-        }
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -1449,40 +1431,10 @@ impl AsyncWrite for H3ConnectStream {
                 "HTTP/3 CONNECT stream is shut down",
             )));
         }
-        let length = buffer.len().min(MAX_STREAM_WRITE_CHUNK);
-        match self.writer.poll_reserve(cx) {
-            Poll::Ready(Ok(())) => {
-                let (send, receive) = oneshot::channel();
-                match self.writer.send_item(WriteMessage::Data {
-                    data: Bytes::copy_from_slice(&buffer[..length]),
-                    acknowledge: send,
-                }) {
-                    Ok(()) => {
-                        self.write_ack = Some((length, receive));
-                        poll_data_write_ack(&mut self.write_ack, cx)
-                    }
-                    Err(_) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "HTTP/3 CONNECT writer stopped",
-                    ))),
-                }
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "HTTP/3 CONNECT writer stopped",
-            ))),
-            Poll::Pending => Poll::Pending,
-        }
+        poll_buffered_write(&mut self.writer, cx, buffer)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if self.write_ack.is_some() {
-            match poll_data_write_ack(&mut self.write_ack, cx) {
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
         if self.shutdown_complete {
             return Poll::Ready(Ok(()));
         }
@@ -1520,13 +1472,6 @@ impl AsyncWrite for H3ConnectStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if self.write_ack.is_some() {
-            match poll_data_write_ack(&mut self.write_ack, cx) {
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
         if self.shutdown_complete {
             return Poll::Ready(Ok(()));
         }
@@ -1584,6 +1529,30 @@ mod tests {
         let server =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
         quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_accepts_multiple_frames_before_the_consumer_runs() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut writer = PollSender::new(tx);
+
+        let first = std::future::poll_fn(|cx| poll_buffered_write(&mut writer, cx, b"first"))
+            .await
+            .unwrap();
+        let second = std::future::poll_fn(|cx| poll_buffered_write(&mut writer, cx, b"second"))
+            .await
+            .unwrap();
+
+        assert_eq!(first, 5);
+        assert_eq!(second, 6);
+        match rx.recv().await.unwrap() {
+            WriteMessage::Data(data) => assert_eq!(data, b"first".as_slice()),
+            _ => panic!("expected first buffered DATA frame"),
+        }
+        match rx.recv().await.unwrap() {
+            WriteMessage::Data(data) => assert_eq!(data, b"second".as_slice()),
+            _ => panic!("expected second buffered DATA frame"),
+        }
     }
 
     #[tokio::test]
@@ -2016,7 +1985,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_write_reports_transport_shutdown() {
+    async fn stream_flush_reports_transport_shutdown() {
         tokio::time::timeout(Duration::from_secs(8), async {
             let endpoint = test_endpoint();
             let address = endpoint.local_addr().unwrap();
@@ -2067,7 +2036,10 @@ mod tests {
             .unwrap();
             close_tx.send(()).unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let error = stream.write_all(b"must fail").await.unwrap_err();
+            let error = match stream.write_all(b"must fail").await {
+                Ok(()) => stream.flush().await.unwrap_err(),
+                Err(error) => error,
+            };
             assert!(
                 matches!(
                     error.kind(),
@@ -2078,7 +2050,7 @@ mod tests {
             server.await.unwrap();
         })
         .await
-        .expect("HTTP/3 CONNECT write failure test timed out");
+        .expect("HTTP/3 CONNECT flush failure test timed out");
     }
 
     #[tokio::test]
