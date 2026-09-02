@@ -562,6 +562,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
             }
 
             if let Entry::Include { paths, .. } = entry {
+                let unmatched_section = entry.include_has_no_matching_section();
                 for path in paths {
                     let remote = looks_like_url(path);
                     findings.push(CapabilityFinding {
@@ -571,13 +572,24 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         } else {
                             "#!include (local)".into()
                         },
-                        status: CapabilityStatus::Active,
-                        reason: if remote {
+                        status: if unmatched_section {
+                            CapabilityStatus::Partial
+                        } else {
+                            CapabilityStatus::Active
+                        },
+                        reason: if unmatched_section {
+                            format!(
+                                "included document has no matching [{}] section",
+                                section.name
+                            )
+                        } else if remote {
                             "remote include is supported but was preserved because include expansion is disabled"
+                                .into()
                         } else {
                             "local include is supported and expands when include loading is enabled"
+                                .into()
                         }
-                        .into(),
+                        ,
                         subject: Some(if remote {
                             crate::runtime::provider::remote_cache::redact_remote_url(path)
                         } else {
@@ -2558,6 +2570,37 @@ enabled = true
                 CapabilityStatus::Active,
             );
         }
+    }
+
+    #[test]
+    fn unmatched_include_section_is_reported_as_partial() {
+        let mut profile = parse_str(
+            "[Proxy]\nLeaf = http, 203.0.113.1, 80\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        profile.sections[0].entries.push(Entry::Include {
+            paths: vec!["https://provider.example.test/private?token=mock-secret".into()],
+            line: 2,
+            file: None,
+            raw: "#!include https://provider.example.test/redacted  # warning: no matching [Proxy] section in included document https://provider.example.test/redacted".into(),
+        });
+
+        let findings = capability_registry(&profile);
+        let finding = findings
+            .iter()
+            .find(|finding| {
+                finding.category == CapabilityCategory::Directive
+                    && finding.name == "#!include (remote)"
+            })
+            .expect("unmatched include must remain visible in compatibility output");
+        assert_eq!(finding.status, CapabilityStatus::Partial);
+        assert!(finding.reason.contains("no matching [Proxy] section"));
+        assert!(!finding.reason.contains("provider.example.test"));
+        assert!(!finding.reason.contains("mock-secret"));
     }
 
     #[test]

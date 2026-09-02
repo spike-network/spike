@@ -81,6 +81,23 @@ impl Default for ValidateOptions {
 pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationReport {
     let mut diags = Vec::new();
 
+    for section in &profile.sections {
+        for entry in &section.entries {
+            if entry.include_has_no_matching_section() {
+                diags.push(Diagnostic {
+                    severity: Severity::Warning,
+                    message: format!(
+                        "included document has no matching [{}] section",
+                        section.name
+                    ),
+                    line: Some(entry.line()),
+                    file: entry.file().cloned(),
+                    section: Some(section.name.clone()),
+                });
+            }
+        }
+    }
+
     // [General] key whitelist + value shape
     if options.check_general_keys {
         diags.extend(crate::profile::general::validate_general_keys(
@@ -578,5 +595,33 @@ FINAL,Media
                 .iter()
                 .any(|d| d.message.contains("password"))
         );
+    }
+
+    #[test]
+    fn unmatched_include_section_is_reported_without_source_contents() {
+        let mut profile = parse_str(
+            "[Proxy]\nLeaf = http, 203.0.113.1, 80\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        profile.sections[0].entries.push(Entry::Include {
+            paths: vec!["https://provider.example.test/private?token=mock-secret".into()],
+            line: 2,
+            file: None,
+            raw: "#!include https://provider.example.test/redacted  # warning: no matching [Proxy] section in included document https://provider.example.test/redacted".into(),
+        });
+
+        let report = validate(&profile, &ValidateOptions::default());
+        let diagnostic = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message.contains("no matching [Proxy] section"))
+            .expect("unmatched include must be visible to validation");
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert!(!diagnostic.message.contains("provider.example.test"));
+        assert!(!diagnostic.message.contains("mock-secret"));
     }
 }

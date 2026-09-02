@@ -110,6 +110,15 @@ pub enum Entry {
 }
 
 impl Entry {
+    pub fn include_has_no_matching_section(&self) -> bool {
+        matches!(
+            self,
+            Entry::Include { raw, .. }
+                if raw.contains("# warning: no matching [")
+                    && raw.contains("] section in included document")
+        )
+    }
+
     pub fn line(&self) -> usize {
         match self {
             Entry::KeyValue { line, .. }
