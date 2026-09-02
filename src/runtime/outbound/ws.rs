@@ -13,6 +13,7 @@ use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+const WRITE_FRAME_SIZE: usize = 16 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Perform HTTP Upgrade and return a stream that speaks WebSocket binary frames.
@@ -73,8 +74,8 @@ Sec-WebSocket-Version: 13\r\n"
                 inner: stream,
                 pending: leftover,
                 pending_pos: 0,
-                read_frame_buf: Vec::new(),
-                read_frame_pos: 0,
+                read_frame: None,
+                read_control: Vec::new(),
                 read_closed: false,
                 write_pending: Vec::new(),
                 close_sent: false,
@@ -108,12 +109,19 @@ struct WsStream {
     inner: AnyStream,
     pending: Vec<u8>,
     pending_pos: usize,
-    /// Decoded payload waiting to be returned to reader.
-    read_frame_buf: Vec<u8>,
-    read_frame_pos: usize,
+    read_frame: Option<ReadFrame>,
+    read_control: Vec<u8>,
     read_closed: bool,
     write_pending: Vec<u8>,
     close_sent: bool,
+}
+
+struct ReadFrame {
+    opcode: u8,
+    remaining: usize,
+    masked: bool,
+    mask: [u8; 4],
+    mask_offset: usize,
 }
 
 impl WsStream {
@@ -145,25 +153,36 @@ impl WsStream {
         Poll::Ready(Ok(()))
     }
 
-    fn try_read_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+    fn compact_pending(&mut self) {
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        } else if self.pending_pos >= 4096 {
+            self.pending.drain(..self.pending_pos);
+            self.pending_pos = 0;
+        }
+    }
+
+    fn try_start_read_frame(&mut self) -> io::Result<bool> {
         let available = &self.pending[self.pending_pos..];
         if available.len() < 2 {
-            return Ok(None);
+            return Ok(false);
         }
 
+        let fin = (available[0] & 0x80) != 0;
         let opcode = available[0] & 0x0f;
         let masked = (available[1] & 0x80) != 0;
         let mut payload_len = (available[1] & 0x7f) as usize;
         let mut header_len = 2;
         if payload_len == 126 {
             if available.len() < 4 {
-                return Ok(None);
+                return Ok(false);
             }
             payload_len = u16::from_be_bytes([available[2], available[3]]) as usize;
             header_len = 4;
         } else if payload_len == 127 {
             if available.len() < 10 {
-                return Ok(None);
+                return Ok(false);
             }
             let mut encoded_len = [0u8; 8];
             encoded_len.copy_from_slice(&available[2..10]);
@@ -182,11 +201,16 @@ impl WsStream {
                 format!("websocket frame too large: {payload_len}"),
             ));
         }
+        if opcode >= 0x08 && (!fin || payload_len > 125) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fragmented or oversized websocket control frame",
+            ));
+        }
 
         let mask_len = usize::from(masked) * 4;
-        let total = header_len + mask_len + payload_len;
-        if available.len() < total {
-            return Ok(None);
+        if available.len() < header_len + mask_len {
+            return Ok(false);
         }
         let mask = if masked {
             let mut mask = [0u8; 4];
@@ -195,23 +219,61 @@ impl WsStream {
         } else {
             [0u8; 4]
         };
-        let payload_offset = header_len + mask_len;
-        let mut payload = available[payload_offset..payload_offset + payload_len].to_vec();
-        if masked {
-            for (index, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[index % 4];
-            }
+        self.pending_pos += header_len + mask_len;
+        self.compact_pending();
+        self.read_frame = Some(ReadFrame {
+            opcode,
+            remaining: payload_len,
+            masked,
+            mask,
+            mask_offset: 0,
+        });
+        Ok(true)
+    }
+
+    fn consume_read_frame(&mut self, buf: &mut ReadBuf<'_>) -> (bool, Option<u8>) {
+        let Some(frame) = self.read_frame.as_ref() else {
+            return (false, None);
+        };
+        if frame.remaining == 0 {
+            let opcode = frame.opcode;
+            self.read_frame = None;
+            return (false, Some(opcode));
         }
 
-        self.pending_pos += total;
-        if self.pending_pos == self.pending.len() {
-            self.pending.clear();
-            self.pending_pos = 0;
-        } else if self.pending_pos >= 4096 {
-            self.pending.drain(..self.pending_pos);
-            self.pending_pos = 0;
+        let available = self.pending.len().saturating_sub(self.pending_pos);
+        let is_data = frame.opcode <= 0x02;
+        let output_capacity = if is_data { buf.remaining() } else { usize::MAX };
+        let consumed = frame.remaining.min(available).min(output_capacity);
+        if consumed == 0 {
+            return (false, None);
         }
-        Ok(Some((opcode, payload)))
+
+        let start = self.pending_pos;
+        let end = start + consumed;
+        if frame.masked {
+            let mask = frame.mask;
+            let offset = frame.mask_offset;
+            for (index, byte) in self.pending[start..end].iter_mut().enumerate() {
+                *byte ^= mask[(offset + index) % 4];
+            }
+        }
+        if is_data {
+            buf.put_slice(&self.pending[start..end]);
+        } else {
+            self.read_control
+                .extend_from_slice(&self.pending[start..end]);
+        }
+        self.pending_pos = end;
+        let frame = self.read_frame.as_mut().expect("active websocket frame");
+        frame.remaining -= consumed;
+        frame.mask_offset += consumed;
+        let completed = (frame.remaining == 0).then_some(frame.opcode);
+        if completed.is_some() {
+            self.read_frame = None;
+        }
+        self.compact_pending();
+        (is_data, completed)
     }
 }
 
@@ -257,7 +319,7 @@ impl AsyncWrite for WsStream {
             return Poll::Ready(Ok(0));
         }
 
-        let accepted = buf.len().min(MAX_FRAME_SIZE);
+        let accepted = buf.len().min(WRITE_FRAME_SIZE);
         self.write_pending = encode_client_frame(0x02, &buf[..accepted]);
         match self.poll_write_pending(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(accepted)),
@@ -302,63 +364,79 @@ impl AsyncRead for WsStream {
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if self.read_frame_pos < self.read_frame_buf.len() {
-                let n = std::cmp::min(
-                    buf.remaining(),
-                    self.read_frame_buf.len() - self.read_frame_pos,
-                );
-                buf.put_slice(&self.read_frame_buf[self.read_frame_pos..self.read_frame_pos + n]);
-                self.read_frame_pos += n;
-                if self.read_frame_pos == self.read_frame_buf.len() {
-                    self.read_frame_buf.clear();
-                    self.read_frame_pos = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
             if self.read_closed {
                 return Poll::Ready(Ok(()));
             }
 
-            match self.try_read_frame() {
-                Ok(Some((0x00..=0x02, payload))) => {
-                    self.read_frame_buf = payload;
-                    if self.read_frame_buf.is_empty() {
-                        continue;
-                    }
-                }
-                Ok(Some((0x08, _))) => {
-                    self.read_closed = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Ok(Some((0x09, payload))) => {
-                    self.write_pending
-                        .extend_from_slice(&encode_client_frame(0x0a, &payload));
-                    if let Poll::Ready(Err(error)) = self.poll_write_pending(cx) {
-                        return Poll::Ready(Err(error));
-                    }
-                }
-                Ok(Some((0x0a, _))) | Ok(Some((_, _))) => {}
-                Ok(None) => {
-                    let mut tmp = [0u8; 4096];
-                    let mut read_buf = ReadBuf::new(&mut tmp);
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
-                        Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
-                            self.read_closed = true;
-                            return Poll::Ready(Ok(()));
-                        }
-                        Poll::Ready(Ok(())) => {
-                            if self.pending_pos > 0 {
-                                let consumed = self.pending_pos;
-                                self.pending.drain(..consumed);
-                                self.pending_pos = 0;
+            if self.read_frame.is_none() {
+                match self.try_start_read_frame() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let mut tmp = [0u8; 4096];
+                        let mut read_buf = ReadBuf::new(&mut tmp);
+                        match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                            Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
+                                if self.pending_pos < self.pending.len() {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "websocket EOF in frame header",
+                                    )));
+                                }
+                                self.read_closed = true;
+                                return Poll::Ready(Ok(()));
                             }
-                            self.pending.extend_from_slice(read_buf.filled());
+                            Poll::Ready(Ok(())) => {
+                                self.compact_pending();
+                                self.pending.extend_from_slice(read_buf.filled());
+                                continue;
+                            }
+                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            Poll::Pending => return Poll::Pending,
                         }
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                        Poll::Pending => return Poll::Pending,
                     }
+                    Err(error) => return Poll::Ready(Err(error)),
                 }
-                Err(error) => return Poll::Ready(Err(error)),
+            }
+
+            let (wrote_data, completed) = self.consume_read_frame(buf);
+            if let Some(opcode) = completed {
+                match opcode {
+                    0x08 => {
+                        self.read_control.clear();
+                        self.read_closed = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    0x09 => {
+                        let payload = std::mem::take(&mut self.read_control);
+                        self.write_pending
+                            .extend_from_slice(&encode_client_frame(0x0a, &payload));
+                        if let Poll::Ready(Err(error)) = self.poll_write_pending(cx) {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
+                    0x0a => self.read_control.clear(),
+                    _ => self.read_control.clear(),
+                }
+            }
+            if wrote_data {
+                return Poll::Ready(Ok(()));
+            }
+
+            let mut tmp = [0u8; 4096];
+            let mut read_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "websocket EOF in frame payload",
+                    )));
+                }
+                Poll::Ready(Ok(())) => {
+                    self.compact_pending();
+                    self.pending.extend_from_slice(read_buf.filled());
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -429,8 +507,8 @@ mod tests {
             inner,
             pending: Vec::new(),
             pending_pos: 0,
-            read_frame_buf: Vec::new(),
-            read_frame_pos: 0,
+            read_frame: None,
+            read_control: Vec::new(),
             read_closed: false,
             write_pending: Vec::new(),
             close_sent: false,
@@ -484,6 +562,22 @@ mod tests {
             Poll::Ready(Ok(7))
         ));
         assert!(!stream.write_pending.is_empty());
+        assert!(stream.write_pending.len() <= WRITE_FRAME_SIZE + 14);
+    }
+
+    #[test]
+    fn write_poll_accepts_large_input_in_bounded_frames() {
+        let (client, _server) = tokio::io::duplex(4);
+        let mut stream = websocket_stream(AnyStream::new(client));
+        let payload = vec![0x5a; WRITE_FRAME_SIZE * 4];
+        let waker = Waker::noop();
+        let mut context = TaskContext::from_waker(waker);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, &payload),
+            Poll::Ready(Ok(WRITE_FRAME_SIZE))
+        ));
+        assert!(stream.write_pending.len() <= WRITE_FRAME_SIZE + 14);
     }
 
     #[tokio::test]
@@ -496,6 +590,30 @@ mod tests {
         let mut output = Vec::new();
         stream.read_to_end(&mut output).await.unwrap();
         assert_eq!(output, b"onetwo");
+    }
+
+    #[tokio::test]
+    async fn streams_large_server_frames_through_a_bounded_input_buffer() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut stream = websocket_stream(AnyStream::new(client));
+        let payload = vec![0x41; WRITE_FRAME_SIZE * 4];
+        let mut frame = vec![0x82, 127];
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        let writer = tokio::spawn(async move {
+            server.write_all(&frame).await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let mut first = vec![0; 1024];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, &payload[..1024]);
+        assert!(stream.pending.len().saturating_sub(stream.pending_pos) <= 4096);
+
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, payload[1024..]);
+        writer.await.unwrap();
     }
 
     #[tokio::test]
