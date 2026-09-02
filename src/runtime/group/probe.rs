@@ -1,5 +1,71 @@
 use super::*;
 
+pub(super) fn build_probe_owner_index(
+    table: &PolicyTable,
+) -> HashMap<(String, ProbeRouteIdentity), Vec<String>> {
+    let mut owners = HashMap::new();
+    for group in table.groups.values() {
+        let mut leaves = Vec::new();
+        let mut seen = HashSet::new();
+        let mut visiting = HashSet::new();
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            collect_probe_owner_leaves(table, member, &mut leaves, &mut seen, &mut visiting, 0);
+        }
+        for leaf_name in leaves {
+            let Some(mut leaf) = table.find_leaf(&leaf_name).cloned() else {
+                continue;
+            };
+            if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
+                && let Some(underlying) = &group.underlying
+            {
+                leaf.underlying = Some(underlying.clone());
+            }
+            let route = ProbeRouteIdentity {
+                leaf: policy_identity_key(&leaf_name),
+                underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
+            };
+            owners
+                .entry((policy_identity_key(&leaf_name), route))
+                .or_insert_with(Vec::new)
+                .push(group.name.clone());
+        }
+    }
+    owners
+}
+
+fn collect_probe_owner_leaves(
+    table: &PolicyTable,
+    name: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
+    depth: u8,
+) {
+    if depth >= MAX_POLICY_CHAIN_HOPS {
+        return;
+    }
+    if let Some(leaf) =
+        canonical_policy_name(table, name).filter(|name| table.find_leaf(name).is_some())
+    {
+        let identity = policy_identity_key(leaf);
+        if seen.insert(identity) {
+            out.push(leaf.to_string());
+        }
+        return;
+    }
+    let Some(group) = table.find_group(name) else {
+        return;
+    };
+    let identity = policy_identity_key(&group.name);
+    if !visiting.insert(identity.clone()) {
+        return;
+    }
+    for member in group.members.iter().chain(group.default_member.iter()) {
+        collect_probe_owner_leaves(table, member, out, seen, visiting, depth.saturating_add(1));
+    }
+    visiting.remove(&identity);
+}
+
 /// Recursively collect effective leaf policies for probing.
 pub(super) fn expand_probe_target(
     table: &PolicyTable,

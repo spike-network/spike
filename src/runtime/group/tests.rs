@@ -1121,6 +1121,31 @@ C = select, Leaf, underlying-proxy=EntryA
 }
 
 #[test]
+fn probe_owner_index_covers_every_nested_leaf() {
+    let engine = engine_from_profile(
+        r#"
+[Proxy]
+A = http, a.example.test, 8080
+B = http, b.example.test, 8080
+[Proxy Group]
+Nested = url-test, A, B
+Parent = select, Nested
+"#,
+    );
+    let parent = engine.table().find_group("Parent").unwrap();
+
+    for member in ["A", "B"] {
+        let (route, _) = engine.resolve_probe_leaf(parent, member).unwrap();
+        let owners = engine.probe_owner_names(member, &route);
+        assert!(owners.iter().any(|owner| owner == "Nested"));
+        assert!(owners.iter().any(|owner| owner == "Parent"));
+    }
+
+    let error = engine.resolve_probe_leaf(parent, "Nested").unwrap_err();
+    assert!(error.to_string().contains("expand it before resolving"));
+}
+
+#[test]
 fn group_underlying_cycle_rejects_the_member_selection() {
     let profile = parse_str(
         r#"

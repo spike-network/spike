@@ -27,20 +27,20 @@ use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwapOption;
 use dial::*;
 pub(crate) use probe::probe_leaves_pooled;
-#[cfg(test)]
 use probe::{
-    build_probe_request, probe_udp_policy_at_port, read_http_response_headers,
-    response_allows_connection_reuse, validate_http_status_line,
-};
-use probe::{
-    choose_random_load_balance_member, collect_nested_groups, configured_group_member,
-    duration_millis, effective_group_probe_health, expand_probe_target, fnv_hash,
-    group_has_probe_samples, health_key, instant_from_unix_ms, is_auto_group_kind,
+    build_probe_owner_index, choose_random_load_balance_member, collect_nested_groups,
+    configured_group_member, duration_millis, effective_group_probe_health, expand_probe_target,
+    fnv_hash, group_has_probe_samples, health_key, instant_from_unix_ms, is_auto_group_kind,
     migrate_group_choice, parse_http_url_ex, probe_based_winner, probe_error_detail, probe_policy,
     probe_policy_url, probe_test_url, probe_timeout, probe_udp_policy,
     resolve_member_probe_snapshot, resolve_member_udp_probe_snapshot, restore_group_choice,
     retransmission_source_from_str, unix_ms_for_instant, unix_time_ms, uses_native_tailscale_probe,
     uses_native_wireguard_probe,
+};
+#[cfg(test)]
+use probe::{
+    build_probe_request, probe_udp_policy_at_port, read_http_response_headers,
+    response_allows_connection_reuse, validate_http_status_line,
 };
 #[cfg(test)]
 use selection::subnet_group_member_for;
@@ -445,7 +445,7 @@ pub struct PolicyEngine {
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     probe_permits: tokio::sync::Semaphore,
-    probe_owners: std::sync::OnceLock<HashMap<(String, ProbeRouteIdentity), Vec<String>>>,
+    probe_owners: HashMap<(String, ProbeRouteIdentity), Vec<String>>,
     empty_group_warnings: StdMutex<HashSet<String>>,
     cyclic_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
@@ -517,12 +517,13 @@ impl PolicyEngine {
             group_dependents,
             underlying_dependents,
         } = policy_generation_index(&table);
+        let probe_owners = build_probe_owner_index(&table);
         Arc::new(Self {
             table,
             state: RwLock::new(GroupRuntimeState::default()),
             probe_flights: StdMutex::new(HashMap::new()),
             probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
-            probe_owners: std::sync::OnceLock::new(),
+            probe_owners,
             empty_group_warnings: StdMutex::new(HashSet::new()),
             cyclic_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
@@ -5142,26 +5143,6 @@ impl PolicyEngine {
 
     fn probe_owner_names(&self, member: &str, route: &ProbeRouteIdentity) -> Vec<String> {
         self.probe_owners
-            .get_or_init(|| {
-                let mut owners = HashMap::<(String, ProbeRouteIdentity), Vec<String>>::new();
-                for group in self.table.groups.values() {
-                    let mut seen = HashSet::new();
-                    for member in group.members.iter().chain(group.default_member.iter()) {
-                        let member_key = policy_identity_key(member);
-                        if !seen.insert(member_key.clone()) {
-                            continue;
-                        }
-                        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
-                            continue;
-                        };
-                        owners
-                            .entry((member_key, route))
-                            .or_default()
-                            .push(group.name.clone());
-                    }
-                }
-                owners
-            })
             .get(&(policy_identity_key(member), route.clone()))
             .cloned()
             .unwrap_or_default()
@@ -5172,7 +5153,16 @@ impl PolicyEngine {
         group: &GroupDef,
         member: &str,
     ) -> Result<(ProbeRouteIdentity, LeafPolicy)> {
-        let (leaf_name, mut leaf) = self.resolve_to_named_leaf(member, 0)?;
+        let leaf_name = canonical_policy_name(&self.table, member)
+            .unwrap_or(member)
+            .to_string();
+        let mut leaf = self.table.find_leaf(&leaf_name).cloned().with_context(|| {
+            if self.table.find_group(member).is_some() {
+                format!("probe target `{member}` is a group; expand it before resolving its route")
+            } else {
+                format!("unknown policy `{member}`")
+            }
+        })?;
         if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
             && let Some(underlying) = &group.underlying
         {
@@ -5183,27 +5173,6 @@ impl PolicyEngine {
             underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
         };
         Ok((identity, leaf))
-    }
-
-    fn resolve_to_named_leaf(&self, policy: &str, depth: u8) -> Result<(String, LeafPolicy)> {
-        if depth >= MAX_POLICY_CHAIN_HOPS {
-            bail!("too deep resolving `{policy}`");
-        }
-        if let Some(l) = self.table.find_leaf(policy) {
-            let name = canonical_policy_name(&self.table, policy)
-                .unwrap_or(policy)
-                .to_string();
-            return Ok((name, l.clone()));
-        }
-        if let Some(g) = self.table.find_group(policy) {
-            let m = g
-                .members
-                .first()
-                .or(g.default_member.as_ref())
-                .context("empty group")?;
-            return self.resolve_to_named_leaf(m, depth + 1);
-        }
-        bail!("unknown policy `{policy}`");
     }
 
     async fn mark_alive(&self, group: &str, member: &str, rtt: Option<u64>) {
