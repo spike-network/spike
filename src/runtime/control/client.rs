@@ -1283,7 +1283,17 @@ pub struct ControlEventAction {
 pub struct ControlEvents {
     pub schema_version: u32,
     pub ok: bool,
+    /// Current journal high-water mark.
     pub sequence: u64,
+    /// Oldest sequence still retained by the bounded journal.
+    #[serde(default)]
+    pub oldest_sequence: u64,
+    /// Cursor to pass as `after` for the next page or stream connection.
+    #[serde(default)]
+    pub next_sequence: u64,
+    /// The requested cursor predates the retained journal window.
+    #[serde(default)]
+    pub truncated: bool,
     pub events: Vec<ControlEvent>,
 }
 
@@ -1301,7 +1311,17 @@ pub struct ControlLogEntry {
 pub struct ControlLogs {
     pub schema_version: u32,
     pub ok: bool,
+    /// Current journal high-water mark.
     pub sequence: u64,
+    /// Oldest sequence still retained by the bounded journal.
+    #[serde(default)]
+    pub oldest_sequence: u64,
+    /// Cursor to pass as `after` for the next page or stream connection.
+    #[serde(default)]
+    pub next_sequence: u64,
+    /// The requested cursor predates the retained journal window.
+    #[serde(default)]
+    pub truncated: bool,
     pub entries: Vec<ControlLogEntry>,
 }
 

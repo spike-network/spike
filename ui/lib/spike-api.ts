@@ -151,6 +151,9 @@ export interface ControlLogEntry {
 
 export interface ControlLogs {
   sequence: number;
+  oldest_sequence?: number;
+  next_sequence?: number;
+  truncated?: boolean;
   entries: ControlLogEntry[];
 }
 
@@ -167,6 +170,9 @@ export interface ControlEvent {
 
 export interface ControlEvents {
   sequence: number;
+  oldest_sequence?: number;
+  next_sequence?: number;
+  truncated?: boolean;
   events: ControlEvent[];
 }
 

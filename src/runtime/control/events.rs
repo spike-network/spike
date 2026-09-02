@@ -112,6 +112,11 @@ impl RuntimeEventLog {
         severity: Option<&str>,
     ) -> ControlEvents {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let oldest_sequence = state
+            .recent
+            .front()
+            .map_or(state.sequence, |event| event.sequence);
+        let truncated = after > 0 && after.saturating_add(1) < oldest_sequence;
         let matching = state
             .recent
             .iter()
@@ -127,16 +132,25 @@ impl RuntimeEventLog {
         } else {
             0
         };
+        let has_more = after > 0 && matching.len().saturating_sub(start) > limit;
         let events = matching
             .into_iter()
             .skip(start)
             .take(limit)
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
+        let next_sequence = if has_more {
+            events.last().map_or(after, |event| event.sequence)
+        } else {
+            state.sequence
+        };
         ControlEvents {
             schema_version: CONTROL_EVENT_SCHEMA_VERSION,
             ok: true,
             sequence: state.sequence,
+            oldest_sequence,
+            next_sequence,
+            truncated,
             events,
         }
     }
@@ -152,6 +166,9 @@ impl RuntimeEventLog {
             schema_version: CONTROL_LOG_SCHEMA_VERSION,
             ok: true,
             sequence: events.sequence,
+            oldest_sequence: events.oldest_sequence,
+            next_sequence: events.next_sequence,
+            truncated: events.truncated,
             entries,
         }
     }
@@ -477,6 +494,9 @@ mod tests {
 
         let latest = log.snapshot(0, 3, None);
         assert_eq!(latest.sequence, 71);
+        assert_eq!(latest.oldest_sequence, 8);
+        assert_eq!(latest.next_sequence, 71);
+        assert!(!latest.truncated);
         assert_eq!(
             latest
                 .events
@@ -486,6 +506,7 @@ mod tests {
             vec![69, 70, 71]
         );
         let after = log.snapshot(68, 10, Some("test"));
+        assert!(!after.truncated);
         assert_eq!(
             after
                 .events
@@ -495,6 +516,19 @@ mod tests {
             vec![69, 70]
         );
         assert_eq!(log.logs(0, 10).entries[0].message, "ready");
+
+        let truncated = log.snapshot(1, 2, None);
+        assert!(truncated.truncated);
+        assert_eq!(truncated.oldest_sequence, 8);
+        assert_eq!(truncated.next_sequence, 9);
+        assert_eq!(
+            truncated
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![8, 9]
+        );
     }
 
     #[test]

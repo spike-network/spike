@@ -124,7 +124,10 @@ export function Dashboard() {
       if (!connection) return null;
       try {
         const payload = await apiFetch<ControlLogs>(connection, "/spike/logs?after=0&limit=500");
-        logSequence.current = Math.max(logSequence.current, payload.sequence);
+        logSequence.current = Math.max(
+          logSequence.current,
+          payload.next_sequence ?? payload.sequence,
+        );
         const incoming = payload.entries.slice().reverse();
         setLogs((current) => {
           if (!merge) return incoming;
@@ -140,7 +143,11 @@ export function Dashboard() {
           // Legacy core without the runtime log API: the Logs view shows the
           // capability note and an empty list instead of an error banner.
           setLogs([]);
-          return { sequence: logSequence.current, entries: [] };
+          return {
+            sequence: logSequence.current,
+            next_sequence: logSequence.current,
+            entries: [],
+          };
         }
         setError(logError instanceof Error ? logError.message : "Unable to load logs");
         return null;
@@ -153,7 +160,10 @@ export function Dashboard() {
     if (!connection) return null;
     try {
       const payload = await apiFetch<ControlEvents>(connection, "/spike/events?after=0&limit=500");
-      eventSequence.current = Math.max(eventSequence.current, payload.sequence);
+      eventSequence.current = Math.max(
+        eventSequence.current,
+        payload.next_sequence ?? payload.sequence,
+      );
       setEvents(payload.events.filter((event) => event.kind !== "log").reverse());
       return payload;
     } catch (eventError) {
