@@ -1153,6 +1153,29 @@ FINAL,Auto
 }
 
 #[test]
+fn include_all_proxies_uses_full_policy_regex_semantics() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Primary HK = http, 203.0.113.1, 80
+Backup HK = http, 203.0.113.2, 80
+Primary SG = http, 203.0.113.3, 80
+[Proxy Group]
+Auto = url-test, include-all-proxies=true, policy-regex-filter="^(?!Backup).* HK$"
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let group = table.find_group("Auto").unwrap();
+    assert_eq!(group.members, ["Primary HK"]);
+}
+
+#[test]
 fn smart_group_parses_ordered_policy_filter_priorities() {
     let profile = parse_str(
         r#"

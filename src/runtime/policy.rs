@@ -1271,9 +1271,7 @@ pub(super) fn group_def_from_parsed(
             if members.iter().any(|m| m.eq_ignore_ascii_case(ln)) {
                 continue;
             }
-            if let Some(re) = filter
-                && !simple_regex_match(re, ln)
-            {
+            if !crate::runtime::provider::policy_path::name_matches_filter(ln, filter) {
                 continue;
             }
             members.push(ln.clone());
@@ -1392,29 +1390,6 @@ fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str>
 fn param_true(params: &BTreeMap<String, String>, key: &str) -> bool {
     param(params, key)
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
-}
-
-/// Extremely small subset: `^...` prefix / contains / full match without a regex crate.
-fn simple_regex_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.trim();
-    if p == ".*" || p == "*" {
-        return true;
-    }
-    // treat as substring if no anchors
-    if let Some(inner) = p.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
-        return text.eq_ignore_ascii_case(inner);
-    }
-    if let Some(inner) = p.strip_prefix('^') {
-        return text
-            .to_ascii_lowercase()
-            .starts_with(&inner.to_ascii_lowercase());
-    }
-    if let Some(inner) = p.strip_suffix('$') {
-        return text
-            .to_ascii_lowercase()
-            .ends_with(&inner.to_ascii_lowercase());
-    }
-    text.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
 }
 
 /// Parse proxy body into leaf (outbound + optional underlying-proxy).
