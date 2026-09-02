@@ -420,6 +420,7 @@ struct PoolKey {
     tailscaled: OsString,
     tailscale: OsString,
     ecn: super::EcnMode,
+    physical_dial: super::PhysicalDialIdentity,
 }
 
 #[derive(Clone, Debug)]
@@ -1944,6 +1945,7 @@ pub(crate) async fn session_reused(
         tailscaled: binaries.tailscaled.clone(),
         tailscale: binaries.tailscale.clone(),
         ecn: dial_options.ecn,
+        physical_dial: dial_options.physical_identity(),
     };
     if let Some(session) = cached_session(&key) {
         return Ok(session);
@@ -2035,6 +2037,7 @@ pub(crate) async fn dial_reused(
         tailscaled: binaries.tailscaled,
         tailscale: binaries.tailscale,
         ecn: dial_options.ecn,
+        physical_dial: dial_options.physical_identity(),
     };
     let retry_route_sink = dynamic_route_sink.clone();
     let retry_control_dial = control_dial.clone();
