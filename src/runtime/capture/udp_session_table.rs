@@ -1,10 +1,30 @@
 //! Shared cleanup helpers for the Linux transparent UDP session tables.
 
-use crate::runtime::group::UdpGroupChoice;
-use crate::runtime::udp_relay::UDP_ROUTE_CACHE_TTL;
+use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
+use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpFlow};
+use crate::runtime::control::RuntimeSnapshot;
+use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
+use crate::runtime::inbound::{group_for_policy, proxy_target_host};
+use crate::runtime::router::{RequestMeta, classify_udp_protocol};
+use crate::runtime::stats::ConnectionLog;
+use crate::runtime::udp_relay::{
+    UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket,
+    UdpSessionRoute, open_udp_session,
+};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::Hash;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+
+const UDP_SESSION_QUEUE_SIZE: usize = 256;
+const PENDING_QUEUE_MAX: usize = 16;
+const MAX_PENDING_FLOWS: usize = 256;
+const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TransparentUdpRouteIdentity {
@@ -47,6 +67,665 @@ impl TransparentUdpRouteState {
     pub(crate) fn same_transport(&self, other: &Self) -> bool {
         self.identity == other.identity
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TransparentUdpFlow {
+    pub(crate) source: SocketAddr,
+    pub(crate) destination: SocketAddr,
+}
+
+#[derive(Clone)]
+pub(crate) enum TransparentUdpCapture {
+    Tun(TunPacketSink),
+    Tproxy,
+}
+
+impl TransparentUdpCapture {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Tun(_) => "TUN",
+            Self::Tproxy => "TPROXY",
+        }
+    }
+
+    fn session_kind(&self) -> &'static str {
+        match self {
+            Self::Tun(_) => "tun-udp-session",
+            Self::Tproxy => "tproxy-udp-session",
+        }
+    }
+
+    fn reply_sink(
+        &self,
+        flow: TransparentUdpFlow,
+    ) -> Result<(UdpReplySink, Option<JoinHandle<()>>)> {
+        match self {
+            Self::Tun(packet_sink) => {
+                let (reply_tx, mut reply_rx) =
+                    mpsc::channel::<UdpSessionPacket>(UDP_SESSION_QUEUE_SIZE);
+                let sink = packet_sink.clone();
+                let replies = tokio::spawn(async move {
+                    let tun_flow = TunUdpFlow {
+                        source: flow.source,
+                        destination: flow.destination,
+                    };
+                    while let Some((_host, _port, payload)) = reply_rx.recv().await {
+                        if let Err(error) = sink.send_udp_reply(tun_flow, &payload).await {
+                            tracing::debug!(
+                                source = %flow.source,
+                                destination = %flow.destination,
+                                error = %error,
+                                "dropping TUN UDP reply"
+                            );
+                        }
+                    }
+                });
+                Ok((UdpReplySink::Channel(reply_tx), Some(replies)))
+            }
+            Self::Tproxy => Ok((
+                UdpReplySink::Transparent(Arc::new(TproxyUdpReplySocket::bind(
+                    flow.destination,
+                    flow.source,
+                )?)),
+                None,
+            )),
+        }
+    }
+
+    async fn respond_to_reject(
+        &self,
+        general: &crate::runtime::general::GeneralSettings,
+        flow: TransparentUdpFlow,
+        payload: &[u8],
+        host: &str,
+        policy: crate::runtime::reject::RejectPolicy,
+    ) -> Result<()> {
+        if let Self::Tun(packet_sink) = self
+            && matches!(
+                general.reject_tracker.decide(policy, host),
+                crate::runtime::reject::RejectDecision::Respond(_)
+            )
+        {
+            packet_sink
+                .send_udp_admin_prohibited(
+                    TunUdpFlow {
+                        source: flow.source,
+                        destination: flow.destination,
+                    },
+                    payload,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct ManagedSession {
+    route: TransparentUdpRouteState,
+    outbound: UdpSessionHandle,
+    replies: Option<JoinHandle<()>>,
+}
+
+impl ManagedSession {
+    fn is_closed(&self) -> bool {
+        self.outbound.is_closed()
+    }
+
+    async fn shutdown(self) {
+        self.outbound.shutdown().await;
+        if let Some(replies) = self.replies {
+            replies.abort();
+            let _ = replies.await;
+        }
+    }
+}
+
+struct PendingFlow {
+    queued: Vec<Vec<u8>>,
+    started: Instant,
+}
+
+impl PendingFlow {
+    fn new() -> Self {
+        Self {
+            queued: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn queue(&mut self, payload: Vec<u8>) -> Result<()> {
+        if self.queued.len() >= PENDING_QUEUE_MAX {
+            bail!("transparent UDP pending-session queue is full");
+        }
+        self.queued.push(payload);
+        Ok(())
+    }
+}
+
+enum EstablishOutcome {
+    Blocked,
+    Refresh {
+        policy_key: String,
+        host: String,
+    },
+    Route(TransparentUdpRouteState),
+    Session(
+        TransparentUdpRouteState,
+        UdpSessionHandle,
+        Option<JoinHandle<()>>,
+    ),
+}
+
+pub(crate) struct TransparentUdpSessionTable {
+    capture: TransparentUdpCapture,
+    sessions: HashMap<TransparentUdpFlow, ManagedSession>,
+    pending: HashMap<TransparentUdpFlow, PendingFlow>,
+    establishing: JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
+    reapers: JoinSet<()>,
+}
+
+impl TransparentUdpSessionTable {
+    pub(crate) fn new(capture: TransparentUdpCapture) -> Self {
+        Self {
+            capture,
+            sessions: HashMap::new(),
+            pending: HashMap::new(),
+            establishing: JoinSet::new(),
+            reapers: JoinSet::new(),
+        }
+    }
+
+    pub(crate) fn has_state(&self) -> bool {
+        !self.sessions.is_empty() || !self.pending.is_empty()
+    }
+
+    pub(crate) fn maintain(&mut self) {
+        let reapers = &mut self.reapers;
+        prune_closed_sessions(&mut self.sessions, ManagedSession::is_closed, |session| {
+            retire_session(reapers, session);
+        });
+        self.pending
+            .retain(|_, flow| flow.started.elapsed() < PENDING_FLOW_MAX_AGE);
+    }
+
+    pub(crate) fn spawn_auxiliary(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.reapers.spawn(task);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_datagram(
+        &mut self,
+        flow: TransparentUdpFlow,
+        payload: Vec<u8>,
+        snapshot: Arc<RuntimeSnapshot>,
+        conn_log: &Arc<ConnectionLog>,
+        semaphore: &Arc<Semaphore>,
+        idle_timeout: Duration,
+        client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+    ) -> Result<()> {
+        let reapers = &mut self.reapers;
+        retire_closed_flow(
+            &mut self.sessions,
+            &flow,
+            ManagedSession::is_closed,
+            |session| retire_session(reapers, session),
+        );
+        let port = flow.destination.port();
+        if let Some((fresh, protocol, previous, host)) = self.sessions.get(&flow).map(|session| {
+            let fresh = snapshot
+                .engine
+                .policy_generation_by_key(&session.route.identity.policy)
+                .is_some_and(|generation| session.route.is_fresh(snapshot.revision, generation));
+            (
+                fresh,
+                session.route.protocol,
+                session.route.clone(),
+                session.route.host.clone(),
+            )
+        }) {
+            if !fresh && !self.pending.contains_key(&flow) {
+                let _ = self.spawn_establish(
+                    flow,
+                    protocol,
+                    snapshot,
+                    conn_log,
+                    semaphore,
+                    idle_timeout,
+                    Some(previous),
+                    client_scope,
+                    Vec::new(),
+                );
+            }
+            return self.send_packet(flow, host, port, payload);
+        }
+        if let Some(pending) = self.pending.get_mut(&flow) {
+            return pending.queue(payload);
+        }
+        self.maintain();
+        self.spawn_establish(
+            flow,
+            classify_udp_protocol(&payload, port),
+            snapshot,
+            conn_log,
+            semaphore,
+            idle_timeout,
+            None,
+            client_scope,
+            payload.clone(),
+        )?;
+        self.pending
+            .get_mut(&flow)
+            .context("pending transparent UDP flow disappeared")?
+            .queue(payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_establish(
+        &mut self,
+        flow: TransparentUdpFlow,
+        protocol: &'static str,
+        snapshot: Arc<RuntimeSnapshot>,
+        conn_log: &Arc<ConnectionLog>,
+        semaphore: &Arc<Semaphore>,
+        idle_timeout: Duration,
+        previous: Option<TransparentUdpRouteState>,
+        client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+        first_payload: Vec<u8>,
+    ) -> Result<()> {
+        ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
+        self.pending.insert(flow, PendingFlow::new());
+        let capture = self.capture.clone();
+        let conn_log = Arc::clone(conn_log);
+        let semaphore = Arc::clone(semaphore);
+        self.establishing.spawn(async move {
+            let outcome = operation_with_timeout(
+                PENDING_FLOW_MAX_AGE,
+                establish_session(
+                    capture,
+                    flow,
+                    protocol,
+                    snapshot,
+                    conn_log,
+                    semaphore,
+                    idle_timeout,
+                    previous,
+                    client_scope,
+                    first_payload,
+                ),
+            )
+            .await;
+            (flow, outcome)
+        });
+        Ok(())
+    }
+
+    fn send_packet(
+        &mut self,
+        flow: TransparentUdpFlow,
+        host: String,
+        port: u16,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        let result = self
+            .sessions
+            .get(&flow)
+            .context("transparent UDP session disappeared")?
+            .outbound
+            .try_send(host, port, payload);
+        if result.is_err()
+            && let Some(session) = self.sessions.remove(&flow)
+        {
+            retire_session(&mut self.reapers, session);
+        }
+        result
+    }
+
+    pub(crate) async fn run_next_background(&mut self) {
+        tokio::select! {
+            completed = self.establishing.join_next(), if !self.establishing.is_empty() => {
+                match completed {
+                    Some(Ok((flow, outcome))) => self.apply_establish_outcome(flow, outcome),
+                    Some(Err(error)) => tracing::debug!(
+                        capture = self.capture.label(),
+                        error = %error,
+                        "transparent UDP establish task failed"
+                    ),
+                    None => {}
+                }
+            }
+            completed = self.reapers.join_next(), if !self.reapers.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    tracing::debug!(
+                        capture = self.capture.label(),
+                        error = %error,
+                        "transparent UDP session reaper failed"
+                    );
+                }
+            }
+            else => std::future::pending::<()>().await,
+        }
+    }
+
+    fn apply_establish_outcome(
+        &mut self,
+        flow: TransparentUdpFlow,
+        outcome: Result<EstablishOutcome>,
+    ) {
+        let Some(pending) = self.pending.remove(&flow) else {
+            return;
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::debug!(
+                    capture = self.capture.label(),
+                    error = %error,
+                    "dropping transparent UDP flow: establishment failed"
+                );
+                return;
+            }
+        };
+        match outcome {
+            EstablishOutcome::Blocked => return,
+            EstablishOutcome::Refresh { policy_key, host } => {
+                let Some(session) = self.sessions.get_mut(&flow) else {
+                    return;
+                };
+                session.route.identity.policy = policy_key;
+                session.route.host = host;
+                session.route.resolved_at = Instant::now();
+            }
+            EstablishOutcome::Route(route) => {
+                let Some(session) = self.sessions.get_mut(&flow) else {
+                    return;
+                };
+                session.route = route;
+            }
+            EstablishOutcome::Session(route, outbound, replies) => {
+                if let Some(replaced) = self.sessions.remove(&flow) {
+                    retire_session(&mut self.reapers, replaced);
+                }
+                self.sessions.insert(
+                    flow,
+                    ManagedSession {
+                        route,
+                        outbound,
+                        replies,
+                    },
+                );
+            }
+        }
+        let port = flow.destination.port();
+        for payload in pending.queued {
+            let Some(host) = self
+                .sessions
+                .get(&flow)
+                .map(|session| session.route.host.clone())
+            else {
+                return;
+            };
+            if self.send_packet(flow, host, port, payload).is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        self.establishing.shutdown().await;
+        for (_, session) in self.sessions.drain() {
+            retire_session(&mut self.reapers, session);
+        }
+        while let Some(result) = self.reapers.join_next().await {
+            if let Err(error) = result {
+                tracing::debug!(
+                    capture = self.capture.label(),
+                    error = %error,
+                    "transparent UDP session reaper failed during shutdown"
+                );
+            }
+        }
+    }
+}
+
+fn retire_session(reapers: &mut JoinSet<()>, session: ManagedSession) {
+    reapers.spawn(session.shutdown());
+}
+
+fn ensure_establish_capacity(pending: usize, establishing: usize) -> Result<()> {
+    if pending >= MAX_PENDING_FLOWS || establishing >= MAX_PENDING_FLOWS {
+        bail!("transparent UDP pending-flow limit ({MAX_PENDING_FLOWS}) reached");
+    }
+    Ok(())
+}
+
+async fn operation_with_timeout<F, T>(deadline: Duration, operation: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::time::timeout(deadline, operation)
+        .await
+        .map_err(|_| anyhow::anyhow!("transparent UDP operation timed out after {deadline:?}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn establish_session(
+    capture: TransparentUdpCapture,
+    flow: TransparentUdpFlow,
+    protocol: &'static str,
+    snapshot: Arc<RuntimeSnapshot>,
+    conn_log: Arc<ConnectionLog>,
+    semaphore: Arc<Semaphore>,
+    idle_timeout: Duration,
+    previous: Option<TransparentUdpRouteState>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+    first_payload: Vec<u8>,
+) -> Result<EstablishOutcome> {
+    let source = flow.source;
+    let destination = flow.destination;
+    let dns_target = snapshot
+        .dns
+        .transparent_target(source.ip(), destination.ip())
+        .await;
+    let host = dns_target.host.clone();
+    let gateway_interfaces = snapshot
+        .gateway
+        .as_ref()
+        .map(|gateway| gateway.plan().interfaces.as_slice())
+        .unwrap_or_default();
+    let (process, mut client_metadata) = tokio::join!(
+        snapshot.process_metadata.resolve(
+            crate::runtime::process::TransportProtocol::Udp,
+            source,
+            destination,
+            client_scope,
+        ),
+        snapshot
+            .client_metadata
+            .resolve(source.ip(), client_scope, gateway_interfaces),
+    );
+    snapshot.devices.enrich(&mut client_metadata);
+    let mut meta = RequestMeta {
+        host: host.clone(),
+        port: destination.port(),
+        ip: dns_target.ip,
+        src_ip: Some(source.ip()),
+        src_port: Some(source.port()),
+        protocol: Some(protocol.into()),
+        network_ssid: std::env::var("SPIKE_SSID")
+            .ok()
+            .filter(|value| !value.is_empty()),
+        ..Default::default()
+    };
+    process.apply_to_request(&mut meta);
+    client_metadata.apply_to_request(&mut meta);
+    let route = crate::runtime::inbound::resolve_policy_meta_with_metadata(
+        &snapshot.general,
+        &snapshot.router,
+        &snapshot.dns,
+        &snapshot.geoip,
+        meta,
+        Some(process.control()),
+        Some(client_metadata.control()),
+    )
+    .await;
+    let proxy_target = route.proxy_target;
+    if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&route.policy) {
+        capture
+            .respond_to_reject(&snapshot.general, flow, &first_payload, &host, policy)
+            .await?;
+        return Ok(EstablishOutcome::Blocked);
+    }
+    let root_generation = snapshot
+        .engine
+        .policy_generation(&route.policy)
+        .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
+    if previous.as_ref().is_some_and(|previous| {
+        previous.leaf_is_current(snapshot.revision, &route.policy, root_generation)
+    }) {
+        let wire_host = previous
+            .as_ref()
+            .and_then(|state| snapshot.engine.table().find_leaf(&state.identity.leaf_name))
+            .map_or_else(
+                || host.clone(),
+                |leaf| proxy_target_host(&host, proxy_target, &leaf.outbound),
+            );
+        return Ok(EstablishOutcome::Refresh {
+            policy_key: policy_identity_key(&route.policy),
+            host: wire_host,
+        });
+    }
+    let group = group_for_policy(&snapshot.engine, &route.policy);
+    let previous_choices = previous
+        .as_ref()
+        .filter(|state| {
+            state.identity.revision == snapshot.revision
+                && state.identity.policy.eq_ignore_ascii_case(&route.policy)
+        })
+        .map(|state| state.group_choices.clone());
+    let resolved = if let Some(choices) = previous_choices {
+        snapshot
+            .engine
+            .revalidate_datagram_leaf(&route.policy, &host, &choices)
+            .await?
+    } else {
+        snapshot
+            .engine
+            .resolve_datagram_leaf_with_resolver(
+                &route.policy,
+                &host,
+                Some(Arc::clone(&snapshot.dns)),
+            )
+            .await?
+    };
+    if let crate::runtime::outbound::Outbound::Reject(policy) = &resolved.leaf.outbound {
+        capture
+            .respond_to_reject(&snapshot.general, flow, &first_payload, &host, *policy)
+            .await?;
+        return Ok(EstablishOutcome::Blocked);
+    }
+    if snapshot
+        .general
+        .blocks_transparent_udp(protocol, &resolved.leaf)
+    {
+        tracing::debug!(
+            capture = capture.label(),
+            policy = %route.policy,
+            leaf = %resolved.leaf_name,
+            "blocked transparent QUIC datagram"
+        );
+        return Ok(EstablishOutcome::Blocked);
+    }
+    if protocol.eq_ignore_ascii_case("QUIC")
+        && snapshot.http_inspect.should_drop_quic(
+            source.ip(),
+            &host,
+            destination.port(),
+            &first_payload,
+        )
+    {
+        tracing::debug!(
+            capture = capture.label(),
+            %host,
+            port = destination.port(),
+            "blocked transparent QUIC datagram (MITM auto-quic-block)"
+        );
+        return Ok(EstablishOutcome::Blocked);
+    }
+    let leaf_generation = snapshot
+        .engine
+        .policy_generation(&resolved.leaf_name)
+        .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+    let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
+    let smart_target_host = resolved
+        .smart_group
+        .as_ref()
+        .map(|_| host.to_ascii_lowercase());
+    let session_route = TransparentUdpRouteState {
+        identity: TransparentUdpRouteIdentity {
+            revision: snapshot.revision,
+            policy: policy_identity_key(&route.policy),
+            leaf_name: resolved.leaf_name.clone(),
+            leaf_generation,
+            smart_group: resolved.smart_group.clone(),
+            smart_target_host,
+        },
+        root_generation,
+        group_choices: resolved.group_choices.clone(),
+        host: wire_host,
+        protocol,
+        resolved_at: Instant::now(),
+    };
+    if previous
+        .as_ref()
+        .is_some_and(|state| state.same_transport(&session_route))
+    {
+        return Ok(EstablishOutcome::Route(session_route));
+    }
+    let permit = semaphore.try_acquire_owned().map_err(|_| {
+        anyhow::anyhow!("connection limit reached for {} UDP flow", capture.label())
+    })?;
+    let (reply_sink, replies) = capture.reply_sink(flow)?;
+    let outbound = match open_udp_session(
+        reply_sink,
+        UdpSessionLog {
+            peer: source.to_string(),
+            host: host.clone(),
+            port: destination.port(),
+            kind: capture.session_kind(),
+            process: route.process.clone(),
+            client: route.client.clone(),
+        },
+        UdpSessionRoute {
+            dns: crate::runtime::inbound::connection_dns_decision(&host, &route.resolved_addresses),
+            pre_matching: route.pre_matching_reject,
+            engine: Arc::clone(&snapshot.engine),
+            resolver: Arc::clone(&snapshot.dns),
+            policy: route.policy,
+            group,
+            rule: route.rule,
+            leaf_name: resolved.leaf_name,
+            leaf: resolved.leaf,
+            smart_group: resolved.smart_group,
+            group_choices: resolved.group_choices,
+            smart_target_host: host,
+        },
+        conn_log,
+        idle_timeout,
+        snapshot.engine.dial_options(),
+        Some(permit),
+    )
+    .await
+    {
+        Ok(outbound) => outbound,
+        Err(error) => {
+            if let Some(replies) = replies {
+                replies.abort();
+            }
+            return Err(error);
+        }
+    };
+    Ok(EstablishOutcome::Session(session_route, outbound, replies))
 }
 
 pub(crate) const CLOSED_SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
@@ -214,5 +893,32 @@ mod tests {
         assert_eq!(retired.get(), 2);
         assert_eq!(sessions.len(), 1);
         assert!(sessions.contains_key(&2));
+    }
+
+    #[test]
+    fn pending_flow_queue_is_bounded() {
+        let mut flow = PendingFlow::new();
+        for _ in 0..PENDING_QUEUE_MAX {
+            flow.queue(vec![0_u8; 8]).unwrap();
+        }
+        assert!(flow.queue(vec![0_u8; 8]).is_err());
+        assert_eq!(flow.queued.len(), PENDING_QUEUE_MAX);
+    }
+
+    #[test]
+    fn pending_flow_and_task_counts_share_a_global_limit() {
+        assert!(ensure_establish_capacity(MAX_PENDING_FLOWS - 1, MAX_PENDING_FLOWS - 1).is_ok());
+        assert!(ensure_establish_capacity(MAX_PENDING_FLOWS, 0).is_err());
+        assert!(ensure_establish_capacity(0, MAX_PENDING_FLOWS).is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_flow_operations_have_a_deadline() {
+        let outcome = operation_with_timeout(
+            Duration::from_millis(1),
+            std::future::pending::<Result<()>>(),
+        )
+        .await;
+        assert!(outcome.unwrap_err().to_string().contains("timed out"));
     }
 }
