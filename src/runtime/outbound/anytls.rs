@@ -43,9 +43,9 @@ const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 /// control frames fall back to a non-blocking send.
 const WRITE_QUEUE_FRAMES: u32 = 1024;
 /// Bound remote data retained for one logical stream and for the complete
-/// multiplexed session. AnyTLS has no per-stream receive window, so a stream
-/// that exceeds either limit is closed instead of stalling every other stream
-/// or growing memory without bound.
+/// multiplexed session. AnyTLS has no per-stream receive window, so a full
+/// logical stream applies backpressure to the shared TLS reader. This keeps
+/// memory bounded and preserves bytes, at the cost of head-of-line blocking.
 const READ_QUEUE_FRAMES_PER_STREAM: usize = 16;
 const READ_QUEUE_FRAMES_PER_SESSION: usize = 256;
 const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
@@ -935,12 +935,9 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
             else {
                 return Ok(());
             };
-            // AnyTLS has no per-stream receive window. Dropping a frame when
-            // either bounded queue fills corrupts the logical byte stream, so
-            // apply backpressure to the shared TLS transport until consumers
-            // release capacity. This can introduce head-of-line blocking, but
-            // that is the only lossless bounded-memory behaviour the wire
-            // protocol permits.
+            // Dropping a full frame would corrupt the logical byte stream.
+            // Since the protocol has no receive-window update or stream reset,
+            // lossless bounded-memory handling must backpressure shared input.
             let permit = state
                 .read_permits
                 .clone()
