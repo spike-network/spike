@@ -4,7 +4,7 @@
 use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::{TunDevice, TunDeviceConfig};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
 use smoltcp::iface::{
     Config as InterfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -735,6 +735,7 @@ pub(crate) struct TunPacketSink {
     packets: mpsc::Sender<Vec<u8>>,
     mtu: usize,
     next_ipv4_id: Arc<AtomicU16>,
+    next_ipv6_id: Arc<AtomicU32>,
 }
 
 impl TunPacketSink {
@@ -750,7 +751,12 @@ impl TunPacketSink {
                 self.mtu,
                 self.next_ipv4_id.fetch_add(1, Ordering::Relaxed),
             )?,
-            SocketAddr::V6(_) => vec![encode_ipv6_udp_reply(flow, payload, self.mtu)?],
+            SocketAddr::V6(_) => encode_ipv6_udp_reply(
+                flow,
+                payload,
+                self.mtu,
+                self.next_ipv6_id.fetch_add(1, Ordering::Relaxed),
+            )?,
         };
         for packet in packets {
             self.packets
@@ -909,6 +915,7 @@ impl TunTcpRuntime {
                         packets: packet_tx,
                         mtu: config.mtu as usize,
                         next_ipv4_id: Arc::new(AtomicU16::new(rand::random())),
+                        next_ipv6_id: Arc::new(AtomicU32::new(rand::random())),
                     },
                 }),
                 icmp_runtime,
@@ -2073,7 +2080,12 @@ fn ipv6_pseudo_header(
     Ok(pseudo)
 }
 
-fn encode_ipv6_udp_reply(flow: TunUdpFlow, payload: &[u8], mtu: usize) -> Result<Vec<u8>> {
+fn encode_ipv6_udp_reply(
+    flow: TunUdpFlow,
+    payload: &[u8],
+    mtu: usize,
+    fragment_id: u32,
+) -> Result<Vec<Vec<u8>>> {
     let (SocketAddr::V6(source), SocketAddr::V6(destination)) = (flow.source, flow.destination)
     else {
         bail!("IPv6 UDP reply requires an IPv6 flow");
@@ -2084,9 +2096,6 @@ fn encode_ipv6_udp_reply(flow: TunUdpFlow, payload: &[u8], mtu: usize) -> Result
     let packet_len = 40usize
         .checked_add(udp_len)
         .context("IPv6 UDP packet length overflow")?;
-    if packet_len > mtu {
-        bail!("IPv6 UDP reply exceeds TUN MTU {mtu}; IPv6 fragmentation is not yet enabled");
-    }
     let mut packet = vec![0u8; packet_len];
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(
@@ -2105,7 +2114,56 @@ fn encode_ipv6_udp_reply(flow: TunUdpFlow, payload: &[u8], mtu: usize) -> Result
     let pseudo = ipv6_pseudo_header(*destination.ip(), *source.ip(), udp_len, 17)?;
     let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
     packet[46..48].copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
-    Ok(packet)
+    fragment_ipv6_packet_to_mtu(packet, mtu, fragment_id)
+}
+
+fn fragment_ipv6_packet_to_mtu(
+    packet: Vec<u8>,
+    mtu: usize,
+    identification: u32,
+) -> Result<Vec<Vec<u8>>> {
+    if packet.len() <= mtu {
+        return Ok(vec![packet]);
+    }
+    ensure!(
+        packet.len() >= 40,
+        "cannot fragment a truncated IPv6 packet"
+    );
+    let max_fragment_payload = mtu
+        .checked_sub(48)
+        .context("TUN MTU is too small for an IPv6 fragment header")?
+        / 8
+        * 8;
+    ensure!(
+        max_fragment_payload > 0,
+        "TUN MTU is too small for an IPv6 fragment payload"
+    );
+    let next_header = packet[6];
+    let fragmentable = &packet[40..];
+    let mut fragments = Vec::with_capacity(fragmentable.len().div_ceil(max_fragment_payload));
+    let mut offset = 0usize;
+    while offset < fragmentable.len() {
+        let remaining = fragmentable.len() - offset;
+        let payload_len = remaining.min(max_fragment_payload);
+        let more_fragments = payload_len < remaining;
+        let mut fragment = Vec::with_capacity(48 + payload_len);
+        fragment.extend_from_slice(&packet[..40]);
+        fragment[6] = 44;
+        fragment[4..6].copy_from_slice(
+            &u16::try_from(8 + payload_len)
+                .context("IPv6 fragment payload length overflow")?
+                .to_be_bytes(),
+        );
+        fragment.extend_from_slice(&[next_header, 0, 0, 0]);
+        let offset_units = u16::try_from(offset / 8).context("IPv6 fragment offset overflow")?;
+        let flags_and_offset = (offset_units << 3) | u16::from(more_fragments);
+        fragment[42..44].copy_from_slice(&flags_and_offset.to_be_bytes());
+        fragment.extend_from_slice(&identification.to_be_bytes());
+        fragment.extend_from_slice(&fragmentable[offset..offset + payload_len]);
+        fragments.push(fragment);
+        offset += payload_len;
+    }
+    Ok(fragments)
 }
 
 fn encode_ipv4_udp_reply(
@@ -3343,8 +3401,9 @@ mod tests {
         let request = parse_ipv6_udp_packet(&ipv6_udp_packet(b"query"))
             .unwrap()
             .unwrap();
-        let reply = encode_ipv6_udp_reply(request.flow, b"response", 1500).unwrap();
-        let decoded = parse_ipv6_udp_packet(&reply).unwrap().unwrap();
+        let reply = encode_ipv6_udp_reply(request.flow, b"response", 1500, 7).unwrap();
+        assert_eq!(reply.len(), 1);
+        let decoded = parse_ipv6_udp_packet(&reply[0]).unwrap().unwrap();
         assert_eq!(decoded.flow.source, request.flow.destination);
         assert_eq!(decoded.flow.destination, request.flow.source);
         assert_eq!(decoded.payload, b"response");
@@ -3356,6 +3415,34 @@ mod tests {
         let destination: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
         let pseudo = ipv6_pseudo_header(source, destination, rejected.len() - 40, 58).unwrap();
         assert_eq!(internet_checksum(&[&pseudo, &rejected[40..]]), 0);
+    }
+
+    #[test]
+    fn fragments_oversized_ipv6_udp_reply_for_tun_mtu() {
+        let request = parse_ipv6_udp_packet(&ipv6_udp_packet(b"query"))
+            .unwrap()
+            .unwrap();
+        let payload = vec![0x5a; 4_000];
+        let fragments = encode_ipv6_udp_reply(request.flow, &payload, 1280, 0x1234_5678)
+            .expect("fragment oversized IPv6 UDP reply");
+        assert!(fragments.len() > 1);
+        assert!(fragments.iter().all(|fragment| fragment.len() <= 1280));
+        assert!(fragments.iter().all(|fragment| fragment[6] == 44));
+
+        let mut reassembler = Ipv6FragmentReassembler::default();
+        let now = Instant::now();
+        let mut reassembled = None;
+        for fragment in fragments.into_iter().rev() {
+            if let Some(packet) = reassembler.push(fragment, now).unwrap() {
+                reassembled = Some(packet);
+            }
+        }
+        let reply = parse_ipv6_udp_packet(&reassembled.expect("all fragments should reassemble"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.flow.source, request.flow.destination);
+        assert_eq!(reply.flow.destination, request.flow.source);
+        assert_eq!(reply.payload, payload);
     }
 
     #[test]
