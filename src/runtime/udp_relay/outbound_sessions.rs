@@ -1023,7 +1023,7 @@ pub(super) async fn drive_vmess_udp_tunnel(
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut buf = vec![0u8; 65535];
+    let mut buf = vec![0u8; UDP_INITIAL_RECEIVE_BUFFER_SIZE];
     loop {
         tokio::select! {
             payload = rx.recv() => {
@@ -1041,7 +1041,15 @@ pub(super) async fn drive_vmess_udp_tunnel(
                 }
             }
             read = tunnel.read(&mut buf) => {
-                let count = read.context("read VMess UDP datagram")?;
+                let count = match read {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::InvalidInput
+                            && grow_udp_receive_buffer(&mut buf) =>
+                    {
+                        continue;
+                    }
+                    result => result.context("read VMess UDP datagram")?,
+                };
                 if count == 0 {
                     return Err(anyhow::anyhow!("VMess UDP tunnel closed"));
                 }
@@ -1339,8 +1347,7 @@ pub(super) async fn session_direct(
     } else {
         None
     };
-    let mut ipv4_buf = vec![0u8; 65535];
-    let mut ipv6_buf = vec![0u8; 65535];
+    let mut receive_buf = vec![0u8; UDP_MAX_DATAGRAM_SIZE];
     let mut destinations = DirectAddressCache::default();
     loop {
         tokio::select! {
@@ -1367,16 +1374,10 @@ pub(super) async fn session_direct(
                     }
                 }
             }
-            r = ipv4.recv_from(&mut ipv4_buf) => {
+            r = recv_direct_udp(&ipv4, ipv6.as_ref(), &mut receive_buf) => {
                 let (n, src) = r?;
                 reply_sink
-                    .send(&src.ip().to_string(), src.port(), &ipv4_buf[..n])
-                    .await?;
-            }
-            r = recv_optional_udp(ipv6.as_ref(), &mut ipv6_buf) => {
-                let (n, src) = r?;
-                reply_sink
-                    .send(&src.ip().to_string(), src.port(), &ipv6_buf[..n])
+                    .send(&src.ip().to_string(), src.port(), &receive_buf[..n])
                     .await?;
             }
             _ = tokio::time::sleep(idle_timeout) => {
@@ -1389,14 +1390,49 @@ pub(super) async fn session_direct(
     Ok(())
 }
 
-async fn recv_optional_udp(
-    socket: Option<&UdpSocket>,
+async fn recv_direct_udp(
+    ipv4: &UdpSocket,
+    ipv6: Option<&UdpSocket>,
     buffer: &mut [u8],
 ) -> Result<(usize, SocketAddr)> {
-    match socket {
-        Some(socket) => Ok(socket.recv_from(buffer).await?),
-        None => std::future::pending().await,
+    loop {
+        let socket = match ipv6 {
+            Some(ipv6) => tokio::select! {
+                ready = ipv4.readable() => {
+                    ready?;
+                    ipv4
+                }
+                ready = ipv6.readable() => {
+                    ready?;
+                    ipv6
+                }
+            },
+            None => {
+                ipv4.readable().await?;
+                ipv4
+            }
+        };
+        match socket.try_recv_from(buffer) {
+            Ok(received) => return Ok(received),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
     }
+}
+
+const UDP_INITIAL_RECEIVE_BUFFER_SIZE: usize = 2 * 1024;
+const UDP_MAX_DATAGRAM_SIZE: usize = u16::MAX as usize;
+
+fn grow_udp_receive_buffer(buffer: &mut Vec<u8>) -> bool {
+    if buffer.len() >= UDP_MAX_DATAGRAM_SIZE {
+        return false;
+    }
+    let next = buffer
+        .len()
+        .saturating_mul(2)
+        .clamp(UDP_INITIAL_RECEIVE_BUFFER_SIZE, UDP_MAX_DATAGRAM_SIZE);
+    buffer.resize(next, 0);
+    true
 }
 
 /// Per-destination Shadowsocks UDP crypto, keyed once per session.
@@ -2443,7 +2479,22 @@ async fn session_snell_v6(
 
 #[cfg(test)]
 mod snell_v5_quic_proxy_tests {
-    use super::{parse_snell_udp_reply, snell_v5_quic_proxy_wire};
+    use super::{
+        UDP_INITIAL_RECEIVE_BUFFER_SIZE, UDP_MAX_DATAGRAM_SIZE, grow_udp_receive_buffer,
+        parse_snell_udp_reply, snell_v5_quic_proxy_wire,
+    };
+
+    #[test]
+    fn udp_receive_buffer_grows_to_the_protocol_limit() {
+        let mut buffer = vec![0; UDP_INITIAL_RECEIVE_BUFFER_SIZE];
+        let mut sizes = Vec::new();
+        while grow_udp_receive_buffer(&mut buffer) {
+            sizes.push(buffer.len());
+        }
+
+        assert_eq!(sizes, [4096, 8192, 16384, 32768, 65535]);
+        assert_eq!(buffer.len(), UDP_MAX_DATAGRAM_SIZE);
+    }
 
     #[test]
     fn udp_over_tcp_rejects_malformed_replies() {

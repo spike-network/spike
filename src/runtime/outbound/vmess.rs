@@ -601,6 +601,7 @@ async fn dial_vmess_legacy_over_cmd(
         enc: Cfb128::new(&req_key, &req_iv),
         dec: Some(Cfb128::new(&resp_key, &resp_iv)),
         resp_header,
+        packet_mode: cmd == CMD_UDP,
         state: LegacyReadState::RespHeader {
             buf: [0u8; 4],
             filled: 0,
@@ -661,6 +662,7 @@ struct VmessStreamLegacy {
     enc: Cfb128,
     dec: Option<Cfb128>,
     resp_header: u8,
+    packet_mode: bool,
     state: LegacyReadState,
     read_buf: Vec<u8>,
     read_pos: usize,
@@ -672,17 +674,12 @@ struct VmessStreamLegacy {
 
 impl VmessStreamLegacy {
     fn finish_read(&mut self, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.read_pos < self.read_buf.len() {
-            let n = out.remaining().min(self.read_buf.len() - self.read_pos);
-            out.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
-            self.read_pos += n;
-            if self.read_pos == self.read_buf.len() {
-                self.read_buf.clear();
-                self.read_pos = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        Poll::Pending
+        copy_buffered_read(
+            &mut self.read_buf,
+            &mut self.read_pos,
+            self.packet_mode,
+            out,
+        )
     }
 
     /// Read exactly `want` bytes into `buf[filled..]`, applying the CFB
@@ -1137,6 +1134,40 @@ struct VmessStream {
     shutdown_state: ShutdownState,
 }
 
+fn copy_buffered_read(
+    read_buf: &mut Vec<u8>,
+    read_pos: &mut usize,
+    packet_mode: bool,
+    out: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    if *read_pos >= read_buf.len() {
+        return Poll::Pending;
+    }
+    if out.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+
+    let remaining = read_buf.len() - *read_pos;
+    if packet_mode && out.remaining() < remaining {
+        return Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "VMess UDP receive buffer is too small: {} < {remaining}",
+                out.remaining()
+            ),
+        )));
+    }
+
+    let count = out.remaining().min(remaining);
+    out.put_slice(&read_buf[*read_pos..*read_pos + count]);
+    *read_pos += count;
+    if *read_pos == read_buf.len() {
+        read_buf.clear();
+        *read_pos = 0;
+    }
+    Poll::Ready(Ok(()))
+}
+
 impl VmessStream {
     fn aead_nonce(count: u16, iv: &[u8; 16]) -> [u8; 12] {
         let mut nonce = [0u8; 12];
@@ -1559,10 +1590,12 @@ impl VmessStream {
         }
         loop {
             if self.read_pos < self.read_buf.len() {
-                let n = std::cmp::min(buf.remaining(), self.read_buf.len() - self.read_pos);
-                buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
-                self.read_pos += n;
-                return Poll::Ready(Ok(()));
+                return copy_buffered_read(
+                    &mut self.read_buf,
+                    &mut self.read_pos,
+                    self.packet_mode,
+                    buf,
+                );
             }
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
@@ -2149,6 +2182,37 @@ mod tests {
             decrypt_frames(&state.lock().unwrap().wire),
             vec![b"abc".to_vec(), b"abcdef".to_vec()]
         );
+    }
+
+    #[test]
+    fn udp_reads_preserve_datagram_frame_boundaries_during_buffer_growth() {
+        let (mut stream, _, _, _) = test_stream([], None, None);
+        stream.packet_mode = true;
+        stream.read_state = ReadState::ChunkLen {
+            buf: [0; 2],
+            filled: 0,
+        };
+        stream.read_buf = vec![0x5a; 4096];
+        let mut cx = test_context();
+        let mut small = [0u8; 2048];
+        let mut small_buf = ReadBuf::new(&mut small);
+
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_read(&mut cx, &mut small_buf)
+        else {
+            panic!("expected a small UDP receive buffer to be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(stream.read_pos, 0);
+        assert!(small_buf.filled().is_empty());
+
+        let mut full = [0u8; 4096];
+        let mut full_buf = ReadBuf::new(&mut full);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut full_buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(full_buf.filled(), &[0x5a; 4096]);
+        assert!(stream.read_buf.is_empty());
     }
 
     #[test]
