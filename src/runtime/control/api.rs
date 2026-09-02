@@ -473,16 +473,6 @@ fn control_request_authorized(request: &Request, password: &str) -> bool {
             .is_some_and(|value| {
                 crate::runtime::stats::api_key_authorized_value_pub(value, password)
             })
-        || (matches!(
-            request.uri().path(),
-            "/spike/events/stream" | "/spike/logs/stream"
-        ) && request
-            .uri()
-            .query()
-            .and_then(|query| query_param(query, "x-key").or_else(|| query_param(query, "X-Key")))
-            .is_some_and(|value| {
-                crate::runtime::stats::api_key_authorized_value_pub(value, password)
-            }))
 }
 
 fn control_response(mut response: Response) -> Response {
@@ -2473,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn query_credentials_are_limited_to_event_streams() {
+    fn query_credentials_are_rejected_for_every_endpoint() {
         let request = |uri| {
             axum::http::Request::builder()
                 .uri(uri)
@@ -2481,15 +2471,9 @@ mod tests {
                 .unwrap()
         };
 
-        assert!(control_request_authorized(
-            &request("/spike/events/stream?x-key=mock-secret"),
-            "mock-secret"
-        ));
-        assert!(control_request_authorized(
-            &request("/spike/logs/stream?X-Key=mock-secret"),
-            "mock-secret"
-        ));
         for uri in [
+            "/spike/events/stream?x-key=mock-secret",
+            "/spike/logs/stream?X-Key=mock-secret",
             "/spike/status?x-key=mock-secret",
             "/spike/reload?x-key=mock-secret",
             "/v1/policies?x-key=mock-secret",
