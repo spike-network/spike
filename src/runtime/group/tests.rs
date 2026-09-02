@@ -135,6 +135,62 @@ async fn compatible_probe_state_survives_engine_reload() {
 }
 
 #[tokio::test]
+async fn compatible_load_balance_affinity_survives_engine_reload() {
+    let previous = engine_from_profile(
+        "[Proxy]\n\
+             Keep = direct\n\
+             Remove = direct\n\
+             [Proxy Group]\n\
+             Balance = load-balance, Keep, Remove, persistent=true\n",
+    );
+    {
+        let mut state = previous.state.write().await;
+        let mut eviction = previous
+            .sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        insert_sticky_affinity(
+            &mut state.sticky,
+            &mut eviction,
+            "Balance\\0example.test".into(),
+            "Keep".into(),
+            2,
+            MAX_STICKY_AFFINITIES,
+        );
+        insert_sticky_affinity(
+            &mut state.sticky,
+            &mut eviction,
+            "Balance\\0removed.example.test".into(),
+            "Remove".into(),
+            1,
+            MAX_STICKY_AFFINITIES,
+        );
+    }
+
+    let current = engine_from_profile(
+        "[Proxy]\n\
+             Keep = direct\n\
+             New = direct\n\
+             [Proxy Group]\n\
+             balance = load-balance, New, Keep, persistent=true\n",
+    );
+    current
+        .inherit_compatible_group_state(previous.as_ref())
+        .await;
+
+    let state = current.state.read().await;
+    assert_eq!(
+        state
+            .sticky
+            .get("balance\\0example.test")
+            .map(|affinity| affinity.member.as_str()),
+        Some("Keep")
+    );
+    assert!(!state.sticky.contains_key("balance\\0removed.example.test"));
+    assert_eq!(state.sticky.len(), 1);
+}
+
+#[tokio::test]
 async fn automatic_group_runtime_state_survives_process_restart() {
     let source = "[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n";
     let previous = engine_from_profile(source);

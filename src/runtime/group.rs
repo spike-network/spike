@@ -552,6 +552,7 @@ impl PolicyEngine {
     pub(crate) async fn inherit_compatible_group_state(&self, previous: &PolicyEngine) {
         let previous_state = previous.state.read().await;
         let mut state = self.state.write().await;
+        let mut sticky_affinities = Vec::new();
 
         for group in self.table.groups.values() {
             let Some(previous_group) = previous.table.find_group(&group.name) else {
@@ -596,6 +597,23 @@ impl PolicyEngine {
                 previous_group,
                 group,
             );
+            if group.kind == GroupKind::LoadBalance && group.persistent && previous_group.persistent
+            {
+                let previous_prefix = format!("{}\\0", previous_group.name);
+                for (key, affinity) in &previous_state.sticky {
+                    let Some(host) = key.strip_prefix(&previous_prefix) else {
+                        continue;
+                    };
+                    let Some(member) = configured_group_member(group, &affinity.member) else {
+                        continue;
+                    };
+                    sticky_affinities.push((
+                        affinity.last_access.load(Ordering::Relaxed),
+                        format!("{}\\0{host}", group.name),
+                        member.to_string(),
+                    ));
+                }
+            }
             if group.kind == GroupKind::Smart {
                 let previous_prefix = format!("{}\0", previous_group.name.to_ascii_lowercase());
                 for (key, record) in &previous_state.smart_sites {
@@ -617,6 +635,25 @@ impl PolicyEngine {
                     );
                 }
             }
+        }
+
+        sticky_affinities.sort_unstable_by(|left, right| {
+            left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+        });
+        let mut sticky_eviction = self
+            .sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, key, member) in sticky_affinities {
+            let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
+            insert_sticky_affinity(
+                &mut state.sticky,
+                &mut sticky_eviction,
+                key,
+                member,
+                access,
+                MAX_STICKY_AFFINITIES,
+            );
         }
         drop(state);
         self.mark_group_runtime_dirty();
