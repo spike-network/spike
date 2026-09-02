@@ -1123,7 +1123,6 @@ jobs:
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto
-      SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - name: Check out repository
@@ -1141,6 +1140,8 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install fixed MTProto reference client
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           rm -rf -- "${SPIKE_INTEROP_TELETHON_ROOT}"
           install -d -m 0700 "${SPIKE_INTEROP_TELETHON_ROOT}"
@@ -1150,9 +1151,13 @@ jobs:
           test -f "${SPIKE_INTEROP_TELETHON_ROOT}/telethon/version.py"
 
       - name: Validate MTProto suite without listener startup
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
         run: cargo test --all-features --test interop_mtproto
 
       - name: Run MTProto reference suite
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
           cargo test --all-features --test interop_mtproto
           mtproto_reference_client_interoperates
@@ -1160,6 +1165,8 @@ jobs:
 
       - name: Remove MTProto reference client
         if: always()
+        env:
+          SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
         run: rm -rf -- "${SPIKE_INTEROP_TELETHON_ROOT}"
 
       - name: Upload MTProto logs
