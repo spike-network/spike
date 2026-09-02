@@ -18,9 +18,10 @@ name = "spike"
 path = "src/main.rs"
 
 [features]
-default = ["scripting"]
+default = ["jq-rewrite", "scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
 bench-internals = []
+jq-rewrite = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std"]
 scripting = ["dep:rquickjs"]
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
@@ -148,9 +149,9 @@ fancy-regex = "0.19"
 rquickjs = { version = "0.9", default-features = false, optional = true }
 croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-jaq-core = "3"
-jaq-json = "2"
-jaq-std = "3"
+jaq-core = { version = "3", optional = true }
+jaq-json = { version = "2", optional = true }
+jaq-std = { version = "3", optional = true }
 if-addrs = "0.15"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }

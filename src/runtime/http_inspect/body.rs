@@ -21,8 +21,13 @@ pub(crate) struct BodyReplace {
 
 #[derive(Debug, Clone)]
 pub(crate) enum BodyRewriteKind {
-    Regex { replacements: Vec<BodyReplace> },
-    Jq { expression: String },
+    Regex {
+        replacements: Vec<BodyReplace>,
+    },
+    #[cfg(feature = "jq-rewrite")]
+    Jq {
+        expression: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +91,7 @@ impl BodyRewriteRules {
                         }
                     }
                 }
+                #[cfg(feature = "jq-rewrite")]
                 BodyRewriteKind::Jq { expression } => match apply_jq(expression, &current) {
                     Ok(Some(next)) if next != current => {
                         current = next;
@@ -109,6 +115,7 @@ impl BodyRewriteRules {
     }
 }
 
+#[cfg(feature = "jq-rewrite")]
 fn apply_jq(expression: &str, body: &str) -> Result<Option<String>> {
     use jaq_core::load::{Arena, File, Loader};
     use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
@@ -180,11 +187,18 @@ fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
     }
     let url_pattern = compile_body_regex(rest[0])?;
     let kind = if kind_jq {
-        if rest.len() < 2 {
-            bail!("jq body rewrite requires an expression: `{line}`");
+        #[cfg(not(feature = "jq-rewrite"))]
+        {
+            bail!("jq body rewrite support is disabled in this build");
         }
-        BodyRewriteKind::Jq {
-            expression: rest[1..].join(" "),
+        #[cfg(feature = "jq-rewrite")]
+        {
+            if rest.len() < 2 {
+                bail!("jq body rewrite requires an expression: `{line}`");
+            }
+            BodyRewriteKind::Jq {
+                expression: rest[1..].join(" "),
+            }
         }
     } else {
         if rest.len() < 3 || (rest.len() - 1) % 2 != 0 {
@@ -227,6 +241,7 @@ mod tests {
         assert_eq!(body, b"see the Surge\nand more Surge");
     }
 
+    #[cfg(feature = "jq-rewrite")]
     #[test]
     fn skips_non_utf8_and_applies_jq() {
         let jq = BodyRewriteRules {
@@ -263,6 +278,7 @@ mod tests {
         assert_eq!(invalid, b"bb");
     }
 
+    #[cfg(feature = "jq-rewrite")]
     #[test]
     fn jq_keeps_original_body_when_output_is_empty() {
         let rules = BodyRewriteRules {
@@ -277,5 +293,17 @@ mod tests {
             &mut body
         ));
         assert_eq!(body, br#"{"foo":1}"#);
+    }
+
+    #[cfg(not(feature = "jq-rewrite"))]
+    #[test]
+    fn rejects_jq_rules_when_support_is_disabled() {
+        let error =
+            parse_body_rewrite(r"http-response-jq ^https://app.example.test/ .foo").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("jq body rewrite support is disabled")
+        );
     }
 }
