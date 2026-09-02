@@ -1,5 +1,7 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
+#[cfg(test)]
+mod h2_tests;
 mod origin_pool;
 
 use crate::runtime::ProxyAuth;
@@ -2620,7 +2622,7 @@ where
     let mut accepting = true;
     while accepting || !streams.is_empty() {
         tokio::select! {
-            request = connection.accept(), if accepting && streams.len() < MAX_MITM_H2_STREAMS => {
+            request = connection.accept(), if accepting => {
                 match request {
                     Some(request) => {
                         let (request, respond) = request.context("MITM HTTP/2 request")?;
