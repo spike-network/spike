@@ -8,6 +8,31 @@ use tokio::sync::OnceCell;
 
 pub(crate) type SessionCell<V> = Arc<OnceCell<Arc<V>>>;
 
+struct SessionEntry<V> {
+    cell: SessionCell<V>,
+    last_access: u64,
+}
+
+struct SessionEntries<K, V> {
+    values: HashMap<K, SessionEntry<V>>,
+    next_access: u64,
+}
+
+impl<K, V> SessionEntries<K, V> {
+    fn new() -> Self {
+        Self {
+            values: HashMap::new(),
+            next_access: 0,
+        }
+    }
+
+    fn access_sequence(&mut self) -> u64 {
+        let sequence = self.next_access;
+        self.next_access = self.next_access.saturating_add(1);
+        sequence
+    }
+}
+
 pub(crate) struct SessionInvalidationGuard<'a, K, V>
 where
     K: Clone + Eq + Hash,
@@ -40,7 +65,7 @@ where
 
 pub(crate) struct SessionCache<K, V> {
     capacity: usize,
-    entries: Mutex<HashMap<K, SessionCell<V>>>,
+    entries: Mutex<SessionEntries<K, V>>,
     telemetry: &'static super::pool_metrics::PoolTelemetry,
 }
 
@@ -59,15 +84,19 @@ where
         assert!(capacity > 0, "QUIC session cache must not be empty");
         Self {
             capacity,
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(SessionEntries::new()),
             telemetry,
         }
     }
 
-    fn sync_current(&self, entries: &HashMap<K, SessionCell<V>>) {
+    fn sync_current(&self, entries: &SessionEntries<K, V>) {
         self.telemetry.set_cache_current(
-            entries.len(),
-            entries.values().filter(|cell| cell.get().is_some()).count(),
+            entries.values.len(),
+            entries
+                .values
+                .values()
+                .filter(|entry| entry.cell.get().is_some())
+                .count(),
         );
     }
 
@@ -82,23 +111,37 @@ where
     {
         let cell = {
             let mut entries = self.entries.lock().unwrap();
-            if let Some(cell) = entries.get(&key) {
-                if cell.get().is_some() {
+            let access = entries.access_sequence();
+            if let Some(entry) = entries.values.get_mut(&key) {
+                entry.last_access = access;
+                if entry.cell.get().is_some() {
                     self.telemetry.record_reuse();
                 } else {
                     self.telemetry.record_miss();
                 }
-                Arc::clone(cell)
+                Arc::clone(&entry.cell)
             } else {
                 self.telemetry.record_miss();
-                if entries.len() >= self.capacity
-                    && let Some(evicted) = entries.keys().next().cloned()
+                if entries.values.len() >= self.capacity
+                    && let Some(evicted) = entries
+                        .values
+                        .iter()
+                        .min_by_key(|(_, entry)| {
+                            (Arc::strong_count(&entry.cell) > 1, entry.last_access)
+                        })
+                        .map(|(candidate, _)| candidate.clone())
                 {
-                    entries.remove(&evicted);
+                    entries.values.remove(&evicted);
                     self.telemetry.record_eviction();
                 }
                 let cell = Arc::new(OnceCell::new());
-                entries.insert(key, Arc::clone(&cell));
+                entries.values.insert(
+                    key,
+                    SessionEntry {
+                        cell: Arc::clone(&cell),
+                        last_access: access,
+                    },
+                );
                 self.sync_current(&entries);
                 cell
             }
@@ -125,7 +168,14 @@ where
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<(SessionCell<V>, Arc<V>)> {
-        let cell = Arc::clone(self.entries.lock().unwrap().get(key)?);
+        let cell = {
+            let mut entries = self.entries.lock().unwrap();
+            let access = entries.access_sequence();
+            let entry = entries.values.get_mut(key)?;
+            entry.cell.get()?;
+            entry.last_access = access;
+            Arc::clone(&entry.cell)
+        };
         let value = Arc::clone(cell.get()?);
         self.telemetry.record_reuse();
         Some((cell, value))
@@ -134,10 +184,11 @@ where
     pub(crate) fn remove_if(&self, key: &K, expected: &SessionCell<V>) {
         let mut entries = self.entries.lock().unwrap();
         if entries
+            .values
             .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, expected))
+            .is_some_and(|current| Arc::ptr_eq(&current.cell, expected))
         {
-            entries.remove(key);
+            entries.values.remove(key);
             self.telemetry.record_rebuild();
             self.sync_current(&entries);
         }
@@ -158,13 +209,13 @@ where
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
         let mut entries = self.entries.lock().unwrap();
-        entries.retain(|key, _| keep(key));
+        entries.values.retain(|key, _| keep(key));
         self.sync_current(&entries);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock().unwrap().values.len()
     }
 }
 
@@ -222,11 +273,14 @@ mod tests {
             .get_or_try_init(2, || async { Ok::<_, ()>(Arc::new(2)) })
             .await
             .unwrap();
+        assert!(cache.get(&1).is_some(), "key 1 should become most recent");
         cache
             .get_or_try_init(3, || async { Ok::<_, ()>(Arc::new(3)) })
             .await
             .unwrap();
         assert_eq!(cache.len(), 2);
+        assert!(cache.get(&1).is_some(), "recent key must remain cached");
+        assert!(cache.get(&2).is_none(), "least-recent key must be evicted");
         cache.retain(|key| *key == 3);
         assert_eq!(cache.len(), 1);
     }
