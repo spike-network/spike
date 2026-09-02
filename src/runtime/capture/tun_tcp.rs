@@ -2811,6 +2811,57 @@ impl TunPacketIngress<'_> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const TUN_IO_MAX_RETRIES: u32 = 16;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TUN_IO_RETRY_MAX_DELAY: Duration = Duration::from_millis(250);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct TunIoRetry {
+    consecutive_failures: u32,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl TunIoRetry {
+    fn ready(&mut self, now: tokio::time::Instant) -> bool {
+        if self.retry_at.is_some_and(|retry_at| retry_at <= now) {
+            self.retry_at = None;
+        }
+        self.retry_at.is_none()
+    }
+
+    fn retry_at(&self) -> Option<tokio::time::Instant> {
+        self.retry_at
+    }
+
+    fn defer(&mut self, error: &io::Error) -> Option<(u32, Duration)> {
+        if !is_transient_tun_io_error(error) || self.consecutive_failures >= TUN_IO_MAX_RETRIES {
+            return None;
+        }
+        let shift = self.consecutive_failures.min(7);
+        let delay = Duration::from_millis(2_u64 << shift).min(TUN_IO_RETRY_MAX_DELAY);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.retry_at = Some(tokio::time::Instant::now() + delay);
+        Some((self.consecutive_failures, delay))
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_at = None;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_transient_tun_io_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINTR) | Some(libc::ENOBUFS) | Some(libc::ENOMEM) | Some(libc::EIO)
+        )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
@@ -2841,6 +2892,8 @@ async fn run_tun_driver(
     let mut egress_scheduler = TunEgressScheduler::default();
     let mut ipv4_fragments = Ipv4FragmentReassembler::default();
     let mut ipv6_fragments = Ipv6FragmentReassembler::default();
+    let mut read_retry = TunIoRetry::default();
+    let mut write_retry = TunIoRetry::default();
     let driver_sleep = tokio::time::sleep(MAX_DRIVER_SLEEP);
     tokio::pin!(driver_sleep);
     tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
@@ -2895,9 +2948,17 @@ async fn run_tun_driver(
             Some(TunEgressClass::Tcp) => pending_fifo_outbound.as_ref(),
             None => None,
         };
-        driver_sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + delay);
+        let now = tokio::time::Instant::now();
+        let read_ready = read_retry.ready(now);
+        let write_ready = write_retry.ready(now);
+        let mut wake_at = now + delay;
+        if let Some(retry_at) = read_retry.retry_at() {
+            wake_at = wake_at.min(retry_at);
+        }
+        if let Some(retry_at) = write_retry.retry_at() {
+            wake_at = wake_at.min(retry_at);
+        }
+        driver_sleep.as_mut().reset(wake_at);
 
         tokio::select! {
             biased;
@@ -2912,7 +2973,7 @@ async fn run_tun_driver(
                     Some(DriverCommand::Shutdown) | None => break,
                 }
             }
-            readiness = device.writable(), if outbound.is_some() => {
+            readiness = device.writable(), if outbound.is_some() && write_ready => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
                 let frame = framing.encode(packet).context("encode TUN packet frame")?;
                 let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
@@ -2928,12 +2989,25 @@ async fn run_tun_driver(
                             }
                         }
                         egress_scheduler.record_sent(class);
+                        write_retry.reset();
                     }
                     Ok(Ok(written)) => bail!(
                         "short {platform} TUN frame write: wrote {written} of {} bytes",
                         frame.len()
                     ),
-                    Ok(Err(error)) => return Err(error).with_context(|| format!("write {platform} TUN packet")),
+                    Ok(Err(error)) => {
+                        let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
+                            return Err(error).with_context(|| format!("write {platform} TUN packet"));
+                        };
+                        tracing::warn!(
+                            interface = %interface_name,
+                            platform,
+                            %error,
+                            attempt,
+                            retry_delay_ms = retry_delay.as_millis(),
+                            "transient TUN write error; retrying"
+                        );
+                    }
                     Err(_) => {}
                 }
             }
@@ -2944,7 +3018,7 @@ async fn run_tun_driver(
                     None => udp_outbound_open = false,
                 }
             }
-            readiness = device.readable(), if can_read => {
+            readiness = device.readable(), if can_read && read_ready => {
                 let mut readiness = readiness.with_context(|| format!("wait for {platform} TUN packet"))?;
                 match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
                     Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
@@ -2962,8 +3036,21 @@ async fn run_tun_driver(
                             accepting,
                         }
                         .enqueue(packet.to_vec())?;
+                        read_retry.reset();
                     }
-                    Ok(Err(error)) => return Err(error).with_context(|| format!("read {platform} TUN packet")),
+                    Ok(Err(error)) => {
+                        let Some((attempt, retry_delay)) = read_retry.defer(&error) else {
+                            return Err(error).with_context(|| format!("read {platform} TUN packet"));
+                        };
+                        tracing::warn!(
+                            interface = %interface_name,
+                            platform,
+                            %error,
+                            attempt,
+                            retry_delay_ms = retry_delay.as_millis(),
+                            "transient TUN read error; retrying"
+                        );
+                    }
                     Err(_) => {}
                 }
             }
@@ -2978,6 +3065,29 @@ async fn run_tun_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_io_retry_is_bounded_and_resets_after_success() {
+        let mut retry = TunIoRetry::default();
+        let transient = io::Error::from_raw_os_error(libc::ENOBUFS);
+        let mut previous_delay = Duration::ZERO;
+        for expected_attempt in 1..=TUN_IO_MAX_RETRIES {
+            let (attempt, delay) = retry.defer(&transient).unwrap();
+            assert_eq!(attempt, expected_attempt);
+            assert!(delay >= previous_delay);
+            assert!(delay <= TUN_IO_RETRY_MAX_DELAY);
+            previous_delay = delay;
+        }
+        assert!(retry.defer(&transient).is_none());
+
+        retry.reset();
+        assert_eq!(retry.defer(&transient).unwrap().0, 1);
+        assert!(
+            retry
+                .defer(&io::Error::from_raw_os_error(libc::EPERM))
+                .is_none()
+        );
+    }
 
     fn tcp_packet(flags: u8) -> Vec<u8> {
         let mut packet = vec![0u8; 40];
