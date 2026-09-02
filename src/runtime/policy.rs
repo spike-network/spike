@@ -301,7 +301,7 @@ impl LeafPolicy {
     ) -> crate::runtime::outbound::DialOptions {
         base.with_interface(self.interface.or(base.interface))
             .with_ip_version(self.ip_version)
-            .with_tcp_settings(self.tfo, self.tos)
+            .with_socket_settings(self.tfo, self.tos)
             .with_ecn(self.ecn)
     }
 }

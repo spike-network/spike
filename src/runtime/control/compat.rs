@@ -1519,7 +1519,7 @@ fn proxy_parameter_classification(
         ),
         "tos" => classified(
             CapabilityStatus::Active,
-            "sets the IPv4 TOS or IPv6 traffic-class byte on physical TCP sockets",
+            "sets the IPv4 TOS or IPv6 traffic-class byte on physical TCP and UDP sockets",
         ),
         "ecn"
             if matches!(

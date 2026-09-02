@@ -759,7 +759,7 @@ fn ip_version_parameter_is_compiled_per_policy() {
 }
 
 #[test]
-fn tcp_socket_parameters_are_compiled() {
+fn socket_parameters_are_compiled() {
     let leaf = leaf_from_proxy_body("direct, tfo=true, tos=0xb8").unwrap();
     assert!(leaf.tfo);
     assert_eq!(leaf.tos, Some(184));

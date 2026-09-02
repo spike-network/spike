@@ -457,7 +457,13 @@ impl DialOptions {
         self
     }
 
-    pub fn with_tcp_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
+    pub fn with_tcp_settings(self, tfo: bool, tos: Option<u8>) -> Self {
+        self.with_socket_settings(tfo, tos)
+    }
+
+    /// Apply settings shared by physical sockets. TFO affects only TCP;
+    /// traffic class applies to both TCP and UDP.
+    pub fn with_socket_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
         self.tfo = tfo;
         self.tos = tos;
         self
@@ -824,6 +830,14 @@ pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::
         .set_nonblocking(true)
         .context("set UDP socket nonblocking")?;
     bind_socket_interface(&socket, ipv6, opts.interface)?;
+    if let Some(tos) = opts.tos {
+        set_socket_tos(&socket, ipv6, tos).map_err(|error| {
+            anyhow::anyhow!(
+                "set UDP {} traffic class to {tos}: {error}",
+                if ipv6 { "IPv6" } else { "IPv4" }
+            )
+        })?;
+    }
     let bind = if ipv6 {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -2621,6 +2635,28 @@ mod parse_tests {
 
         let fallback = InterfaceBinding::new(missing, true, false).unwrap();
         bind_udp_socket_std(false, DialOptions::default().with_interface(Some(fallback))).unwrap();
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "illumos"
+    ))]
+    #[test]
+    fn udp_socket_applies_tos() {
+        let socket = bind_udp_socket_std(
+            false,
+            DialOptions::default().with_socket_settings(false, Some(0xb8)),
+        )
+        .unwrap();
+        assert_eq!(socket2::SockRef::from(&socket).tos_v4().unwrap(), 0xb8);
     }
 
     #[test]
