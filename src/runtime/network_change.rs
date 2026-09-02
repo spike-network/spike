@@ -240,8 +240,24 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     if bound < 0 {
         return Err(io::Error::last_os_error()).context("bind route netlink socket");
     }
+    let receive_buffer_bytes: libc::c_int = 256 * 1024;
+    if unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const receive_buffer_bytes).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        tracing::warn!(
+            error = %io::Error::last_os_error(),
+            "failed to enlarge route netlink receive buffer"
+        );
+    }
     let fd = AsyncFd::new(fd).context("register route netlink socket")?;
-    let mut buffer = [0_u8; 16 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     let mut path_fingerprint = initial_path_fingerprint("netlink");
 
     loop {
@@ -353,6 +369,14 @@ async fn wait_for_path_change(
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 ready.clear_ready();
             }
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                ready.clear_ready();
+                tracing::warn!(
+                    %error,
+                    "route netlink receive queue overflowed; resynchronizing network path state"
+                );
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
     }
@@ -365,12 +389,21 @@ fn recv_events(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<boo
             fd,
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            libc::MSG_DONTWAIT,
+            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
         )
     };
     if received >= 0 {
+        let received = received as usize;
+        if received > buffer.len() {
+            tracing::warn!(
+                received_bytes = received,
+                buffer_bytes = buffer.len(),
+                "route netlink datagram was truncated; resynchronizing network path state"
+            );
+            return Ok(true);
+        }
         Ok(batch_changes_outbound_path(
-            &buffer[..received as usize],
+            &buffer[..received],
             &default_interface_indices(),
         ))
     } else {
