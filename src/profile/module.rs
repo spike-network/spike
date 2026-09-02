@@ -50,6 +50,7 @@ pub(crate) fn apply_profile_modules_with_installs(
         .unwrap_or_else(|| PathBuf::from("."));
     let base_canonical = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
     let mut total_bytes = 0usize;
+    let mut prepend_offsets = BTreeMap::new();
 
     // The enable list is an input-control surface, not part of the effective
     // Surge profile consumed by runtime validators/builders.
@@ -101,7 +102,7 @@ pub(crate) fn apply_profile_modules_with_installs(
         )
         .map_err(|error| module_parse_error(&module_path, error))?;
         validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
-        merge_module(&mut profile, module)?;
+        merge_module_with_offsets(&mut profile, module, &mut prepend_offsets)?;
     }
 
     Ok(profile)
@@ -535,12 +536,21 @@ fn section_error(section: &Section, message: impl Into<String>) -> ParseError {
     }
 }
 
+#[cfg(test)]
 fn merge_module(profile: &mut Profile, module: Profile) -> Result<(), ParseError> {
+    merge_module_with_offsets(profile, module, &mut BTreeMap::new())
+}
+
+fn merge_module_with_offsets(
+    profile: &mut Profile,
+    module: Profile,
+    prepend_offsets: &mut BTreeMap<(String, Option<String>), usize>,
+) -> Result<(), ParseError> {
     for section in module.sections {
         if is_key_value_merge_section(&section) {
             merge_key_value_section(profile, section)?;
         } else {
-            prepend_section_entries(profile, section);
+            prepend_section_entries(profile, section, prepend_offsets);
         }
     }
     Ok(())
@@ -615,11 +625,22 @@ fn merge_key_value_section(
     Ok(())
 }
 
-fn prepend_section_entries(profile: &mut Profile, module_section: Section) {
+fn prepend_section_entries(
+    profile: &mut Profile,
+    module_section: Section,
+    prepend_offsets: &mut BTreeMap<(String, Option<String>), usize>,
+) {
+    let key = (
+        normalize_section_name(&module_section.name).to_ascii_lowercase(),
+        module_section.arg.clone(),
+    );
+    let offset = prepend_offsets.entry(key).or_default();
     let target = ensure_section(profile, &module_section);
-    let mut entries = module_section.entries;
-    entries.extend(target.entries.clone());
-    target.entries = entries;
+    let added = module_section.entries.len();
+    target
+        .entries
+        .splice(*offset..*offset, module_section.entries);
+    *offset += added;
 }
 
 fn ensure_section<'a>(profile: &'a mut Profile, section: &Section) -> &'a mut Section {
@@ -861,6 +882,43 @@ mod tests {
         assert_eq!(
             list_values(&applied, "Rule"),
             vec!["DOMAIN,blocked.example.test,REJECT", "FINAL,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn multiple_modules_prepend_in_declaration_order() {
+        let options = ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        };
+        let mut profile = parse_str(
+            "[General]\nloglevel = notify\n[Rule]\nFINAL,DIRECT\n",
+            &options,
+        )
+        .unwrap();
+        let first = parse_str(
+            "[General]\nloglevel = info\n[Rule]\nDOMAIN,first.example.test,REJECT\n",
+            &options,
+        )
+        .unwrap();
+        let second = parse_str(
+            "[General]\nloglevel = debug\n[Rule]\nDOMAIN,second.example.test,REJECT\n",
+            &options,
+        )
+        .unwrap();
+        let mut prepend_offsets = BTreeMap::new();
+
+        merge_module_with_offsets(&mut profile, first, &mut prepend_offsets).unwrap();
+        merge_module_with_offsets(&mut profile, second, &mut prepend_offsets).unwrap();
+
+        assert_eq!(key_value(&profile, "General", "loglevel"), "debug");
+        assert_eq!(
+            list_values(&profile, "Rule"),
+            vec![
+                "DOMAIN,first.example.test,REJECT",
+                "DOMAIN,second.example.test,REJECT",
+                "FINAL,DIRECT"
+            ]
         );
     }
 
