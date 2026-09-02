@@ -18,9 +18,10 @@ name = "spike"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
 bench-internals = []
+scripting = ["dep:rquickjs"]
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]
@@ -144,7 +145,7 @@ arc-swap = "1"
 notify = "8"
 regex = "1"
 fancy-regex = "0.19"
-rquickjs = { version = "0.9", default-features = false }
+rquickjs = { version = "0.9", default-features = false, optional = true }
 croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 jaq-core = "3"

@@ -955,6 +955,7 @@ impl ControlPlane {
         }
     }
 
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub(crate) async fn call_surge_http_api(
         &self,
         method: &str,
@@ -1178,6 +1179,7 @@ impl ControlPlane {
         }
     }
 
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     fn spike_feature_enabled(&self, name: &str) -> Option<bool> {
         let snap = self.current();
         match name {
@@ -1201,6 +1203,7 @@ impl ControlPlane {
         }
     }
 
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     fn spike_feature_value(&self, name: &str) -> Result<Value> {
         let Some(enabled) = self.spike_feature_enabled(name) else {
             bail!("unsupported $httpAPI feature `{name}`");

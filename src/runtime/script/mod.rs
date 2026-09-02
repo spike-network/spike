@@ -1,8 +1,15 @@
 //! Bounded JavaScript scripting compatible with the public Surge script surface.
 
+#[cfg(feature = "scripting")]
 mod engine;
+#[cfg(not(feature = "scripting"))]
+#[path = "engine_disabled.rs"]
+mod engine;
+#[cfg(feature = "scripting")]
 mod http_client;
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod parse;
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod store;
 
 use crate::profile::Profile;
@@ -19,6 +26,7 @@ pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_i
 pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
 pub(crate) use store::ScriptStore;
 
+#[cfg(feature = "scripting")]
 pub(super) const MAX_BINARY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -61,6 +69,14 @@ impl ScriptRuntime {
         fetch_policy: &RemoteFetchPolicy,
         generation: u64,
     ) -> Result<Arc<Self>> {
+        #[cfg(not(feature = "scripting"))]
+        if profile.sections.iter().any(|section| {
+            (section.name.eq_ignore_ascii_case("Script")
+                || section.name.eq_ignore_ascii_case("Scripting"))
+                && !section.entries.is_empty()
+        }) {
+            bail!("JavaScript scripting support is disabled in this build");
+        }
         let scripts = load_scripts(profile, base_dir, cache_opts, fetch_policy).await?;
         Ok(Arc::new(Self::new(scripts, store, generation)))
     }

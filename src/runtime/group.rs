@@ -2514,6 +2514,7 @@ impl PolicyEngine {
         .await
     }
 
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub(crate) async fn dial_temporary_leaf(
         self: &Arc<Self>,
         leaf: &LeafPolicy,

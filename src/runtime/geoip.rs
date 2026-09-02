@@ -54,6 +54,7 @@ impl GeoDb {
     }
 
     /// Autonomous System organization for `$utils.ipaso`.
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub fn aso(&self, ip: IpAddr) -> Option<String> {
         let reader = self.reader.as_ref()?;
         if let Ok(result) = reader.lookup(ip)

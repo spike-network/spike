@@ -1,0 +1,112 @@
+//! Build-time stub for deployments that do not include JavaScript scripting.
+
+#![allow(dead_code)]
+
+use super::parse::{ScriptDefinition, ScriptKind};
+use super::store::ScriptStore;
+use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::geoip::GeoDb;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::router::{RequestMeta, Router};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptInput {
+    pub trigger: Option<String>,
+    pub request: Option<Value>,
+    pub response: Option<Value>,
+    pub domain: Option<String>,
+    pub event: Option<Value>,
+    pub cronexp: Option<String>,
+    pub intent: Option<Value>,
+    pub input: Option<Value>,
+    pub allow_notification: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScriptOutput {
+    pub value: Value,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScriptRuntime {
+    scripts: Arc<Vec<ScriptDefinition>>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ScriptRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScriptRuntime")
+            .field("scripts", &self.scripts.len())
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl ScriptRuntime {
+    pub(crate) fn new(
+        scripts: Vec<ScriptDefinition>,
+        _store: Arc<ScriptStore>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            scripts: Arc::new(scripts),
+            generation,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach(
+        &self,
+        _router: Arc<Router>,
+        _engine: Arc<PolicyEngine>,
+        _dns: Arc<DnsResolver>,
+        _geoip: Arc<GeoDb>,
+        _events: Arc<RuntimeEventLog>,
+        _control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+    ) {
+    }
+
+    pub(crate) fn definitions(&self) -> &[ScriptDefinition] {
+        &self.scripts
+    }
+
+    pub(crate) fn rewrite_enabled(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Option<&ScriptDefinition> {
+        self.scripts
+            .iter()
+            .find(|script| script.name.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn first_matching(&self, kind: ScriptKind, url: &str) -> Option<&ScriptDefinition> {
+        self.scripts
+            .iter()
+            .find(|script| script.kind == kind && script.matches_url(url))
+    }
+
+    pub(crate) fn evaluate_rule_blocking(&self, _name: &str, _meta: &RequestMeta) -> Option<bool> {
+        None
+    }
+
+    pub(crate) async fn evaluate(
+        &self,
+        _script: &ScriptDefinition,
+        _input: ScriptInput,
+    ) -> Result<ScriptOutput> {
+        bail!("JavaScript scripting support is disabled in this build")
+    }
+}
+
+static SESSION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request_id() -> String {
+    format!("s{:x}", SESSION.fetch_add(1, Ordering::Relaxed))
+}

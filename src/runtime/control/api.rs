@@ -536,6 +536,7 @@ fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'sta
     serde_json::from_slice(body).map_err(|_| "invalid JSON body")
 }
 
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(super) fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
     match path.split_once('?') {
         Some((path, query)) => (path, Some(query)),
@@ -543,6 +544,7 @@ pub(super) fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(super) fn normalize_surge_http_api_route(route: &str) -> &str {
     route
         .strip_prefix("/v1")
@@ -591,6 +593,7 @@ fn decode_query_component(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(super) fn http_api_param(
     body: &Value,
     query: &BTreeMap<String, String>,

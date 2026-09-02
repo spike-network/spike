@@ -78,6 +78,7 @@ fn resolved_policy_from_detail(
     }
 }
 
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(crate) async fn resolve_policy_meta(
     general: &GeneralSettings,
     router: &Router,
