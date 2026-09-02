@@ -1,8 +1,53 @@
 //! Shared cleanup helpers for the Linux transparent UDP session tables.
 
+use crate::runtime::group::UdpGroupChoice;
+use crate::runtime::udp_relay::UDP_ROUTE_CACHE_TTL;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransparentUdpRouteIdentity {
+    pub(crate) revision: u64,
+    pub(crate) policy: String,
+    pub(crate) leaf_name: String,
+    pub(crate) leaf_generation: u64,
+    pub(crate) smart_group: Option<String>,
+    pub(crate) smart_target_host: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TransparentUdpRouteState {
+    pub(crate) identity: TransparentUdpRouteIdentity,
+    pub(crate) root_generation: u64,
+    pub(crate) group_choices: Vec<UdpGroupChoice>,
+    pub(crate) host: String,
+    pub(crate) protocol: &'static str,
+    pub(crate) resolved_at: Instant,
+}
+
+impl TransparentUdpRouteState {
+    pub(crate) fn is_fresh(&self, revision: u64, root_generation: u64) -> bool {
+        self.identity.revision == revision
+            && self.root_generation == root_generation
+            && self.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL
+    }
+
+    pub(crate) fn leaf_is_current(
+        &self,
+        revision: u64,
+        policy: &str,
+        root_generation: u64,
+    ) -> bool {
+        self.identity.revision == revision
+            && self.identity.policy.eq_ignore_ascii_case(policy)
+            && self.root_generation == root_generation
+    }
+
+    pub(crate) fn same_transport(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
 
 pub(crate) const CLOSED_SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -50,7 +95,63 @@ pub(crate) fn prune_closed_sessions<K, V>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::group::policy_identity_key;
     use std::cell::Cell;
+
+    fn route_state() -> TransparentUdpRouteState {
+        TransparentUdpRouteState {
+            identity: TransparentUdpRouteIdentity {
+                revision: 7,
+                policy: "G".into(),
+                leaf_name: "DIRECT".into(),
+                leaf_generation: 3,
+                smart_group: None,
+                smart_target_host: None,
+            },
+            root_generation: 11,
+            group_choices: Vec::new(),
+            host: "example.com".into(),
+            protocol: "UDP",
+            resolved_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn route_reuses_leaf_until_revision_or_generation_changes() {
+        let mut route = route_state();
+        assert!(route.is_fresh(7, 11));
+        assert!(route.leaf_is_current(7, "G", 11));
+
+        route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+        assert!(!route.is_fresh(7, 11));
+        assert!(
+            route.leaf_is_current(7, "G", 11),
+            "rule TTL must not advance a sticky group cursor"
+        );
+        assert!(!route.leaf_is_current(8, "G", 11));
+        assert!(!route.leaf_is_current(7, "G", 12));
+        assert!(!route.leaf_is_current(7, "Other", 11));
+
+        let mut changed_root = route_state();
+        changed_root.root_generation = 12;
+        assert!(route.same_transport(&changed_root));
+
+        let mut changed_leaf = route_state();
+        changed_leaf.identity.leaf_generation = 4;
+        assert!(!route.same_transport(&changed_leaf));
+
+        let mut changed_smart_context = route_state();
+        changed_smart_context.identity.smart_group = Some("Adaptive".into());
+        changed_smart_context.identity.smart_target_host = Some("example.com".into());
+        assert!(!route.same_transport(&changed_smart_context));
+
+        let mut mixed_case = route_state();
+        mixed_case.identity.policy = policy_identity_key("MixedCaseGroup");
+        let first_packet_key = mixed_case.identity.policy.clone();
+        mixed_case.identity.policy = policy_identity_key("mIXEDcASEgROUP");
+        assert_eq!(mixed_case.identity.policy, first_packet_key);
+        assert!(mixed_case.leaf_is_current(7, "MIXEDCASEGROUP", 11));
+    }
 
     #[derive(Debug)]
     struct TestSession {
