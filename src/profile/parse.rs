@@ -6,8 +6,12 @@ use crate::profile::ast::{
 use crate::profile::comment::{is_full_line_comment, split_requirement, strip_inline_comment};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+pub(crate) const MAX_PROFILE_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROFILE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parser options.
 #[derive(Debug, Clone)]
@@ -84,6 +88,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
         resolve_remote_includes: false,
+        expanded_bytes: 0,
     };
     ctx.parse_document(input, &fake, 0, None, None)
 }
@@ -91,7 +96,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
 /// Parse a profile file from disk.
 pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Profile, ParseError> {
     let path = path.as_ref();
-    let text = fs::read_to_string(path)?;
+    let text = read_bounded_text(path, MAX_PROFILE_DOCUMENT_BYTES)?;
     let base = options
         .base_dir
         .clone()
@@ -106,6 +111,7 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Prof
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
         resolve_remote_includes: false,
+        expanded_bytes: 0,
     };
     // Seed the cycle-detection stack with the entry file
     if let Ok(canon) = path.canonicalize() {
@@ -121,7 +127,7 @@ pub(crate) fn parse_file_with_remote_includes(
     options: &ParseOptions,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
 ) -> Result<Profile, ParseError> {
-    let text = fs::read_to_string(path)?;
+    let text = read_bounded_text(path, MAX_PROFILE_DOCUMENT_BYTES)?;
     let base = options
         .base_dir
         .clone()
@@ -136,6 +142,7 @@ pub(crate) fn parse_file_with_remote_includes(
         stack: HashSet::new(),
         remote_includes,
         resolve_remote_includes: true,
+        expanded_bytes: 0,
     };
     if let Ok(canonical) = path.canonicalize() {
         ctx.stack.insert(IncludeIdentity::Local(canonical));
@@ -152,6 +159,7 @@ struct Context {
     stack: HashSet<IncludeIdentity>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
     resolve_remote_includes: bool,
+    expanded_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +199,24 @@ impl Context {
         remote_parent: Option<&str>,
         include_section: Option<&IncludeSection>,
     ) -> Result<Profile, ParseError> {
+        if input.len() > MAX_PROFILE_DOCUMENT_BYTES {
+            return Err(ParseError::at(
+                file,
+                1,
+                format!("profile document exceeds {MAX_PROFILE_DOCUMENT_BYTES} bytes"),
+            ));
+        }
+        self.expanded_bytes = self
+            .expanded_bytes
+            .checked_add(input.len())
+            .ok_or_else(|| ParseError::at(file, 1, "expanded profile size overflow"))?;
+        if self.expanded_bytes > MAX_PROFILE_EXPANDED_BYTES {
+            return Err(ParseError::at(
+                file,
+                1,
+                format!("expanded profile exceeds {MAX_PROFILE_EXPANDED_BYTES} bytes"),
+            ));
+        }
         let mut profile = Profile {
             path: None,
             meta: Vec::new(),
@@ -442,7 +468,7 @@ impl Context {
                 ));
             }
 
-            let text = fs::read_to_string(&resolved)?;
+            let text = read_bounded_text(&resolved, MAX_PROFILE_DOCUMENT_BYTES)?;
             self.stack.insert(identity.clone());
             self.expanded.push(resolved.clone());
 
@@ -459,6 +485,20 @@ impl Context {
         }
         Ok(())
     }
+}
+
+pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let mut text = String::with_capacity(max_bytes.min(64 * 1024));
+    fs::File::open(path)?
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_string(&mut text)?;
+    if text.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("input exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(text)
 }
 
 fn record_include(section: &mut Section, path: &str, site: IncludeSite<'_>) {
@@ -720,6 +760,15 @@ mod tests {
         ));
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn rejects_oversized_profile_before_parsing() {
+        let path = temp_profile(&"x".repeat(MAX_PROFILE_DOCUMENT_BYTES + 1));
+        let error = parse_file(&path, &ParseOptions::default()).unwrap_err();
+        fs::remove_file(path).unwrap();
+
+        assert!(error.to_string().contains("input exceeds 8388608 bytes"));
     }
 
     #[test]

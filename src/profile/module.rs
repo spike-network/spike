@@ -8,10 +8,11 @@
 //! from the Profile directory.
 
 use crate::profile::ast::{Entry, Meta, Profile, Section};
-use crate::profile::parse::{ParseError, ParseOptions, parse_str};
+use crate::profile::parse::{ParseError, ParseOptions, parse_str, read_bounded_text};
 use crate::profile::rule_schema::parse_rule_line;
 use crate::profile::{classify_section, normalize_section_name, split_rule_csv};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -59,21 +60,15 @@ pub(crate) fn apply_profile_modules_with_installs(
     for reference in references {
         let module_path =
             resolve_module_path(&base_dir, &base_canonical, installed_dir, &reference)?;
-        let text = fs::read_to_string(&module_path).map_err(|error| ParseError::At {
-            file: reference.file_display(),
-            line: reference.line,
-            message: format!("failed to read module {}: {error}", module_path.display()),
-        })?;
+        let text =
+            read_bounded_text(&module_path, MAX_MODULE_BYTES).map_err(|error| ParseError::At {
+                file: reference.file_display(),
+                line: reference.line,
+                message: format!("failed to read module {}: {error}", module_path.display()),
+            })?;
         total_bytes = total_bytes
             .checked_add(text.len())
             .ok_or_else(|| ParseError::Message("module total size overflow".to_string()))?;
-        if text.len() > MAX_MODULE_BYTES {
-            return Err(ParseError::At {
-                file: module_path.display().to_string(),
-                line: 1,
-                message: format!("module exceeds {MAX_MODULE_BYTES} bytes"),
-            });
-        }
         if total_bytes > MAX_MODULE_TOTAL_BYTES {
             return Err(ParseError::At {
                 file: module_path.display().to_string(),
