@@ -174,6 +174,7 @@ impl ManagedRoutePlan {
             priority: config.priority,
             uid_start: effective_uid,
             uid_end: effective_uid,
+            incoming_interface: Some("lo".into()),
             lookup: MAIN_ROUTE_TABLE,
             protocol: SPIKE_ROUTE_PROTOCOL,
         });
@@ -226,6 +227,7 @@ impl ManagedRoutePlan {
                 priority: config.priority,
                 uid_start: effective_uid,
                 uid_end: effective_uid,
+                incoming_interface: Some("lo".into()),
                 lookup: MAIN_ROUTE_TABLE,
                 protocol: SPIKE_ROUTE_PROTOCOL,
             });
@@ -332,6 +334,8 @@ enum ManagedObject {
         priority: u32,
         uid_start: u32,
         uid_end: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incoming_interface: Option<String>,
         lookup: u32,
         protocol: u8,
     },
@@ -417,6 +421,7 @@ impl ManagedObject {
                 priority,
                 uid_start,
                 uid_end,
+                incoming_interface,
                 lookup,
                 protocol,
             } => {
@@ -425,6 +430,12 @@ impl ManagedObject {
                     "route journal contains an invalid rule priority"
                 );
                 ensure!(uid_start == uid_end, "route journal contains a UID range");
+                ensure!(
+                    incoming_interface
+                        .as_deref()
+                        .is_none_or(|interface| interface == "lo"),
+                    "route journal UID rule contains a non-loopback input interface"
+                );
                 ensure!(
                     *lookup == MAIN_ROUTE_TABLE,
                     "route journal UID rule does not target the main table"
@@ -1251,21 +1262,30 @@ fn add_arguments(object: &ManagedObject) -> Vec<String> {
             priority,
             uid_start,
             uid_end,
+            incoming_interface,
             lookup,
             protocol,
-        } => vec![
-            family.ip_flag().into(),
-            "rule".into(),
-            "add".into(),
-            "priority".into(),
-            priority.to_string(),
-            "uidrange".into(),
-            format!("{uid_start}-{uid_end}"),
-            "lookup".into(),
-            lookup.to_string(),
-            "protocol".into(),
-            protocol.to_string(),
-        ],
+        } => {
+            let mut arguments = vec![
+                family.ip_flag().into(),
+                "rule".into(),
+                "add".into(),
+                "priority".into(),
+                priority.to_string(),
+            ];
+            if let Some(interface) = incoming_interface {
+                arguments.extend(["iif".into(), interface.clone()]);
+            }
+            arguments.extend([
+                "uidrange".into(),
+                format!("{uid_start}-{uid_end}"),
+                "lookup".into(),
+                lookup.to_string(),
+                "protocol".into(),
+                protocol.to_string(),
+            ]);
+            arguments
+        }
     }
 }
 
@@ -1321,11 +1341,13 @@ fn display_object(object: &ManagedObject) -> String {
             priority,
             uid_start,
             uid_end,
+            incoming_interface,
             lookup,
             protocol,
         } => format!(
-            "{} rule priority {priority} uidrange {uid_start}-{uid_end} lookup {lookup} protocol {protocol}",
-            family.ip_flag()
+            "{} rule priority {priority} iif {} uidrange {uid_start}-{uid_end} lookup {lookup} protocol {protocol}",
+            family.ip_flag(),
+            incoming_interface.as_deref().unwrap_or("any")
         ),
     }
 }
@@ -1574,11 +1596,15 @@ impl KernelRule {
                 priority,
                 uid_start,
                 uid_end,
+                incoming_interface,
                 lookup,
                 protocol,
             } => {
                 self.family == *family
                     && self.priority == *priority
+                    && self.source == family.default_prefix()
+                    && self.destination == family.default_prefix()
+                    && self.incoming_interface.as_deref() == incoming_interface.as_deref()
                     && self.uid_start == Some(*uid_start)
                     && self.uid_end == Some(*uid_end)
                     && self.lookup == Some(*lookup)
@@ -1795,14 +1821,15 @@ mod tests {
         .unwrap();
         assert!(matches!(plan.objects[0], ManagedObject::Route { .. }));
         assert!(matches!(
-            plan.objects[1],
+            &plan.objects[1],
             ManagedObject::UidRule {
                 priority: DEFAULT_LINUX_ROUTE_PRIORITY,
                 uid_start: 1000,
                 uid_end: 1000,
+                incoming_interface: Some(interface),
                 lookup: MAIN_ROUTE_TABLE,
                 ..
-            }
+            } if interface == "lo"
         ));
         let rules = plan
             .objects
@@ -1936,9 +1963,10 @@ mod tests {
                 priority: DEFAULT_LINUX_ROUTE_PRIORITY,
                 uid_start: 1000,
                 uid_end: 1000,
+                incoming_interface: Some(interface),
                 lookup: MAIN_ROUTE_TABLE,
                 ..
-            }
+            } if interface == "lo"
         ));
         let rules = ipv6
             .iter()
@@ -2080,12 +2108,36 @@ mod tests {
             priority: DEFAULT_LINUX_ROUTE_PRIORITY,
             uid_start: 1000,
             uid_end: 1000,
+            incoming_interface: Some("lo".into()),
             lookup: DEFAULT_LINUX_ROUTE_TABLE,
             protocol: SPIKE_ROUTE_PROTOCOL,
         }
         .validate()
         .unwrap_err();
         assert!(error.to_string().contains("main table"));
+    }
+
+    #[test]
+    fn route_journal_accepts_legacy_unscoped_uid_rule_for_recovery() {
+        let object: ManagedObject = serde_json::from_str(
+            r#"{
+                "kind": "uid-rule",
+                "priority": 10000,
+                "uid_start": 1000,
+                "uid_end": 1000,
+                "lookup": 254,
+                "protocol": 242
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            object,
+            ManagedObject::UidRule {
+                incoming_interface: None,
+                ..
+            }
+        ));
+        object.validate().unwrap();
     }
 
     #[test]
