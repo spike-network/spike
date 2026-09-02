@@ -15,6 +15,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const BINARY_INPUTS: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "src", "crates"];
+const DIRTY_BINARY_INPUTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "src",
+    "ui",
+    "crates",
+];
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     emit_git_version(&root);
@@ -61,42 +71,43 @@ fn main() {
 
 /// Expose the exact source revision used by Clap's `-V`/`--version` output.
 ///
-/// Every tracked path is watched because the dirty suffix describes the whole
-/// checkout, not just Rust sources. Git metadata is watched separately so a
-/// commit can turn a previously dirty build clean without touching a source
-/// file again.
+/// The dirty suffix describes inputs that can change the produced binary, not
+/// unrelated documentation or tests. Builders without Git metadata inject the
+/// commit and optional dirty state explicitly.
 fn emit_git_version(root: &Path) {
     println!("cargo:rerun-if-env-changed=SPIKE_BUILD_GIT_COMMIT");
+    println!("cargo:rerun-if-env-changed=SPIKE_BUILD_GIT_DIRTY");
+    let injected_dirty = injected_dirty_state();
     if let Some(commit) = std::env::var("SPIKE_BUILD_GIT_COMMIT")
         .ok()
         .and_then(|value| short_commit_id(&value))
     {
-        println!("cargo:rustc-env=SPIKE_BUILD_GIT_REVISION={commit}");
+        let revision = revision_with_dirty(commit, injected_dirty.unwrap_or(false));
+        println!("cargo:rustc-env=SPIKE_BUILD_GIT_REVISION={revision}");
         return;
     }
-    watch_git_state(root);
+    watch_binary_inputs(root);
+    watch_git_revision(root);
 
     let commit = git_output(root, &["rev-parse", "--short=8", "HEAD"])
         .and_then(|value| short_commit_id(&value));
-    let revision = match commit {
-        Some(commit) if git_is_dirty(root) => format!("{commit}-dirty"),
-        Some(commit) => commit,
-        None => "unknown".to_string(),
-    };
+    let dirty = injected_dirty.unwrap_or_else(|| git_binary_inputs_are_dirty(root));
+    let revision = revision_with_dirty(commit.unwrap_or_else(|| "unknown".to_string()), dirty);
     println!("cargo:rustc-env=SPIKE_BUILD_GIT_REVISION={revision}");
 }
 
-fn watch_git_state(root: &Path) {
-    if let Some(paths) = git_output(root, &["ls-files", "-z"]) {
-        for path in paths.split('\0').filter(|path| !path.is_empty()) {
-            println!("cargo:rerun-if-changed={}", root.join(path).display());
+fn watch_binary_inputs(root: &Path) {
+    for path in BINARY_INPUTS {
+        let path = root.join(path);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+}
 
-    for git_path in ["HEAD", "index"] {
-        if let Some(path) = git_output(root, &["rev-parse", "--git-path", git_path]) {
-            println!("cargo:rerun-if-changed={path}");
-        }
+fn watch_git_revision(root: &Path) {
+    if let Some(path) = git_output(root, &["rev-parse", "--git-path", "HEAD"]) {
+        println!("cargo:rerun-if-changed={path}");
     }
     if let Some(reference) = git_output(root, &["symbolic-ref", "-q", "HEAD"])
         && let Some(path) = git_output(root, &["rev-parse", "--git-path", &reference])
@@ -105,9 +116,29 @@ fn watch_git_state(root: &Path) {
     }
 }
 
-fn git_is_dirty(root: &Path) -> bool {
-    git_output(root, &["status", "--porcelain=v1", "--untracked-files=no"])
-        .is_some_and(|status| !status.is_empty())
+fn injected_dirty_state() -> Option<bool> {
+    let value = std::env::var("SPIKE_BUILD_GIT_DIRTY").ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => panic!("SPIKE_BUILD_GIT_DIRTY must be true/false or 1/0"),
+    }
+}
+
+fn git_binary_inputs_are_dirty(root: &Path) -> bool {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=no", "--"])
+        .args(DIRTY_BINARY_INPUTS)
+        .current_dir(root)
+        .output();
+    output.is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
+}
+
+fn revision_with_dirty(mut revision: String, dirty: bool) -> String {
+    if dirty {
+        revision.push_str("-dirty");
+    }
+    revision
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Option<String> {
