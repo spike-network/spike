@@ -209,14 +209,26 @@ async fn dial_hysteria2_inner(
         })
         .await?;
 
-    match open_tcp_stream(session, target_host, target_port).await {
-        Ok(Hy2TcpOpen::Connected(stream)) => Ok(stream),
-        Ok(Hy2TcpOpen::Rejected(message)) => {
+    match tokio::time::timeout(
+        dial_opts.timeout,
+        open_tcp_stream(session, target_host, target_port),
+    )
+    .await
+    {
+        Ok(Ok(Hy2TcpOpen::Connected(stream))) => Ok(stream),
+        Ok(Ok(Hy2TcpOpen::Rejected(message))) => {
             Err(super::target_dial_rejected("hysteria2 TCP", message))
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             cache.remove_if(&key, &cell);
             Err(error)
+        }
+        Err(_) => {
+            cache.remove_if(&key, &cell);
+            Err(anyhow::anyhow!(
+                "hysteria2 TCP stream open timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            ))
         }
     }
 }

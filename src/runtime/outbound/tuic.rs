@@ -182,7 +182,16 @@ async fn dial_tuic_inner(
                 .await?
         };
 
-        let (mut send, mut recv) = match session.conn.open_bi().await {
+        let opened = tokio::time::timeout(dial_opts.timeout, session.conn.open_bi())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "tuic open_bi timed out after {} ms",
+                    dial_opts.timeout.as_millis()
+                )
+            })
+            .and_then(|result| result.context("tuic open_bi"));
+        let (mut send, mut recv) = match opened {
             Ok(streams) => streams,
             Err(error) => {
                 cache.remove_if(&key, &cell);
@@ -190,7 +199,7 @@ async fn dial_tuic_inner(
                     debug!(%error, "tuic session open failed; rebuilding once");
                     continue;
                 }
-                return Err(error).context("tuic open_bi");
+                return Err(error);
             }
         };
         if let Err(error) = send.write_all(&hdr).await {
