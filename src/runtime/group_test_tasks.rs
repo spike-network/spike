@@ -9,6 +9,7 @@ use crate::runtime::{
     ControlGroupTestTaskStatus, ControlGroupTestTasks,
 };
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,17 @@ pub(crate) struct GroupTestTaskMetricsSnapshot {
     pub completed: usize,
     pub cancelled: usize,
     pub failed: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupTestProgressEvent {
+    schema_version: u32,
+    id: u64,
+    revision: u64,
+    group: String,
+    total: usize,
+    completed: usize,
+    result: ControlGroupTestResult,
 }
 
 impl GroupTestTaskManager {
@@ -390,12 +402,23 @@ impl GroupTestTaskManager {
         &self,
         id: u64,
         result: ControlGroupTestResult,
-    ) -> Option<ControlGroupTestTask> {
+    ) -> Option<GroupTestProgressEvent> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let entry = state.tasks.get_mut(&id)?;
         entry.task.completed = entry.task.completed.saturating_add(1);
+        let progress = should_publish_progress(entry.task.completed, entry.task.total).then(|| {
+            GroupTestProgressEvent {
+                schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+                id: entry.task.id,
+                revision: entry.task.revision,
+                group: entry.task.group.clone(),
+                total: entry.task.total,
+                completed: entry.task.completed,
+                result: result.clone(),
+            }
+        });
         entry.task.results.push(result);
-        should_publish_progress(entry.task.completed, entry.task.total).then(|| entry.task.clone())
+        progress
     }
 
     fn update(
@@ -442,7 +465,8 @@ fn should_publish_progress(completed: usize, total: usize) -> bool {
 
 #[cfg(test)]
 mod progress_event_tests {
-    use super::should_publish_progress;
+    use super::{GroupTestProgressEvent, should_publish_progress};
+    use crate::runtime::{CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult};
 
     #[test]
     fn large_group_tests_publish_bounded_progress_snapshots() {
@@ -451,6 +475,32 @@ mod progress_event_tests {
             .count();
 
         assert_eq!(published, 33);
+    }
+
+    #[test]
+    fn progress_event_contains_one_incremental_result() {
+        let event = GroupTestProgressEvent {
+            schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+            id: 7,
+            revision: 3,
+            group: "Auto".into(),
+            total: 1_000,
+            completed: 512,
+            result: ControlGroupTestResult {
+                member: "Node".into(),
+                ok: true,
+                latency_ms: Some(20),
+                error: None,
+                udp_ok: None,
+                udp_latency_ms: None,
+                udp_error: None,
+            },
+        };
+
+        let value = serde_json::to_value(event).unwrap();
+        assert_eq!(value["completed"], 512);
+        assert_eq!(value["result"]["member"], "Node");
+        assert!(value.get("results").is_none());
     }
 }
 
