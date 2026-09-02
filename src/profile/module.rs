@@ -561,18 +561,30 @@ fn merge_key_value_section(
     profile: &mut Profile,
     module_section: Section,
 ) -> Result<(), ParseError> {
+    let section_name = module_section.name.clone();
     let target = ensure_section(profile, &module_section);
     for entry in module_section.entries {
-        let Entry::KeyValue {
-            key,
-            value,
-            requirement,
-            line,
-            file,
-            raw,
-        } = entry
-        else {
-            continue;
+        let (key, value, requirement, line, file, raw) = match entry {
+            Entry::KeyValue {
+                key,
+                value,
+                requirement,
+                line,
+                file,
+                raw,
+            } => (key, value, requirement, line, file, raw),
+            unsupported => {
+                return Err(ParseError::At {
+                    file: unsupported
+                        .file()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "<module>".to_string()),
+                    line: unsupported.line(),
+                    message: format!(
+                        "[{section_name}] module entries must use `key = value` syntax"
+                    ),
+                });
+            }
         };
         let op = MergeValue::parse(&value);
         let existing_index = target.entries.iter().rposition(|entry| match entry {
@@ -785,6 +797,23 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn key_value_module_sections_reject_bare_entries() {
+        let options = ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        };
+        let mut profile = parse_str("[General]\nloglevel = notify\n", &options).unwrap();
+        let module = parse_str("[General]\nunsupported bare entry\n", &options).unwrap();
+
+        let error = merge_module(&mut profile, module).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("[General] module entries must use `key = value` syntax")
+        );
     }
 
     #[test]
