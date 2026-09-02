@@ -181,6 +181,9 @@ pub(crate) struct FakeIpStore {
     deferred_writes: Arc<AtomicU64>,
 }
 
+const FAKE_IP_REVISION_RETRY_MIN: Duration = Duration::from_millis(5);
+const FAKE_IP_REVISION_RETRY_MAX: Duration = Duration::from_millis(200);
+
 impl FakeIpStore {
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
         let path = fake_ip_state_path(profile, state_root);
@@ -218,11 +221,15 @@ impl FakeIpStore {
                 if !stopping.load(Ordering::Acquire) {
                     tokio::time::sleep(FAKE_IP_WRITE_DEBOUNCE).await;
                 }
+                let mut retry_delay = FAKE_IP_REVISION_RETRY_MIN;
                 loop {
                     let target_revision = revision.load(Ordering::Acquire);
                     let snapshot: Vec<_> = leases.lock().await.values().cloned().collect();
                     let _write = write_lock.lock().await;
                     if revision.load(Ordering::Acquire) != target_revision {
+                        drop(_write);
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(FAKE_IP_REVISION_RETRY_MAX);
                         continue;
                     }
                     match persist_fake_ip_snapshot(&writer_path, &snapshot).await {
@@ -308,11 +315,15 @@ impl FakeIpStore {
     }
 
     pub(crate) async fn flush(&self) -> Result<()> {
+        let mut retry_delay = FAKE_IP_REVISION_RETRY_MIN;
         loop {
             let target_revision = self.revision.load(Ordering::Acquire);
             let snapshot: Vec<_> = self.leases.lock().await.values().cloned().collect();
             let _write = self.write_lock.lock().await;
             if self.revision.load(Ordering::Acquire) != target_revision {
+                drop(_write);
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(FAKE_IP_REVISION_RETRY_MAX);
                 continue;
             }
             return persist_fake_ip_snapshot(&self.path, &snapshot).await;
