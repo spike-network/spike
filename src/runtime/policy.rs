@@ -758,6 +758,7 @@ impl PolicyTable {
                 )
             })
             .collect();
+        let mut next_name_suffixes = HashMap::new();
 
         for (group_name, gdef, display_path, result) in loads {
             match result {
@@ -786,7 +787,7 @@ impl PolicyTable {
                         if exists(&name) {
                             let scoped = format!("{group_name}/{name}");
                             name = if exists(&scoped) {
-                                uniquify_name(&scoped, &exists)
+                                uniquify_name(&scoped, &exists, &mut next_name_suffixes)
                             } else {
                                 scoped
                             };

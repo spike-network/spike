@@ -274,25 +274,22 @@ pub(crate) async fn load_policy_path_text_with_policy(
 }
 
 /// Unique leaf name if collision.
-pub fn uniquify_name(base: &str, existing: &impl Fn(&str) -> bool) -> String {
+pub fn uniquify_name(
+    base: &str,
+    existing: &impl Fn(&str) -> bool,
+    next_suffixes: &mut std::collections::HashMap<String, usize>,
+) -> String {
     if !existing(base) {
         return base.to_string();
     }
-    for i in 2..10_000 {
-        let candidate = format!("{base} #{i}");
+    let next = next_suffixes.entry(base.to_ascii_lowercase()).or_insert(2);
+    loop {
+        let candidate = format!("{base} #{}", *next);
+        *next = next.saturating_add(1);
         if !existing(&candidate) {
             return candidate;
         }
     }
-    format!("{base} #{}", uuid_like())
-}
-
-fn uuid_like() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -410,6 +407,26 @@ FINAL,A
                 .entries
                 .len()
                 <= MAX_COMPILED_POLICY_FILTERS
+        );
+    }
+
+    #[test]
+    fn duplicate_names_advance_a_deterministic_suffix_cursor() {
+        let existing = std::cell::RefCell::new(
+            ["Provider/Node", "Provider/Node #2", "Provider/Node #3"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<std::collections::HashSet<_>>(),
+        );
+        let mut next_suffixes = std::collections::HashMap::new();
+        let exists = |name: &str| existing.borrow().contains(name);
+
+        let first = uniquify_name("Provider/Node", &exists, &mut next_suffixes);
+        assert_eq!(first, "Provider/Node #4");
+        existing.borrow_mut().insert(first);
+        assert_eq!(
+            uniquify_name("Provider/Node", &exists, &mut next_suffixes),
+            "Provider/Node #5"
         );
     }
 }
