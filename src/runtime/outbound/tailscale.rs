@@ -1976,7 +1976,15 @@ pub(crate) async fn session_reused(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     pool.retain(|_, candidate| !candidate.is_closed());
     if pool.len() >= MAX_POOLED_SESSIONS
-        && let Some(candidate) = pool.keys().next().cloned()
+        && let Some(candidate) = pool
+            .iter()
+            .max_by_key(|(_, session)| {
+                (
+                    session.activity.active.load(Ordering::Acquire) == 0,
+                    session.activity.idle_for(),
+                )
+            })
+            .map(|(candidate, _)| candidate.clone())
     {
         pool.remove(&candidate);
         telemetry.record_eviction();

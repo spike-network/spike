@@ -428,7 +428,20 @@ fn store_session(key: PoolKey, session: &Arc<Session>) {
     let mut map = session_pool().lock().unwrap();
     if !map.contains_key(&key)
         && map.len() >= MAX_POOL_KEYS
-        && let Some(evicted) = map.keys().next().cloned()
+        && let Some(evicted) = map
+            .iter()
+            .max_by_key(|(_, sessions)| {
+                let all_idle = sessions
+                    .iter()
+                    .all(|pooled| pooled.session.stream_count() == 0);
+                let key_idle = sessions
+                    .iter()
+                    .map(|pooled| pooled.session.idle_for())
+                    .min()
+                    .unwrap_or(SESSION_IDLE_TTL);
+                (all_idle, key_idle)
+            })
+            .map(|(candidate, _)| candidate.clone())
     {
         map.remove(&evicted);
         telemetry.record_eviction();

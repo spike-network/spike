@@ -21,6 +21,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::debug;
@@ -246,6 +247,7 @@ struct PoolKey {
 
 struct PoolEntry {
     session: Arc<H2Session>,
+    last_used: Instant,
 }
 
 static POOL: std::sync::OnceLock<Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>>> =
@@ -278,12 +280,15 @@ fn pooled_session_with_capacity(
     let queue = map.get_mut(key)?;
     let entries = queue.len();
     for _ in 0..entries {
-        let entry = queue.pop_front()?;
+        let mut entry = queue.pop_front()?;
         if !entry.session.alive() {
             continue;
         }
         let reservation = entry.session.try_reserve(max_streams);
         let session = Arc::clone(&entry.session);
+        if reservation.is_some() {
+            entry.last_used = Instant::now();
+        }
         queue.push_back(entry);
         if let Some(reservation) = reservation {
             let session = Arc::clone(&session);
@@ -359,7 +364,16 @@ async fn get_or_create_session(
         let mut map = pool().lock().unwrap();
         if !map.contains_key(&key)
             && map.len() >= MAX_POOL_KEYS
-            && let Some(evicted) = map.keys().next().cloned()
+            && let Some(evicted) = map
+                .iter()
+                .min_by_key(|(_, queue)| {
+                    let has_active = queue
+                        .iter()
+                        .any(|entry| Arc::strong_count(&entry.session) > 1);
+                    let last_used = queue.iter().map(|entry| entry.last_used).max();
+                    (has_active, last_used)
+                })
+                .map(|(candidate, _)| candidate.clone())
         {
             map.remove(&evicted);
             telemetry.record_eviction();
@@ -371,6 +385,7 @@ async fn get_or_create_session(
         }
         queue.push_back(PoolEntry {
             session: session.clone(),
+            last_used: Instant::now(),
         });
         sync_pool_metrics(&map);
     }
