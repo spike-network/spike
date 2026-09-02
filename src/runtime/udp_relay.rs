@@ -1315,24 +1315,21 @@ async fn open_leaf_datagram(
                 if port_hopping.is_some() {
                     bail!("MASQUE port-hopping cannot be combined with underlying-proxy");
                 }
-                PreparedUnderlying::Datagram(
-                    open_policy_datagram_inner(
-                        engine,
-                        underlying,
-                        server,
+                PreparedUnderlying::DatagramDial(
+                    DatagramUnderlying {
+                        engine: Arc::clone(engine),
+                        policy: underlying.to_string(),
+                        server: server.clone(),
                         chain,
                         idle_timeout,
                         dial_options,
-                        DatagramResolvers {
+                        resolvers: DatagramResolvers {
                             target: None,
                             probe: resolvers.probe.clone(),
                             suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
                         },
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("UDP underlying-proxy `{underlying}` for `{leaf_name}`")
-                    })?,
+                    }
+                    .into_dialer(),
                 )
             }
             Outbound::Socks5 { server, port, .. } => {

@@ -209,6 +209,7 @@ pub(super) struct OpenDatagramContext {
 pub(super) enum PreparedUnderlying {
     None,
     Datagram(PolicyDatagram),
+    DatagramDial(crate::runtime::outbound::h3_connect::PolicyDatagramDial),
     Stream(StreamUnderlying),
     Socks5 {
         control: AnyStream,
@@ -318,6 +319,13 @@ impl DatagramUnderlying {
                 "datagram underlying-proxy `{}` to {}",
                 self.policy, self.server
             )
+        })
+    }
+
+    pub(super) fn into_dialer(self) -> crate::runtime::outbound::h3_connect::PolicyDatagramDial {
+        Arc::new(move || {
+            let underlying = self.clone();
+            Box::pin(async move { underlying.dial().await })
         })
     }
 }

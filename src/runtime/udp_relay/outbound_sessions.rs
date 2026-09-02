@@ -38,6 +38,7 @@ pub(super) async fn run_outbound_session(
                 session_direct(reply_sink, rx, idle_timeout, opts, resolver).await
             }
             PreparedUnderlying::Datagram(_)
+            | PreparedUnderlying::DatagramDial(_)
             | PreparedUnderlying::Stream(_)
             | PreparedUnderlying::Socks5 { .. } => {
                 bail!("DIRECT cannot have an underlying datagram transport")
@@ -59,6 +60,9 @@ pub(super) async fn run_outbound_session(
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::DatagramDial(_) => {
+                    bail!("invalid reusable datagram transport prepared for Shadowsocks")
+                }
                 PreparedUnderlying::Stream(_) => {
                     bail!("invalid stream transport prepared for Shadowsocks")
                 }
@@ -97,6 +101,9 @@ pub(super) async fn run_outbound_session(
                 PreparedUnderlying::None => (None, None),
                 PreparedUnderlying::Socks5 { control, datagram } => (Some(control), Some(datagram)),
                 PreparedUnderlying::Datagram(_) => {
+                    bail!("SOCKS5 requires both stream and datagram underlying transports")
+                }
+                PreparedUnderlying::DatagramDial(_) => {
                     bail!("SOCKS5 requires both stream and datagram underlying transports")
                 }
                 PreparedUnderlying::Stream(_) => {
@@ -143,7 +150,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(underlying) => Some(underlying),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Trojan")
                 }
             };
@@ -204,7 +213,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(underlying) => Some(underlying),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for h2-connect")
                 }
             };
@@ -251,8 +262,11 @@ pub(super) async fn run_outbound_session(
                 bail!("MASQUE CONNECT-UDP does not support ShadowTLS");
             }
             let underlying = match underlying {
+                PreparedUnderlying::DatagramDial(dial) => Some(dial),
                 PreparedUnderlying::None => None,
-                PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::Datagram(_) => {
+                    bail!("invalid one-shot datagram transport prepared for MASQUE")
+                }
                 PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid stream transport prepared for MASQUE")
                 }
@@ -302,6 +316,9 @@ pub(super) async fn run_outbound_session(
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::DatagramDial(_) => {
+                    bail!("invalid reusable datagram transport prepared for Hysteria2")
+                }
                 PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid stream transport prepared for Hysteria2")
                 }
@@ -357,6 +374,9 @@ pub(super) async fn run_outbound_session(
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
+                PreparedUnderlying::DatagramDial(_) => {
+                    bail!("invalid reusable datagram transport prepared for TUIC")
+                }
                 PreparedUnderlying::Stream(_) | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid stream transport prepared for TUIC")
                 }
@@ -400,7 +420,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(stream) => Some(stream),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Snell")
                 }
             };
@@ -430,7 +452,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(stream) => Some(stream),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for Snell v6")
                 }
             };
@@ -476,7 +500,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(underlying) => Some(underlying),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for AnyTLS")
                 }
             };
@@ -521,7 +547,9 @@ pub(super) async fn run_outbound_session(
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(underlying) => Some(underlying),
-                PreparedUnderlying::Datagram(_) | PreparedUnderlying::Socks5 { .. } => {
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
                     bail!("invalid datagram transport prepared for VMess")
                 }
             };
@@ -582,6 +610,7 @@ pub(super) async fn run_outbound_session(
             match underlying {
                 PreparedUnderlying::None => {}
                 PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
                 | PreparedUnderlying::Stream(_)
                 | PreparedUnderlying::Socks5 { .. } => {
                     bail!("Tailscale received an unexpected prepared underlying transport")
@@ -617,6 +646,7 @@ pub(super) async fn run_outbound_session(
             match underlying {
                 PreparedUnderlying::None => {}
                 PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
                 | PreparedUnderlying::Stream(_)
                 | PreparedUnderlying::Socks5 { .. } => {
                     bail!("external received an unexpected prepared underlying transport")
@@ -1206,12 +1236,11 @@ async fn session_masque_connect_udp(
     reply_sink: UdpReplySink,
     config: crate::runtime::outbound::h3_connect::H3ConnectConfig,
     reuse_scope: String,
-    mut underlying: Option<PolicyDatagram>,
+    underlying: Option<crate::runtime::outbound::h3_connect::PolicyDatagramDial>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let policy_transport = underlying.is_some();
     let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
     let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
@@ -1231,14 +1260,14 @@ async fn session_masque_connect_udp(
                                 "MASQUE CONNECT-UDP destination limit ({MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
                             ));
                         }
-                        let tunnel = if policy_transport {
-                            crate::runtime::outbound::h3_connect::open_connect_udp_over_policy(
+                        let tunnel = if let Some(dial) = underlying.as_ref() {
+                            crate::runtime::outbound::h3_connect::open_connect_udp_over_policy_dial(
                                 &config,
                                 &reuse_scope,
                                 &host,
                                 port,
                                 opts,
-                                underlying.take(),
+                                Arc::clone(dial),
                             )
                             .await
                         } else {

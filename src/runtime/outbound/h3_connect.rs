@@ -35,6 +35,9 @@ type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type H3RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+pub(crate) type PolicyDatagramFuture =
+    Pin<Box<dyn Future<Output = Result<PolicyDatagram>> + Send + 'static>>;
+pub(crate) type PolicyDatagramDial = Arc<dyn Fn() -> PolicyDatagramFuture + Send + Sync + 'static>;
 
 const MAX_CACHED_SESSIONS: usize = 128;
 const MAX_SESSIONS_PER_POOL: usize = 16;
@@ -233,16 +236,26 @@ pub(crate) async fn open_connect_udp(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<H3ConnectUdp> {
-    open_connect_udp_inner(config, scope, target_host, target_port, opts, None, false).await
+    open_connect_udp_inner(
+        config,
+        scope,
+        target_host,
+        target_port,
+        opts,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
-pub(crate) async fn open_connect_udp_over_policy(
+pub(crate) async fn open_connect_udp_over_policy_dial(
     config: &H3ConnectConfig,
     scope: &str,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
-    datagram: Option<PolicyDatagram>,
+    dial: PolicyDatagramDial,
 ) -> Result<H3ConnectUdp> {
     open_connect_udp_inner(
         config,
@@ -250,7 +263,8 @@ pub(crate) async fn open_connect_udp_over_policy(
         target_host,
         target_port,
         opts,
-        datagram,
+        None,
+        Some(&dial),
         true,
     )
     .await
@@ -264,6 +278,7 @@ async fn open_connect_udp_inner(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
     datagram: Option<PolicyDatagram>,
+    datagram_dial: Option<&PolicyDatagramDial>,
     policy_transport: bool,
 ) -> Result<H3ConnectUdp> {
     let key = H3SessionKey {
@@ -281,8 +296,15 @@ async fn open_connect_udp_inner(
         })
         .await?;
     let request = connect_udp_request(config, target_host, target_port)?;
-    pool.open_connect_udp(config, request, opts, datagram, policy_transport)
-        .await
+    pool.open_connect_udp(
+        config,
+        request,
+        opts,
+        datagram,
+        datagram_dial,
+        policy_transport,
+    )
+    .await
 }
 
 impl H3SessionPool {
@@ -298,7 +320,7 @@ impl H3SessionPool {
         let retry_on_replacement = clone_request(&request)?;
         let mut datagram = datagram;
         let (session, permit, reused) = self
-            .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+            .reserve_or_connect(config, opts, &mut datagram, None, policy_transport)
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
         match session
@@ -315,7 +337,7 @@ impl H3SessionPool {
             Err(error) => {
                 self.invalidate_transport_generation(&session).await;
                 let (replacement, permit, reused) = self
-                    .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+                    .reserve_or_connect(config, opts, &mut datagram, None, policy_transport)
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 let replacement_error = match replacement
@@ -375,7 +397,7 @@ impl H3SessionPool {
                 self.invalidate_transport_generation(&replacement).await;
                 let mut no_datagram = None;
                 let (retry_session, retry_permit, _) = self
-                    .reserve_or_connect(config, opts, &mut no_datagram, false)
+                    .reserve_or_connect(config, opts, &mut no_datagram, None, false)
                     .await
                     .with_context(|| {
                         format!(
@@ -416,12 +438,13 @@ impl H3SessionPool {
         request: Request<()>,
         opts: crate::runtime::outbound::DialOptions,
         datagram: Option<PolicyDatagram>,
+        datagram_dial: Option<&PolicyDatagramDial>,
         policy_transport: bool,
     ) -> Result<H3ConnectUdp> {
         let retry_request = clone_request(&request)?;
         let mut datagram = datagram;
         let (session, permit, reused) = self
-            .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+            .reserve_or_connect(config, opts, &mut datagram, datagram_dial, policy_transport)
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
         match session
@@ -438,7 +461,13 @@ impl H3SessionPool {
             Err(error) => {
                 self.invalidate_transport_generation(&session).await;
                 let (replacement, permit, reused) = self
-                    .reserve_or_connect(config, opts, &mut datagram, policy_transport)
+                    .reserve_or_connect(
+                        config,
+                        opts,
+                        &mut datagram,
+                        datagram_dial,
+                        policy_transport,
+                    )
                     .await?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 match replacement
@@ -474,6 +503,7 @@ impl H3SessionPool {
         config: &H3ConnectConfig,
         opts: crate::runtime::outbound::DialOptions,
         datagram: &mut Option<PolicyDatagram>,
+        datagram_dial: Option<&PolicyDatagramDial>,
         policy_transport: bool,
     ) -> Result<(Arc<H3Session>, OwnedSemaphorePermit, bool)> {
         if let Some(reservation) = self.reserve_existing().await {
@@ -485,15 +515,25 @@ impl H3SessionPool {
             return Ok((reservation.0, reservation.1, true));
         }
 
-        if policy_transport && datagram.is_none() {
-            anyhow::bail!("HTTP/3 policy transport needs a fresh underlying datagram");
-        }
+        let datagram = if policy_transport {
+            match datagram.take() {
+                Some(datagram) => Some(datagram),
+                None => Some(
+                    datagram_dial
+                        .context("HTTP/3 policy transport needs a fresh underlying datagram")?(
+                    )
+                    .await?,
+                ),
+            }
+        } else {
+            None
+        };
 
         let generation = self.generation.load(Ordering::Acquire);
         let telemetry = super::pool_metrics::telemetry("h3-connect");
         telemetry.record_miss();
         let session = Arc::new(
-            H3Session::connect(config, opts, datagram.take(), policy_transport)
+            H3Session::connect(config, opts, datagram, policy_transport)
                 .await
                 .inspect_err(|_| {
                     telemetry.record_failure(super::pool_metrics::PoolFailure::Connect);
@@ -2490,24 +2530,34 @@ mod tests {
                 alpn: Vec::new(),
                 port_hopping: None,
             };
-            let underlying = PolicyDatagram::loopback_for_test().await.unwrap();
-            let first = open_connect_udp_over_policy(
+            let dial_count = Arc::new(AtomicUsize::new(0));
+            let dial: PolicyDatagramDial = Arc::new({
+                let dial_count = Arc::clone(&dial_count);
+                move || {
+                    let dial_count = Arc::clone(&dial_count);
+                    Box::pin(async move {
+                        dial_count.fetch_add(1, Ordering::Relaxed);
+                        PolicyDatagram::loopback_for_test().await
+                    })
+                }
+            });
+            let first = open_connect_udp_over_policy_dial(
                 &config,
                 "masque-policy-datagram-test",
                 "dns.example.test",
                 53,
                 crate::runtime::outbound::DialOptions::default(),
-                Some(underlying),
+                Arc::clone(&dial),
             )
             .await
             .unwrap();
-            let second = open_connect_udp_over_policy(
+            let second = open_connect_udp_over_policy_dial(
                 &config,
                 "masque-policy-datagram-test",
                 "time.example.test",
                 123,
                 crate::runtime::outbound::DialOptions::default(),
-                None,
+                dial,
             )
             .await
             .unwrap();
@@ -2517,6 +2567,7 @@ mod tests {
             second_writer.send_datagram(b"second").unwrap();
             assert_eq!(first_reader.recv_datagram().await.unwrap(), b"first");
             assert_eq!(second_reader.recv_datagram().await.unwrap(), b"second");
+            assert_eq!(dial_count.load(Ordering::Relaxed), 1);
             let _ = finished_tx.send(());
             server.await.unwrap();
         })
