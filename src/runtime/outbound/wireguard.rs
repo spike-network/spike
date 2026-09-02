@@ -1873,6 +1873,7 @@ impl AsyncWrite for OwnedWireGuardStream {
 struct PoolKey {
     scope: String,
     identity_digest: [u8; 32],
+    physical_dial: super::PhysicalDialIdentity,
     ecn: EcnMode,
 }
 
@@ -2070,6 +2071,7 @@ fn insert_bounded_session<K, V>(
 pub(crate) async fn session_reused<F, Fut>(
     scope: String,
     config: Arc<WireGuardConfig>,
+    physical_dial: super::PhysicalDialIdentity,
     ecn: EcnMode,
     make_transports: F,
 ) -> Result<Arc<WireGuardSession>>
@@ -2080,6 +2082,7 @@ where
     let key = PoolKey {
         scope,
         identity_digest: config.identity_digest,
+        physical_dial,
         ecn,
     };
     if let Some(session) = cached_session(&key) {
@@ -2105,6 +2108,7 @@ where
 pub(crate) async fn native_probe_reused<F, Fut>(
     scope: String,
     config: Arc<WireGuardConfig>,
+    physical_dial: super::PhysicalDialIdentity,
     ecn: EcnMode,
     make_transports: F,
     probe_timeout: Duration,
@@ -2115,7 +2119,7 @@ where
 {
     let budget = probe_timeout.saturating_add(INITIALIZATION_ALLOWANCE);
     tokio::time::timeout(budget, async {
-        let session = session_reused(scope, config, ecn, make_transports).await?;
+        let session = session_reused(scope, config, physical_dial, ecn, make_transports).await?;
         session.native_probe(probe_timeout).await
     })
     .await
@@ -2671,6 +2675,7 @@ mod tests {
             PoolKey {
                 scope: scope.into(),
                 identity_digest: session.config.identity_digest,
+                physical_dial: crate::runtime::outbound::DialOptions::default().physical_identity(),
                 ecn: EcnMode::Off,
             },
             Arc::clone(&session),

@@ -1105,6 +1105,7 @@ async fn open_leaf_datagram(
             crate::runtime::outbound::wireguard::session_reused(
                 scope,
                 Arc::clone(&config),
+                opts.physical_identity(),
                 opts.ecn,
                 || async {
                     if let Some(underlying) = underlying.as_deref() {

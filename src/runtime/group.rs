@@ -3126,6 +3126,7 @@ impl PolicyEngine {
             let session = crate::runtime::outbound::wireguard::session_reused(
                 scope,
                 Arc::clone(&config),
+                leaf_dial_opts.physical_identity(),
                 leaf_dial_opts.ecn,
                 || async {
                     if let Some(underlying) = underlying.as_deref() {
@@ -4975,6 +4976,8 @@ impl PolicyEngine {
         crate::runtime::outbound::wireguard::native_probe_reused(
             scope,
             Arc::clone(&config),
+            leaf.physical_dial_options(self.dial_options())
+                .physical_identity(),
             leaf.physical_dial_options(self.dial_options()).ecn,
             || async {
                 if let Some(underlying) = underlying.as_deref() {
