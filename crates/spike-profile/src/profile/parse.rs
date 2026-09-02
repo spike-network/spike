@@ -27,9 +27,10 @@ pub struct ParseOptions {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RemoteIncludeDocument {
-    pub(crate) source: PathBuf,
-    pub(crate) text: String,
+#[doc(hidden)]
+pub struct RemoteIncludeDocument {
+    pub source: PathBuf,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -122,7 +123,7 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Prof
     Ok(profile)
 }
 
-pub(crate) fn parse_file_with_remote_includes(
+pub fn parse_file_with_remote_includes(
     path: &Path,
     options: &ParseOptions,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
@@ -547,16 +548,13 @@ fn merge_matching_section(
     }
 }
 
-pub(crate) fn resolve_remote_include_url(
-    parent: Option<&str>,
-    path: &str,
-) -> Result<String, String> {
+pub fn resolve_remote_include_url(parent: Option<&str>, path: &str) -> Result<String, String> {
     let url = match parent {
-        Some(parent) => reqwest::Url::parse(parent)
+        Some(parent) => url::Url::parse(parent)
             .map_err(|_| "invalid parent URL".to_string())?
             .join(path)
             .map_err(|_| "invalid relative URL".to_string())?,
-        None => reqwest::Url::parse(path).map_err(|_| "invalid URL".to_string())?,
+        None => url::Url::parse(path).map_err(|_| "invalid URL".to_string())?,
     };
     if !matches!(url.scheme(), "http" | "https") {
         return Err("URL scheme must be HTTP or HTTPS".to_string());

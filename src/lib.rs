@@ -4,10 +4,10 @@
 
 #![recursion_limit = "256"]
 
-pub mod profile;
+pub use spike_profile::profile;
 pub mod runtime;
 
-mod atomic_file;
+pub(crate) use spike_profile::atomic_file;
 
 // Embedded spike-web SPA assets (brotli payloads, no runtime brotli dep).
 mod embedded;

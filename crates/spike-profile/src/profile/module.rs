@@ -27,7 +27,7 @@ const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// platform-only directives.  Metadata is preserved on the parsed module and
 /// argument defaults are used only for text substitution before the module is
 /// merged.
-pub(crate) fn apply_profile_modules_with_installs(
+pub fn apply_profile_modules_with_installs(
     mut profile: Profile,
     profile_path: &Path,
     options: &ParseOptions,
@@ -264,7 +264,7 @@ fn resolve_module_path(
     Ok(resolved)
 }
 
-pub(crate) fn profile_module_names(profile: &Profile) -> Result<Vec<String>, ParseError> {
+pub fn profile_module_names(profile: &Profile) -> Result<Vec<String>, ParseError> {
     Ok(module_references(profile)?
         .into_iter()
         .map(|reference| reference.name)
@@ -759,7 +759,7 @@ fn looks_like_url(value: &str) -> bool {
 }
 
 fn redact_url(value: &str) -> String {
-    match reqwest::Url::parse(value) {
+    match url::Url::parse(value) {
         Ok(mut url) => {
             url.set_query(None);
             url.set_fragment(None);

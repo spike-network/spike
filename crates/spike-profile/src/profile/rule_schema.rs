@@ -845,7 +845,7 @@ fn valid_port_expression(value: &str) -> bool {
 
 /// Validate `pre-matching` after RULE-SET / DOMAIN-SET expansion so every
 /// inherited child type is checked, not just the top-level set reference.
-pub(crate) fn validate_expanded_pre_matching_rule(
+pub fn validate_expanded_pre_matching_rule(
     rule: &ParsedRule,
     line: Option<usize>,
     file: Option<PathBuf>,

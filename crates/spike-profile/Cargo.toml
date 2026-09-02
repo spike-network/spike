@@ -1,0 +1,17 @@
+[package]
+name = "spike-profile"
+version = "0.1.0"
+edition = "2024"
+description = "Internal profile parser and validator for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+publish = false
+
+[dependencies]
+anyhow = "1"
+fancy-regex = "0.19"
+http = "1"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+url = "2"

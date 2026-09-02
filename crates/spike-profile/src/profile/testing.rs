@@ -114,7 +114,7 @@ fn parse_url(value: &str) -> Result<Option<String>> {
     if value.is_empty() {
         return Ok(None);
     }
-    let parsed = reqwest::Url::parse(value).context("expected an absolute HTTP(S) URL")?;
+    let parsed = url::Url::parse(value).context("expected an absolute HTTP(S) URL")?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),
         "URL scheme must be http or https"

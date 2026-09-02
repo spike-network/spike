@@ -9,7 +9,8 @@ mod group_schema;
 mod managed;
 mod module;
 mod parse;
-pub(crate) mod policy_priority;
+#[doc(hidden)]
+pub mod policy_priority;
 mod port_forwarding;
 mod proxy_schema;
 mod rule_schema;
@@ -36,9 +37,11 @@ pub use group_schema::{
     parse_group_body, validate_groups,
 };
 pub use managed::ManagedConfig;
-pub(crate) use module::{apply_profile_modules_with_installs, profile_module_names};
+#[doc(hidden)]
+pub use module::{apply_profile_modules_with_installs, profile_module_names};
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
-pub(crate) use parse::{
+#[doc(hidden)]
+pub use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
 };
 pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
@@ -46,7 +49,8 @@ pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, validate_proxies,
 };
-pub(crate) use rule_schema::validate_expanded_pre_matching_rule;
+#[doc(hidden)]
+pub use rule_schema::validate_expanded_pre_matching_rule;
 pub use rule_schema::{
     FLAG_MODIFIERS, ParsedRule, RULE_TYPES, RuleArity, RuleTypeSchema, collect_rules,
     lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rules,

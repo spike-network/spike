@@ -9,6 +9,10 @@ repository = "https://github.com/spike-network/spike"
 keywords = ["proxy", "surge", "network", "routing", "vpn"]
 categories = ["command-line-utilities", "network-programming"]
 
+[workspace]
+members = [".", "crates/spike-profile"]
+resolver = "3"
+
 [[bin]]
 name = "spike"
 path = "src/main.rs"
@@ -38,6 +42,7 @@ interop-dns = ["interop-tests"]
 interop-mtproto = ["interop-tests"]
 
 [dependencies]
+spike-profile = { path = "crates/spike-profile" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"

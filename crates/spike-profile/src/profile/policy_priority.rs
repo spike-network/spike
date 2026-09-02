@@ -9,10 +9,10 @@ const MAX_CACHED_PATTERNS: usize = 256;
 const REGEX_COMPILED_SIZE_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledPolicyPriorityRule {
-    pub(crate) pattern: String,
-    pub(crate) adjustment: f64,
-    pub(crate) matcher: Arc<fancy_regex::Regex>,
+pub struct CompiledPolicyPriorityRule {
+    pub pattern: String,
+    pub adjustment: f64,
+    pub matcher: Arc<fancy_regex::Regex>,
 }
 
 #[derive(Default)]
@@ -24,9 +24,7 @@ struct RegexCache {
 static REGEX_CACHE: LazyLock<Mutex<RegexCache>> =
     LazyLock::new(|| Mutex::new(RegexCache::default()));
 
-pub(crate) fn compile_policy_priority(
-    value: &str,
-) -> Result<Vec<CompiledPolicyPriorityRule>, String> {
+pub fn compile_policy_priority(value: &str) -> Result<Vec<CompiledPolicyPriorityRule>, String> {
     if value.len() > MAX_POLICY_PRIORITY_BYTES {
         return Err(format!(
             "value exceeds the {MAX_POLICY_PRIORITY_BYTES}-byte limit"

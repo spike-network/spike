@@ -88,7 +88,8 @@ impl ManagedConfig {
         Ok(true)
     }
 
-    pub(crate) fn validate_downloaded_text(text: &str) -> Result<bool> {
+    #[doc(hidden)]
+    pub fn validate_downloaded_text(text: &str) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "managed profile download is empty");
         ensure!(
             text.len() <= 8 * 1024 * 1024,
@@ -101,7 +102,8 @@ impl ManagedConfig {
         Ok(true)
     }
 
-    pub(crate) fn replace_profile_text(dest: &std::path::Path, text: &str) -> Result<()> {
+    #[doc(hidden)]
+    pub fn replace_profile_text(dest: &std::path::Path, text: &str) -> Result<()> {
         atomic_write(dest, text.as_bytes())
     }
 

@@ -3900,6 +3900,7 @@ dependencies = [
  "sha2",
  "smoltcp",
  "socket2",
+ "spike-profile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -3909,6 +3910,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+]
+
+[[package]]
+name = "spike-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fancy-regex",
+ "http",
+ "rand",
+ "serde",
+ "thiserror",
+ "url",
 ]
 
 [[package]]

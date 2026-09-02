@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 const STALE_ATOMIC_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TEMP_ENTRIES_SCANNED: usize = 1024;
 
-pub(crate) fn cleanup_stale_temps(parent: &Path, prefix: &str, suffix: &str) -> io::Result<usize> {
+pub fn cleanup_stale_temps(parent: &Path, prefix: &str, suffix: &str) -> io::Result<usize> {
     cleanup_stale_temps_older_than(parent, prefix, suffix, STALE_ATOMIC_TEMP_AGE)
 }
 
