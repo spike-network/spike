@@ -31,8 +31,8 @@ struct GroupTestRun {
     cancellation: watch::Receiver<bool>,
 }
 
-#[derive(Default)]
 struct TaskState {
+    revision: u64,
     tasks: BTreeMap<u64, TaskEntry>,
     order: VecDeque<u64>,
 }
@@ -59,10 +59,15 @@ impl GroupTestTaskManager {
         events: Arc<RuntimeEventLog>,
         max_recent: usize,
         max_active: usize,
+        revision: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
-            state: Mutex::new(TaskState::default()),
+            state: Mutex::new(TaskState {
+                revision,
+                tasks: BTreeMap::new(),
+                order: VecDeque::new(),
+            }),
             active: Arc::new(Semaphore::new(max_active.max(1))),
             events,
             max_recent: max_recent.max(16),
@@ -122,6 +127,12 @@ impl GroupTestTaskManager {
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.revision != revision {
+                bail!(
+                    "runtime changed from revision {revision} to {}; retry the group test",
+                    state.revision
+                );
+            }
             prune_completed(&mut state, self.max_recent);
             state.order.push_back(id);
             state.tasks.insert(
@@ -150,6 +161,34 @@ impl GroupTestTaskManager {
                 .await;
         });
         Ok(task)
+    }
+
+    pub(crate) fn activate_revision(&self, revision: u64) {
+        let cancelled = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.revision = revision;
+            state
+                .tasks
+                .values_mut()
+                .filter_map(|entry| {
+                    if entry.task.revision == revision
+                        || !matches!(
+                            entry.task.status,
+                            ControlGroupTestTaskStatus::Queued
+                                | ControlGroupTestTaskStatus::Running
+                        )
+                    {
+                        return None;
+                    }
+                    entry.task.cancel_requested = true;
+                    entry.cancel.send_replace(true);
+                    Some(entry.task.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        for task in cancelled {
+            self.events.publish("group-test.cancel-requested", &task);
+        }
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<ControlGroupTestTask> {
@@ -545,7 +584,7 @@ mod tests {
     #[tokio::test]
     async fn queued_tasks_can_be_cancelled_idempotently() {
         let events = RuntimeEventLog::new(64);
-        let manager = GroupTestTaskManager::new(events, 16, 0);
+        let manager = GroupTestTaskManager::new(events, 16, 0, 1);
         let task = manager
             .start(
                 engine(),
@@ -570,5 +609,65 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn stale_revision_is_rejected_before_task_is_queued() {
+        let events = RuntimeEventLog::new(64);
+        let manager = GroupTestTaskManager::new(events, 16, 1, 2);
+        let error = manager
+            .start(
+                engine(),
+                DnsResolver::new(Default::default()),
+                1,
+                "G",
+                Some("DIRECT"),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("runtime changed from revision 1 to 2")
+        );
+        assert!(manager.list(100).tasks.is_empty());
+    }
+
+    #[test]
+    fn activating_revision_requests_cancellation_for_old_active_tasks() {
+        let events = RuntimeEventLog::new(64);
+        let manager = GroupTestTaskManager::new(events, 16, 1, 1);
+        let (cancel, receiver) = watch::channel(false);
+        let task = ControlGroupTestTask {
+            schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+            id: 1,
+            revision: 1,
+            group: "G".into(),
+            member: None,
+            status: ControlGroupTestTaskStatus::Running,
+            cancel_requested: false,
+            created_at_unix_ms: 1,
+            started_at_unix_ms: Some(1),
+            completed_at_unix_ms: None,
+            total: 1,
+            completed: 0,
+            result_ok: None,
+            results: Vec::new(),
+            error: None,
+        };
+        {
+            let mut state = manager
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.order.push_back(task.id);
+            state.tasks.insert(task.id, TaskEntry { task, cancel });
+        }
+
+        manager.activate_revision(2);
+
+        assert!(*receiver.borrow());
+        assert!(manager.get(1).unwrap().cancel_requested);
     }
 }

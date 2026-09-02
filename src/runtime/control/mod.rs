@@ -388,11 +388,13 @@ impl ControlPlane {
         let current = state.load();
         let provider_refresh = current.provider_refresh;
         let profile_path = current.profile_path.clone();
+        let current_revision = current.revision;
         drop(current);
         let group_tests = GroupTestTaskManager::new(
             Arc::clone(&events),
             100,
             crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
+            current_revision,
         );
         let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
         let started_at = Instant::now();
@@ -2078,6 +2080,7 @@ impl ControlPlane {
                 .attach_connection_log(Arc::clone(&self.conn_log));
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
             let previous = self.state.swap(snap);
+            self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));
             (previous, selection_warnings)
         };
