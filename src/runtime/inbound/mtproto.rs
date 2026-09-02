@@ -513,7 +513,7 @@ impl MtprotoRuntime {
         policy: Option<(Arc<Router>, Arc<PolicyEngine>, Arc<GeoDb>)>,
     ) -> Arc<Self> {
         let cache_path = cache_dir.join("mtproto").join("dc-config.json");
-        let map = load_initial_map(&config.dc_config_url, &cache_path);
+        let map = load_initial_map(&config.dc_config_url, &cache_path).await;
         let policy = policy.map(|(router, engine, geoip)| PolicyRouting {
             router,
             engine,
@@ -585,9 +585,6 @@ impl MtprotoRuntime {
         if !claim_cache_refresh_check(&self.next_cache_refresh_check, std::time::Instant::now()) {
             return;
         }
-        if !cache_needs_refresh(&self.cache_path, &self.config.dc_config_url) {
-            return;
-        }
         if self
             .refresh_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -597,11 +594,10 @@ impl MtprotoRuntime {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(e) = this.refresh_once().await {
-                warn!(
-                    error = %e,
-                    "MTProto DC config update failed; keeping current configuration"
-                );
+            if cache_needs_refresh(&this.cache_path, &this.config.dc_config_url).await
+                && let Err(e) = this.refresh_once().await
+            {
+                warn!(error = %e, "MTProto DC config update failed; keeping current configuration");
             }
             this.refresh_in_flight.store(false, Ordering::SeqCst);
         });
@@ -690,9 +686,9 @@ mod cache_refresh_check_tests {
     }
 }
 
-fn load_initial_map(_url: &str, cache_path: &Path) -> DcMap {
+async fn load_initial_map(_url: &str, cache_path: &Path) -> DcMap {
     // 1. Persistent file if valid.
-    if let Ok(text) = std::fs::read_to_string(cache_path)
+    if let Ok(text) = tokio::fs::read_to_string(cache_path).await
         && let Ok(map) = DcMap::from_json(&text)
     {
         // If URL changed, still load for immediate use; refresh will replace.
@@ -708,12 +704,12 @@ fn load_initial_map(_url: &str, cache_path: &Path) -> DcMap {
     DcMap::default()
 }
 
-fn cache_needs_refresh(cache_path: &Path, expected_url: &str) -> bool {
-    let Ok(meta) = std::fs::metadata(cache_path) else {
+async fn cache_needs_refresh(cache_path: &Path, expected_url: &str) -> bool {
+    let Ok(meta) = tokio::fs::metadata(cache_path).await else {
         return true; // no file → update
     };
     // URL change invalidates timestamp (Surge §3.5).
-    if let Ok(text) = std::fs::read_to_string(cache_path)
+    if let Ok(text) = tokio::fs::read_to_string(cache_path).await
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
     {
         let src = v
@@ -1762,8 +1758,8 @@ mod tests {
         })
     }
 
-    #[test]
-    fn cache_url_marker_accepts_surge_key() {
+    #[tokio::test]
+    async fn cache_url_marker_accepts_surge_key() {
         let dir = tempfile_path("mtproto-cache-url");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("dc-config.json");
@@ -1772,8 +1768,8 @@ mod tests {
             r#"{"version":1,"options":[{"id":1,"ip":"1.1.1.1","port":443}],"_surge_source_url":"https://example.com/a.json"}"#,
         )
         .unwrap();
-        assert!(!cache_needs_refresh(&path, "https://example.com/a.json"));
-        assert!(cache_needs_refresh(&path, "https://example.com/b.json"));
+        assert!(!cache_needs_refresh(&path, "https://example.com/a.json").await);
+        assert!(cache_needs_refresh(&path, "https://example.com/b.json").await);
     }
 
     fn tempfile_path(name: &str) -> PathBuf {
