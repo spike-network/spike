@@ -143,7 +143,7 @@ pub(super) fn round_metric(value: f64) -> f64 {
 
 pub(super) struct SmartObservedStream {
     pub(super) inner: AnyStream,
-    pub(super) engine: std::sync::Weak<PolicyEngine>,
+    pub(super) feedback: tokio::sync::mpsc::Sender<SmartStreamFeedback>,
     pub(super) group: String,
     pub(super) member: String,
     pub(super) target_host: String,
@@ -153,6 +153,24 @@ pub(super) struct SmartObservedStream {
     pub(super) silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     pub(super) feedback_reported: bool,
     pub(super) telemetry: Option<TcpRetransmissionTelemetry>,
+}
+
+pub(super) enum SmartStreamFeedback {
+    Success {
+        group: String,
+        member: String,
+        target_host: String,
+        protocol: &'static str,
+        delay: Duration,
+        retransmission: Option<TcpRetransmissionObservation>,
+    },
+    Failure {
+        group: String,
+        member: String,
+        target_host: String,
+        protocol: &'static str,
+        retransmission: Option<TcpRetransmissionObservation>,
+    },
 }
 
 impl SmartObservedStream {
@@ -168,24 +186,18 @@ impl SmartObservedStream {
         }
         self.feedback_reported = true;
         let delay = self.first_write_at.unwrap_or(self.connected_at).elapsed();
-        let Some(engine) = self.engine.upgrade() else {
-            return;
-        };
-        let group = self.group.clone();
-        let member = self.member.clone();
-        let target_host = self.target_host.clone();
-        let protocol = self.protocol;
         let retransmission = self.take_retransmission_observation();
-        tokio::spawn(async move {
-            engine
-                .record_smart_first_rx(&group, &member, &target_host, protocol, delay)
-                .await;
-            if let Some(observation) = retransmission {
-                engine
-                    .record_smart_tcp_retransmission(&group, &member, observation)
-                    .await;
-            }
-        });
+        let feedback = SmartStreamFeedback::Success {
+            group: self.group.clone(),
+            member: self.member.clone(),
+            target_host: self.target_host.clone(),
+            protocol: self.protocol,
+            delay,
+            retransmission,
+        };
+        if let Err(error) = self.feedback.try_send(feedback) {
+            debug!(%error, "dropping smart stream success feedback");
+        }
     }
 
     fn report_failure(&mut self) {
@@ -193,24 +205,17 @@ impl SmartObservedStream {
             return;
         }
         self.feedback_reported = true;
-        let Some(engine) = self.engine.upgrade() else {
-            return;
-        };
-        let group = self.group.clone();
-        let member = self.member.clone();
-        let target_host = self.target_host.clone();
-        let protocol = self.protocol;
         let retransmission = self.take_retransmission_observation();
-        tokio::spawn(async move {
-            engine
-                .record_smart_failure(&group, &member, &target_host, protocol)
-                .await;
-            if let Some(observation) = retransmission {
-                engine
-                    .record_smart_tcp_retransmission(&group, &member, observation)
-                    .await;
-            }
-        });
+        let feedback = SmartStreamFeedback::Failure {
+            group: self.group.clone(),
+            member: self.member.clone(),
+            target_host: self.target_host.clone(),
+            protocol: self.protocol,
+            retransmission,
+        };
+        if let Err(error) = self.feedback.try_send(feedback) {
+            debug!(%error, "dropping smart stream failure feedback");
+        }
     }
 }
 

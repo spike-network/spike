@@ -1145,6 +1145,54 @@ Parent = select, Nested
     assert!(error.to_string().contains("expand it before resolving"));
 }
 
+#[tokio::test]
+async fn smart_feedback_uses_one_owned_worker() {
+    let engine =
+        engine_from_profile("[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n");
+    assert!(engine.state.read().await.smart_cursor.contains_key("Smart"));
+
+    engine.start_smart_feedback_worker();
+    engine
+        .smart_feedback_tx
+        .send(SmartStreamFeedback::Success {
+            group: "Smart".into(),
+            member: "Leaf".into(),
+            target_host: "service.example.test".into(),
+            protocol: "TCP",
+            delay: Duration::from_millis(12),
+            retransmission: None,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if engine
+                .state
+                .read()
+                .await
+                .health
+                .get(&health_key("Smart", "Leaf"))
+                .and_then(|health| health.first_data_delay_ms)
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("smart feedback worker did not apply feedback");
+
+    assert!(
+        engine
+            .smart_feedback_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    );
+}
+
 #[test]
 fn group_underlying_cycle_rejects_the_member_selection() {
     let profile = parse_str(

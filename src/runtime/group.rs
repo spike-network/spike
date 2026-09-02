@@ -73,6 +73,7 @@ const CYCLIC_GROUP_SUBSTITUTE: &str = "FAILED";
 /// How long a failed member stays deprioritized before optimistic retry.
 const FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 pub(crate) const SMART_SILENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+const SMART_FEEDBACK_QUEUE_CAPACITY: usize = 1024;
 /// How long smart destination affinity and feedback remain valid.
 const SMART_SITE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Minimum interval between expired smart destination cache sweeps.
@@ -446,6 +447,9 @@ pub struct PolicyEngine {
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     probe_permits: tokio::sync::Semaphore,
     probe_owners: HashMap<(String, ProbeRouteIdentity), Vec<String>>,
+    smart_feedback_tx: tokio::sync::mpsc::Sender<SmartStreamFeedback>,
+    smart_feedback_rx: StdMutex<Option<tokio::sync::mpsc::Receiver<SmartStreamFeedback>>>,
+    smart_feedback_worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     empty_group_warnings: StdMutex<HashSet<String>>,
     cyclic_group_warnings: StdMutex<HashSet<String>>,
     #[cfg(test)]
@@ -518,12 +522,27 @@ impl PolicyEngine {
             underlying_dependents,
         } = policy_generation_index(&table);
         let probe_owners = build_probe_owner_index(&table);
+        let mut initial_state = GroupRuntimeState::default();
+        for group in table
+            .groups
+            .values()
+            .filter(|group| group.kind == GroupKind::Smart)
+        {
+            initial_state
+                .smart_cursor
+                .insert(group.name.clone(), AtomicU64::new(0));
+        }
+        let (smart_feedback_tx, smart_feedback_rx) =
+            tokio::sync::mpsc::channel(SMART_FEEDBACK_QUEUE_CAPACITY);
         Arc::new(Self {
             table,
-            state: RwLock::new(GroupRuntimeState::default()),
+            state: RwLock::new(initial_state),
             probe_flights: StdMutex::new(HashMap::new()),
             probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
             probe_owners,
+            smart_feedback_tx,
+            smart_feedback_rx: StdMutex::new(Some(smart_feedback_rx)),
+            smart_feedback_worker: StdMutex::new(None),
             empty_group_warnings: StdMutex::new(HashSet::new()),
             cyclic_group_warnings: StdMutex::new(HashSet::new()),
             #[cfg(test)]
@@ -3845,13 +3864,6 @@ impl PolicyEngine {
         protocol: &str,
     ) -> Vec<String> {
         let now = Instant::now();
-        // The expired-site sweep is periodic; only it needs the write lock.
-        if self.state.read().await.smart_site_prune_due(now) {
-            self.state
-                .write()
-                .await
-                .prune_expired_smart_sites_if_due(now);
-        }
         let state = self.state.read().await;
         let cursor = state
             .smart_cursor
@@ -3860,19 +3872,8 @@ impl PolicyEngine {
             .unwrap_or(0);
         let (order, advance_cursor) =
             smart_order(group, target_host, protocol, &state, now, cursor);
-        if advance_cursor {
-            if let Some(cursor) = state.smart_cursor.get(&group.name) {
-                cursor.fetch_add(1, Ordering::Relaxed);
-            } else {
-                drop(state);
-                self.state
-                    .write()
-                    .await
-                    .smart_cursor
-                    .entry(group.name.clone())
-                    .or_default()
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+        if advance_cursor && let Some(cursor) = state.smart_cursor.get(&group.name) {
+            cursor.fetch_add(1, Ordering::Relaxed);
         }
         order
     }
@@ -4187,6 +4188,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let delay_ms = delay.as_secs_f64() * 1_000.0;
         let mut state = self.state.write().await;
+        state.prune_expired_smart_sites_if_due(now);
         let health = state.health.entry(health_key(group, member)).or_default();
         let route_changed = !health.alive;
         health.alive = true;
@@ -4226,6 +4228,7 @@ impl PolicyEngine {
     ) {
         let now = Instant::now();
         let mut state = self.state.write().await;
+        state.prune_expired_smart_sites_if_due(now);
         let health = state.health.entry(health_key(group, member)).or_default();
         let route_changed = health.alive;
         health.alive = false;
@@ -4303,10 +4306,11 @@ impl PolicyEngine {
         protocol: &'static str,
         telemetry: TcpRetransmissionTelemetry,
     ) -> AnyStream {
+        self.start_smart_feedback_worker();
         let route = stream.outbound_route().cloned();
         let mut observed = AnyStream::new(SmartObservedStream {
             inner: stream,
-            engine: Arc::downgrade(self),
+            feedback: self.smart_feedback_tx.clone(),
             group: group.to_string(),
             member: member.to_string(),
             target_host: target_host.to_string(),
@@ -4321,6 +4325,67 @@ impl PolicyEngine {
             observed.set_outbound_route(route.policy_chain, route.node);
         }
         observed
+    }
+
+    fn start_smart_feedback_worker(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let receiver = self
+            .smart_feedback_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(mut receiver) = receiver else {
+            return;
+        };
+        let engine = Arc::downgrade(self);
+        let worker = runtime.spawn(async move {
+            while let Some(feedback) = receiver.recv().await {
+                let Some(engine) = engine.upgrade() else {
+                    break;
+                };
+                engine.apply_smart_stream_feedback(feedback).await;
+            }
+        });
+        *self
+            .smart_feedback_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(worker);
+    }
+
+    async fn apply_smart_stream_feedback(&self, feedback: SmartStreamFeedback) {
+        match feedback {
+            SmartStreamFeedback::Success {
+                group,
+                member,
+                target_host,
+                protocol,
+                delay,
+                retransmission,
+            } => {
+                self.record_smart_first_rx(&group, &member, &target_host, protocol, delay)
+                    .await;
+                if let Some(observation) = retransmission {
+                    self.record_smart_tcp_retransmission(&group, &member, observation)
+                        .await;
+                }
+            }
+            SmartStreamFeedback::Failure {
+                group,
+                member,
+                target_host,
+                protocol,
+                retransmission,
+            } => {
+                self.record_smart_failure(&group, &member, &target_host, protocol)
+                    .await;
+                if let Some(observation) = retransmission {
+                    self.record_smart_tcp_retransmission(&group, &member, observation)
+                        .await;
+                }
+            }
+        }
     }
 
     async fn pick_select_or_heuristic(&self, group: &GroupDef) -> Result<String> {
@@ -5227,6 +5292,14 @@ impl PolicyEngine {
 
 impl Drop for PolicyEngine {
     fn drop(&mut self) {
+        if let Some(worker) = self
+            .smart_feedback_worker
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            worker.abort();
+        }
         self.clear_policy_scoped_sessions();
     }
 }

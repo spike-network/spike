@@ -291,12 +291,6 @@ impl GroupRuntimeState {
         }
     }
 
-    pub(super) fn smart_site_prune_due(&self, now: Instant) -> bool {
-        self.last_smart_site_cleanup.is_none_or(|last_cleanup| {
-            now.duration_since(last_cleanup) >= SMART_SITE_CLEANUP_INTERVAL
-        })
-    }
-
     pub(super) fn prune_expired_smart_sites_if_due(&mut self, now: Instant) {
         if self.last_smart_site_cleanup.is_some_and(|last_cleanup| {
             now.duration_since(last_cleanup) < SMART_SITE_CLEANUP_INTERVAL
