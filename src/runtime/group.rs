@@ -3405,50 +3405,58 @@ impl PolicyEngine {
                         .map_or(0, |config| config.version().as_u8())
                 ))
             };
-            let result = crate::runtime::outbound::snell::v6::reuse::dial_reused(
-                client,
-                &reuse_scope,
-                &server,
-                port,
-                target_host,
-                target_port,
-                leaf_dial_opts.timeout,
-                store_scope,
-                || async {
-                    let transport = if let Some(und) = underlying.as_deref() {
-                        self.dial_inner(
-                            und,
-                            &server,
-                            port,
-                            chain.clone(),
-                            DialContext::unresolved(dial_context.probe_resolver.clone()),
-                        )
-                        .await
-                        .with_context(|| format!("underlying-proxy `{und}` to {server}:{port}"))?
-                    } else {
-                        AnyStream::new(
-                            crate::runtime::outbound::tcp_connect(&server, port, leaf_dial_opts)
+            let result =
+                crate::runtime::outbound::snell::v6::reuse::dial_reused_with_physical_identity(
+                    client,
+                    &reuse_scope,
+                    &server,
+                    port,
+                    leaf_dial_opts.physical_identity(),
+                    target_host,
+                    target_port,
+                    leaf_dial_opts.timeout,
+                    store_scope,
+                    || async {
+                        let transport = if let Some(und) = underlying.as_deref() {
+                            self.dial_inner(
+                                und,
+                                &server,
+                                port,
+                                chain.clone(),
+                                DialContext::unresolved(dial_context.probe_resolver.clone()),
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("underlying-proxy `{und}` to {server}:{port}")
+                            })?
+                        } else {
+                            AnyStream::new(
+                                crate::runtime::outbound::tcp_connect(
+                                    &server,
+                                    port,
+                                    leaf_dial_opts,
+                                )
                                 .await
                                 .with_context(|| format!("snell v6 connect {server}:{port}"))?,
-                        )
-                    };
-                    if let Some(config) = shadow_tls.as_ref() {
-                        crate::runtime::outbound::shadow_tls::wrap(
-                            transport,
-                            &server,
-                            config,
-                            leaf_dial_opts.timeout,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
-                        })
-                    } else {
-                        Ok(transport)
-                    }
-                },
-            )
-            .await;
+                            )
+                        };
+                        if let Some(config) = shadow_tls.as_ref() {
+                            crate::runtime::outbound::shadow_tls::wrap(
+                                transport,
+                                &server,
+                                config,
+                                leaf_dial_opts.timeout,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
+                            })
+                        } else {
+                            Ok(transport)
+                        }
+                    },
+                )
+                .await;
             let route_chain = match &result {
                 Ok(stream) => stream
                     .outbound_route()

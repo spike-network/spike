@@ -1960,11 +1960,12 @@ pub async fn dial_with_transport(
                 *mode,
             );
             if *reuse {
-                return snell::v6::reuse::dial_reused(
+                return snell::v6::reuse::dial_reused_with_physical_identity(
                     client,
                     reuse_scope,
                     server,
                     *port,
+                    opts.physical_identity(),
                     target_host,
                     target_port,
                     opts.timeout,

@@ -50,6 +50,7 @@ pub(crate) struct V6PoolKey {
     psk: String,
     user_key: String,
     mode: Mode,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
 }
 
 #[derive(Default)]
@@ -124,7 +125,13 @@ fn pool() -> &'static StdMutex<V6ReusePool> {
     SESSION_POOL.get_or_init(|| StdMutex::new(V6ReusePool::default()))
 }
 
-fn pool_key(client: &SnellV6Client, scope: &str, server: &str, port: u16) -> V6PoolKey {
+fn pool_key(
+    client: &SnellV6Client,
+    scope: &str,
+    server: &str,
+    port: u16,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
+) -> V6PoolKey {
     V6PoolKey {
         scope: scope.to_string(),
         server: server.to_string(),
@@ -132,6 +139,7 @@ fn pool_key(client: &SnellV6Client, scope: &str, server: &str, port: u16) -> V6P
         psk: String::from_utf8_lossy(&client.psk).into_owned(),
         user_key: String::from_utf8_lossy(&client.user_key).into_owned(),
         mode: client.mode,
+        physical_dial,
     }
 }
 
@@ -202,7 +210,13 @@ pub(crate) fn ready_session_count(
     server: &str,
     server_port: u16,
 ) -> usize {
-    let key = pool_key(client, scope, server, server_port);
+    let key = pool_key(
+        client,
+        scope,
+        server,
+        server_port,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
     pool()
         .lock()
         .unwrap()
@@ -543,16 +557,18 @@ async fn read_reply(session: &Arc<V6ReuseSession>) -> Result<Vec<u8>> {
 /// Open a logical CONNECT on a READY pooled session, bounded by `deadline`.
 /// Write failure, reply failure, or timeout closes the session and returns
 /// `None` so the caller can rebuild the physical transport once.
+#[allow(clippy::too_many_arguments)] // lookup identity includes node, route, and target
 async fn try_open_pooled(
     client: &SnellV6Client,
     scope: &str,
     server: &str,
     server_port: u16,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
     host: &str,
     port: u16,
     deadline: Duration,
 ) -> Option<AnyStream> {
-    let key = pool_key(client, scope, server, server_port);
+    let key = pool_key(client, scope, server, server_port, physical_dial);
     let Some((session, lease)) = take_session(&key) else {
         crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_miss();
         return None;
@@ -599,12 +615,13 @@ async fn open_on_transport(
     scope: &str,
     server: &str,
     server_port: u16,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
     host: &str,
     port: u16,
     deadline: Duration,
     route_chain: Vec<String>,
 ) -> Result<AnyStream> {
-    let key = pool_key(&client, scope, server, server_port);
+    let key = pool_key(&client, scope, server, server_port, physical_dial);
     let (read, write) = split(transport);
     let session = Arc::new(V6ReuseSession::new(client, read, write, route_chain));
     crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_created();
@@ -625,7 +642,8 @@ async fn open_on_transport(
 /// `store_scope` maps the fresh transport's actual route chain to the
 /// scope the new session is stored under (`None` keeps the lookup scope),
 /// so a selection race cannot pool a session under the wrong hop path.
-#[allow(clippy::too_many_arguments)] // dial params match the node + target identity
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // test helper preserves concise protocol fixtures
 pub(crate) async fn dial_reused<F, Fut, S>(
     client: SnellV6Client,
     scope: &str,
@@ -642,8 +660,50 @@ where
     Fut: Future<Output = Result<AnyStream>> + Send,
     S: FnOnce(&[String]) -> Option<String> + Send,
 {
-    if let Some(conn) =
-        try_open_pooled(&client, scope, server, server_port, host, port, deadline).await
+    dial_reused_with_physical_identity(
+        client,
+        scope,
+        server,
+        server_port,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+        host,
+        port,
+        deadline,
+        store_scope,
+        connect,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // dial params match the node + target identity
+pub(crate) async fn dial_reused_with_physical_identity<F, Fut, S>(
+    client: SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+    physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
+    host: &str,
+    port: u16,
+    deadline: Duration,
+    store_scope: S,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+    S: FnOnce(&[String]) -> Option<String> + Send,
+{
+    if let Some(conn) = try_open_pooled(
+        &client,
+        scope,
+        server,
+        server_port,
+        physical_dial,
+        host,
+        port,
+        deadline,
+    )
+    .await
     {
         return Ok(conn);
     }
@@ -663,6 +723,7 @@ where
         &scope,
         server,
         server_port,
+        physical_dial,
         host,
         port,
         deadline,
@@ -837,7 +898,13 @@ mod tests {
         let scope = "snell-v6-physical-eof";
         clear_scope(scope);
         let client = SnellV6Client::new(Vec::new(), Vec::new(), Mode::UnsafeRaw);
-        let key = pool_key(&client, scope, "snell-v6.example.test", 4400);
+        let key = pool_key(
+            &client,
+            scope,
+            "snell-v6.example.test",
+            4400,
+            crate::runtime::outbound::DialOptions::default().physical_identity(),
+        );
         let (stream, peer) = tokio::io::duplex(1024);
         let (read, write) = split(AnyStream::new(stream));
         let session = Arc::new(V6ReuseSession::new(client, read, write, Vec::new()));
