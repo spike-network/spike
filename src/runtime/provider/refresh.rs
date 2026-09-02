@@ -1,9 +1,11 @@
 //! Background refresh planning and observable scheduler state.
 
 use crate::profile::{DEFAULT_RULESET_UPDATE_INTERVAL, Profile, collect_remote_rulesets};
-use crate::runtime::ControlProviderRefresh;
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
+use crate::runtime::{
+    ControlProviderAvailability, ControlProviderFreshness, ControlProviderRefresh,
+};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Mutex;
@@ -254,6 +256,37 @@ pub(crate) struct ExternalProvider {
     pub(crate) update_interval_seconds: u64,
 }
 
+impl ExternalProvider {
+    pub(crate) fn availability(&self) -> ControlProviderAvailability {
+        if self.status == "missing" {
+            ControlProviderAvailability::Missing
+        } else {
+            ControlProviderAvailability::Available
+        }
+    }
+
+    pub(crate) fn freshness(&self) -> ControlProviderFreshness {
+        self.freshness_at(unix_now())
+    }
+
+    fn freshness_at(&self, now_unix: u64) -> ControlProviderFreshness {
+        if self.availability() == ControlProviderAvailability::Missing {
+            return ControlProviderFreshness::Unknown;
+        }
+        if self.source_kind != "remote" || self.update_interval_seconds == 0 {
+            return ControlProviderFreshness::Unmanaged;
+        }
+        let Some(updated_unix) = self.last_updated_unix else {
+            return ControlProviderFreshness::Unknown;
+        };
+        if now_unix.saturating_sub(updated_unix) < self.update_interval_seconds {
+            ControlProviderFreshness::Fresh
+        } else {
+            ControlProviderFreshness::Stale
+        }
+    }
+}
+
 pub(crate) fn list_external_providers(
     profile: &Profile,
     table: &PolicyTable,
@@ -383,6 +416,45 @@ mod tests {
         assert_eq!(
             find_external_provider(&list, &remote.id).map(|p| p.id.as_str()),
             Some(remote.id.as_str())
+        );
+    }
+
+    #[test]
+    fn provider_availability_is_independent_from_freshness() {
+        let provider = ExternalProvider {
+            id: "ruleset-example".into(),
+            type_name: "ruleset".into(),
+            source: "https://rules.example.test/list".into(),
+            source_kind: "remote".into(),
+            group: None,
+            status: "ready".into(),
+            last_updated_unix: Some(100),
+            update_interval_seconds: 60,
+        };
+
+        assert_eq!(
+            provider.availability(),
+            ControlProviderAvailability::Available
+        );
+        assert_eq!(provider.freshness_at(159), ControlProviderFreshness::Fresh);
+        assert_eq!(provider.freshness_at(160), ControlProviderFreshness::Stale);
+
+        let missing = ExternalProvider {
+            status: "missing".into(),
+            last_updated_unix: None,
+            ..provider.clone()
+        };
+        assert_eq!(missing.availability(), ControlProviderAvailability::Missing);
+        assert_eq!(missing.freshness_at(160), ControlProviderFreshness::Unknown);
+
+        let local = ExternalProvider {
+            source: "rules/local.list".into(),
+            source_kind: "local".into(),
+            ..provider
+        };
+        assert_eq!(
+            local.freshness_at(1_000),
+            ControlProviderFreshness::Unmanaged
         );
     }
 

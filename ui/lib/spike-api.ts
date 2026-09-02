@@ -215,6 +215,9 @@ export interface ControlProvider {
   source_kind: string;
   group?: string;
   status: string;
+  availability?: "available" | "missing";
+  freshness?: "fresh" | "stale" | "unmanaged" | "unknown";
+  refreshing?: boolean;
   last_updated_unix?: number;
   update_interval_seconds: number;
 }

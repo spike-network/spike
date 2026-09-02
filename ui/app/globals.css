@@ -668,6 +668,10 @@ button:disabled {
   color: #7a4b12;
   background: #fff1dc;
 }
+.provider-status.status-stale {
+  color: #795713;
+  background: #fff4c7;
+}
 .provider-status.status-refreshing {
   color: #1a4f4c;
   background: #dff4f1;

@@ -437,6 +437,22 @@ pub struct ControlProviderRefreshTask {
 }
 
 /// One external policy-path or remote ruleset source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderAvailability {
+    Available,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderFreshness {
+    Fresh,
+    Stale,
+    Unmanaged,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlProvider {
     pub id: String,
@@ -448,6 +464,15 @@ pub struct ControlProvider {
     pub group: Option<String>,
     /// `ready` | `missing` | `refreshing`
     pub status: String,
+    /// Whether a usable local file or cached remote source exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<ControlProviderAvailability>,
+    /// Whether an available source is inside its configured refresh interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<ControlProviderFreshness>,
+    /// Whether this source is currently part of a refresh operation.
+    #[serde(default)]
+    pub refreshing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_unix: Option<u64>,
     pub update_interval_seconds: u64,

@@ -2442,6 +2442,9 @@ mod tests {
             source_kind: provider.source_kind.clone(),
             group: provider.group.clone(),
             status: "ready".into(),
+            availability: Some(crate::runtime::ControlProviderAvailability::Available),
+            freshness: Some(crate::runtime::ControlProviderFreshness::Fresh),
+            refreshing: false,
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
         }

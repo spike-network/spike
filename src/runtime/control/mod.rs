@@ -3209,6 +3209,8 @@ fn control_provider_from_external(
     provider: ExternalProvider,
     refreshing: bool,
 ) -> crate::runtime::ControlProvider {
+    let availability = provider.availability();
+    let freshness = provider.freshness();
     let status = if refreshing {
         "refreshing".into()
     } else {
@@ -3221,6 +3223,9 @@ fn control_provider_from_external(
         source_kind: provider.source_kind,
         group: provider.group,
         status,
+        availability: Some(availability),
+        freshness: Some(freshness),
+        refreshing,
         last_updated_unix: provider.last_updated_unix,
         update_interval_seconds: provider.update_interval_seconds,
     }
@@ -3236,7 +3241,9 @@ fn control_provider_source(source: String) -> String {
 
 #[cfg(test)]
 mod control_provider_source_tests {
-    use super::control_provider_source;
+    use super::{control_provider_from_external, control_provider_source};
+    use crate::runtime::provider::refresh::ExternalProvider;
+    use crate::runtime::{ControlProviderAvailability, ControlProviderFreshness};
 
     #[test]
     fn remote_source_hides_credentials_path_and_query() {
@@ -3258,6 +3265,31 @@ mod control_provider_source_tests {
     fn local_source_remains_actionable() {
         let source = "rules/local.list";
         assert_eq!(control_provider_source(source.into()), source);
+    }
+
+    #[test]
+    fn refreshing_provider_keeps_availability_and_freshness_dimensions() {
+        let provider = control_provider_from_external(
+            ExternalProvider {
+                id: "ruleset-example".into(),
+                type_name: "ruleset".into(),
+                source: "https://rules.example.test/list".into(),
+                source_kind: "remote".into(),
+                group: None,
+                status: "ready".into(),
+                last_updated_unix: Some(1),
+                update_interval_seconds: 1,
+            },
+            true,
+        );
+
+        assert_eq!(provider.status, "refreshing");
+        assert!(provider.refreshing);
+        assert_eq!(
+            provider.availability,
+            Some(ControlProviderAvailability::Available)
+        );
+        assert_eq!(provider.freshness, Some(ControlProviderFreshness::Stale));
     }
 }
 

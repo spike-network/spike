@@ -584,7 +584,7 @@ function ExternalResourcesDialog({
   }, [onClose]);
 
   const visible = notReadyOnly
-    ? providers.filter((provider) => provider.status !== "ready")
+    ? providers.filter((provider) => providerDisplayStatus(provider) !== "ready")
     : providers;
 
   const runRefresh = async (id?: string) => {
@@ -661,56 +661,59 @@ function ExternalResourcesDialog({
                     </td>
                   </tr>
                 ) : (
-                  visible.map((provider) => (
-                    <tr key={provider.id}>
-                      <td className="provider-type">{providerTypeLabel(provider.type)}</td>
-                      <td
-                        className="provider-updated"
-                        title={
-                          provider.last_updated_unix
-                            ? absoluteTime(provider.last_updated_unix)
-                            : "Not cached yet"
-                        }
-                      >
-                        {provider.last_updated_unix ? (
-                          <>
-                            <span>{relativeTime(provider.last_updated_unix)}</span>
-                            <span className="provider-updated-abs">
-                              {absoluteTime(provider.last_updated_unix)}
-                            </span>
-                          </>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                      <td className="provider-path" title={provider.source}>
-                        {provider.source}
-                      </td>
-                      <td>
-                        <span
-                          className={`provider-status status-${provider.status}`}
-                          tabIndex={0}
-                          data-tooltip={providerStatusTooltip(provider)}
-                        >
-                          {providerStatusLabel(provider.status)}
-                        </span>
-                      </td>
-                      <td className="provider-actions">
-                        <button
-                          type="button"
-                          className="button secondary small"
-                          disabled={
-                            refreshingAll ||
-                            rowBusy === provider.id ||
-                            busy.startsWith("refresh-providers")
+                  visible.map((provider) => {
+                    const displayStatus = providerDisplayStatus(provider);
+                    return (
+                      <tr key={provider.id}>
+                        <td className="provider-type">{providerTypeLabel(provider.type)}</td>
+                        <td
+                          className="provider-updated"
+                          title={
+                            provider.last_updated_unix
+                              ? absoluteTime(provider.last_updated_unix)
+                              : "Not cached yet"
                           }
-                          onClick={() => void runRefresh(provider.id)}
                         >
-                          {rowBusy === provider.id ? "…" : "Update"}
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                          {provider.last_updated_unix ? (
+                            <>
+                              <span>{relativeTime(provider.last_updated_unix)}</span>
+                              <span className="provider-updated-abs">
+                                {absoluteTime(provider.last_updated_unix)}
+                              </span>
+                            </>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td className="provider-path" title={provider.source}>
+                          {provider.source}
+                        </td>
+                        <td>
+                          <span
+                            className={`provider-status status-${displayStatus}`}
+                            tabIndex={0}
+                            data-tooltip={providerStatusTooltip(provider)}
+                          >
+                            {providerStatusLabel(displayStatus)}
+                          </span>
+                        </td>
+                        <td className="provider-actions">
+                          <button
+                            type="button"
+                            className="button secondary small"
+                            disabled={
+                              refreshingAll ||
+                              rowBusy === provider.id ||
+                              busy.startsWith("refresh-providers")
+                            }
+                            onClick={() => void runRefresh(provider.id)}
+                          >
+                            {rowBusy === provider.id ? "…" : "Update"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -756,13 +759,26 @@ function providerTypeLabel(type: string) {
 function providerStatusLabel(status: string) {
   if (status === "ready") return "Ready";
   if (status === "missing") return "Missing";
+  if (status === "stale") return "Stale";
   if (status === "refreshing") return "Updating";
   return status;
 }
 
+function providerDisplayStatus(provider: ExternalProvider) {
+  if (provider.refreshing || provider.status === "refreshing") return "refreshing";
+  const availability =
+    provider.availability ?? (provider.status === "missing" ? "missing" : "available");
+  if (availability === "missing") return "missing";
+  if (provider.freshness === "stale") return "stale";
+  return "ready";
+}
+
 function providerStatusTooltip(provider: ExternalProvider) {
+  const displayStatus = providerDisplayStatus(provider);
   const lines = [
-    `Status: ${providerStatusLabel(provider.status)}`,
+    `Status: ${providerStatusLabel(displayStatus)}`,
+    `Availability: ${provider.availability ?? "unknown"}`,
+    `Freshness: ${provider.freshness ?? "unknown"}`,
     `Type: ${providerTypeLabel(provider.type)}`,
     `Source: ${provider.source_kind}`,
     `Path: ${provider.source}`,
