@@ -23,10 +23,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
 
       - name: Select Rust toolchain
-        run: rustup default 1.97.1
+        run: rustup default 1.98.0
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -115,10 +115,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.97.1 --profile minimal
+          rustup toolchain install 1.98.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.97.1
+        run: rustup default 1.98.0
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -325,10 +325,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.97.1 --profile minimal
+          rustup toolchain install 1.98.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.97.1
+        run: rustup default 1.98.0
 
       - name: Build release binary
         run: cargo build --locked --release
