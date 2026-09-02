@@ -81,7 +81,6 @@ impl InspectResolvedAddressesKey {
 struct BufferedStream<S> {
     inner: S,
     buffered: Vec<u8>,
-    buffered_reads: usize,
 }
 
 impl<S> BufferedStream<S> {
@@ -89,12 +88,7 @@ impl<S> BufferedStream<S> {
         Self {
             inner,
             buffered: buffered.to_vec(),
-            buffered_reads: 0,
         }
-    }
-
-    fn take_buffered_reads(&mut self) -> usize {
-        std::mem::take(&mut self.buffered_reads)
     }
 
     async fn read_header_block(&mut self) -> Result<Option<Vec<u8>>>
@@ -163,7 +157,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for BufferedStream<S> {
             let read = self.buffered.len().min(buffer.remaining());
             buffer.put_slice(&self.buffered[..read]);
             self.buffered.drain(..read);
-            self.buffered_reads = self.buffered_reads.saturating_add(read);
             return std::task::Poll::Ready(Ok(()));
         }
         std::pin::Pin::new(&mut self.inner).poll_read(context, buffer)
@@ -371,7 +364,6 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             client
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await?;
-                            ctx.activity.add_upload_bytes(client.buffered.len());
                             relay(client, remote).await
                         })
                         .await;
@@ -524,7 +516,6 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                         }
                         write_or_forward_request_body(
-                            &ctx,
                             &mut client,
                             &mut remote,
                             &headers,
@@ -550,7 +541,6 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     .await;
                 match response {
                     Ok(HttpResponseOutcome::Upgrade) => {
-                        ctx.activity.add_upload_bytes(client.buffered.len());
                         let result = connection.run(relay(client, remote)).await;
                         let killed = connection.kill_requested();
                         conn_log
@@ -2227,7 +2217,6 @@ where
 }
 
 async fn write_or_forward_request_body<R, S>(
-    ctx: &InboundCtx,
     client: &mut BufferedStream<S>,
     remote: &mut BufferedStream<R>,
     headers: &ParsedRequestHeaders,
@@ -2244,18 +2233,15 @@ where
             discard_request_body_kind(client, original_body).await?;
         }
         remote.write_all(body).await?;
-        ctx.activity.add_upload_bytes(body.len());
         return Ok(());
     }
     match headers.body {
         RequestBodyKind::None => {}
         RequestBodyKind::ContentLength(length) => {
             forward_content_length(client, remote, length).await?;
-            ctx.activity.add_upload_bytes(client.take_buffered_reads());
         }
         RequestBodyKind::Chunked => {
             forward_chunked_body(client, remote).await?;
-            ctx.activity.add_upload_bytes(client.take_buffered_reads());
         }
     }
     Ok(())
@@ -3345,7 +3331,6 @@ where
         );
         remote.write_all(out.as_bytes()).await?;
         write_or_forward_request_body(
-            ctx,
             &mut client,
             &mut remote,
             &headers,

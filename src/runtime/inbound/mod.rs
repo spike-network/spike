@@ -312,6 +312,7 @@ impl InboundCtx {
 pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
     connection_marker: Arc<ArcSwapOption<ConnectionActivityMarker>>,
+    pending_upload_bytes: Arc<std::sync::atomic::AtomicU64>,
     connection_id: Arc<std::sync::atomic::AtomicU64>,
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
@@ -348,6 +349,7 @@ impl ConnectionActivity {
             Self {
                 sender,
                 connection_marker: Arc::new(ArcSwapOption::empty()),
+                pending_upload_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 connection_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 epoch,
                 last_activity_us: Arc::clone(&last_activity_us),
@@ -364,6 +366,7 @@ impl ConnectionActivity {
     pub(crate) fn bind(&self, connection_id: u64, marker: ConnectionActivityMarker) {
         marker.mark();
         self.connection_marker.store(Some(Arc::new(marker)));
+        self.flush_pending_upload_bytes();
         self.connection_id
             .store(connection_id, std::sync::atomic::Ordering::Release);
     }
@@ -412,9 +415,33 @@ impl ConnectionActivity {
     }
 
     pub(crate) fn add_upload_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         let marker = self.connection_marker.load();
         if let Some(marker) = marker.as_ref() {
             marker.add_upload_bytes(bytes);
+            return;
+        }
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let _ = self.pending_upload_bytes.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |current| Some(current.saturating_add(bytes)),
+        );
+        self.flush_pending_upload_bytes();
+    }
+
+    fn flush_pending_upload_bytes(&self) {
+        let marker = self.connection_marker.load();
+        let Some(marker) = marker.as_ref() else {
+            return;
+        };
+        let pending = self
+            .pending_upload_bytes
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if pending > 0 {
+            marker.add_upload_bytes(usize::try_from(pending).unwrap_or(usize::MAX));
         }
     }
 }
@@ -463,10 +490,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
             this.activity.mark();
             match this.role {
                 ActivityStreamRole::Client => {
-                    let marker = this.activity.connection_marker.load();
-                    if let Some(marker) = marker.as_ref() {
-                        marker.add_upload_bytes(read);
-                    }
+                    this.activity.add_upload_bytes(read);
                 }
                 ActivityStreamRole::Remote => {
                     let marker = this.activity.connection_marker.load();
@@ -833,6 +857,36 @@ mod tests {
         assert!(live.is_empty());
         assert_eq!(recent[0].upload_bytes, 6);
         assert_eq!(recent[0].download_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn client_traffic_read_before_binding_is_flushed_once() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let (activity, _receiver) = ConnectionActivity::channel();
+        let mut stream =
+            ActivityStream::new(Cursor::new(b"prefetched upload".to_vec()), activity.clone());
+        let mut input = Vec::new();
+        stream.read_to_end(&mut input).await.unwrap();
+
+        activity.bind(connection.id(), connection.activity_marker());
+        activity.bind(connection.id(), connection.activity_marker());
+
+        let (_, live, _) = log.snapshot().await;
+        assert_eq!(input, b"prefetched upload");
+        assert_eq!(live[0].upload_bytes, input.len() as u64);
+        assert_eq!(
+            log.runtime_metrics().traffic_snapshot().upload_bytes_total,
+            input.len() as u64
+        );
     }
 
     #[tokio::test]

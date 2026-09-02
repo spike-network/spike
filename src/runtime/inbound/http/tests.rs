@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
@@ -86,6 +87,54 @@ async fn h2_response_sends_body_larger_than_rewrite_limit() {
     drop(sender);
     driver.abort();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn chunked_request_buffering_counts_client_bytes_once() {
+    let payload = b"4\r\ntest\r\n0\r\n\r\n";
+    let log = ConnectionLog::new(16);
+    let connection = log
+        .start(
+            "127.0.0.1:1000".into(),
+            "example.test".into(),
+            80,
+            "DIRECT".into(),
+            "http",
+        )
+        .await;
+    let (activity, _receiver) = ConnectionActivity::channel();
+    activity.bind(connection.id(), connection.activity_marker());
+
+    let (client_io, mut client_peer) = tokio::io::duplex(1024);
+    client_peer.write_all(payload).await.unwrap();
+    client_peer.shutdown().await.unwrap();
+    let mut client = BufferedStream::new(ActivityStream::new(client_io, activity), &[]);
+    let (remote_io, mut remote_peer) = tokio::io::duplex(1024);
+    let mut remote = BufferedStream::new(remote_io, &[]);
+    let headers =
+        parse_request_headers(&["Host: example.test", "Transfer-Encoding: chunked"]).unwrap();
+
+    write_or_forward_request_body(
+        &mut client,
+        &mut remote,
+        &headers,
+        headers.body,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    drop(remote);
+    let mut forwarded = Vec::new();
+    remote_peer.read_to_end(&mut forwarded).await.unwrap();
+
+    let (_, live, _) = log.snapshot().await;
+    assert_eq!(forwarded, payload);
+    assert_eq!(live[0].upload_bytes, payload.len() as u64);
+    assert_eq!(
+        log.runtime_metrics().traffic_snapshot().upload_bytes_total,
+        payload.len() as u64
+    );
 }
 
 #[tokio::test]
