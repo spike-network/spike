@@ -191,6 +191,34 @@ async fn compatible_load_balance_affinity_survives_engine_reload() {
 }
 
 #[tokio::test]
+async fn compatible_smart_exploration_cursor_survives_engine_reload() {
+    let source = "[Proxy]\nA = direct\nB = direct\n[Proxy Group]\nAdaptive = smart, A, B\n";
+    let previous = engine_from_profile(source);
+    previous
+        .state
+        .write()
+        .await
+        .smart_cursor
+        .insert("Adaptive".into(), AtomicU64::new(7));
+
+    let current = engine_from_profile(source);
+    current
+        .inherit_compatible_group_state(previous.as_ref())
+        .await;
+
+    assert_eq!(
+        current
+            .state
+            .read()
+            .await
+            .smart_cursor
+            .get("Adaptive")
+            .map(|cursor| cursor.load(Ordering::Relaxed)),
+        Some(7)
+    );
+}
+
+#[tokio::test]
 async fn automatic_group_runtime_state_survives_process_restart() {
     let source = "[Proxy]\nLeaf = direct\n[Proxy Group]\nSmart = smart, Leaf\n";
     let previous = engine_from_profile(source);

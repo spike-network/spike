@@ -615,6 +615,12 @@ impl PolicyEngine {
                 }
             }
             if group.kind == GroupKind::Smart {
+                if let Some(cursor) = previous_state.smart_cursor.get(&previous_group.name) {
+                    state.smart_cursor.insert(
+                        group.name.clone(),
+                        AtomicU64::new(cursor.load(Ordering::Relaxed)),
+                    );
+                }
                 let previous_prefix = format!("{}\0", previous_group.name.to_ascii_lowercase());
                 for (key, record) in &previous_state.smart_sites {
                     let Some(rest) = key.strip_prefix(&previous_prefix) else {
