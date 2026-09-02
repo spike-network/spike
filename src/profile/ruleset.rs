@@ -8,17 +8,22 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::parse::read_bounded_text;
 use crate::profile::rule_schema::{
     ParsedRule, parse_rule_line, validate_expanded_pre_matching_rule,
 };
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Built-in ruleset names that do not map to files.
 pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
 pub const DEFAULT_RULESET_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_MAX_RULESET_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_EXPANDED_RULES: usize = 500_000;
+const DEFAULT_MAX_EXPANDED_RULE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRuleset {
@@ -90,6 +95,14 @@ pub struct ExpandOptions {
     pub max_depth: usize,
     /// Pre-fetched remote URL → body text (from runtime remote_cache).
     pub remote_texts: HashMap<String, String>,
+    /// Maximum bytes accepted from one local or pre-fetched remote set.
+    pub max_source_bytes: usize,
+    /// Maximum aggregate bytes accepted from unique set sources.
+    pub max_total_source_bytes: usize,
+    /// Maximum concrete rules emitted by one expansion operation.
+    pub max_expanded_rules: usize,
+    /// Maximum aggregate bytes retained in emitted rule text and origins.
+    pub max_expanded_rule_bytes: usize,
 }
 
 impl Default for ExpandOptions {
@@ -99,6 +112,10 @@ impl Default for ExpandOptions {
             expand_local: true,
             max_depth: 16,
             remote_texts: HashMap::new(),
+            max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
+            max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
+            max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
+            max_expanded_rule_bytes: DEFAULT_MAX_EXPANDED_RULE_BYTES,
         }
     }
 }
@@ -123,6 +140,15 @@ pub struct ExpandReport {
     pub loaded_files: Vec<PathBuf>,
 }
 
+#[derive(Default)]
+struct ExpansionState {
+    local_sources: HashMap<PathBuf, Arc<str>>,
+    remote_sources: HashSet<String>,
+    source_bytes: usize,
+    expanded_rule_bytes: usize,
+    budget_exhausted: bool,
+}
+
 /// Expand one RULE-SET / DOMAIN-SET reference outside `[Rule]` while reusing
 /// the same inline, local-file, remote-cache, nesting, and validation rules.
 /// The synthetic policy is only needed by the shared expansion machinery;
@@ -137,6 +163,7 @@ pub fn expand_set_reference(
 ) -> ExpandReport {
     let mut report = ExpandReport::default();
     let mut stack = HashSet::new();
+    let mut state = ExpansionState::default();
     let rule = ParsedRule {
         rtype: set_type.to_ascii_uppercase(),
         value: Some(reference.to_string()),
@@ -154,6 +181,7 @@ pub fn expand_set_reference(
         0,
         &mut stack,
         &mut report,
+        &mut state,
         None,
         &[],
     );
@@ -178,9 +206,13 @@ pub fn host_set_reference(name: &str) -> Option<(&'static str, &str)> {
 pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> ExpandReport {
     let mut report = ExpandReport::default();
     let mut stack: HashSet<String> = HashSet::new();
+    let mut state = ExpansionState::default();
 
     for section in profile.sections_named("Rule") {
         for entry in &section.entries {
+            if state.budget_exhausted {
+                break;
+            }
             let Entry::List {
                 value, line, file, ..
             } = entry
@@ -210,6 +242,7 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
                 0,
                 &mut stack,
                 &mut report,
+                &mut state,
                 /*parent_policy*/ None,
                 /*parent_flags*/ &[],
             );
@@ -229,9 +262,13 @@ fn expand_one(
     depth: usize,
     stack: &mut HashSet<String>,
     report: &mut ExpandReport,
+    state: &mut ExpansionState,
     parent_policy: Option<&str>,
     parent_flags: &[String],
 ) {
+    if state.budget_exhausted {
+        return;
+    }
     let mut rule = rule.clone();
     // Inherit policy when expanding set body lines
     if rule.policy.is_none()
@@ -250,14 +287,19 @@ fn expand_one(
         || rule.rtype.eq_ignore_ascii_case("DOMAIN-SET");
 
     if !is_set {
-        report.rules.push(ExpandedRule {
-            rule,
-            origin: file
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<profile>".into()),
-            line: Some(line),
-            file: file.map(|p| p.to_path_buf()),
-        });
+        push_expanded_rule(
+            report,
+            state,
+            options,
+            ExpandedRule {
+                rule,
+                origin: file
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<profile>".into()),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+            },
+        );
         return;
     }
 
@@ -291,6 +333,9 @@ fn expand_one(
     if let Some((builtin_name, entries)) = builtin_ruleset(&ref_name) {
         let origin = format!("builtin:{builtin_name}");
         for (index, body) in entries.iter().enumerate() {
+            if state.budget_exhausted {
+                break;
+            }
             let full = format_set_body_line(body, &policy);
             match parse_rule_line(&full) {
                 Ok(mut sub) => {
@@ -299,12 +344,17 @@ fn expand_one(
                             sub.flags.push(flag.clone());
                         }
                     }
-                    report.rules.push(ExpandedRule {
-                        rule: sub,
-                        origin: origin.clone(),
-                        line: Some(index + 1),
-                        file: None,
-                    });
+                    push_expanded_rule(
+                        report,
+                        state,
+                        options,
+                        ExpandedRule {
+                            rule: sub,
+                            origin: origin.clone(),
+                            line: Some(index + 1),
+                            file: None,
+                        },
+                    );
                 }
                 Err(message) => report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
@@ -325,6 +375,33 @@ fn expand_one(
     if looks_like_url(&ref_name) {
         report.remote_refs.push(ref_name.clone());
         if let Some(text) = options.remote_texts.get(&ref_name) {
+            if text.len() > options.max_source_bytes {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "{} remote source exceeds {} bytes",
+                        rule.rtype, options.max_source_bytes
+                    ),
+                    line: Some(line),
+                    file: file.map(|path| path.to_path_buf()),
+                    section: Some("Rule".into()),
+                });
+                return;
+            }
+            if !state.remote_sources.contains(&ref_name)
+                && !reserve_source_bytes(
+                    report,
+                    state,
+                    options,
+                    text.len(),
+                    line,
+                    file,
+                    &rule.rtype,
+                )
+            {
+                return;
+            }
+            state.remote_sources.insert(ref_name.clone());
             if depth >= options.max_depth {
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
@@ -347,6 +424,9 @@ fn expand_one(
                 return;
             }
             for (idx, raw_line) in text.lines().enumerate() {
+                if state.budget_exhausted {
+                    break;
+                }
                 if is_comment_or_empty(raw_line) {
                     continue;
                 }
@@ -367,6 +447,7 @@ fn expand_one(
                     depth,
                     stack,
                     report,
+                    state,
                     &rule.rtype,
                 );
             }
@@ -388,22 +469,32 @@ fn expand_one(
             file: file.map(|p| p.to_path_buf()),
             section: Some("Rule".into()),
         });
-        report.rules.push(ExpandedRule {
-            rule,
-            origin: format!("remote:{ref_name}"),
-            line: Some(line),
-            file: file.map(|p| p.to_path_buf()),
-        });
+        push_expanded_rule(
+            report,
+            state,
+            options,
+            ExpandedRule {
+                rule,
+                origin: format!("remote:{ref_name}"),
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+            },
+        );
         return;
     }
 
     if !options.expand_local {
-        report.rules.push(ExpandedRule {
-            rule,
-            origin: ref_name,
-            line: Some(line),
-            file: file.map(|p| p.to_path_buf()),
-        });
+        push_expanded_rule(
+            report,
+            state,
+            options,
+            ExpandedRule {
+                rule,
+                origin: ref_name,
+                line: Some(line),
+                file: file.map(|p| p.to_path_buf()),
+            },
+        );
         return;
     }
 
@@ -432,6 +523,9 @@ fn expand_one(
             return;
         }
         for (sub_line, text) in inline {
+            if state.budget_exhausted {
+                break;
+            }
             if is_comment_or_empty(&text) {
                 continue;
             }
@@ -452,6 +546,7 @@ fn expand_one(
                 depth,
                 stack,
                 report,
+                state,
                 &rule.rtype,
             );
         }
@@ -462,7 +557,8 @@ fn expand_one(
 
     // Local file
     let path = resolve_path(&options.base_dir, file, &ref_name);
-    let canon_key = path.to_string_lossy().to_string();
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let canon_key = canonical_path.to_string_lossy().to_string();
     if !stack.insert(canon_key.clone()) {
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
@@ -490,23 +586,47 @@ fn expand_one(
         return;
     }
 
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) => {
-            report.diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                message: format!("failed to read {}: {e}", path.display()),
-                line: Some(line),
-                file: file.map(|p| p.to_path_buf()),
-                section: Some("Rule".into()),
-            });
+    let text = if let Some(text) = state.local_sources.get(&canonical_path) {
+        Arc::clone(text)
+    } else {
+        let loaded = match read_bounded_text(&path, options.max_source_bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!("failed to read {}: {e}", path.display()),
+                    line: Some(line),
+                    file: file.map(|p| p.to_path_buf()),
+                    section: Some("Rule".into()),
+                });
+                stack.remove(&canon_key);
+                return;
+            }
+        };
+        if !reserve_source_bytes(
+            report,
+            state,
+            options,
+            loaded.len(),
+            line,
+            file,
+            &rule.rtype,
+        ) {
             stack.remove(&canon_key);
             return;
         }
+        let loaded: Arc<str> = Arc::from(loaded);
+        state
+            .local_sources
+            .insert(canonical_path.clone(), Arc::clone(&loaded));
+        report.loaded_files.push(path.clone());
+        loaded
     };
-    report.loaded_files.push(path.clone());
 
     for (idx, raw_line) in text.lines().enumerate() {
+        if state.budget_exhausted {
+            break;
+        }
         let line_no = idx + 1;
         if is_comment_or_empty(raw_line) {
             continue;
@@ -528,6 +648,7 @@ fn expand_one(
             depth,
             stack,
             report,
+            state,
             &rule.rtype,
         );
     }
@@ -563,6 +684,89 @@ fn propagate_set_extended_matching(rules: &mut [ExpandedRule]) {
     }
 }
 
+fn push_expanded_rule(
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+    options: &ExpandOptions,
+    expanded: ExpandedRule,
+) {
+    if state.budget_exhausted {
+        return;
+    }
+    let bytes = expanded_rule_bytes(&expanded);
+    let next_bytes = state.expanded_rule_bytes.saturating_add(bytes);
+    if report.rules.len() >= options.max_expanded_rules
+        || next_bytes > options.max_expanded_rule_bytes
+    {
+        state.budget_exhausted = true;
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!(
+                "ruleset expansion budget exceeded (max {} rules and {} bytes)",
+                options.max_expanded_rules, options.max_expanded_rule_bytes
+            ),
+            line: expanded.line,
+            file: expanded.file,
+            section: Some("Rule".into()),
+        });
+        return;
+    }
+    state.expanded_rule_bytes = next_bytes;
+    report.rules.push(expanded);
+}
+
+fn expanded_rule_bytes(expanded: &ExpandedRule) -> usize {
+    let rule = &expanded.rule;
+    rule.rtype
+        .len()
+        .saturating_add(rule.value.as_ref().map_or(0, String::len))
+        .saturating_add(rule.policy.as_ref().map_or(0, String::len))
+        .saturating_add(rule.flags.iter().map(String::len).sum::<usize>())
+        .saturating_add(
+            rule.params
+                .iter()
+                .map(|(key, value)| key.len().saturating_add(value.len()))
+                .sum::<usize>(),
+        )
+        .saturating_add(rule.raw.len())
+        .saturating_add(expanded.origin.len())
+        .saturating_add(
+            expanded
+                .file
+                .as_ref()
+                .map_or(0, |path| path.as_os_str().as_encoded_bytes().len()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_source_bytes(
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+    options: &ExpandOptions,
+    bytes: usize,
+    line: usize,
+    file: Option<&Path>,
+    set_type: &str,
+) -> bool {
+    let next_bytes = state.source_bytes.saturating_add(bytes);
+    if next_bytes > options.max_total_source_bytes {
+        state.budget_exhausted = true;
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            message: format!(
+                "{set_type} source budget exceeded (max {} bytes)",
+                options.max_total_source_bytes
+            ),
+            line: Some(line),
+            file: file.map(Path::to_path_buf),
+            section: Some("Rule".into()),
+        });
+        return false;
+    }
+    state.source_bytes = next_bytes;
+    true
+}
+
 fn supports_extended_matching(rule: &ParsedRule) -> bool {
     matches!(
         rule.rtype.to_ascii_uppercase().as_str(),
@@ -583,6 +787,7 @@ fn expand_set_body_line(
     depth: usize,
     stack: &mut HashSet<String>,
     report: &mut ExpandReport,
+    state: &mut ExpansionState,
     set_type: &str,
 ) {
     // Body for RULE-SET is TYPE,VALUE — attach policy
@@ -619,6 +824,7 @@ fn expand_set_body_line(
                 depth + 1,
                 stack,
                 report,
+                state,
                 Some(policy),
                 flags,
             );
@@ -825,6 +1031,7 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::parse::{ParseOptions, parse_file};
+    use std::fs;
     use std::io::Write;
 
     #[test]
@@ -1117,6 +1324,74 @@ mod tests {
         }));
         assert!(report.rules.iter().any(|r| {
             r.rule.rtype == "DOMAIN" && r.rule.value.as_deref() == Some("example.com")
+        }));
+    }
+
+    #[test]
+    fn expansion_stops_at_the_configured_rule_budget() {
+        let profile = crate::profile::parse_str(
+            "[Ruleset Many]\n\
+             DOMAIN,one.example.test\n\
+             DOMAIN,two.example.test\n\
+             DOMAIN,three.example.test\n\
+             [Rule]\n\
+             RULE-SET,Many,REJECT\n\
+             FINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                max_expanded_rules: 2,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(report.rules.len(), 2);
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.message.contains("expansion budget exceeded"))
+                .count(),
+            1
+        );
+        assert!(
+            report
+                .rules
+                .iter()
+                .all(|expanded| expanded.rule.rtype == "DOMAIN")
+        );
+    }
+
+    #[test]
+    fn repeated_local_set_reuses_the_canonical_source() {
+        let dir = tempfile_dir();
+        fs::write(dir.join("shared.list"), "DOMAIN,shared.example.test\n").unwrap();
+        let profile = crate::profile::parse_str(
+            "[Rule]\n\
+             RULE-SET,shared.list,REJECT\n\
+             RULE-SET,shared.list,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(report.loaded_files.len(), 1);
+        assert!(report.rules.iter().any(|expanded| {
+            expanded.rule.value.as_deref() == Some("shared.example.test")
+                && expanded.rule.policy.as_deref() == Some("REJECT")
+        }));
+        assert!(report.rules.iter().any(|expanded| {
+            expanded.rule.value.as_deref() == Some("shared.example.test")
+                && expanded.rule.policy.as_deref() == Some("DIRECT")
         }));
     }
 

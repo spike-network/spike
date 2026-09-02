@@ -593,6 +593,7 @@ fn expand_rules(profile: &Profile, path: &Path) -> Result<crate::profile::Expand
             expand_local: true,
             max_depth: 16,
             remote_texts: HashMap::new(),
+            ..Default::default()
         },
     );
     let remote_redactions: Vec<_> = report

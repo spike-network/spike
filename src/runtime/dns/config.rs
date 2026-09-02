@@ -740,6 +740,7 @@ pub(super) fn expand_host_set_mappings(
         expand_local: true,
         max_depth: 16,
         remote_texts: remote_texts.clone(),
+        ..Default::default()
     };
     let mut expanded_bindings = Vec::new();
     for binding in collect_host_set_bindings(profile) {

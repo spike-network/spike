@@ -1785,6 +1785,7 @@ impl Router {
                     expand_local: true,
                     max_depth: 16,
                     remote_texts: HashMap::new(),
+                    ..Default::default()
                 },
             ),
             profile,
@@ -1871,6 +1872,7 @@ impl Router {
                 expand_local: true,
                 max_depth: 16,
                 remote_texts: remote_texts.clone(),
+                ..Default::default()
             },
         );
 
