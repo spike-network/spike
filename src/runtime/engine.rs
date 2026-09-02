@@ -850,15 +850,23 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     while listener_tasks.join_next().await.is_some() {}
     control_tasks.abort_all();
     while control_tasks.join_next().await.is_some() {}
-    provider_refresh_task.abort();
-    managed_profile_task.abort();
-    group_runtime_task.abort();
-    script_task.abort();
-    network_change_task.abort();
-    traffic_rate_task.abort();
-    signal_reload_task.abort();
+    let mut background_tasks = vec![
+        provider_refresh_task,
+        managed_profile_task,
+        group_runtime_task,
+        script_task,
+        network_change_task,
+        traffic_rate_task,
+        signal_reload_task,
+    ];
     if let Some(task) = profile_watch_task {
+        background_tasks.push(task);
+    }
+    for task in &background_tasks {
         task.abort();
+    }
+    for task in background_tasks {
+        let _ = task.await;
     }
     while let Ok(accepted) = accepted_rx.try_recv() {
         track_connection(
