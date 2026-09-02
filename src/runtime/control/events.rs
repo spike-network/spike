@@ -24,7 +24,10 @@ const MAX_LOG_MESSAGE_BYTES: usize = 4096;
 #[derive(Debug)]
 struct EventState {
     sequence: u64,
-    recent: VecDeque<ControlEvent>,
+    recent_events: VecDeque<ControlEvent>,
+    recent_logs: VecDeque<ControlEvent>,
+    evicted_events_through: u64,
+    evicted_logs_through: u64,
 }
 
 #[derive(Debug)]
@@ -41,7 +44,10 @@ impl RuntimeEventLog {
         Arc::new(Self {
             state: Mutex::new(EventState {
                 sequence: 0,
-                recent: VecDeque::with_capacity(max_recent.min(4096)),
+                recent_events: VecDeque::with_capacity(max_recent.min(4096)),
+                recent_logs: VecDeque::with_capacity(max_recent.min(4096)),
+                evicted_events_through: 0,
+                evicted_logs_through: 0,
             }),
             sender,
             max_recent,
@@ -71,9 +77,20 @@ impl RuntimeEventLog {
                 }),
                 data,
             };
-            state.recent.push_back(event.clone());
-            while state.recent.len() > self.max_recent {
-                state.recent.pop_front();
+            if event.kind == "log" {
+                state.recent_logs.push_back(event.clone());
+                while state.recent_logs.len() > self.max_recent {
+                    if let Some(evicted) = state.recent_logs.pop_front() {
+                        state.evicted_logs_through = evicted.sequence;
+                    }
+                }
+            } else {
+                state.recent_events.push_back(event.clone());
+                while state.recent_events.len() > self.max_recent {
+                    if let Some(evicted) = state.recent_events.pop_front() {
+                        state.evicted_events_through = evicted.sequence;
+                    }
+                }
             }
             event
         };
@@ -112,14 +129,30 @@ impl RuntimeEventLog {
         severity: Option<&str>,
     ) -> ControlEvents {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let oldest_sequence = state
-            .recent
-            .front()
-            .map_or(state.sequence, |event| event.sequence);
-        let truncated = after > 0 && after.saturating_add(1) < oldest_sequence;
-        let matching = state
-            .recent
+        let include_logs = kind.is_none_or(|kind| kind == "log")
+            && category.is_none_or(|category| category == "log");
+        let include_events = kind.is_none_or(|kind| kind != "log")
+            && category.is_none_or(|category| category != "log");
+        let oldest_sequence = [
+            include_events
+                .then(|| state.recent_events.front().map(|event| event.sequence))
+                .flatten(),
+            include_logs
+                .then(|| state.recent_logs.front().map(|event| event.sequence))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(state.sequence);
+        let truncated = after > 0
+            && ((include_events && after < state.evicted_events_through)
+                || (include_logs && after < state.evicted_logs_through));
+        let mut matching = state
+            .recent_events
             .iter()
+            .filter(|_| include_events)
+            .chain(state.recent_logs.iter().filter(|_| include_logs))
             .filter(|event| {
                 event.sequence > after
                     && kind.is_none_or(|kind| event.kind == kind)
@@ -127,6 +160,7 @@ impl RuntimeEventLog {
                     && severity.is_none_or(|severity| event.severity == severity)
             })
             .collect::<Vec<_>>();
+        matching.sort_unstable_by_key(|event| event.sequence);
         let start = if after == 0 {
             matching.len().saturating_sub(limit)
         } else {
@@ -179,7 +213,10 @@ impl RuntimeEventLog {
 
     pub(crate) fn metrics(&self) -> (u64, usize) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        (state.sequence, state.recent.len())
+        (
+            state.sequence,
+            state.recent_events.len() + state.recent_logs.len(),
+        )
     }
 }
 
@@ -494,7 +531,7 @@ mod tests {
 
         let latest = log.snapshot(0, 3, None);
         assert_eq!(latest.sequence, 71);
-        assert_eq!(latest.oldest_sequence, 8);
+        assert_eq!(latest.oldest_sequence, 7);
         assert_eq!(latest.next_sequence, 71);
         assert!(!latest.truncated);
         assert_eq!(
@@ -519,16 +556,41 @@ mod tests {
 
         let truncated = log.snapshot(1, 2, None);
         assert!(truncated.truncated);
-        assert_eq!(truncated.oldest_sequence, 8);
-        assert_eq!(truncated.next_sequence, 9);
+        assert_eq!(truncated.oldest_sequence, 7);
+        assert_eq!(truncated.next_sequence, 8);
         assert_eq!(
             truncated
                 .events
                 .iter()
                 .map(|event| event.sequence)
                 .collect::<Vec<_>>(),
-            vec![8, 9]
+            vec![7, 8]
         );
+    }
+
+    #[test]
+    fn log_and_operational_retention_are_independent() {
+        let log = RuntimeEventLog::new(64);
+        let operation = log.publish("runtime.reloaded", Value::Null);
+        for value in 0..70 {
+            log.publish_log(
+                "debug".into(),
+                "spike".into(),
+                format!("log-{value}"),
+                BTreeMap::new(),
+            );
+        }
+        let retained_operation = log.snapshot(0, 10, Some("runtime.reloaded"));
+        assert_eq!(retained_operation.events, vec![operation]);
+        assert!(!retained_operation.truncated);
+
+        for value in 0..70 {
+            log.publish("provider.refresh-succeeded", value);
+        }
+        let retained_logs = log.logs(0, 64);
+        assert_eq!(retained_logs.entries.len(), 64);
+        assert_eq!(retained_logs.entries[0].message, "log-6");
+        assert_eq!(retained_logs.entries[63].message, "log-69");
     }
 
     #[test]
