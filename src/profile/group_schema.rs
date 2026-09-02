@@ -114,7 +114,13 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
     let mut ordered_params = Vec::new();
 
     for part in parts.into_iter().skip(1) {
-        if let Some((k, v)) = part.split_once('=') {
+        let trimmed = part.trim();
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            let member = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if !member.is_empty() {
+                members.push(member);
+            }
+        } else if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_string();
             let val = v.trim().trim_matches('"').trim().to_string();
             if key.is_empty() {
@@ -733,6 +739,10 @@ mod tests {
             g.params.get("include-other-group").map(String::as_str),
             Some("🎞 Media")
         );
+
+        let group = parse_group_body(r#"select, "Primary=HK", interval=60"#).unwrap();
+        assert_eq!(group.members, ["Primary=HK"]);
+        assert_eq!(group.params.get("interval").map(String::as_str), Some("60"));
     }
 
     #[test]
