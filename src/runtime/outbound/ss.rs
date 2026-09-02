@@ -1628,6 +1628,8 @@ pub struct Ss2022UdpSession {
     /// when the server's session_id changes (e.g. server restart).
     open_cipher: Option<Ss2022UdpCipher>,
     open_server_sid: [u8; 8],
+    unknown_server_sid_window_started: std::time::Instant,
+    unknown_server_sid_attempts: u8,
     server_sessions: Vec<Ss2022UdpServerSession>,
 }
 
@@ -1668,6 +1670,8 @@ impl Ss2022UdpSession {
             seal_cipher,
             open_cipher: None,
             open_server_sid: [0u8; 8],
+            unknown_server_sid_window_started: std::time::Instant::now(),
+            unknown_server_sid_attempts: 0,
             server_sessions: Vec::new(),
         })
     }
@@ -1744,16 +1748,37 @@ impl Ss2022UdpSession {
         let server_sid: [u8; 8] = sep[..8].try_into().unwrap();
         let packet_id = u64::from_be_bytes(sep[8..].try_into().unwrap());
         if self.open_cipher.is_none() || server_sid != self.open_server_sid {
+            const UNKNOWN_SERVER_SID_ATTEMPTS_PER_SECOND: u8 = 8;
+            let now = std::time::Instant::now();
+            if now.duration_since(self.unknown_server_sid_window_started) >= Duration::from_secs(1)
+            {
+                self.unknown_server_sid_window_started = now;
+                self.unknown_server_sid_attempts = 0;
+            }
+            if self.unknown_server_sid_attempts >= UNKNOWN_SERVER_SID_ATTEMPTS_PER_SECOND {
+                bail!("ss2022 udp unknown server session rate limited");
+            }
+            self.unknown_server_sid_attempts += 1;
+
             let subkey = blake3_session_subkey(&self.psk, &server_sid);
-            self.open_cipher = Some(Ss2022UdpCipher::new(self.method, &subkey)?);
+            let candidate = Ss2022UdpCipher::new(self.method, &subkey)?;
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&sep[4..16]);
+            let body = candidate.open(&nonce, &packet[16..])?;
+            let opened = self.open_response_body(server_sid, packet_id, &body)?;
+
+            self.open_cipher = Some(candidate);
             self.open_server_sid = server_sid;
+            self.unknown_server_sid_window_started = now;
+            self.unknown_server_sid_attempts = 0;
+            return Ok(opened);
         }
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&sep[4..16]);
         let body = self
             .open_cipher
             .as_mut()
-            .unwrap()
+            .expect("authenticated server session has a response cipher")
             .open(&nonce, &packet[16..])?;
         self.open_response_body(server_sid, packet_id, &body)
     }
