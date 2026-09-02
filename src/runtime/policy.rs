@@ -654,12 +654,6 @@ impl PolicyTable {
         self.leaf_names_folded
             .get(&name.to_ascii_lowercase())
             .cloned()
-            .or_else(|| {
-                self.leaves
-                    .keys()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(name))
-                    .cloned()
-            })
     }
 
     pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
@@ -667,12 +661,6 @@ impl PolicyTable {
             self.leaf_names_folded
                 .get(&name.to_ascii_lowercase())
                 .and_then(|canonical| self.leaves.get(canonical))
-                .or_else(|| {
-                    self.leaves
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                        .map(|(_, v)| v)
-                })
         })
     }
 
@@ -681,12 +669,6 @@ impl PolicyTable {
             self.group_names_folded
                 .get(&name.to_ascii_lowercase())
                 .and_then(|canonical| self.groups.get(canonical))
-                .or_else(|| {
-                    self.groups
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                        .map(|(_, v)| v)
-                })
         })
     }
 
@@ -860,6 +842,7 @@ impl PolicyTable {
         // Keep dynamic provider injection under the same global namespace
         // invariant as statically configured leaves and groups.
         self.validate_compiled_policy_names()?;
+        self.rebuild_name_indexes();
 
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups()?;
@@ -871,6 +854,19 @@ impl PolicyTable {
 
     fn reexpand_include_other_groups(&mut self) -> Result<()> {
         expand_group_definitions(&mut self.groups)
+    }
+
+    fn rebuild_name_indexes(&mut self) {
+        self.leaf_names_folded = self
+            .leaves
+            .keys()
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect();
+        self.group_names_folded = self
+            .groups
+            .keys()
+            .map(|name| (name.to_ascii_lowercase(), name.clone()))
+            .collect();
     }
 
     fn validate_compiled_policy_names(&self) -> Result<()> {

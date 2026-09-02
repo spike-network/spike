@@ -1365,6 +1365,7 @@ async fn policy_paths_load_concurrently_before_ordered_injection() {
     assert_eq!(arrived.load(Ordering::SeqCst), 2);
     assert!(table.find_leaf("Mock Node 0").is_some());
     assert!(table.find_leaf("Mock Node 1").is_some());
+    assert!(table.find_leaf("mock node 0").is_some());
 }
 
 #[tokio::test]
