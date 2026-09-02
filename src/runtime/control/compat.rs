@@ -1607,6 +1607,19 @@ fn proxy_parameter_classification(
             CapabilityStatus::Active,
             "builds the recursive TCP and datagram policy chain",
         ),
+        "skip-cert-verify" | "skip-server-cert-verify" | "server-cert-verify-name"
+            if proxy_uses_tls_parameter(proxy, name)
+                && proxy_param_nonempty(proxy, "server-cert-fingerprint-sha256") =>
+        {
+            classified(
+                CapabilityStatus::Partial,
+                "certificate fingerprint pinning takes precedence, so this parameter does not affect certificate verification",
+            )
+        }
+        "server-cert-fingerprint-sha256" if proxy_uses_tls_parameter(proxy, name) => classified(
+            CapabilityStatus::Active,
+            "pins the leaf certificate SHA-256 fingerprint instead of performing standard X.509 name and chain validation",
+        ),
         "skip-cert-verify"
         | "skip-server-cert-verify"
         | "sni"
@@ -2770,14 +2783,7 @@ enabled = true
         .unwrap();
         let findings = capability_registry(&profile);
 
-        for parameter in [
-            "sni",
-            "skip-cert-verify",
-            "skip-server-cert-verify",
-            "server-cert-fingerprint-sha256",
-            "server-cert-verify-name",
-            "alpn",
-        ] {
+        for parameter in ["sni", "server-cert-fingerprint-sha256", "alpn"] {
             assert_subject_finding_status(
                 &findings,
                 CapabilityCategory::ProxyParameter,
@@ -2785,6 +2791,27 @@ enabled = true
                 "Tls",
                 CapabilityStatus::Active,
             );
+        }
+        for parameter in [
+            "skip-cert-verify",
+            "skip-server-cert-verify",
+            "server-cert-verify-name",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "Tls",
+                CapabilityStatus::Partial,
+            );
+            assert!(findings.iter().any(|finding| {
+                finding.category == CapabilityCategory::ProxyParameter
+                    && finding.name == parameter
+                    && finding.subject.as_deref() == Some("Tls")
+                    && finding
+                        .reason
+                        .contains("fingerprint pinning takes precedence")
+            }));
         }
         for subject in ["Socks", "Ss", "H2Udp"] {
             assert_subject_finding_status(
@@ -2885,8 +2912,14 @@ enabled = true
                 CapabilityStatus::ParseOnly,
             );
         }
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "skip-cert-verify",
+            "VmessTls",
+            CapabilityStatus::Partial,
+        );
         for (parameter, subject) in [
-            ("skip-cert-verify", "VmessTls"),
             ("server-cert-fingerprint-sha256", "VmessTls"),
             ("alpn", "VmessTls"),
             ("ws-path", "VmessWs"),
