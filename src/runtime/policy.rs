@@ -1350,31 +1350,18 @@ pub(super) fn group_def_from_parsed(
 }
 
 fn parse_smart_priorities(value: &str) -> Result<Vec<SmartPriorityRule>> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|rule| !rule.is_empty())
-        .map(|rule| {
-            let (pattern, adjustment) = rule
-                .rsplit_once(':')
-                .with_context(|| format!("invalid policy-priority rule `{rule}`"))?;
-            let pattern = pattern.trim();
-            let adjustment = adjustment
-                .trim()
-                .parse::<f64>()
-                .with_context(|| format!("invalid policy-priority adjustment in `{rule}`"))?;
-            if pattern.is_empty() || !adjustment.is_finite() || adjustment <= 0.0 {
-                bail!("invalid policy-priority rule `{rule}`");
-            }
-            let matcher = fancy_regex::Regex::new(pattern)
-                .map_err(|_| anyhow::anyhow!("invalid policy-priority rule `{rule}`"))?;
-            Ok(SmartPriorityRule {
-                pattern: pattern.to_string(),
-                adjustment,
-                matcher: Arc::new(matcher),
-            })
+    crate::profile::policy_priority::compile_policy_priority(value)
+        .map_err(anyhow::Error::msg)
+        .map(|rules| {
+            rules
+                .into_iter()
+                .map(|rule| SmartPriorityRule {
+                    pattern: rule.pattern,
+                    adjustment: rule.adjustment,
+                    matcher: rule.matcher,
+                })
+                .collect()
         })
-        .collect()
 }
 
 fn param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {

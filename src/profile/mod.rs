@@ -9,6 +9,7 @@ mod group_schema;
 mod managed;
 mod module;
 mod parse;
+pub(crate) mod policy_priority;
 mod port_forwarding;
 mod proxy_schema;
 mod rule_schema;

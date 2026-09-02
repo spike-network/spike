@@ -450,41 +450,16 @@ fn validate_one_group(
                 }
             }
             "policy-priority" => {
-                for rule in val
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|rule| !rule.is_empty())
-                {
-                    let Some((pattern, adjustment)) = rule.rsplit_once(':') else {
-                        diags.push(Diagnostic {
-                            severity: sev(schema_as_error),
-                            message: format!(
-                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (expected REGEX:FACTOR)"
-                            ),
-                            line: Some(line),
-                            file: file.clone(),
-                            section: Some("Proxy Group".into()),
-                        });
-                        continue;
-                    };
-                    let pattern = pattern.trim();
-                    let valid_pattern =
-                        !pattern.is_empty() && fancy_regex::Regex::new(pattern).is_ok();
-                    let valid_adjustment = adjustment
-                        .trim()
-                        .parse::<f64>()
-                        .is_ok_and(|value| value.is_finite() && value > 0.0);
-                    if !valid_pattern || !valid_adjustment {
-                        diags.push(Diagnostic {
-                            severity: sev(schema_as_error),
-                            message: format!(
-                                "proxy group `{name}`: invalid policy-priority rule `{rule}` (regex must compile and factor must be finite and positive)"
-                            ),
-                            line: Some(line),
-                            file: file.clone(),
-                            section: Some("Proxy Group".into()),
-                        });
-                    }
+                if let Err(error) = crate::profile::policy_priority::compile_policy_priority(val) {
+                    diags.push(Diagnostic {
+                        severity: sev(schema_as_error),
+                        message: format!(
+                            "proxy group `{name}`: invalid policy-priority value ({error})"
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Proxy Group".into()),
+                    });
                 }
             }
             "policy-path" => {
