@@ -210,22 +210,39 @@ pub fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
     re.is_match(name).unwrap_or(false)
 }
 
-fn compiled_policy_filter(pattern: &str) -> Option<fancy_regex::Regex> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+const MAX_COMPILED_POLICY_FILTERS: usize = 256;
 
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<fancy_regex::Regex>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache
+#[derive(Default)]
+struct PolicyFilterCache {
+    entries: std::collections::HashMap<String, Option<std::sync::Arc<fancy_regex::Regex>>>,
+    order: std::collections::VecDeque<String>,
+}
+
+fn policy_filter_cache() -> &'static std::sync::Mutex<PolicyFilterCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PolicyFilterCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PolicyFilterCache::default()))
+}
+
+fn compiled_policy_filter(pattern: &str) -> Option<std::sync::Arc<fancy_regex::Regex>> {
+    let mut cache = policy_filter_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = map.get(pattern) {
+    if let Some(entry) = cache.entries.get(pattern) {
         return entry.clone();
     }
     // ICU/NSRegularExpression accepts `\x{1F1E6}`; fancy-regex/onig-style
     // engines do too. Keep the pattern byte-identical to the profile string.
-    let compiled = fancy_regex::Regex::new(pattern).ok();
-    map.insert(pattern.to_string(), compiled.clone());
+    let compiled = fancy_regex::Regex::new(pattern)
+        .ok()
+        .map(std::sync::Arc::new);
+    if cache.entries.len() >= MAX_COMPILED_POLICY_FILTERS
+        && let Some(oldest) = cache.order.pop_front()
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.order.push_back(pattern.to_string());
+    cache.entries.insert(pattern.to_string(), compiled.clone());
     compiled
 }
 
@@ -376,5 +393,23 @@ FINAL,A
 
         // Invalid pattern matches nothing (no silent substring fallback).
         assert!(!name_matches_filter("anything", Some("(")));
+    }
+
+    #[test]
+    fn policy_regex_cache_is_bounded() {
+        for index in 0..(MAX_COMPILED_POLICY_FILTERS + 32) {
+            assert!(name_matches_filter(
+                &format!("node-{index}"),
+                Some(&format!("^node-{index}$"))
+            ));
+        }
+        assert!(
+            policy_filter_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entries
+                .len()
+                <= MAX_COMPILED_POLICY_FILTERS
+        );
     }
 }
