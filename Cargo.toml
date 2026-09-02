@@ -163,7 +163,6 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
   "socket-tcp-cubic",
 ] }
 russh = { version = "0.62.5", default-features = false, features = [
-  "dsa",
   "ring",
   "rsa",
 ] }
