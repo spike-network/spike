@@ -14,8 +14,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 
 const PASSWORD: &str = "mock-secret";
+static SPIKE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct RunningSpike {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
     child: Child,
     profile: PathBuf,
     address: SocketAddr,
@@ -81,6 +83,7 @@ async fn start_spike_with_socks(profile_body: String) -> RunningSpike {
 }
 
 async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
+    let guard = SPIKE_TEST_LOCK.lock().await;
     let port = reserve_port();
     let socks_port = socks.then(reserve_port);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -116,6 +119,7 @@ async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
         .spawn()
         .unwrap();
     let mut runtime = RunningSpike {
+        _guard: guard,
         child,
         profile,
         address,
