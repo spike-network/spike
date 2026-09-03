@@ -1956,11 +1956,64 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
+fn first_invalid_authority_character(target: &str) -> Option<(usize, char)> {
+    target.char_indices().find(|&(_, character)| {
+        !(character.is_ascii_alphanumeric()
+            || matches!(
+                character,
+                '-' | '.'
+                    | '_'
+                    | '~'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+                    | ':'
+                    | '['
+                    | ']'
+                    | '%'
+                    | '@'
+            ))
+    })
+}
+
+fn escaped_authority_for_log(target: &str) -> String {
+    const MAX_LOGGED_CHARACTERS: usize = 256;
+
+    let mut escaped = String::new();
+    for (index, character) in target.chars().enumerate() {
+        if index == MAX_LOGGED_CHARACTERS {
+            escaped.push_str("...");
+            break;
+        }
+        escaped.extend(character.escape_default());
+    }
+    escaped
+}
+
 fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
     if target.contains('@') {
         bail!("userinfo is not allowed in an HTTP authority");
     }
-    let authority: http::uri::Authority = target.parse().context("invalid HTTP authority")?;
+    let authority: http::uri::Authority = target.parse().map_err(|error| {
+        if let Some((offset, character)) = first_invalid_authority_character(target) {
+            let escaped = character.escape_default().collect::<String>();
+            let authority = escaped_authority_for_log(target);
+            anyhow::anyhow!(
+                "invalid HTTP authority `{authority}`: invalid character `{escaped}` (U+{:04X}) at byte {offset}: {error}",
+                u32::from(character)
+            )
+        } else {
+            anyhow::Error::new(error).context("invalid HTTP authority")
+        }
+    })?;
     let explicit_port = if let Some(bracketed) = target.strip_prefix('[') {
         let end = bracketed.find(']').context("unterminated IPv6 authority")?;
         let suffix = &bracketed[end + 1..];
@@ -1991,6 +2044,32 @@ fn split_host_port(target: &str, default_port: u16) -> Result<(String, u16)> {
         bail!("HTTP authority host is empty");
     }
     Ok((host.to_string(), port))
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_http_authority_reports_the_safely_escaped_value() {
+    const TARGET: &str = "private.example.test/path:443";
+    let error = split_host_port(TARGET, 443).unwrap_err().to_string();
+
+    assert!(
+        error.contains("invalid HTTP authority `private.example.test/path:443`"),
+        "{error}"
+    );
+    assert!(error.contains("`/` (U+002F) at byte 20"), "{error}");
+
+    let control_error = split_host_port("example.test:\r443", 443)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        control_error.contains("invalid HTTP authority `example.test:\\r443`"),
+        "{control_error}"
+    );
+    assert!(
+        control_error.contains("`\\r` (U+000D) at byte 13"),
+        "{control_error}"
+    );
+    assert!(!control_error.contains('\r'), "{control_error:?}");
 }
 
 fn parse_absolute_url(url: &str, allow_websocket: bool) -> Result<(String, u16, String)> {
