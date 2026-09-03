@@ -48,9 +48,10 @@ impl RuntimeLimits {
 /// Raises the process open-file limit before listeners begin accepting traffic.
 ///
 /// An unprivileged process may raise its soft limit only as far as the hard
-/// limit inherited from its service manager. We first request an unlimited
-/// limit, then fall back to that inherited hard limit when the kernel rejects
-/// the unlimited request.
+/// limit inherited from its service manager. On Linux, the kernel's `nr_open`
+/// ceiling is the highest valid finite limit, so requesting `RLIM_INFINITY`
+/// would produce a misleading failure even when the process is already at the
+/// maximum. Other Unix platforms retain the unlimited target.
 pub(crate) fn maximize_open_file_limit() {
     #[cfg(unix)]
     maximize_open_file_limit_unix();
@@ -66,50 +67,93 @@ fn maximize_open_file_limit_unix() {
         }
     };
 
-    if before.rlim_cur == libc::RLIM_INFINITY && before.rlim_max == libc::RLIM_INFINITY {
-        info!("process open-file limit is already unlimited");
+    let target = platform_open_file_limit(before);
+    let Some(desired) = desired_open_file_limit(before, target) else {
+        info!(
+            soft_limit = %format_open_file_limit(before.rlim_cur),
+            hard_limit = %format_open_file_limit(before.rlim_max),
+            target_limit = %format_open_file_limit(target),
+            "process open-file limit is already at the available ceiling"
+        );
         return;
-    }
-
-    let unlimited = libc::rlimit {
-        rlim_cur: libc::RLIM_INFINITY,
-        rlim_max: libc::RLIM_INFINITY,
     };
-    match set_open_file_limit(unlimited) {
+
+    match set_open_file_limit(desired) {
         Ok(()) => {
-            info!("raised process open-file limit to unlimited");
+            info!(
+                soft_limit = %format_open_file_limit(desired.rlim_cur),
+                hard_limit = %format_open_file_limit(desired.rlim_max),
+                target_limit = %format_open_file_limit(target),
+                "raised process open-file limit to the available ceiling"
+            );
         }
-        Err(unlimited_error) => {
+        Err(target_error) => {
             let fallback = inherited_hard_limit(before);
             if before.rlim_cur < before.rlim_max {
                 match set_open_file_limit(fallback) {
                     Ok(()) => {
-                        warn!(
-                            error = %unlimited_error,
+                        info!(
+                            target_error = %target_error,
                             soft_limit = %format_open_file_limit(fallback.rlim_cur),
                             hard_limit = %format_open_file_limit(fallback.rlim_max),
-                            "open-file limit cannot be made unlimited; raised soft limit to inherited hard limit"
+                            target_limit = %format_open_file_limit(target),
+                            "raised process open-file soft limit to the inherited hard limit"
                         );
                     }
                     Err(fallback_error) => {
                         warn!(
-                            error = %unlimited_error,
+                            target_error = %target_error,
                             fallback_error = %fallback_error,
                             soft_limit = %format_open_file_limit(before.rlim_cur),
                             hard_limit = %format_open_file_limit(before.rlim_max),
+                            target_limit = %format_open_file_limit(target),
                             "cannot raise process open-file limit; service-manager limit remains in effect"
                         );
                     }
                 }
             } else {
-                warn!(
-                    error = %unlimited_error,
+                info!(
+                    target_error = %target_error,
                     soft_limit = %format_open_file_limit(before.rlim_cur),
                     hard_limit = %format_open_file_limit(before.rlim_max),
-                    "open-file limit cannot be made unlimited; inherited hard limit remains in effect"
+                    target_limit = %format_open_file_limit(target),
+                    "process open-file limit remains at the inherited hard limit"
                 );
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_open_file_limit(before: libc::rlimit) -> libc::rlim_t {
+    std::fs::read_to_string("/proc/sys/fs/nr_open")
+        .ok()
+        .and_then(|value| value.trim().parse::<libc::rlim_t>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(before.rlim_max)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn platform_open_file_limit(_before: libc::rlimit) -> libc::rlim_t {
+    libc::RLIM_INFINITY
+}
+
+#[cfg(unix)]
+fn desired_open_file_limit(before: libc::rlimit, target: libc::rlim_t) -> Option<libc::rlimit> {
+    if before.rlim_cur >= target {
+        return None;
+    }
+
+    if before.rlim_max >= target {
+        Some(libc::rlimit {
+            rlim_cur: target,
+            rlim_max: before.rlim_max,
+        })
+    } else {
+        Some(libc::rlimit {
+            rlim_cur: target,
+            rlim_max: target,
+        })
     }
 }
 
@@ -193,6 +237,43 @@ mod tests {
         let fallback = inherited_hard_limit(before);
         assert_eq!(fallback.rlim_cur, 4096);
         assert_eq!(fallback.rlim_max, 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finite_platform_ceiling_replaces_an_unlimited_request() {
+        let before = libc::rlimit {
+            rlim_cur: 4096,
+            rlim_max: 4096,
+        };
+
+        let desired = desired_open_file_limit(before, 1_048_576).unwrap();
+        assert_eq!(desired.rlim_cur, 1_048_576);
+        assert_eq!(desired.rlim_max, 1_048_576);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_hard_limit_is_preserved_when_only_soft_needs_raising() {
+        let before = libc::rlimit {
+            rlim_cur: 4096,
+            rlim_max: 1_048_576,
+        };
+
+        let desired = desired_open_file_limit(before, 1_048_576).unwrap();
+        assert_eq!(desired.rlim_cur, 1_048_576);
+        assert_eq!(desired.rlim_max, 1_048_576);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_change_is_needed_at_the_platform_ceiling() {
+        let before = libc::rlimit {
+            rlim_cur: 1_048_576,
+            rlim_max: 1_048_576,
+        };
+
+        assert_eq!(desired_open_file_limit(before, 1_048_576), None);
     }
 
     #[test]
