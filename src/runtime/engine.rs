@@ -1054,6 +1054,49 @@ async fn receive_port_forward_connection(
     }
 }
 
+fn local_process_for_error_log(
+    process: &crate::runtime::process::ProcessMetadata,
+) -> Option<(u32, String)> {
+    const MAX_LOGGED_CHARACTERS: usize = 256;
+
+    let pid = process.pid?;
+    let command = process.path.as_deref().or(process.name.as_deref())?;
+    let mut escaped = String::new();
+    for (index, character) in command.chars().enumerate() {
+        if index == MAX_LOGGED_CHARACTERS {
+            escaped.push_str("...");
+            break;
+        }
+        escaped.extend(character.escape_default());
+    }
+    Some((pid, escaped))
+}
+
+#[cfg(test)]
+#[test]
+fn local_process_error_log_uses_an_escaped_executable_path() {
+    let process = crate::runtime::process::ProcessMetadata {
+        pid: Some(42),
+        name: Some("fallback-name".into()),
+        path: Some("/tmp/mock\ncommand".into()),
+        lookup: "matched".into(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        local_process_for_error_log(&process),
+        Some((42, "/tmp/mock\\ncommand".into()))
+    );
+    assert_eq!(
+        local_process_for_error_log(&crate::runtime::process::ProcessMetadata {
+            name: Some("remote-client".into()),
+            lookup: "forwarded".into(),
+            ..Default::default()
+        }),
+        None
+    );
+}
+
 fn track_connection(
     tasks: &mut JoinSet<()>,
     accepted: AcceptedConnection,
@@ -1129,6 +1172,7 @@ fn track_connection(
                 .process_metadata
                 .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
                 .await;
+            let error_process = local_process_for_error_log(&process);
             if let Err(e) = inbound::handle_connection(
                 socket,
                 peer,
@@ -1147,7 +1191,25 @@ fn track_connection(
             )
             .await
             {
-                error!(%peer, error = %format_args!("{e:#}"), "connection error");
+                if let Some((process_pid, process_cmd)) = error_process {
+                    error!(
+                        %peer,
+                        %local,
+                        listener = %kind,
+                        process_pid,
+                        %process_cmd,
+                        error = %format_args!("{e:#}"),
+                        "connection error"
+                    );
+                } else {
+                    error!(
+                        %peer,
+                        %local,
+                        listener = %kind,
+                        error = %format_args!("{e:#}"),
+                        "connection error"
+                    );
+                }
             }
         }
         .instrument(span),
