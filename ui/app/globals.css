@@ -56,6 +56,7 @@ button:disabled {
 .sidebar {
   position: sticky;
   top: 0;
+  min-width: 0;
   height: 100vh;
   padding: 28px 16px 20px;
   background: var(--charcoal);
@@ -139,11 +140,16 @@ button:disabled {
   color: var(--lime);
 }
 .sidebar-foot {
+  width: 100%;
+  min-width: 0;
   margin-top: auto;
   display: grid;
   gap: 18px;
 }
 .language-switcher {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   display: grid;
   gap: 7px;
 }
@@ -155,15 +161,19 @@ button:disabled {
   text-transform: uppercase;
 }
 .language-switcher-options {
+  width: 100%;
+  min-width: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 4px;
   padding: 3px;
+  overflow: hidden;
   background: #121714;
   border: 1px solid #303834;
   border-radius: 6px;
 }
 .language-switcher button {
+  min-width: 0;
   min-height: 30px;
   padding: 0 9px;
   color: #839088;
@@ -187,6 +197,8 @@ button:disabled {
   background: var(--lime);
 }
 .connection-state {
+  width: 100%;
+  min-width: 0;
   display: flex;
   gap: 10px;
   align-items: flex-start;
@@ -210,6 +222,11 @@ button:disabled {
   font:
     9px / 1.4 var(--font-geist-mono),
     monospace;
+}
+.connection-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status-light {
   width: 7px;
@@ -2596,7 +2613,14 @@ td small {
     align-items: center;
   }
   .sidebar-foot .language-switcher {
+    width: auto;
+    flex: 1 1 128px;
     min-width: 128px;
+  }
+  .sidebar-foot .connection-state {
+    width: auto;
+    flex: 1 1 180px;
+    max-width: 100%;
   }
   .main-panel {
     padding: 0 16px 38px;
