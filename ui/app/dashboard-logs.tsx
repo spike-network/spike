@@ -14,22 +14,39 @@ export function LogsView({
   logs,
   streamState,
   runtimeLogs,
+  onClear,
 }: {
   logs: LogEntry[];
   streamState: "idle" | "live" | "reconnecting" | "fallback";
   runtimeLogs: boolean;
+  onClear: () => void;
 }) {
   const [keyword, setKeyword] = useState("");
+  const [filterMode, setFilterMode] = useState<"include" | "exclude">("include");
+  const [order, setOrder] = useState<"descending" | "ascending">("descending");
   const normalizedKeyword = keyword.trim().toLocaleLowerCase();
-  const filteredLogs = useMemo(() => {
-    if (!normalizedKeyword) return logs;
-    return logs.filter((entry) =>
-      [entry.level, entry.target, entry.message, displayFields(entry.fields)]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(normalizedKeyword),
-    );
-  }, [logs, normalizedKeyword]);
+  const visibleLogs = useMemo(() => {
+    const filtered = normalizedKeyword
+      ? logs.filter((entry) => {
+          const matches = [
+            dateTime(entry.occurred_at_unix_ms, true),
+            entry.level,
+            entry.target,
+            entry.message,
+            displayFields(entry.fields),
+          ]
+            .join(" ")
+            .toLocaleLowerCase()
+            .includes(normalizedKeyword);
+          return filterMode === "include" ? matches : !matches;
+        })
+      : logs;
+    return filtered.slice().sort((left, right) => {
+      const byTime = left.occurred_at_unix_ms - right.occurred_at_unix_ms;
+      const bySequence = left.sequence - right.sequence;
+      return order === "ascending" ? byTime || bySequence : -(byTime || bySequence);
+    });
+  }, [filterMode, logs, normalizedKeyword, order]);
   const streamLabel =
     streamState === "live"
       ? "LIVE"
@@ -58,30 +75,64 @@ export function LogsView({
           </div>
           <p>spike-core / structured runtime logs</p>
           <span className={`stream-label ${streamState}`}>
-            {streamLabel} · {filteredLogs.length}/{logs.length}
+            {streamLabel} · {visibleLogs.length}/{logs.length}
           </span>
         </header>
         <div className="log-filter">
-          <label htmlFor="runtime-log-filter">Keyword</label>
-          <input
-            id="runtime-log-filter"
-            type="search"
-            value={keyword}
-            placeholder="Filter level, target, message, or fields"
-            autoComplete="off"
-            onChange={(event) => setKeyword(event.target.value)}
-          />
-          <button
-            className="button secondary small"
-            type="button"
-            disabled={!keyword}
-            onClick={() => setKeyword("")}
-          >
-            Clear
-          </button>
+          <div className="log-keyword-field">
+            <label htmlFor="runtime-log-filter">Keyword</label>
+            <input
+              id="runtime-log-filter"
+              type="search"
+              value={keyword}
+              placeholder="Filter time, level, target, message, or fields"
+              autoComplete="off"
+              onChange={(event) => setKeyword(event.target.value)}
+            />
+          </div>
+          <label className="log-filter-option">
+            <span>Match</span>
+            <select
+              aria-label="Log filter mode"
+              value={filterMode}
+              onChange={(event) => setFilterMode(event.target.value as "include" | "exclude")}
+            >
+              <option value="include">Include</option>
+              <option value="exclude">Exclude</option>
+            </select>
+          </label>
+          <label className="log-filter-option">
+            <span>Order</span>
+            <select
+              aria-label="Log time order"
+              value={order}
+              onChange={(event) => setOrder(event.target.value as "descending" | "ascending")}
+            >
+              <option value="descending">Newest first</option>
+              <option value="ascending">Oldest first</option>
+            </select>
+          </label>
+          <div className="log-filter-actions">
+            <button
+              className="button secondary small"
+              type="button"
+              disabled={!keyword}
+              onClick={() => setKeyword("")}
+            >
+              Reset filter
+            </button>
+            <button
+              className="button secondary small"
+              type="button"
+              disabled={!logs.length}
+              onClick={onClear}
+            >
+              Clear view
+            </button>
+          </div>
         </div>
         <div className="log-lines">
-          {filteredLogs.map((entry) => (
+          {visibleLogs.map((entry) => (
             <div className="log-line" key={entry.sequence}>
               <time>{dateTime(entry.occurred_at_unix_ms, true)}</time>
               <span className={`log-level ${entry.level}`}>{entry.level.toUpperCase()}</span>
@@ -97,7 +148,7 @@ export function LogsView({
           {!logs.length && (
             <div className="empty-log">No log entries in the retained runtime window.</div>
           )}
-          {logs.length > 0 && !filteredLogs.length && (
+          {logs.length > 0 && !visibleLogs.length && (
             <div className="empty-log">No log entries match this keyword.</div>
           )}
         </div>

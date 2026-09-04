@@ -73,6 +73,7 @@ export function Dashboard() {
     "idle" | "live" | "reconnecting" | "fallback"
   >("idle");
   const logSequence = useRef(0);
+  const clearedLogSequence = useRef(0);
   const eventSequence = useRef(0);
   const refreshTimer = useRef<number | null>(null);
 
@@ -128,7 +129,9 @@ export function Dashboard() {
           logSequence.current,
           payload.next_sequence ?? payload.sequence,
         );
-        const incoming = payload.entries.slice().reverse();
+        const incoming = payload.entries
+          .filter((entry) => entry.sequence > clearedLogSequence.current)
+          .reverse();
         setLogs((current) => {
           if (!merge) return incoming;
           const entries = new Map(current.map((entry) => [entry.sequence, entry]));
@@ -189,10 +192,17 @@ export function Dashboard() {
 
   const addRuntimeLog = useCallback((entry: LogEntry) => {
     logSequence.current = Math.max(logSequence.current, entry.sequence);
+    if (entry.sequence <= clearedLogSequence.current) return;
     setLogs((current) => {
       const withoutDuplicate = current.filter((item) => item.sequence !== entry.sequence);
       return [entry, ...withoutDuplicate].slice(0, 500);
     });
+  }, []);
+
+  const clearLogView = useCallback(() => {
+    const watermark = logSequence.current;
+    clearedLogSequence.current = Math.max(clearedLogSequence.current, watermark);
+    setLogs((current) => current.filter((entry) => entry.sequence > watermark));
   }, []);
 
   useEffect(() => {
@@ -465,6 +475,7 @@ export function Dashboard() {
     setLogs([]);
     setLogStreamState("idle");
     logSequence.current = 0;
+    clearedLogSequence.current = 0;
     eventSequence.current = 0;
     setPhase("setup");
   };
@@ -830,6 +841,7 @@ export function Dashboard() {
             logs={logs}
             streamState={logStreamState}
             runtimeLogs={overview.capabilities.runtime_logs}
+            onClear={clearLogView}
           />
         )}
       </main>

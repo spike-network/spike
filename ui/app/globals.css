@@ -2119,21 +2119,28 @@ td small {
 }
 .log-filter {
   display: grid;
-  grid-template-columns: auto minmax(180px, 1fr) auto;
+  grid-template-columns: minmax(220px, 1fr) auto auto auto;
   gap: 10px;
-  align-items: center;
+  align-items: end;
   padding: 10px 16px;
   background: #171c19;
   border-bottom: 1px solid #303834;
 }
-.log-filter label {
+.log-keyword-field,
+.log-filter-option {
+  display: grid;
+  gap: 5px;
+}
+.log-filter label,
+.log-filter-option > span {
   color: #7e8a84;
   font:
     8px / 1 var(--font-geist-mono),
     monospace;
   text-transform: uppercase;
 }
-.log-filter input {
+.log-filter input,
+.log-filter select {
   min-width: 0;
   padding: 8px 10px;
   color: #dfe7e2;
@@ -2145,9 +2152,18 @@ td small {
   border-radius: 5px;
   outline: none;
 }
-.log-filter input:focus {
+.log-filter select {
+  min-width: 112px;
+  cursor: pointer;
+}
+.log-filter input:focus,
+.log-filter select:focus {
   border-color: #6fa995;
   box-shadow: 0 0 0 2px rgba(111, 169, 149, 0.16);
+}
+.log-filter-actions {
+  display: flex;
+  gap: 7px;
 }
 .log-filter .button {
   color: #aeb8b2;
@@ -2223,10 +2239,14 @@ td small {
 
 @media (max-width: 640px) {
   .log-filter {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: 1fr 1fr;
   }
-  .log-filter label {
+  .log-keyword-field,
+  .log-filter-actions {
     grid-column: 1 / -1;
+  }
+  .log-filter-actions .button {
+    flex: 1;
   }
 }
 
