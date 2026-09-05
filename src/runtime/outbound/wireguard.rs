@@ -1765,23 +1765,36 @@ impl WireGuardSession {
         port: u16,
         timeout: Duration,
     ) -> Result<AnyStream> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let operation = async {
             let addresses = self.resolve_target(host).await?;
             let mut last_error = None;
-            for address in addresses {
-                match self
-                    .connect_ip(SocketAddr::new(address, port), timeout)
-                    .await
-                {
-                    Ok(stream) => return Ok(AnyStream::new(stream)),
-                    Err(error) => last_error = Some(error),
+            let candidate_count = addresses.len();
+            for (index, address) in addresses.into_iter().enumerate() {
+                // Preserve resolver order while reserving time for the remaining
+                // addresses. This budget also bounds all local bind retries.
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let candidates = u32::try_from(candidate_count - index).unwrap_or(u32::MAX);
+                let budget = remaining / candidates;
+                if budget.is_zero() {
+                    bail!("WireGuard TCP address attempts exhausted the connect budget");
+                }
+                let remote = SocketAddr::new(address, port);
+                match tokio::time::timeout(budget, self.connect_ip(remote, budget)).await {
+                    Ok(Ok(stream)) => return Ok(AnyStream::new(stream)),
+                    Ok(Err(error)) => last_error = Some(error),
+                    Err(_) => {
+                        last_error = Some(anyhow::anyhow!(
+                            "WireGuard TCP connect to {remote} exhausted its address budget"
+                        ));
+                    }
                 }
             }
             Err(last_error.unwrap_or_else(|| {
                 anyhow::anyhow!("WireGuard resolved `{host}` to no usable addresses")
             }))
         };
-        tokio::time::timeout(timeout, operation)
+        tokio::time::timeout_at(deadline, operation)
             .await
             .with_context(|| {
                 format!("WireGuard connect to {host}:{port} timed out after {timeout:?}")
