@@ -790,7 +790,7 @@ pub(super) async fn probe_policy_without_group(
             )
             .await
             .with_context(|| format!("probe policy `{policy}`"))?;
-        (stream, None)
+        (wrap_probe_tls(stream, &host).await?, None)
     } else {
         let dial = engine
             .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
@@ -864,7 +864,11 @@ pub(super) async fn probe_policy(
                 .await
         };
         (
-            stream.with_context(|| format!("probe policy `{policy}`"))?,
+            wrap_probe_tls(
+                stream.with_context(|| format!("probe policy `{policy}`"))?,
+                &host,
+            )
+            .await?,
             None,
         )
     } else {
@@ -1151,6 +1155,21 @@ pub(super) fn validate_http_status_line(line: &str) -> Result<()> {
     Ok(())
 }
 
+async fn wrap_probe_tls(stream: AnyStream, host: &str) -> Result<AnyStream> {
+    // Origin verification is independent of the proxy's TLS settings.
+    outbound::trojan::wrap_tls_stream_proxy_configured(
+        stream,
+        host,
+        None,
+        false,
+        None,
+        &["http/1.1".to_string()],
+        None,
+    )
+    .await
+    .context("probe origin TLS handshake")
+}
+
 pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
     let url = url.trim();
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -1182,4 +1201,61 @@ pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)
         path.to_string(),
         is_https,
     ))
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_origin_starts_tls_and_rejects_plaintext_http() {
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let mut header = [0u8; 5];
+            server.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 22, "expected TLS handshake, not a HEAD request");
+            assert_eq!(header[1], 3);
+            server
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let result = timeout(
+            Duration::from_secs(2),
+            wrap_probe_tls(AnyStream::new(client), "probe.example.test"),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_origin_rejects_untrusted_certificate() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["probe.example.test".into()]).unwrap();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key.into())
+        .unwrap();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move { acceptor.accept(server).await });
+        let result = timeout(
+            Duration::from_secs(2),
+            wrap_probe_tls(AnyStream::new(client), "probe.example.test"),
+        )
+        .await
+        .unwrap();
+        let error = result.err().expect("untrusted origin accepted");
+        assert!(format!("{error:#}").contains("certificate"), "{error:#}");
+        server.abort();
+        let _ = server.await;
+    }
 }
