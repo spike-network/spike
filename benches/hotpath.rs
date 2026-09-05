@@ -3,7 +3,9 @@
 //! Run with: `cargo bench --features bench-internals`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::runtime::bench::{connection_log, dns_cache, policy, router, ss, tun, vmess};
+use spike_core::runtime::bench::{
+    connection_log, dns_cache, event_log, policy, router, ss, tun, vmess,
+};
 use std::hint::black_box;
 
 const FRAMES: usize = 64;
@@ -207,6 +209,28 @@ fn dns_cache_eviction(c: &mut Criterion) {
     group.finish();
 }
 
+fn event_log_snapshot(c: &mut Criterion) {
+    let mut group = c.benchmark_group("event_log_snapshot");
+    for size in [256usize, 4096, 16_384] {
+        let fixture = event_log::EventLogFixture::new(size);
+        for (case, incremental, mixed) in [
+            ("latest_logs", false, false),
+            ("incremental_logs", true, false),
+            ("latest_mixed", false, true),
+        ] {
+            for (implementation, legacy) in [("legacy", true), ("current", false)] {
+                group.bench_function(
+                    BenchmarkId::new(format!("{case}/{implementation}"), size),
+                    |b| {
+                        b.iter(|| black_box(fixture.snapshot_checksum(legacy, incremental, mixed)));
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     ss_tcp,
@@ -220,6 +244,7 @@ criterion_group!(
     connection_log_snapshot,
     tun_flow_transitions,
     connection_log_lifecycle,
-    dns_cache_eviction
+    dns_cache_eviction,
+    event_log_snapshot
 );
 criterion_main!(benches);

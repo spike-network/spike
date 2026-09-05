@@ -148,6 +148,83 @@ impl RuntimeEventLog {
         let truncated = after > 0
             && ((include_events && after < state.evicted_events_through)
                 || (include_logs && after < state.evicted_logs_through));
+        let event_start = if include_events {
+            state
+                .recent_events
+                .partition_point(|event| event.sequence <= after)
+        } else {
+            state.recent_events.len()
+        };
+        let log_start = if include_logs {
+            state
+                .recent_logs
+                .partition_point(|event| event.sequence <= after)
+        } else {
+            state.recent_logs.len()
+        };
+        let matches = |event: &&ControlEvent| {
+            kind.is_none_or(|kind| event.kind == kind)
+                && category.is_none_or(|category| event.category == category)
+                && severity.is_none_or(|severity| event.severity == severity)
+        };
+        let events = state.recent_events.range(event_start..).filter(matches);
+        let logs = state.recent_logs.range(log_start..).filter(matches);
+        // Initial reads select the latest page backwards; cursor reads select
+        // the first page forwards. Neither path sorts or allocates all matches.
+        let (mut events, has_more) = if after == 0 {
+            merge_event_page(events.rev(), logs.rev(), limit, true)
+        } else {
+            merge_event_page(events, logs, limit, false)
+        };
+        if after == 0 {
+            events.reverse();
+        }
+        let next_sequence = if after > 0 && has_more {
+            events.last().map_or(after, |event| event.sequence)
+        } else {
+            state.sequence
+        };
+        ControlEvents {
+            schema_version: CONTROL_EVENT_SCHEMA_VERSION,
+            ok: true,
+            sequence: state.sequence,
+            oldest_sequence,
+            next_sequence,
+            truncated,
+            events,
+        }
+    }
+
+    // Kept only for differential tests and same-binary performance comparisons.
+    #[cfg(any(test, feature = "bench-internals"))]
+    fn snapshot_filtered_reference(
+        &self,
+        after: u64,
+        limit: usize,
+        kind: Option<&str>,
+        category: Option<&str>,
+        severity: Option<&str>,
+    ) -> ControlEvents {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let include_logs = kind.is_none_or(|kind| kind == "log")
+            && category.is_none_or(|category| category == "log");
+        let include_events = kind.is_none_or(|kind| kind != "log")
+            && category.is_none_or(|category| category != "log");
+        let oldest_sequence = [
+            include_events
+                .then(|| state.recent_events.front().map(|event| event.sequence))
+                .flatten(),
+            include_logs
+                .then(|| state.recent_logs.front().map(|event| event.sequence))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(state.sequence);
+        let truncated = after > 0
+            && ((include_events && after < state.evicted_events_through)
+                || (include_logs && after < state.evicted_logs_through));
         let mut matching = state
             .recent_events
             .iter()
@@ -217,6 +294,75 @@ impl RuntimeEventLog {
             state.sequence,
             state.recent_events.len() + state.recent_logs.len(),
         )
+    }
+}
+
+fn merge_event_page<'a>(
+    left: impl Iterator<Item = &'a ControlEvent>,
+    right: impl Iterator<Item = &'a ControlEvent>,
+    limit: usize,
+    descending: bool,
+) -> (Vec<ControlEvent>, bool) {
+    let mut left = left.peekable();
+    let mut right = right.peekable();
+    let mut page = Vec::new();
+    while page.len() < limit {
+        let take_left = match (left.peek(), right.peek()) {
+            (Some(left), Some(right)) if descending => left.sequence > right.sequence,
+            (Some(left), Some(right)) => left.sequence <= right.sequence,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if let Some(event) = if take_left { left.next() } else { right.next() } {
+            page.push(event.clone());
+        }
+    }
+    let has_more = !descending && (left.peek().is_some() || right.peek().is_some());
+    (page, has_more)
+}
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    pub struct EventLogFixture {
+        log: Arc<RuntimeEventLog>,
+        after: u64,
+    }
+
+    impl EventLogFixture {
+        pub fn new(entries: usize) -> Self {
+            let log = RuntimeEventLog::new(entries);
+            for index in 0..entries {
+                log.publish_log(
+                    "info".into(),
+                    "spike".into(),
+                    format!("sample-{index} {}", "x".repeat(256)),
+                    BTreeMap::new(),
+                );
+                log.publish("provider.refresh-succeeded", index);
+            }
+            Self {
+                log,
+                after: (entries as u64 * 2).saturating_sub(32),
+            }
+        }
+
+        pub fn snapshot_checksum(&self, legacy: bool, incremental: bool, mixed: bool) -> u64 {
+            let after = if incremental { self.after } else { 0 };
+            let kind = if mixed { None } else { Some("log") };
+            let snapshot = if legacy {
+                self.log
+                    .snapshot_filtered_reference(after, 16, kind, None, None)
+            } else {
+                self.log.snapshot_filtered(after, 16, kind, None, None)
+            };
+            snapshot
+                .next_sequence
+                .saturating_add(snapshot.events.len() as u64)
+        }
     }
 }
 
@@ -566,6 +712,60 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![7, 8]
         );
+    }
+
+    #[test]
+    fn ordered_pages_match_reference_for_filters_cursors_and_wrapped_rings() {
+        let log = RuntimeEventLog::new(64);
+        for after in [0, 1, u64::MAX] {
+            assert_eq!(
+                serde_json::to_value(log.snapshot_filtered(after, 1, None, None, None)).unwrap(),
+                serde_json::to_value(log.snapshot_filtered_reference(after, 1, None, None, None))
+                    .unwrap()
+            );
+        }
+        for index in 0..240 {
+            if index % 3 == 0 {
+                let kind = if index % 2 == 0 {
+                    "provider.refresh-failed"
+                } else {
+                    "runtime.reloaded"
+                };
+                log.publish(kind, index);
+            } else {
+                log.publish_log(
+                    if index % 2 == 0 { "warn" } else { "info" }.into(),
+                    "spike".into(),
+                    format!("message-{index}"),
+                    BTreeMap::new(),
+                );
+            }
+        }
+        for after in [0, 1, 80, 200, 239, 240, 241, u64::MAX] {
+            for limit in [0, 1, 7, 64, usize::MAX] {
+                for kind in [
+                    None,
+                    Some("log"),
+                    Some("provider.refresh-failed"),
+                    Some("missing"),
+                ] {
+                    for category in [None, Some("log"), Some("provider"), Some("runtime")] {
+                        for severity in [None, Some("info"), Some("error"), Some("warning")] {
+                            let actual =
+                                log.snapshot_filtered(after, limit, kind, category, severity);
+                            let expected = log.snapshot_filtered_reference(
+                                after, limit, kind, category, severity,
+                            );
+                            assert_eq!(
+                                serde_json::to_value(actual).unwrap(),
+                                serde_json::to_value(expected).unwrap(),
+                                "after={after}, limit={limit}, kind={kind:?}, category={category:?}, severity={severity:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
