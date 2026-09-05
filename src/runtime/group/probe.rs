@@ -773,7 +773,14 @@ pub(super) async fn probe_policy_without_group(
     test_url: &str,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
-    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let ProbeUrl {
+        host,
+        port,
+        path,
+        authority,
+        absolute,
+        https: is_https_url,
+    } = ProbeUrl::parse(test_url)?;
     let resolved_addresses = resolver.clone().map_or_else(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
@@ -798,8 +805,8 @@ pub(super) async fn probe_policy_without_group(
             .with_context(|| format!("probe policy `{policy}`"))?;
         (dial.stream, dial.forward)
     };
-    let target = if forward.is_some() { test_url } else { &path };
-    let req = build_probe_request(target, &host, forward.as_ref());
+    let target = if forward.is_some() { &absolute } else { &path };
+    let req = build_probe_request(target, &authority, forward.as_ref());
     let round1_start = Instant::now();
     stream.write_all(req.as_bytes()).await?;
     let _ = stream.flush().await;
@@ -822,7 +829,14 @@ pub(super) async fn probe_policy(
     test_url: &str,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
-    let (host, port, path, is_https_url) = parse_http_url_ex(test_url)?;
+    let ProbeUrl {
+        host,
+        port,
+        path,
+        authority,
+        absolute,
+        https: is_https_url,
+    } = ProbeUrl::parse(test_url)?;
     let resolved_addresses = resolver.clone().map_or_else(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
@@ -896,8 +910,8 @@ pub(super) async fn probe_policy(
         .with_context(|| format!("probe policy `{policy}`"))?;
         (dial.stream, dial.forward)
     };
-    let target = if forward.is_some() { test_url } else { &path };
-    let req = build_probe_request(target, &host, forward.as_ref());
+    let target = if forward.is_some() { &absolute } else { &path };
+    let req = build_probe_request(target, &authority, forward.as_ref());
 
     // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
     let round1_start = Instant::now();
@@ -1170,37 +1184,142 @@ async fn wrap_probe_tls(stream: AnyStream, host: &str) -> Result<AnyStream> {
     .context("probe origin TLS handshake")
 }
 
-pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
-    let url = url.trim();
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        ("http", url)
-    };
-    let is_https = scheme == "https";
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let default_port = if is_https { 443 } else { 80 };
-    if let Some((h, p)) = hostport.rsplit_once(':')
-        && p.chars().all(|c| c.is_ascii_digit())
-    {
-        return Ok((
-            h.to_string(),
-            p.parse().unwrap_or(default_port),
-            path.to_string(),
-            is_https,
-        ));
+struct ProbeUrl {
+    host: String,
+    port: u16,
+    path: String,
+    authority: String,
+    absolute: String,
+    https: bool,
+}
+
+impl ProbeUrl {
+    fn parse(input: &str) -> Result<Self> {
+        let input = input.trim();
+        ensure!(
+            !input
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\'),
+            "probe URL contains whitespace, a control character or a backslash"
+        );
+        let (_, rest) = input
+            .split_once("://")
+            .context("probe URL must be absolute")?;
+        ensure!(
+            !rest.is_empty() && !rest.starts_with(['/', '?', '#']),
+            "probe URL is missing its authority"
+        );
+        // Do not include the input in errors: it may contain credentials.
+        let mut url = reqwest::Url::parse(input).context("invalid probe URL")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "probe URL must use HTTP or HTTPS"
+        );
+        ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "probe URL must not contain credentials"
+        );
+        let https = url.scheme() == "https";
+        let raw_host = url.host_str().context("probe URL is missing its host")?;
+        let host = raw_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .context("probe URL is missing its port")?;
+        ensure!(port != 0, "probe URL port must be nonzero");
+        let mut authority = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        if port != if https { 443 } else { 80 } {
+            authority.push_str(&format!(":{port}"));
+        }
+        let mut path = url.path().to_string();
+        if let Some(query) = url.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        url.set_fragment(None);
+        Ok(Self {
+            host,
+            port,
+            path,
+            authority,
+            absolute: url.to_string(),
+            https,
+        })
     }
-    Ok((
-        hostport.to_string(),
-        default_port,
-        path.to_string(),
-        is_https,
-    ))
+}
+
+pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
+    let url = ProbeUrl::parse(url)?;
+    Ok((url.host, url.port, url.path, url.https))
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn probe_url_preserves_query_and_authority_without_fragment() {
+        for (input, host, port, authority, path) in [
+            (
+                "https://probe.example.test?check=1#client",
+                "probe.example.test",
+                443,
+                "probe.example.test",
+                "/?check=1",
+            ),
+            (
+                "http://probe.example.test:8080/check",
+                "probe.example.test",
+                8080,
+                "probe.example.test:8080",
+                "/check",
+            ),
+            (
+                "https://[2001:db8::1]:8443/?a=b",
+                "2001:db8::1",
+                8443,
+                "[2001:db8::1]:8443",
+                "/?a=b",
+            ),
+            ("http://[::1]/", "::1", 80, "[::1]", "/"),
+        ] {
+            let parsed = ProbeUrl::parse(input).unwrap();
+            assert_eq!(parsed.host, host);
+            assert_eq!(parsed.port, port);
+            assert_eq!(parsed.authority, authority);
+            assert_eq!(parsed.path, path);
+            assert!(!parsed.absolute.contains('#'));
+            let request = build_probe_request(&parsed.path, &parsed.authority, None);
+            assert!(request.starts_with(&format!("HEAD {path} HTTP/1.1\r\n")));
+            assert!(request.contains(&format!("\r\nHost: {authority}\r\n")));
+        }
+    }
+
+    #[test]
+    fn probe_url_rejects_invalid_or_credentialed_inputs() {
+        for input in [
+            "probe.example.test/check",
+            "ftp://probe.example.test/check",
+            "http:///check",
+            "https://",
+            "https://probe.example.test:65536/",
+            "http://probe.example.test:0/",
+            "http://probe.example.test:invalid/",
+            "http://mock-user:mock-secret@probe.example.test/",
+            "http://probe.example.test/a b",
+            "http://probe.example.test/\r\nInjected: true",
+            "http://probe.example.test\\path",
+        ] {
+            let error = ProbeUrl::parse(input).err().expect("invalid URL accepted");
+            assert!(!format!("{error:#}").contains("mock-secret"));
+        }
+    }
 }
 
 #[cfg(test)]
