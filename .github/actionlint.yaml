@@ -1,5 +1,5 @@
 ---
 self-hosted-runner:
   labels:
-    - astra
+    - groot
     - neo

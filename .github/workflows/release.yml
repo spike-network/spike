@@ -1,5 +1,5 @@
 name: Release Linux artifacts
-# Custom runner labels (astra, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
+# Custom runner labels (groot, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   push:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   validate:
     name: Validate release tag
-    runs-on: [self-hosted, Linux, X64, astra]
+    runs-on: [self-hosted, Linux, X64, groot]
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -95,7 +95,7 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: neo
           - target: aarch64-unknown-linux-musl
-            runner: astra
+            runner: groot
     env:
       RUST_TARGET: ${{ matrix.target }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
@@ -200,7 +200,7 @@ jobs:
     needs:
       - validate
       - build
-    runs-on: [self-hosted, Linux, X64, astra]
+    runs-on: [self-hosted, Linux, X64, groot]
     timeout-minutes: 15
     permissions:
       contents: write
