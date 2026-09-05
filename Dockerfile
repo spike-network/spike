@@ -21,6 +21,7 @@ ENV SPIKE_BUILD_GIT_COMMIT=${REVISION}
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
+COPY crates ./crates
 COPY src ./src
 COPY benches ./benches
 # SPA sources plus the dependency tree and dist produced above. build.rs
