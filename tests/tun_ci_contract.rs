@@ -23,7 +23,7 @@ fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
         "apt-get install --yes nftables iputils-ping",
         "cache-bin: \"false\"",
         ". scripts/ci-ensure-rustup.sh",
-        "runs-on: [self-hosted, Linux, X64, astra]",
+        "runs-on: [self-hosted, Linux, X64, groot]",
         "command -v nft",
         "command -v ping",
         "cargo build --locked --bin spike",

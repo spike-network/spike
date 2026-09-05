@@ -11,13 +11,13 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(!WORKFLOW.contains("pull_request:"));
     assert_eq!(
         WORKFLOW
-            .matches("runs-on: [self-hosted, Linux, X64, astra]")
+            .matches("runs-on: [self-hosted, Linux, X64, groot]")
             .count(),
         2
     );
     assert!(WORKFLOW.contains("runs-on: [self-hosted, Linux, X64, \"${{ matrix.runner }}\"]"));
     assert!(WORKFLOW.contains("- target: x86_64-unknown-linux-musl\n            runner: neo"));
-    assert!(WORKFLOW.contains("- target: aarch64-unknown-linux-musl\n            runner: astra"));
+    assert!(WORKFLOW.contains("- target: aarch64-unknown-linux-musl\n            runner: groot"));
     assert!(WORKFLOW.contains(". scripts/ci-ensure-rustup.sh"));
     assert_eq!(
         WORKFLOW.matches(". scripts/ci-ensure-rustup.sh").count(),

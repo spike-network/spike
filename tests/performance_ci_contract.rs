@@ -13,10 +13,10 @@ fn ci_runs_the_large_router_baseline_in_release_mode() {
 }
 
 #[test]
-fn ci_splits_jobs_across_astra_and_neo_runners() {
-    assert!(WORKFLOW.contains("  test:\n    runs-on: [self-hosted, Linux, X64, astra]\n"));
+fn ci_splits_jobs_across_groot_and_neo_runners() {
+    assert!(WORKFLOW.contains("  test:\n    runs-on: [self-hosted, Linux, X64, groot]\n"));
     for required in [
-        "  capture:\n    name: Privileged Linux capture (${{ matrix.capture }})\n    runs-on: [self-hosted, Linux, X64, astra]\n",
+        "  capture:\n    name: Privileged Linux capture (${{ matrix.capture }})\n    runs-on: [self-hosted, Linux, X64, groot]\n",
         "        capture: [tun, tproxy]\n",
         "  container:\n    name: Non-root read-only container\n    runs-on: [self-hosted, Linux, X64, neo]\n",
         "  systemd:\n    name: Hardened systemd service\n    runs-on: [self-hosted, Linux, X64, neo]\n",

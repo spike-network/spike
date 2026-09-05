@@ -19,7 +19,7 @@ fn interop_bootstraps_rustup_before_toolchain_install() {
     );
     assert_eq!(
         WORKFLOW
-            .matches("runs-on: [self-hosted, Linux, X64, astra]")
+            .matches("runs-on: [self-hosted, Linux, X64, groot]")
             .count(),
         WORKFLOW.matches("runs-on:").count()
     );
