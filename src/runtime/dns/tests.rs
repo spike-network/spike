@@ -2744,11 +2744,9 @@ async fn fake_ip_responder_limits_answers_to_client_transport_family() {
 fn dns_cache_evicts_least_recently_used_entries() {
     let now = Instant::now();
     let mut cache = HashMap::new();
-    let mut eviction = CacheEvictionIndex::default();
     for (name, seconds, access) in [("one", 10, 1), ("two", 20, 2)] {
         insert_cache_entry(
             &mut cache,
-            &mut eviction,
             name.to_string(),
             CacheEntry {
                 ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
@@ -2760,12 +2758,9 @@ fn dns_cache_evicts_least_recently_used_entries() {
     }
     for access in 3..100 {
         cache["one"].last_access.store(access, Ordering::Relaxed);
-        eviction.record(&cache, "one", access, 2);
     }
-    assert!(eviction.oldest.len() <= 8);
     insert_cache_entry(
         &mut cache,
-        &mut eviction,
         "three".into(),
         CacheEntry {
             ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],

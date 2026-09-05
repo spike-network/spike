@@ -6,51 +6,22 @@ pub(super) struct CacheEntry {
     pub(super) last_access: AtomicU64,
 }
 
-#[derive(Default)]
-pub(super) struct CacheEvictionIndex {
-    pub(super) oldest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>>,
-}
-
-impl CacheEvictionIndex {
-    pub(super) fn record(
-        &mut self,
-        cache: &HashMap<String, CacheEntry>,
-        host: &str,
-        access: u64,
-        max_entries: usize,
-    ) {
-        self.oldest
-            .push(std::cmp::Reverse((access, host.to_string())));
-        if self.oldest.len() > max_entries.saturating_mul(4).max(1) {
-            self.oldest = cache
-                .iter()
-                .map(|(name, entry)| {
-                    std::cmp::Reverse((entry.last_access.load(Ordering::Relaxed), name.clone()))
-                })
-                .collect();
-        }
-    }
-
-    pub(super) fn evict_oldest(&mut self, cache: &mut HashMap<String, CacheEntry>) {
-        self.oldest = cache
-            .iter()
-            .map(|(host, entry)| {
-                std::cmp::Reverse((entry.last_access.load(Ordering::Relaxed), host.clone()))
-            })
-            .collect();
-        if let Some(std::cmp::Reverse((_access, host))) = self.oldest.pop() {
-            cache.remove(&host);
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.oldest.clear();
-    }
+// Hits update their access clock under a shared cache lock. Select the exact
+// minimum at eviction time, including the previous lexical tie-break, without
+// allocating one owned hostname per cached entry.
+fn take_oldest_cache_entry(
+    cache: &mut HashMap<String, CacheEntry>,
+) -> Option<(String, CacheEntry)> {
+    let host = cache
+        .iter()
+        .map(|(host, entry)| (entry.last_access.load(Ordering::Relaxed), host))
+        .min()
+        .map(|(_, host)| host.clone())?;
+    cache.remove_entry(&host)
 }
 
 pub(super) fn insert_cache_entry(
     cache: &mut HashMap<String, CacheEntry>,
-    eviction: &mut CacheEvictionIndex,
     host: String,
     entry: CacheEntry,
     max_entries: usize,
@@ -59,12 +30,9 @@ pub(super) fn insert_cache_entry(
         return;
     }
     if !cache.contains_key(&host) && cache.len() >= max_entries {
-        eviction.evict_oldest(cache);
+        take_oldest_cache_entry(cache);
     }
-    let access = entry.last_access.load(Ordering::Relaxed);
-    let indexed_host = host.clone();
     cache.insert(host, entry);
-    eviction.record(cache, &indexed_host, access, max_entries);
 }
 
 #[cfg(test)]
@@ -85,15 +53,105 @@ mod cache_eviction_tests {
             ("recent.example.test".into(), entry(1)),
             ("old.example.test".into(), entry(2)),
         ]);
-        let mut eviction = CacheEvictionIndex::default();
         cache["recent.example.test"]
             .last_access
             .store(3, Ordering::Relaxed);
 
-        eviction.evict_oldest(&mut cache);
+        take_oldest_cache_entry(&mut cache);
 
         assert!(cache.contains_key("recent.example.test"));
         assert!(!cache.contains_key("old.example.test"));
+    }
+
+    #[test]
+    fn eviction_preserves_lexical_ties_and_updated_access() {
+        let mut cache = HashMap::from([
+            ("b.example.test".into(), entry(1)),
+            ("a.example.test".into(), entry(1)),
+            ("c.example.test".into(), entry(2)),
+        ]);
+        assert_eq!(
+            take_oldest_cache_entry(&mut cache).unwrap().0,
+            "a.example.test"
+        );
+        cache["b.example.test"]
+            .last_access
+            .store(3, Ordering::Relaxed);
+        assert_eq!(
+            take_oldest_cache_entry(&mut cache).unwrap().0,
+            "c.example.test"
+        );
+    }
+
+    #[test]
+    fn replacement_at_capacity_does_not_evict_another_name() {
+        let mut cache = HashMap::new();
+        insert_cache_entry(&mut cache, "a.example.test".into(), entry(1), 2);
+        insert_cache_entry(&mut cache, "b.example.test".into(), entry(2), 2);
+        insert_cache_entry(&mut cache, "a.example.test".into(), entry(3), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("b.example.test"));
+        insert_cache_entry(&mut cache, "c.example.test".into(), entry(4), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("a.example.test"));
+        assert!(!cache.contains_key("b.example.test"));
+
+        let mut disabled = HashMap::new();
+        insert_cache_entry(&mut disabled, "a.example.test".into(), entry(1), 0);
+        assert!(disabled.is_empty());
+        assert!(take_oldest_cache_entry(&mut disabled).is_none());
+    }
+}
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    pub struct CacheEvictionFixture {
+        cache: HashMap<String, CacheEntry>,
+    }
+
+    impl CacheEvictionFixture {
+        pub fn new(entries: usize) -> Self {
+            let expires = Instant::now() + Duration::from_secs(3600);
+            Self {
+                cache: (0..entries)
+                    .map(|index| {
+                        (
+                            format!("host-{index:08}.example.test"),
+                            CacheEntry {
+                                ips: Vec::new(),
+                                expires,
+                                last_access: AtomicU64::new(index as u64),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        }
+
+        pub fn evict_and_restore(&mut self, legacy_heap: bool) -> usize {
+            let removed = if legacy_heap {
+                let mut heap = self
+                    .cache
+                    .iter()
+                    .map(|(host, entry)| {
+                        std::cmp::Reverse((entry.last_access.load(Ordering::Relaxed), host.clone()))
+                    })
+                    .collect::<std::collections::BinaryHeap<_>>();
+                heap.pop()
+                    .and_then(|std::cmp::Reverse((_, host))| self.cache.remove_entry(&host))
+            } else {
+                take_oldest_cache_entry(&mut self.cache)
+            };
+            let Some((host, entry)) = removed else {
+                return 0;
+            };
+            let checksum = host.len();
+            self.cache.insert(host, entry);
+            checksum
+        }
     }
 }
 

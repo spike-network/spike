@@ -4,7 +4,6 @@ pub struct DnsResolver {
     weak_self: Weak<DnsResolver>,
     pub(super) cfg: DnsConfig,
     pub(super) cache: RwLock<HashMap<String, CacheEntry>>,
-    cache_eviction: std::sync::Mutex<CacheEvictionIndex>,
     cache_clock: AtomicU64,
     cache_resolver_id: u64,
     cache_epoch: AtomicU64,
@@ -171,7 +170,6 @@ impl DnsResolver {
             weak_self: weak_self.clone(),
             cfg,
             cache: RwLock::new(HashMap::new()),
-            cache_eviction: std::sync::Mutex::new(CacheEvictionIndex::default()),
             cache_clock: AtomicU64::new(1),
             cache_resolver_id: NEXT_DNS_RESOLVER_ID.fetch_add(1, Ordering::Relaxed),
             cache_epoch: AtomicU64::new(1),
@@ -799,10 +797,6 @@ impl DnsResolver {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
             cache.clear();
-            self.cache_eviction
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
@@ -827,10 +821,6 @@ impl DnsResolver {
             let mut cache = self.cache.write().await;
             let removed = cache.len();
             cache.clear();
-            self.cache_eviction
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
@@ -1227,13 +1217,8 @@ impl DnsResolver {
         }
         let now = Instant::now();
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
-        let mut eviction = self
-            .cache_eviction
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         insert_cache_entry(
             &mut cache,
-            &mut eviction,
             host,
             CacheEntry {
                 ips,

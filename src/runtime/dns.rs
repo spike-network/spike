@@ -17,6 +17,10 @@ mod cache;
 mod config;
 mod resolver;
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use cache::bench as cache_bench;
+
 use cache::*;
 use config::*;
 #[allow(unused_imports)] // Preserve the existing `runtime::dns` API surface.
