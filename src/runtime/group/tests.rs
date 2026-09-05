@@ -3404,9 +3404,12 @@ async fn timed_out_group_probe_is_included_in_latency_histogram() {
 Leaf = http, 127.0.0.1, {port}, test-url=http://probe.example.test/204, test-timeout=0.05
 [Proxy Group]
 G = url-test, Leaf
+Other = fallback, Leaf
 "#
     ));
 
+    engine.mark_alive("G", "Leaf", Some(10)).await;
+    engine.mark_alive("Other", "Leaf", Some(10)).await;
     let results = engine.test_group("G", Some("Leaf"), None).await.unwrap();
     stalled_proxy.abort();
     assert_eq!(results.len(), 1);
@@ -3422,6 +3425,14 @@ G = url-test, Leaf
     assert_eq!(latency.group_probe.count, 1);
     assert_eq!(latency.group_probe.buckets.last().copied(), Some(1));
     assert_eq!(latency.outbound_connect.count, 1);
+    let state = engine.state.read().await;
+    for owner in ["G", "Other"] {
+        let health = &state.health[&health_key(owner, "Leaf")];
+        assert!(!health.alive, "timeout retained healthy state in {owner}");
+        assert!(health.checked_at.is_some());
+        assert_eq!(health.fail_streak, 1);
+        assert!(!health.last_probe.as_ref().unwrap().ok);
+    }
 }
 
 #[tokio::test]

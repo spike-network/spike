@@ -5012,7 +5012,7 @@ impl PolicyEngine {
             // the second keep-alive HEAD when reuse works.
             timeout(to, probe_policy(self, group, member, test_url, resolver))
                 .await
-                .map_err(|_| anyhow::anyhow!("probe timeout"))?
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("probe timeout")))
         };
         match result {
             Ok(rtt) => {
