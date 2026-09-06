@@ -1,0 +1,322 @@
+# Surge 配置兼容性
+
+> 状态：Beta 预发布，按 2026-08-16 的运行时代码与官方手册快照复核。
+>
+> 本文描述“配置写进去后是否会影响 Spike 运行时”，不是 Surge 官方能力清单。
+
+Spike 接受 Surge 风格的 `.conf` / `.sgmodule` 语法，但“能解析”不等于“已实现”。部署前应先运行：
+
+```bash
+spike check -f profile.conf --compat
+```
+
+当前 `--compat` 报告会对 Profile 实际使用的 directive、section、`[General]` key、rule 与 modifier、group 与参数、proxy type 与参数输出 `active`、`partial`、`parse-only` 或 `unsupported`，并附来源与原因。本文提供完整能力基线，机器报告只列当前 Profile 实际使用项。
+
+CI 可让非运行能力直接导致检查失败，并单独决定如何处理部分支持项：
+
+```bash
+# parse-only / unsupported 返回 1；partial 只告警
+spike check -f profile.conf --compat-strict --compat-partial warn
+
+# partial 也返回 1
+spike check -f profile.conf --compat-strict --compat-partial error
+```
+
+`--compat-partial` 可取 `ignore`（默认）、`warn` 或 `error`。不传这些严格选项时，现有 `check` 的退出行为不变；单独使用 `--compat` 只打印 JSON 报告。严格检查不会改变 requirement / platform-only 标记仍然“只解析、不求值”的行为。
+
+若要在部署前查看最终监听、DNS、outbound、group 选择、展开后的本地规则、provider 与运行参数，可输出稳定的脱敏 JSON：
+
+```bash
+spike effective -f profile.conf --select PROXY=HK
+```
+
+该命令接受 `--listen`、主要代理/API 端口、`--proxy-auth` 和 `--select` 覆盖，但不会 bind 端口或启动 provider 后台刷新。它会执行与 `run` 相同的公开 listener 安全 gate，因此也会拒绝无认证/无限制的非 loopback 配置。它会按正常 Profile 加载路径获取尚无 fresh cache 的远程 `#!include`。schema v7 同时列出最终 cache/state/runtime 目录与包含 MTProto 在内的有效 TCP listener。password、PSK、token、UUID、private key 和认证 header 显示为 `<redacted>`，远程 URL 只保留无凭据的 origin；控制面与入站认证只报告是否配置，不输出凭据。
+
+部署到 Linux 前可运行 `spike doctor -f profile.conf`，同时验证 Profile/include 权限、实际 listener 端口和访问边界、DNS、TLS 校验、API 暴露和 Linux 运行前置条件；公开显式代理的检查可传与 `run` 相同的 `--proxy-auth`。`--json` 提供稳定 schema v2，`--gateway` 将 TUN/转发依赖提升为必需检查并嵌入 capture dry-run。`spike capture-plan -f profile.conf` 可单独输出规范化的 schema-v1 TUN/gateway 设置。两者都不会改变 route、nftables、capability 或 sysctl，完整边界见 [Linux 部署诊断](../guides/doctor.md)与 [Linux capture plan](../guides/linux-capture.md)。
+
+## 状态定义
+
+| 状态 | 含义 |
+|------|------|
+| ✅ 生效 | 已解析、校验，并进入当前运行时主路径 |
+| 🟡 部分生效 | 常用路径可用，但存在下表明确列出的上下文或语义限制 |
+| 🟠 仅解析 | AST / schema 接受或保留，运行时不会执行对应语义 |
+| ❌ 不支持 | 当前不接受，或没有可用的解析与运行路径 |
+
+运行时状态只回答“配置是否生效”，不回答“为什么不生效、以后是否应该实现”。对 🟠/❌ 项目还要看独立的差异归因：
+
+| 差异归因 | 是否属于实现 backlog | 含义 |
+|----------|----------------------|------|
+| 实现缺口 | 是 | Linux headless / CLI / API 场景同样需要，但当前缺少解析、元数据或运行路径 |
+| 范围延期 | 候选 | 技术上适合 headless runtime，但不在当前产品范围；只有重新排期后才成为承诺 |
+| 平台不适用 | 否 | 语义依赖 Apple Network Extension、蜂窝网络、系统代理或 macOS/iOS 专有状态，Linux 没有等价运行合同 |
+| 产品形态不适用 | 否 | 语义属于 GUI、应用安装/托管、通知、账号或设备生命周期；Spike 的一等界面是 CLI/API，并由 supervisor 管理 |
+| 设计冻结 | 否 | 需求仍保留，但求值模型、安全回退或版本来源尚未定稿；冻结期间不得顺带实现 |
+| 条件性无效 | 否 | 参数只在特定协议、group 类型或配套开关下有效；应修改配置组合，而不是补 runtime |
+| 历史兼容 | 否 | 已废弃、已从当前官方手册移除或仅为旧 Profile 保留；接受它不代表继续复制旧行为 |
+| 未知扩展 | 待确认 | 当前手册与 registry 都无法给出稳定语义；默认保留诊断，并由 strict check 阻断 |
+
+### 仅解析与不支持项目的处置
+
+下面是归因的规范清单。后续能力表仍以“生效状态”为主；出现 🟠/❌ 时，以本节判断它是应实现的缺口，还是明确的平台/产品边界。
+
+| 配置面 | 当前状态 | 差异归因 | 处置 |
+|--------|----------|----------|------|
+| Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | 本地 `.sgmodule` overlay 会保留元数据；`#!arguments` 默认值参与参数替换。`#!system` / `#!requirement` 继续只保留不求值 |
+| `#!REQUIREMENT` / `//!REQUIREMENT` / platform-only 标记 | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
+| Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中已安装且启用的远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任与 UI 实例状态不在当前范围 |
+| `#!MANAGED-CONFIG` | 🟡 部分生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。`#!FORBIDDEN-AUTO-UPGRADE` 仍只保留 |
+| `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
+| `[Body Rewrite]` | 🟡 部分生效 | 当前范围 | UTF-8 regex 与 jq 请求/响应改写在 HTTP 引擎路径生效，上限 1 MiB，跳过 chunked / Expect: 100-continue / 压缩体；非法 JSON 或空 jq 输出保留原文 |
+| `[Map Local]` | 🟡 部分生效 | 当前范围 | 支持 text / tiny-gif / base64 / 本地 file / 远程 HTTP(S) `data=`，1 MiB 上限；相对路径相对 Profile 目录。远程文件在 snapshot 加载时按 policy 拉取并缓存，失败 fail closed |
+| `[MITM]` 的 HTTPS 解密语义 | 🟡 部分生效 | 当前范围 | `hostname` 命中的 HTTP CONNECT、SOCKS 域名 CONNECT、以及 SOCKS IP / TUN / TPROXY 在有界 ClientHello SNI 或 HTTP Host peek 后的流量会用配置 CA 签发站点证书并按 HTTP/1.1 解密；`auto-quic-block`（默认 true）会丢弃命中 hostname 的透明/SOCKS QUIC。请求捕获未实现。无 `hostname` 时 CA 仍只供 Control API TLS 使用 |
+| `[Script]` 的完整 JavaScript runtime | 🟡 部分生效 | 当前范围 | QuickJS-NG 执行 rule / http-request / http-response / dns / cron / event / generic；`requires-body` 会把请求/响应体交给脚本。`$environment` / `$script` / `$network` / `$argument` / `$intent` / `$done` / `$httpClient`（含 `policy-descriptor`）/ `$httpAPI`（进程内 Surge 兼容面，支持 `/v1/*` 与无版本路径，不走网络鉴权）/ `$persistentStore` / `$notification` / `$utils`（含 `ungzip`）/ `$surge` 已提供。`POST /v1/scripting/evaluate` 可求值有界 `script_text`（`mock_type` 默认 cron，`$trigger=http-api`）。`POST /v1/scripting/cron/evaluate` 按名立即执行已配置 cron 脚本。`engine=jsc/webview` 仍是单一引擎；Mac-only 的 Enhanced/Cellular 开关返回 false |
+| `[SSID Setting]` | 🟠 仅解析 | 范围延期 | Linux 可用部分需要独立的网络变化 override 设计；蜂窝、计费网络和 App suspend 子语义属于平台边界 |
+| `[Testing]` throughput 参数 | 🟢 生效 | 当前范围 | 支持手工 download/upload、按 policy 出站、并发/时长/body 上限、取消以及 API/SSE 进度；不自动后台消耗流量 |
+| `[Snell Server]` | 🟠 仅解析 | 范围延期 | 出站 Snell v1-v6 已实现；内建入站 server 不在当前 runtime 范围 |
+| `[Panel]` | 🟠 仅解析 | 产品形态不适用 | 内嵌 dashboard 只消费 Control API，不执行 Profile panel/script UI |
+| `[Ponte]` | 🟠 仅解析 | 产品形态不适用 | 依赖应用向导、设备身份和 iCloud 管理的 mesh 不属于 CLI/API runtime |
+| `[DHCP]` | 🟠 仅解析 | 产品形态不适用 | Linux 网关使用独立 DHCP 服务；Spike 不接管地址租约生命周期 |
+| `[Replica]` 与 General `replica` | 🟠 仅解析 | 历史兼容 | 旧 HTTP capture 配置已不在当前官方 section 清单中 |
+| 未知 section | 🟠 仅解析 | 未知扩展 | 默认保留并告警；`check --strict` 拒绝，补齐 registry 后才能决定方向 |
+| General `exclude-simple-hostnames` | 🟠 仅解析 | 平台不适用 | 官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理 |
+| General 当前 iOS/Network Extension 键 | 🟠 仅解析 | 平台不适用 | 包括 `allow-hotspot-access`、`wifi-assist`、`all-hybrid`、`compatibility-mode`、`auto-suspend`、`include-all-networks`、`include-local-networks`、`include-apns`、`include-cellular-services`、`hide-vpn-icon` |
+| General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | 包括 `set-system-socks-proxy`、`subnet-exp-wifi-always-match`；Linux 使用显式 listener、route/netlink 与外部系统集成 |
+| General 旧平台键 | 🟠 仅解析 | 历史兼容 | `bypass-system`、`all-networks`、`use-default-policy-if-wifi-not-primary`、`proxy-settings-interface`、`show-primary-interface-changed-notification`、`network-framework` 仅供旧 Profile 通过解析 |
+| General `debug-cpu-usage` / `debug-memory-usage` | 🟠 仅解析 | 产品形态不适用 | 使用 metrics、结构化日志和标准 Linux profiler，不复制客户端 support mode |
+| group `no-alert` / `icon-url` | 🟠 仅解析 | 产品形态不适用 | 不驱动通知或客户端图标；`hidden` 因影响 API/UI 可见性而完整生效 |
+| legacy group `url` 参数 | 🟠 仅解析 | 历史兼容 | 使用 policy `test-url`，再回退 General `proxy-test-url` / `internet-test-url` |
+| smart `interval` 及不具备 probe 语义的 group interval | 🟠 仅解析 | 条件性无效 | smart 固定 5 分钟；select/subnet 等类型不调度自动 probe |
+| provider/filter 参数缺少 `policy-path` / include source，或被更高优先级 filter 覆盖 | 🟠 仅解析 | 条件性无效 | 补齐依赖参数或移除被覆盖的参数 |
+| proxy `no-error-alert` | 🟠 仅解析 | 产品形态不适用 | CLI/API 通过日志与事件报告错误，不产生客户端弹窗 |
+| proxy `hybrid` | 🟠 仅解析 | 平台不适用 | iOS 同时使用 Wi-Fi/蜂窝的连接模式在 Linux 没有等价合同 |
+| TLS/credential/obfs/WebSocket/UDP/port-hopping 参数用于不匹配的 proxy 组合 | 🟠 仅解析 | 条件性无效 | `check --compat` 按每个实际 proxy definition 给出原因；应修正协议或配套开关 |
+| rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 旧 fake-IP 路由 modifier 不属于当前官方行为 |
+| rule `extended-routing` | 🟠 仅解析 | 未知扩展 | 非现行 modifier，仅保留解析数据 |
+| rule `notification-text` / `notification-interval` | ❌ 不支持 | 产品形态不适用 | 不复制客户端通知；匹配结果通过日志、events 与 metrics 观察 |
+| rule `always-capture` | ❌ 不支持 | 范围延期 | 依赖当前未排期的 HTTP capture pipeline |
+
+除非表格明确写明，本文的“生效”承诺 Linux 上现有的显式 HTTP / SOCKS5 / mixed 入站；`run --tun` 与 `run --tproxy-port` 可把捕获的 IPv4/IPv6 TCP/UDP 接入相同规则与出站路径，并按 `hijack-dns` 截获匹配的 UDP/TCP 查询。`--tun-auto-route` 可托管分族 TUN policy route；TPROXY 支持外部 owner 的 manual 双栈模式和 Spike owner 的 managed 双栈 nft/rule/route。两种路径都用有效 UID 排除自身出站；`--gateway-interface` 与可选 `--gateway-client-cidr` 可显式开放 IPv4/IPv6 forwarded client，并在启动/reload 时按地址族检查内核 forwarding。
+
+CI 会逐项比较 schema、capability registry 与本文的 General key / group type / rule inventory，并同时核对 [协议成熟度](protocol-maturity.md)中的 proxy type inventory。新增、删除或调整状态时必须同步对应矩阵；校验只解析带边界标记的表格，不依赖整篇文档快照。
+
+## 文档指令与组合能力
+
+| 指令或能力 | 状态 | 当前行为与限制 |
+|------------|------|----------------|
+| `#`、`;`、`//` 整行注释 | ✅ 生效 | 解析时忽略；`parse --keep-comments` 可保留 section 内注释 |
+| 行尾注释 | ✅ 生效 | 分隔符前必须有空白，避免截断 `http://` 等值 |
+| section 内本地 `#!include` | ✅ 生效 | 展开同名 section；限制在主配置目录树内，检查缺失文件、循环和最大深度 |
+| section 内远程 `#!include http(s)://…` | ✅ 生效 | 安全下载并只遍历/合并同名 section；远程嵌套相对父 URL 解析，不读取本地文件；检查循环、深度、文档数和总大小 |
+| 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 会保留元数据；`#!arguments` 的 query-string 默认值在 overlay 前用于 `%name%` 文本替换。`#!system` / `#!requirement` 不求值 |
+| 行首/行尾 `#!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：条件文本随 entry 保留；运行时求值暂不执行 |
+| 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |
+| `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | 🟠 仅解析 | **设计冻结**：标记随 entry 保留；Linux 运行时目前不会据此跳过该 entry |
+| 本地 Module 叠加 | 🟡 部分生效 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，按声明顺序叠加后移除 `[Module]` 控制 section；远程 URL 必须先经 Control API 安装到 state 目录。普通 module rule 只接受内置 policy；带 `#!spike-managed-client-policy=true` 的受控本地 module 可引用完整 Profile 中的 policy，未知引用在最终 validation 阶段失败 |
+| `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 行前插；参数来自 module `#!arguments` 默认值和 `[Module]` 行的 `key=value` 覆盖 |
+| `#!MANAGED-CONFIG` / Managed Profile | 🟡 部分生效 | HTTPS 或 loopback HTTP URL；默认 86400 秒间隔；`strict=true` 时失败不使用过期缓存；缺少托管行则降为本地 Profile |
+| `#!FORBIDDEN-AUTO-UPGRADE` | ❌ 不支持 | **产品形态不适用**：Spike 不执行客户端 Profile 自动升级 |
+
+> 注意：含 requirement / platform-only 标记的条目目前仍可能进入运行时。设计确认前，不应依赖这些标记隔离 Linux 不适用的配置。
+
+## Section 兼容性
+
+| Section | 状态 | 当前行为与限制 |
+|---------|------|----------------|
+| `[General]` | 🟡 部分生效 | 仅下方列出的运行时键生效；其他已知键可能只是校验白名单 |
+| `[Proxy]` | 🟡 部分生效 | 支持的类型与参数见 [协议成熟度](protocol-maturity.md)；schema 接受范围大于运行时范围 |
+| `[Proxy Group]` | 🟡 部分生效 | `select`、`url-test`、`fallback`、`load-balance`、`smart`、`subnet`/`ssid` 可运行；部分参数仍按下表注明降级 |
+| `[Rule]` | 🟡 部分生效 | 首条命中生效；规则类型及上下文限制见下表 |
+| `[Host]` | 🟡 部分生效 | IP mapping 支持声明顺序首条命中、`*`/`?` whole-host wildcard、多 A/AAAA 与有界 alias 递归；alias 循环、超深或非法目标 fail closed。`server:` 支持可选端口的 IP、`tcp://`/DoH/DoH3/DoT/DoQ、多 endpoint 竞速及 `system`/`syslib`/`force-syslib`；显式 exact/wildcard 保留声明顺序，父域 server fallback 取最长后缀。`DOMAIN-SET:`/`RULE-SET:` 支持 inline、本地和远程资源，可绑定静态 IP 或 `server:` action；只消费 domain child rule，与 rule provider 在同一 snapshot 内原子刷新。`script:name` 会调用同名 dns 脚本 |
+| `[Device]` | 🟡 部分生效 | Spike Linux gateway 扩展，使用 `name = MAC-ADDRESS` 建立一对一静态资产映射；名称与 MAC 重复会在 check/启动阶段拒绝。Control API 的持久 override 优先于 Profile，reload/restart 后恢复；未知 MAC 不产生设备名 |
+| `[Ruleset Name]` | ✅ 生效 | 可由 `RULE-SET` / `DOMAIN-SET` 引用并展开，含嵌套深度与循环检查 |
+| `[Script]` | 🟡 部分生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；`requires-body` 会缓冲请求/响应体并允许脚本改写（chunked / Expect: 100-continue / 压缩体跳过，超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*` |
+| `[URL Rewrite]` | ✅ 生效 | 支持 `header` / `302` / `307` / `reject`；按完整 URL、Host 头重建 URL 和连接主机名匹配；`header` 模式只应用首条命中；非法 `http`/`https`/`ws` 替换会被丢弃 |
+| `[Header Rewrite]` | ✅ 生效 | 支持 `http-request`/`http-response` 的 add/del/replace/replace-regex；改写 `Content-Length`/`Transfer-Encoding` 会显式失败 |
+| `[Body Rewrite]` | 🟡 部分生效 | UTF-8 regex 与 jq 改写请求/响应 body，1 MiB 上限；不改写 chunked、`Expect: 100-continue` 或带 `Content-Encoding` 的体。非法 JSON 或空 jq 输出保留原文 |
+| `[Map Local]` | 🟡 部分生效 | 命中后跳过出站并返回映射响应；支持 `text` / `tiny-gif` / `base64` / 本地 `file` / 远程 HTTP(S) `data=`，1 MiB 上限。远程文件在启动与 reload 时按 policy 拉取并写入 remote cache，失败则拒绝该 snapshot |
+| `[MITM]` | 🟡 部分生效 | `hostname` 命中的 HTTP CONNECT、SOCKS 域名 CONNECT、以及 SOCKS IP / Linux TUN/TPROXY 在有界 ClientHello SNI 或 HTTP Host peek 后的流量会签发站点证书并按 HTTP/1.1 解密，随后走 URL/Header Rewrite。嗅探到的 TLS SNI 匹配裸 hostname 时不要求 dest 为 443。Host List 支持 `<ip-address>` / `<ipv4-address>` / `<ipv6-address>` / `<simple-hostname>`。`auto-quic-block` 默认 true，按 dest hostname / fake-IP 域名或 QUIC Initial 中的 ClientHello SNI 丢弃透明/SOCKS QUIC 以便客户端回退 TCP。`h2=true` 时客户端 ALPN 宣告 `h2` 与 `http/1.1`。谈成 HTTP/1.1 时 origin 不发 h2 ALPN；谈成 HTTP/2 时 origin 宣告 `h2` 与 `http/1.1`，按握手结果用 HTTP/2 或回落 HTTP/1.1。TLS 握手成功后客户端未发请求即断开时记录 certificate pinning 提示。`skip-server-cert-verify`、`hostname-disabled`、`client-source-address` 已生效。无 `hostname` 时 CA 仍可供 Control API TLS 使用 |
+| `[Panel]` | 🟠 仅解析 | **产品形态不适用**：不执行 Profile panel/script；内嵌 dashboard 只消费 Control API |
+| `[Keystore]` | 🟡 部分生效 | `p12` 条目可由 TLS/QUIC policy 的 `client-cert` 加载，也可由 `[MITM] ca-keystore-name` 作为 Control API TLS 与 HTTP CONNECT MITM 的签发 CA；省略 `type` 时按 password 推断。`openssh-private-key` 条目可由 SSH policy 的 `private-key` 加载并支持可选 key password |
+| `[WireGuard name]` | 🟡 部分生效 | `wireguard, section-name=…` 会加载 section 并建立应用内 TCP/UDP tunnel；支持多 peer 路由、IP fragmentation、隧道 DNS、PSK/keepalive/client-id、endpoint 周期重解析、peer-to-peer 原生 handshake RTT、direct handshake AF41、无 key material 的 runtime/peer status 和 datagram `underlying-proxy`。IPv4/IPv6 出站分片对 LinuxServer reference 有 1300-byte UDP CI |
+| `[Tailscale name]` | 🟡 部分生效 | `tailscale, section-name=…` 会启动隔离的官方 userspace daemon，通过 loopback SOCKS5 提供 TCP/UDP、MagicDNS、持久 identity、DERP-only/exit-node/idle lifecycle 与 DERP underlying bridge；`auto-add-magic-dns-rule` 默认把动态 MagicDNS suffix 和可见 peer 双栈地址注入 Router 并随 daemon 状态刷新；`dns-server` 查询经该 policy 传输，`prefer-ipv6` 控制 TCP/UDP 双栈目标顺序；`control-url` 的系统 bootstrap 地址进入 Router 的 Rule/Direct/Global 与普通 policy chain，递归选择会拒绝；无 exit node/显式 URL 时使用官方 daemon 的 peer/DERP 原生 probe；`/policies` 与 `spike policy list` 提供无 key material 的 lifecycle、transport、exit-node、DERP 与 peer path 状态 |
+| `[SSID Setting]` | 🟠 仅解析 | **范围延期**：不应用 per-network DNS/TFO/suspend override；其中蜂窝、计费网络和 App suspend 属于平台边界 |
+| `[Testing]` | 🟢 生效 | `download-url` / `upload-url`、对应 `-proxy` URL、并发、时长与上传 body 上限可作为显式 throughput task 默认值；CLI/Control API 必须由用户手工发起并指定 policy，运行时施加独立的全局任务、连接、时长与 4 GiB 硬上限，支持取消与 SSE 进度；不实现自动后台测速 |
+| `[Snell Server]` | 🟠 仅解析 | **范围延期**：当前按 unknown section 保留，`check --strict` 会拒绝；不创建 Snell 入站 server，出站 Snell v1-v6 支持不受影响 |
+| `[Ponte]` | 🟠 仅解析 | **产品形态不适用**：当前按 unknown section 保留，`check --strict` 会拒绝；不实现由应用、设备身份和 iCloud 管理的 mesh 生命周期 |
+| `[DHCP]` | 🟠 仅解析 | **产品形态不适用**：当前按 unknown section 保留，`check --strict` 会拒绝；Linux 网关将地址租约交给独立 DHCP 服务 |
+| `[Replica]` | 🟠 仅解析 | **历史兼容**：保留旧 section，不提供流量复制/HTTP capture runtime |
+| `[MTProto]` | ✅ 生效 | 对齐 [Surge MTProto 手册](https://manual.nssurge.com/others/mtproto.html)：secret/`dd`、严格 IPv4|IPv6 DC 选择、static/media/tcpo/secret flags、失败轮转、30 天 DC 缓存刷新（**更新请求走 profile 规则/策略**）、`PROTOCOL,MTProto`；不支持 Fake-TLS `ee…` |
+| `[Port Forwarding]` | ✅ 生效 | 每行 `<listen-address:port> <target-host:port> [policy=<name>]` 创建独立 raw TCP listener；显式 policy 固定出站，否则使用普通规则。双栈目标、全局连接上限、TCP idle、连接日志/kill 与优雅排空生效；listener 无应用层认证，非 loopback 暴露会告警；配置 reload 后标记需重启 |
+| 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
+
+## `[Proxy]` 值级兼容边界
+
+Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
+
+| 类型或参数 | 状态 | 当前行为与限制 |
+|------------|------|----------------|
+| Shadowsocks `encrypt-method` | 🟡 按值生效 | 八种 AEAD/2022、十一种 legacy stream 方法及免密码 `none` 已有 TCP/UDP reference CI。legacy 方法缺少现代完整性保护，仅用于兼容旧服务，`none` 不提供加密；`auto` 不受支持 |
+| Shadowsocks 2022 multi-user | ✅ TCP/UDP 生效 | AES-128-GCM 2022 的 `password=serverKey:userKey` 会启用 extensible identity header，并对 `shadowsocks-rust v1.24.0` multi-user reference server 做 TCP/UDP round-trip CI；ChaCha20 2022 不支持 EIH，非法密钥组合在 check/启动阶段拒绝 |
+| Shadowsocks SIP003 `plugin` / `plugin-opts` | ✅ TCP 生效 | 作为 Spike 扩展按 SIP003 标准环境启动外部进程，同 policy 连接共享进程；direct 与 stream `underlying-proxy` 均有进程级 interop。经典 SIP003 不承载 UDP，且不能与内建 `obfs` 叠加 |
+| External `exec` / `local-port` / `args` / `addresses` / `udp-relay` | 🟡 部分生效 | 首次使用时直接启动绝对路径 executable，并经其 loopback SOCKS5 转发；重复 `args`/`addresses` 保持声明顺序。已占用的 `local-port` 在启动 executable 前拒绝；listener 每 500 ms 重试、最多 6 次；本地 SOCKS 异常会终止旧 generation 并重建，策略销毁时终止整个进程组；stdout/stderr 写入私有 runtime log。`addresses` 成为 Linux capture 的精确 bypass route，`udp-relay=true` 启用 SOCKS5 UDP；GOST reference CI 和 opt-in soak 覆盖并发 TCP/UDP、反复重建、端口冲突、FD 与进程组/log/runtime artifact 清理。`underlying-proxy`/ShadowTLS 不支持；Linux 以整个 Spike UID 排除 capture，范围比仅排除该进程及 descendants 更宽 |
+| WireGuard `section-name` | 🟡 部分生效 | 引用 `[WireGuard name]` 并启用 userspace WireGuard TCP/UDP runtime；direct 与 Shadowsocks UDP underlying 均有 LinuxServer reference CI，原生 handshake test 和结构化 runtime/peer status 已生效，剩余差距见协议成熟度矩阵 |
+| Snell `version` / `mode` / `user-key` | 🟡 按值生效 | `version` 可省略并按 Surge 默认为 v1，也可显式选择 v1-v6；`mode=default|unshaped|unsafe-raw` 仅允许 v6，旧版本配置会 fail closed；v1-v3 obfs 只接受 HTTP/TLS，v4/v5 只接受 HTTP，v6 拒绝全部 obfs 参数；v1-v3 使用 legacy AEAD framing，v2 固定 ConnectV2；v5 UDP 自动识别 QUIC Initial，直连或经 UDP-capable underlying 使用 QUIC Proxy Mode，stream-only underlying 回退 UDP-over-TCP；v6 消费可选 `user-key` 并支持 `reuse`，三种 mode 的 TCP 与 UDP-over-TCP 均有 direct 及 HTTP `underlying-proxy` reference CI |
+| VMess `vmess-aead` | 🟡 按值生效 | `true` 选择 AEAD；省略或 `false` 按 Surge 默认选择 deprecated legacy MD5/AES-CFB。两条路径均已对 V2Fly Core 做 TCP、TLS、WebSocket 与 UDP reference CI；AEAD 另覆盖经 HTTP `underlying-proxy` 的 TCP 与 UDP-over-TCP |
+| h2-connect `udp-relay` | 🟡 按值生效 | `true` 启用 RFC 9298 CONNECT-UDP，HTTP/2 DATA 承载 RFC 9297 DATAGRAM capsules；固定 Go/x-net wire fixture reference CI 覆盖 extended CONNECT negotiation、双目标 session 复用、fragmented capsules、认证拒绝、缺少 setting 时 fail closed 与服务端重启后重建 |
+| TrustTunnel `h3` | 🟡 按值生效 | `true` 使用共享 QUIC session 上的 HTTP/3 CONNECT；默认仍为 HTTP/2。两种 transport 都保留 Basic auth、headers 和 stream pool 语义；HTTP/3 对 SHA-256 固定的官方 endpoint `v1.0.33` 覆盖 direct 4 路并发 CONNECT、双向 payload、错误凭据与证书拒绝，并经 Shadowsocks datagram `underlying-proxy` 覆盖 8 路并发大 payload、session 容量边界、错误认证与 endpoint 重启后重建。h2/h3 独立 release qualification 均在 600 秒 warm-up 后持续一小时重复 32 路并发、live stream 与 reference restart，h3 另注入 20 ms delay/0.5% loss，最终资源增长通过稳定性 gate。底层 datagram 只用于承载 H3/QUIC，Trust Tunnel 本身不因此获得 UDP relay 能力 |
+| MASQUE | 🟡 TCP/UDP 生效 | 普通 HTTP/3 CONNECT 多路复用 TCP；UDP 自动使用 RFC 9298 CONNECT-UDP 与 RFC 9297 HTTP Datagrams，无需 `udp-relay` 参数。独立 reference CI 分开覆盖 TCP/UDP：ordinary CONNECT 含 session 复用、Basic 拒绝、PKCS#12 mTLS、缺失证书拒绝、服务端重启恢复与 port hopping；CONNECT-UDP 含双目标复用、重启恢复、Basic 拒绝，以及 TCP/UDP 经 Shadowsocks datagram underlying 的真实链路。服务端未声明 `H3_DATAGRAM` 时 fail closed；port hopping 与 underlying 互斥 |
+| `server-cert-verify-name` | ✅ 按 TLS/QUIC 类型生效 | 将证书验证名与 `sni` 分离；支持 HTTPS、SOCKS5-TLS、Trojan、AnyTLS、Hysteria2、TUIC、TLS VMess 与 h2 系协议。非 TLS proxy 上只解析、不生效 |
+| `client-cert` / PKCS#12 | ✅ 按 TLS/QUIC 类型生效 | 名称按大小写不敏感方式引用 `[Keystore]` 的 `p12` 条目；支持显式 `type=p12` 和 Surge 的 password 推断、可选空 password，并复用到直接或 chained TLS/QUIC 握手。错误 Base64、密码、条目类型、歧义 keychain 与非 TLS policy 均在启动时拒绝；HTTPS 已有 GOST mTLS reference CI |
+| ShadowTLS v2/v3 | ✅ TCP 生效 | `shadow-tls-password` 启用 wrapper，`shadow-tls-version` 默认为 2，v3 要求非空 `shadow-tls-sni`；支持 direct 与 stream `underlying-proxy`，并对官方 `shadow-tls v0.2.25` 覆盖 v2/v3 strict、正确密码 round-trip 和错误密码 origin isolation。QUIC/L3 policy 与 SIP003 plugin 组合会在启动时拒绝，不会明文降级 |
+
+## `[General]` 键
+
+同一行中的键具有相同状态。未出现在下表、但被当前 schema 接受的键，不应被推断为已支持。
+
+<!-- capability-inventory:general:start -->
+| 状态 | 键 | 当前行为与限制 |
+|------|----|----------------|
+| ✅ 生效 | `mixed-port` | mixed HTTP + SOCKS5 监听端口 |
+| ✅ 生效 | `port`, `http-port`, `http-listen`, `http-listen-port` | HTTP 监听；支持端口或已实现的 `host:port` 形式 |
+| ✅ 生效 | `socks-port`, `socks5-port`, `socks5-listen`, `socks-listen-port` | SOCKS5 监听；部分别名只接受端口 |
+| ✅ 生效 | `loglevel` | 进程启动时设置日志级别；热重载不重建日志 filter |
+| ✅ 生效 | `ipv6` | 控制 DNS/出站是否使用 IPv6；透明 capture 的 interface 模式由 `ipv6-vif` 单独控制 |
+| ✅ 生效 | `dns-server` | IP endpoint 使用 UDP，并在截断响应后向同一 endpoint 做 TCP retry；`tcp://`、DoH、DoH3、DoT 与 DoQ URL 按 legacy migration 进入 dedicated DNS 引擎。键缺失时使用 system resolver；键存在时只在列表显式含 `system` 才把系统 DNS 纳入，普通 upstream 失败不会隐式泄漏查询；单标签主机名和 `.local` 是系统解析例外，分别保留 search domain 与 NSS/mDNS，且不会泄漏到普通/dedicated upstream；单标签末尾 `.` 抑制 search-domain 语义。`ipv6=false` 丢弃 IPv6 server，重复 endpoint 去重；`ipv6=true` 时 A/AAAA 并发，一族成功后只额外等待 500 ms，另一族超时或失败不会丢弃已有答案。出现任一 dedicated URL 后，同列 UDP/system endpoint 只用于 hostname bootstrap；URL 无效时 fail closed。A/AAAA 正响应按 answer record set 的最小 TTL 进入 4096 项有界 LRU cache；过期值立即返回并后台 single-flight refresh，刷新失败继续保留旧值且通过 metrics 可观察 |
+| ✅ 生效 | `dns-failed-server` | 接受与普通 DNS 一致的 IP UDP endpoint 和 `tcp://host[:port]`；仅在 `[Host] server:`、普通 DNS 与 system 链均无可用地址后查询。专用加密 DNS 已配置时保持 fail closed，不向此明文 fallback 泄漏；`spike dns query` 的 steps 以 `failed-server` 阶段区分 `success`、`miss`、`failed`、`blocked-encrypted` 与未配置状态 |
+| ✅ 生效 | `encrypted-dns-server`, `doh-server` | TCP DNS / DoH / DoH3 / DoT / DoQ 上游；TCP DNS 使用 `tcp://host[:port]`（默认 TCP/53），DoH3 使用 `h3://host[:port]/path`（默认 UDP/443），DoQ 使用 `quic://host[:port]`（默认 UDP/853）；无可运行 endpoint 时 fail closed 而非降级到 UDP/system DNS |
+| ✅ 生效 | `encrypted-dns-skip-cert-verification`, `doh-skip-cert-verification` | 关闭加密 DNS 证书校验；legacy DoH 键映射到同一字段，仅应在受控环境使用 |
+| ✅ 生效 | `encrypted-dns-follow-outbound-mode`, `doh-follow-outbound-mode` | `true` 时 TCP DNS / DoH / DoH3 / DoT / DoQ endpoint 按规则和当前策略组选择出站；legacy DoH 键映射到同一字段。TCP DNS 使用 `PROTOCOL,DNS`，DoH3/DoQ 要求最终 policy 具备 UDP/datagram 能力；endpoint 域名 bootstrap 不进入专用 DNS 上游，避免递归 |
+| ✅ 生效 | `always-real-ip` | 命中的域名返回真实地址，并按客户端 IP 建立有界的 60 秒域名映射供透明 TCP/UDP 路由恢复；`*` 选择全局 `redir-host` 等价模式，带排除或局部列表保留 fake-IP 与真实地址混合行为 |
+| ✅ 生效 | `allow-dns-svcb` | 默认对 SVCB/HTTPS type 65 返回 NOTIMP，避免 IP hint 绕过 fake-IP；设为 `true` 后按正常 DNS 上游链原样转发；`use-application-dns.net` 始终由 UDP/TCP DNS responder 返回 NXDOMAIN |
+| ✅ 生效 | `skip-proxy` | 匹配精确主机、`*.` 域名后缀、IP 或 CIDR 时在有序规则和 `pre-matching` 前返回 `DIRECT`；`spike run --disable-skip-proxy` 可关闭该 bypass |
+| 🟠 仅解析 | `exclude-simple-hostnames` | **平台不适用**：官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理，也不改变 policy routing |
+| ✅ 生效 | `proxy-test-url`, `internet-test-url`, `test-timeout` | 策略组健康检查默认值 |
+| ✅ 生效 | `http-api`, `external-controller-access` | 启用控制 API；`http-api` 优先，可携带密码；同一 listener 在 `/spike/*` 暴露 Spike 原生路由，并在 `/v1/*` 与无版本路径暴露 Surge 兼容控制面。兼容面已映射 feature/outbound/policy list/detail/test、group select、requests、profile list/check/switch/redacted export、reload、DNS cache/flush/delay、module 安装/开关/卸载、events/rules/traffic/log-level 与脚本列表/`script_text`/cron 求值；用户发起的兼容 group select 默认重测相关活跃路由并请求取消不匹配连接，原生 `/spike/*` 可用 `retest_active:false` 显式保留；后台 url-test、Smart 观察和 probe 不隐式取消连接；device management、MITM CA download 与 stop 仍显式 unsupported；非 loopback/wildcard TCP bind 必须有非空密码，否则启动前 fail-closed |
+| ✅ 生效 | `http-api-web-dashboard` | 在 API 根路径和 `/assets/*` 提供内嵌的 spike-web 薄客户端；业务能力仍来自同一 Control API，不把 GUI 作为独立产品面 |
+| ✅ 生效 | `proxy-restricted-to-lan` | 将显式代理入站限制为 loopback / 私网来源；公开 bind 没有该限制且没有 `--proxy-auth` 时启动前 fail-closed |
+| ✅ 生效 | `show-error-page`, `show-error-page-for-reject` | 控制显式 HTTP 入站的错误响应 body |
+| ✅ 生效 | `geoip-maxmind-url`, `disable-geoip-db-auto-update` | 加载/控制 MaxMind MMDB 下载 |
+| ✅ 生效 | `allow-wifi-access`, `wifi-access-http-port`, `wifi-access-socks5-port`, `wifi-access-http-auth` | 在 Linux 上作为额外 LAN 监听使用；Profile auth 是 Wi-Fi HTTP 回退，CLI `--proxy-auth` 可统一覆盖 HTTP、SOCKS5、mixed 与 LAN listener |
+| ✅ 生效 | `read-etc-hosts` | DNS 查询优先读取系统 hosts 文件 |
+| ✅ 生效 | `use-local-host-item-for-proxy` | 开启后，命中 `[Host]` IP 地址映射的代理请求会随机选择一个符合当前 IP family 设置的地址，在线协议中以该 IP 作为最终目标；规则匹配和 group 选择仍使用原始域名。alias、`server:` 与 script 映射不参与，关闭时仍将原域名交给远端解析 |
+| ✅ 生效 | `hijack-dns` | 同一地址/端口启动有界 UDP/TCP DNS listener；`*:53` 等 wildcard 会截获已进入 TUN 或 manual TPROXY 的任意 IPv4/IPv6 目的地址同端口查询，精确地址只截获精确目的；普通 fake A/AAAA 不预先查询真实地址，TTL 为 30 秒，IPv4 pool 为 `198.18.1.1–198.19.255.254`，IPv4 client transport 只返回 A fake-IP、IPv6 只返回 AAAA，跨族请求为空且不分配 lease。lease 原子持久化到 XDG state v2 并兼容读取 v1 IPv4 state，旧 `198.18.0.x` lease 仅在剩余租期内恢复；有效 lease 在租期/容量内跨 reload/restart 恢复，损坏状态安全丢弃。真实地址回答按来源客户端隔离并在固定 8192 项容量内保留 60 秒，同一客户端共享 IP 的最新 DNS 回答确定性覆盖旧域名；DNS flush 同步删除 cache、fake-IP 与 real-IP mapping。TUN/TPROXY 恢复域名时 fake-IP 隐藏合成地址，real-IP mapping 同时保留真实目标 IP 供有序 IP 规则使用；TXT、MX、SRV、PTR 等其他 IN 查询按 `[Host] server:`、专用 DNS、普通 DNS、system 的既有优先级原样转发，保留 rcode、authority/additional、EDNS 与截断语义；内核 capture 只在原生 `--tun-auto-route` 或 TPROXY plan 中显式启用 |
+| ✅ 生效 | `udp-policy-not-supported-behaviour` | 最终策略叶子不支持 UDP relay 时，`REJECT` 明确拒绝（Surge Mac 6.0 起的安全默认值），`DIRECT` 显式回退直连；SOCKS5 UDP、TUN、TPROXY、DNS follow-outbound 与递归 datagram `underlying-proxy` 共用同一行为 |
+| ✅ 生效 | `gateway-restricted-to-lan` | 只控制透明 gateway 在已显式允许 interface、但未传 `--gateway-client-cidr` 时的默认来源：`true`（默认）使用 LAN CIDR，`false` 使用 `0.0.0.0/0`；不再影响显式 HTTP/SOCKS5/mixed listener |
+| 🟡 部分生效 | `full-header-mode` | 只影响明文 absolute-form HTTP 转发；不解密 CONNECT 内的 HTTPS |
+| 🟡 部分生效 | `always-raw-tcp-hosts`, `always-raw-tcp-keywords`, `force-http-engine-hosts` | `always-raw-tcp` 会跳过 MITM/HTTP 引擎（含 SOCKS 与透明 peek）；`force-http-engine-hosts` 会把匹配的明文 HTTP（显式 HTTP、SOCKS、TUN/TPROXY peek）送进 HTTP 引擎，从不解密 TLS |
+| 🟡 部分生效 | `bypass-tun`, `tun-excluded-routes`, `tun-included-routes` | 由 `capture-plan`/`tproxy-plan`/`doctor --gateway` 规范化和校验；在 `--tun-auto-route` 下成为分族的 IPv4/IPv6 policy rule，在 TPROXY plan 中成为 `inet` nft capture/return rule 与分族 local route/rule；两者均支持按 interface 与同族 client CIDR 限定 gateway，并排除 Spike 有效 UID；同 UID 的其他进程也绕过 capture |
+| ✅ 生效 | `block-quic` | `per-policy`、`all-proxy`、`all`、`always-allow` 会在 Linux TUN/TPROXY 透明 UDP 路径对识别出的 QUIC 流量执行；普通 UDP/STUN 不受影响。显式 HTTP/SOCKS 入站无法观察原始 UDP，因此不参与此项 |
+| ✅ 生效 | `proxy-test-udp` | 接受 `hostname@IPv4`，经每个目标 policy 向该地址的 53/UDP 发起 DNS A 查询；结果与 TCP 延迟、可用性和自动组选择分开记录，并由 Control API/CLI 返回 |
+| 🟠 仅解析 | `replica` | **历史兼容**：保留旧 HTTP capture 配置，没有流量复制阶段 |
+| ✅ 生效 | `http-api-tls` | TCP Control API 使用 TLS 1.2/1.3；由 `[MITM] ca-p12` 或 `ca-keystore-name` 中的 CA 为实际监听 IP 签发服务证书。启用但 CA 缺失/无效时启动 fail closed；Unix socket 不套 TLS；CA 变化属于 restart-required |
+| ✅ 生效 | `udp-priority` | 默认开启；Linux TUN 的共享 packet writer 在 TCP/UDP 同时积压时按最多连续 8 个 UDP、随后至少 1 个 TCP 的有界调度发送，降低 UDP 排队延迟且不饿死 TCP；`false` 保留单 FIFO 行为，TPROXY 与显式 UDP 因 socket/task 独立而无需额外调度 |
+| ✅ 生效 | `icmp-forwarding` | 默认开启；Linux 与 macOS TUN 对 IPv4/IPv6 echo request 使用分族 ping socket 直连转发，关闭时确定性丢弃；不经过代理 policy。拒绝 UDP flow 所需的 ICMP/ICMPv6 unreachable 会返回原客户端 |
+| ✅ 生效 | Outbound Mode | Control API/CLI 可在进程内原子切换 `rule`、`direct`、`global`；所有显式/透明入站、端口转发、follow-outbound DNS 与 provider fetch 共享同一 Router 决策；兼容 reload 保留状态，global policy 消失时安全回退 `rule` |
+| 🟡 部分生效 | `ipv6-vif` | `disabled`/legacy `off`、`auto`、`always` 控制 Linux TUN IPv6 address/route，并控制 TPROXY 是否启用 IPv6 listener、`inet` capture rule 与 IPv6 local route/rule；TUN `auto` 要求 namespace 已有 global IPv6 address/default route，CLI 可显式 override。IPv6 TCP/UDP/DNS/fragment/echo 与 forwarded gateway admission 已进入数据面 |
+| 🟠 仅解析 | `bypass-system`, `proxy-settings-interface`, `show-primary-interface-changed-notification`, `network-framework`, `use-default-policy-if-wifi-not-primary` | **历史兼容**：旧 Apple 平台键可通过解析，但不属于当前 Linux runtime 目标 |
+| 🟠 仅解析 | `set-system-socks-proxy`, `subnet-exp-wifi-always-match` | **平台不适用**：macOS 系统代理/primary Wi-Fi 集成；Linux 使用显式 listener、route/netlink 与外部系统集成 |
+| 🟠 仅解析 | `wifi-assist`, `all-hybrid`, `allow-hotspot-access`, `compatibility-mode`, `auto-suspend`, `include-all-networks`, `include-local-networks`, `include-apns`, `include-cellular-services`, `hide-vpn-icon` | **平台不适用**：iOS Network Extension、蜂窝或状态栏语义没有 Linux 等价合同；`include-all/local-networks` 仅出现在只读 Linux plan，不进入数据面 |
+| 🟠 仅解析 | legacy `all-networks` | **历史兼容**：接受旧 iOS Profile，但不建立 tunnel scope |
+| 🟠 仅解析 | `debug-cpu-usage`, `debug-memory-usage` | **产品形态不适用**：不复制客户端 support mode；使用 metrics、结构化日志和标准 profiler |
+<!-- capability-inventory:general:end -->
+
+## `[Proxy Group]`
+
+### Group 类型
+
+<!-- capability-inventory:group:start -->
+| 类型或参数 | 状态 | 当前行为与限制 |
+|------------|------|----------------|
+| `select` | ✅ 生效 | 默认/首成员选择，可由启动参数或控制 API 切换；有效选择通过 XDG state 在 reload/restart 后恢复 |
+| `url-test` / `url` | 🟡 部分生效 | HTTP `HEAD` 探测，支持 `interval`、按已测 RTT 过滤候选的 `timeout`、`tolerance`、`evaluate-before-use`；单次探测预算只取 per-policy / `[General] test-timeout`；connector 就绪后计时发首次 HEAD，若响应允许 keep-alive 再发第二次（对齐 Surge `Start second test`），**上报第二次 RTT**；第二次有界超时（约 `5×` 首次 RTT，夹在 800 ms–5 s）失败/超时则回退首次 RTT；任意 HTTP 状态均算成功；health/winner 与手工 override 都可跨重启恢复 |
+| `fallback` | 🟡 部分生效 | 按健康状态、组 `timeout` RTT 过滤和成员顺序回退；`evaluate-before-use=true` 会在 TCP/HTTP/UDP 首次选路前等待一轮共享并行探测；health 与手工 override 都可跨重启恢复，override 清除前失败也不自动换成员 |
+| `load-balance` | 🟡 部分生效 | 非持久模式从当前通过健康状态与组 `timeout` RTT 过滤的成员均匀随机选择；没有合格成员时使用全部成员；`evaluate-before-use=true` 会在 TCP/HTTP/UDP 首次选路前等待一轮共享并行探测；`persistent=true` 使用有界 host 粘滞表；可持久化手工 override，清除前跳过 balancing |
+| 嵌套组测速 | 🟢 生效 | 嵌套 `select` 通过当前成员测试；其他嵌套组展开成员集合后回填该组的有效结果，`load-balance` 对可用成员 RTT 取均值；后台轮测与控制 API 使用同一语义 |
+| Linux 网络变化 | 🟢 生效 | 通过 route netlink 监听 link/address/route 变化，250 ms 防抖后清理真实 DNS cache、real-IP domain mapping 与 DNS 连接池、自动组健康/粘滞状态和长连接会话；手工组选择与 fake-IP lease 保留；`/status` 显示计数和最近事件 |
+| `subnet` / `ssid` | ✅ 生效 | 条件按声明顺序首个命中；支持 `SSID`（区分大小写 glob）、`BSSID`（不区分大小写 glob）、`ROUTER`（默认网关 IP）、`TYPE:WIFI/WIRED/CELLULAR`、`MCCMNC` 与 legacy bare 条件；deprecated `cellular=` 在 cellular 网络上优先于普通条件，未命中使用 `default`。Linux 自动读取默认路由/interface 类型，Wi-Fi/蜂窝元数据可由 `SPIKE_SSID`、`SPIKE_BSSID`、`SPIKE_NETWORK_TYPE`、`SPIKE_MCCMNC` 注入；netlink 网络变化会失效选择与长连接，手工 override 保留至清除 |
+| `smart` | 🟡 部分生效 | 使用真实流量首包延迟、应用层失败 EWMA，以及 Linux 真实 TCP socket 的 `TCP_INFO` 重传增量评分；重传率按 Surge 文档约每 1% 增加 50 ms，Control API/metrics 分别公开样本来源与计数。非 Linux、QUIC、复用 session 或无法取得 socket 的 transport 显式报告降级且不伪造零丢包；约 1 小时站点亲和、使用频率衰减和 `policy-priority` 参与评分；首次发送后 3 秒无任何 TCP/UDP 响应会记为失败并影响后续连接；即使空闲也固定每 5 分钟复测，超过 12 个成员时后台轮次只测 most-used 与 least-recently-tested 子集，手工测试仍覆盖全部；TCP/HTTP 支持自适应 backup connector；health、评分、使用频率、winner、未过期站点亲和及手工 override 均有界持久化；无法复制未公开的全部内部决策细节 |
+| 空组与循环组 | 🟢 生效 | 没有可用成员的组回退到 `DIRECT`，路由与日志节点标记为 `SUBSTITUTE`，并按组只告警一次；适用于静态空组及暂时为空的 provider 组。循环组记录完整路径后以 `FAILED` 标记的 reject 策略处理，TCP/HTTP/UDP 和路由解释语义一致；合同见 [Decision 003](../decisions/003-policy-group-failure-semantics.md) |
+<!-- capability-inventory:group:end -->
+
+### Group 组合与参数
+
+| 类型或参数 | 状态 | 当前行为与限制 |
+|------------|------|----------------|
+| 嵌套 group | ✅ 生效 | 支持递归解析，并限制最大深度 |
+| `include-all-proxies` | ✅ 生效 | 展开叶子策略 |
+| `include-other-group` | ✅ 生效 | 仅展开被引用组的成员，支持前向引用与多级传递展开；被引用组为空或 provider 尚未就绪时不注入组名占位 |
+| group `url` | 🟠 仅解析 | **历史兼容**：保留旧 Profile 语法但不参与测速；使用每个 policy 的 `test-url`，未设置时回退到 `[General] proxy-test-url` / `internet-test-url` |
+| `policy-regex-filter`, `policy-path-regex-filter` | ✅ 生效 | 目标语义对齐 Surge Mac `NSRegularExpression`（ICU）：**部分匹配**、默认区分大小写、支持 look-around / `\x{…}` Unicode 转义 / 内联 `(?i)` 等常见 profile 写法；实现为 `fancy-regex`（非逐位复刻 ICU，极少数 ICU 专有写法可能仍有差异）；非法模式**不匹配任何名称**（不再回退到子串匹配） |
+| `policy-path` 本地/远程 | 🟡 部分生效 | 本地文件在启动/重载时加载；远程 URL 在**启动与普通热重载**时只读已有缓存（不发起网络），无缓存或成功加载为空时该组使用 `DIRECT/SUBSTITUTE`；**后台调度**与控制面 `POST /providers/refresh`（全部或按 `id` 单条）会强制拉取，下载/解析错误保留旧 snapshot |
+| `update-interval` | ✅ 生效 | URL `policy-path` 的缓存新鲜度和后台刷新周期；默认 86400 秒，调度器最小 1 秒并增加有界抖动 |
+| `external-policy-name-prefix`, `external-policy-modifier` | ✅ 生效 | 导入 `policy-path` 时应用（如 `underlying-proxy=…` 注入到每条导入代理） |
+| group `underlying-proxy` | ✅ 生效 | 组直接选中的具体代理成员统一经指定 policy 建连；包括 provider 与 `include-other-group` 展开后成为直接成员的叶子。仅对经该组产生的路由生效，并覆盖该叶子自身的 `underlying-proxy`；显式嵌套的子组继续使用子组自身链路，`DIRECT` / `REJECT` 不套底层代理。TCP、UDP、健康探测、路由解释和 Control API 使用同一语义。 |
+| smart `interval` | 🟠 仅解析 | **条件性无效**：smart 固定每 5 分钟复测，配置值不生效 |
+| smart `policy-priority` | ✅ 生效 | 按配置顺序应用首个匹配的 `REGEX:FACTOR`；与 `policy-regex-filter` 共用 fancy-regex 语义：默认区分大小写、支持 look-around、Unicode `\\x{…}` 与内联 `(?i)`。factor 必须为有限正数，`0`、负数、非有限数和无效正则会在 check/启动阶段拒绝；单值最多 64 KiB、256 条规则，单条 regex 最多 4 KiB |
+| smart 成员/嵌套约束 | ✅ 生效 | `DIRECT` / `REJECT*` 与显式 group 成员按 Smart 语义静默忽略，未知名称仍作为配置错误；可通过 `include-other-group` 导入其他组的叶子成员；smart 也不能作为 `url-test`、`fallback`、`load-balance` 的显式成员 |
+| `hidden` | ✅ 生效 | Control API 按 Profile 顺序返回全部组并携带 `hidden` 标志；内嵌 UI 默认过滤隐藏组，用户可通过 “Show all groups” 显示全部 |
+| `no-alert`, `icon-url` | 🟠 仅解析 | **产品形态不适用**：不产生客户端通知或图标，不影响 CLI/API 运行时 |
+
+## `[Rule]`
+
+规则按配置顺序线性匹配，第一条命中即返回。解析成功仍可能因当前入站没有所需上下文而永不命中。
+
+<!-- capability-inventory:rule:start -->
+| 规则 | 状态 | 当前行为与限制 |
+|------|------|----------------|
+| `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD` | ✅ 生效 | 域名匹配；wildcard 支持 `*`、`?` 与 `[...]` character class，且忽略大小写与 hostname 尾部 root dot |
+| `IP-CIDR`, `IP-CIDR6` | ✅ 生效 | 可按需先解析目标域名；支持 `no-resolve` |
+| `GEOIP`, `IP-ASN` | 🟡 部分生效 | 需要可用的 Country / ASN MMDB；缺库时不命中 |
+| `USER-AGENT` | 🟡 部分生效 | 显式 HTTP 请求及 CONNECT header 可提供 UA；`*`/`?` glob 大小写敏感。SOCKS5/UDP 无此上下文 |
+| `URL-REGEX` | 🟡 部分生效 | 只有明文 absolute-form HTTP 提供完整 URL；`extended-matching` 可将 URL host 替换为已观察到的 TLS SNI 或 HTTP Host/`:authority`，无 URL 上下文时不伪造匹配 |
+| `PROCESS-NAME`, `PROCESS-PATH` | 🟡 部分生效 | Linux/macOS 本机 TUN/TPROXY 以及同机显式 HTTP/SOCKS/mixed/MTProto/端口转发 TCP/UDP 通过有界 lookup 填充（Linux `/proc`，macOS libproc）；`PROCESS-NAME` 按 value 形态执行大小写敏感的 basename glob、绝对路径 glob 或末尾 `/` 路径前缀，`PROCESS-PATH` 是大小写敏感的 Spike 扩展。远程/转发客户端、非 Linux/macOS、权限不足或歧义时不命中，unknown 原因可在 `/connections` 观察 |
+| `PROCESS-CGROUP` | 🟡 Spike 扩展 | Linux 本机透明流量可按大小写敏感的 cgroup path glob 匹配，并在连接 API 给出 PID/UID/cgroup/container 摘要；不是标准 profile rule |
+| `MAC-ADDRESS` | 🟡 部分生效 | Linux TUN/TPROXY forwarded client 在配置的 gateway interface 上执行 100 ms、4 worker 有界 netlink neighbor lookup；只接受 source IP、interface 和可达 NUD state 同时一致的 6-byte 地址，规范化为大写冒号格式。跨 L3、未知、歧义、超时、本机与非 Linux 流量不命中；结果及原因由 `/connections[].client` 暴露，正/负缓存分别在 30/2 秒过期并随网络变化清空 |
+| `DEVICE-NAME` | 🟡 部分生效 | 对 `[Device]` 与 Control API override 合成的有效设备名执行大小写敏感 `*`/`?` glob；只在 Linux forwarded gateway flow 已解析出 MAC 时命中。规则与 `/connections[].client.device_name` 使用同一原子快照；`GET /devices` 列出来源，`PUT`/`DELETE /devices/{mac}` 设置或清除持久 override |
+| `SRC-IP` | ✅ 生效 | 使用显式代理客户端的 peer IP |
+| `SRC-PORT` | ✅ 生效 | 使用 HTTP/SOCKS/mixed/MTProto 客户端 peer port，以及 TUN/TPROXY TCP/UDP flow source port；缺少该元数据时不命中 |
+| `IN-PORT` | ✅ 生效 | 匹配 HTTP、SOCKS5、mixed 与 Wi-Fi/LAN 显式入站的本地监听端口 |
+| `DEST-PORT` | ✅ 生效 | 匹配目标端口或端口集合；`SRC-PORT` / `IN-PORT` / `DEST-PORT` 均支持单端口、闭区间和 `>` / `<` / `>=` / `<=` |
+| `PROTOCOL` | ✅ 生效 | 当前上下文提供 TCP / UDP / HTTP / HTTPS / MTProto 等标签；UDP 首包以有界 header 校验识别 STUN 与 QUIC，未知流量保持 UDP，且 `PROTOCOL,UDP` 覆盖两者；follow-outbound 的内部 TCP DNS、DoH、DoH3、DoT、DoQ 请求分别提供 `DNS`、`DOH`、`DOH3`、`DOT`、`DOQ` |
+| `HOSTNAME-TYPE` | ✅ 生效 | 精确区分 `IPv4`、`IPv6`、`DOMAIN` 与 `SIMPLE`；transparent fake-IP 或 client-scoped real-IP mapping 恢复为域名后按恢复后的 hostname 分类 |
+| `CELLULAR-RADIO`, `CELLULAR-CARRIER` | 🟡 部分生效 | 分别对 `SPIKE_CELLULAR_RADIO` 与 `SPIKE_MCCMNC` 注入的 Linux 网络快照匹配；radio 值保持规范大小写，carrier 使用 MCC+MNC 数字。网络类型为 Wi-Fi 时不命中；Spike 不伪造宿主无法提供的蜂窝元数据 |
+| `SUBNET` | 🟡 部分生效 | 与 subnet group 共用 SSID/BSSID/router/type/MCCMNC/bare expression 引擎；Linux 自动读取默认路由与 interface 类型，SSID/BSSID/蜂窝类型和 carrier 可通过 `SPIKE_SSID`、`SPIKE_BSSID`、`SPIKE_NETWORK_TYPE`、`SPIKE_MCCMNC` 注入。部分状态只表示 Linux 无法像移动平台一样自行取得全部 Wi-Fi/蜂窝元数据 |
+| `SCRIPT` | 🟡 部分生效 | 执行同名 JavaScript，`$done({matched})` 决定是否命中；常量 true/false 与 `spike-eval:` 仍可用。`$httpAPI` 在运行时 control plane 已绑定时可用；脚本失败视为不命中 |
+| `RULE-SET`, `DOMAIN-SET` | 🟡 部分生效 | 支持 inline、本地文件、远程 HTTP(S) 缓存加载及内建 `SYSTEM` / `LAN` 展开；普通启动/reload 对已有缓存立即构造 snapshot，过期项随后由后台事务刷新，冷缓存仍在激活前同步获取；远程资源默认每 86400 秒后台刷新，引用行可用 `update-interval` 覆盖。`LAN` 完整生效，`SYSTEM` 受下述入站元数据限制 |
+| `AND`, `OR`, `NOT` | ✅ 生效 | 按声明顺序短路求值；只有现有元数据无法决定结果且仍依赖目标 IP 时才触发 DNS。子条件自身的 `no-resolve` 生效，RULE-SET 引用行强制的修饰符会递归进入嵌套逻辑条件 |
+| `FINAL` | ✅ 生效 | 最后一个启用的 FINAL 是有效兜底，之前的 FINAL 不截断后续规则；DNS 求值失败会立即停止普通规则扫描，仅 `dns-failed` 能让有效 FINAL policy 接管，且该标记不会把 FINAL 限制为仅 DNS 失败时匹配 |
+<!-- capability-inventory:rule:end -->
+
+当前官方规则面还有下列未注册能力；它们不是“未知版本自动兼容”，而是明确差距：
+
+| 规则或参数 | 状态 | 差异归因与当前行为 |
+|------------|------|--------------------|
+| `notification-text`, `notification-interval` | ❌ 不支持 | **产品形态不适用**：不发客户端通知；使用日志、events 与 metrics 观察命中 |
+| `always-capture` | ❌ 不支持 | **范围延期**：依赖未排期的 HTTP capture pipeline |
+
+规则字段支持双引号和单引号保护逗号；双引号内的 `\"` 与 `\\` 按 Profile 转义规则还原，因此带逗号的 `URL-REGEX`、policy 名和 `key=value` 参数不会改变字段边界。未闭合引号在 check/启动阶段报错，不会静默编译成另一条规则。
+
+规则修饰符中，`no-resolve`、`dns-failed`，以及 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-WILDCARD` / `URL-REGEX` 的 `extended-matching` 会影响运行时。该修饰符保持各规则自身的 exact、suffix、keyword、wildcard 或 regex 语义，同时增加已观察到的 TLS SNI 与 HTTP Host/`:authority` 候选；在 `RULE-SET` / `DOMAIN-SET` 引用行上会传播到兼容的子规则，并递归进入逻辑条件，set 内任一 domain rule 显式启用时也会对该 set 的所有 domain rule 生效。`SCRIPT` 的 `requires-resolve` 会在执行脚本前触发一次普通 DNS 求值并填充 `$request.dnsResult`。远程 `RULE-SET` / `DOMAIN-SET` 引用行的 `update-interval=<秒>` 会同时控制缓存新鲜度与后台刷新；负数关闭自动刷新，`0` 归一化为 1 秒以避免忙循环，同一 URL 被多次引用时采用最短的已启用周期。`pre-matching` 会把允许的 domain/IP/source/port/subnet/logical/set rule 抽取为保持原顺序的最高优先级 REJECT 列表，在 DNS responder 与 TCP 建连前仅用当时已有元数据求值；逻辑表达式会使用已知分支短路，未知的目标 IP 分支不会触发 DNS，也不会掩盖其他已命中分支。DNS listener、TUN 与 TPROXY 会同时提供真实来源 IP/端口；规则不在普通 rule pass 中重复求值。`force-remote-dns` 属于**历史兼容**，`extended-routing` 属于**未知扩展**；其他未注册 `key=value` 参数会报告 unsupported，不会被描述为已生效。
+
+内建 `LAN` 按当前公开清单展开为 `.local`、私网、loopback、CGNAT、link-local、协议特殊用途/文档地址、IPv4 multicast，以及 IPv6 ULA/link-local 规则；除非引用行带 `no-resolve`，IP 子规则会触发 DNS 求值。内建 `SYSTEM` 按当前公开清单展开为 Apple 域名和 `trustd` / `netbiosd` 进程规则，其中域名规则可完整运行，进程规则在 Linux/macOS 同机流量（含显式代理与透明 capture）能提供进程元数据时生效，远程或转发客户端不命中。因此 `check --compat` 将 `LAN` 报告为 `active`，将 `SYSTEM` 报告为 `partial`，不会再把任一内建集静默编译为 no-op。
+
+Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF` 均可作为 rule policy、group member，也可用 `[Proxy]` 的小写 type 建立别名。显式 HTTP 分别返回 403、静默挂起后关闭、永不升级的 403，以及 1px 透明 GIF；普通 `REJECT`/`REJECT-TINYGIF` 同一 hostname 在 30 秒内达到 50 次后升级为静默丢弃。静默挂起固定为 5 秒，且现有连接上限与每 hostname 采样上限共同保证资源有界。
+
+`pre-matching` DNS 分别返回空答案、静默丢弃和 `198.18.0.244` sink；Linux TUN UDP 对非 DROP 变体生成 ICMPv4 Administratively Prohibited，DROP/频率升级则丢包。透明 TCP 在用户态已经完成握手后无法回到 SYN 阶段制造与 Surge Network Extension 完全相同的 RST/丢包，Spike 会立即关闭非 DROP 连接，并仅对 DROP 使用上述有界静默时序；`REJECT-NO-DROP` 仍应用 Surge 的 3 秒 100 次保护阈值。SOCKS CONNECT 对 `REJECT`/`REJECT-NO-DROP` 返回 ruleset denied，内容型变体按非 HTTP 连接关闭；SOCKS UDP 与 Linux TPROXY UDP 的 API 无法可靠向原客户端合成 ICMP，只执行对应丢包并保留类型化诊断。
+
+历史 Surge-like 配置中的 `REJECT-IMG`、`REJECT-DICT`、`REJECT-ARRAY`、`REJECT-VIDEO` 与 `REJECT-NOVIDEO` 仍作为 Spike 兼容扩展保留；显式 HTTP 分别返回 GIF、`{}`、`[]` 和空 `video/mp4`，CONNECT 统一返回 403。默认 CI 从 Profile rule 经 router 到 HTTP listener 验证完整响应，并证明这些扩展不进入 storm tracker。它们不属于当前 Surge 官方内建清单，也不触发 Surge 的 REJECT storm 自动升级。
+
+## 远程资源行为
+
+| 资源 | 状态 | 当前行为与限制 |
+|------|------|----------------|
+| 远程 `RULE-SET` / `DOMAIN-SET` | 🟡 部分生效 | 公网地址要求 HTTPS；localhost/私网可用 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |
+| 远程 `policy-path` | 🟡 部分生效 | 与规则集使用同一安全下载和缓存边界；启动/普通 reload **只读缓存**；到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy |
+| 远程 `#!include` | ✅ 生效 | 与其他远程资源共用 HTTPS/SSRF/redirect/cache/stale 边界；单文档上限 8 MiB、一次展开最多 128 个文档/32 MiB、默认深度 32；语法无效的文档不保留 fresh cache；仅在命令执行、启动或 reload 时加载，不后台刷新 |
+| 后台刷新 | ✅ 生效 | 按 cache age 调度并加入有界抖动；候选 snapshot 全部验证后切换，失败保留旧 revision 并指数退避；`/status.provider_refresh` 暴露 enabled、计数、refreshing、last_result 与累计 attempts/successes/failures |
+| 外部资源清单 API | ✅ 生效 | `GET /providers` 列出当前 profile 的 policy-path / 远程 ruleset：`type`、`source`、`source_kind`、`group`（若有）、`status`（`ready`/`missing`/`refreshing`）、`last_updated_unix`（缓存/本地文件 mtime）、`update_interval_seconds`（`0` 表示关闭自动刷新）；成功刷新响应可附带最新 `providers` 清单供 UI 更新 “Last updated” |
+
+热重载和后台资源刷新都采用 snapshot 交换。Profile、远程 include 或 ruleset 等关键依赖失败时旧 snapshot 继续服务；后台/手动 provider 下载或解析失败也保留旧 snapshot，成功得到空列表则激活空组并由数据面使用 `DIRECT/SUBSTITUTE`。启动和普通重载不会对远程 `policy-path` 发起网络请求，只读取已有缓存；无缓存时该组同样使用 `DIRECT/SUBSTITUTE`，等待后台刷新或 `POST /providers/refresh` 恢复。远程 include、provider、ruleset 和 GeoIP 在活动 snapshot 存在时使用其 Router / PolicyEngine，重定向逐跳重新匹配；首次 snapshot 完成前走 Spike `DIRECT` bootstrap。若 provider 的下载规则指向等待该 provider 填充的空组，该请求也走相同替代路径；显式 `REJECT` 和可解析但连接失败的代理不会降级直连。显式代理、MTProto 和 Port Forwarding 的监听地址可在 reload 时事务迁移：先绑定新 socket，失败则保留旧 listener。控制 API 的 TCP/TLS/认证、dashboard、Wi-Fi HTTP 认证和 capture 仍只在进程启动时计算，修改这些配置会列入 `restart_required`。Profile `loglevel` 在没有 CLI 覆盖时可原子替换日志 filter。
+
+所有远程 cache、GeoIP 下载、持久选择和未来 transient artifact 都与 Profile 目录分离。`--cache-dir`、`--state-dir`、`--runtime-dir` 接受绝对路径并覆盖 XDG/平台默认值；因此主 Profile 和本地 include 可从只读 mount 加载。`run` 会在解析 Profile 前创建并验证三个 writable root，普通显式代理端口不要求 root 权限。

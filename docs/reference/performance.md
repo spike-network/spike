@@ -1,0 +1,98 @@
+# 性能基线
+
+性能数字只用于发现回归，不承诺跨硬件可比。发布路径使用 `opt-level="s"`，因此路由基线也必须在 `--release` 下运行，不能拿默认 test profile 或本地额外 CPU flag 的结果替代。
+
+日常需要接近发布优化、但不要求产物完全一致时，使用 `cargo build --profile fast-release`。该 profile 继承 release 的 `opt-level="s"`、strip 和 panic 策略，只把 fat LTO/单 codegen unit 改为 thin LTO/16 codegen units，以缩短本地构建反馈时间。正式 Linux 归档、容器验证和下述性能门禁仍使用 `--release`；`fast-release` 的结果不能替代发布资格或基线数据。
+
+## 回归门禁
+
+手工触发的 `performance.yml` 会在同一台 self-hosted runner、同一个 job 内依次运行指定 base ref 和当前提交。两轮使用相同 Rust toolchain、release profile、benchmark fixture 和 Criterion target 目录，避免把不同硬件的差异误判为回归。
+
+阈值位于 `performance/criterion-policy.json`。缺少必需 benchmark group 时门禁失败；只有 Criterion 95% 置信区间下界仍超过该 group 阈值时才判定性能回归。workflow artifact 会保存 JSON 报告和原始 change estimates。普通 CI 继续运行 release-only router 复杂度 guardrail，不运行噪声较大的微基准。
+
+## 大规则集路由
+
+`router_performance` 生成 1k、10k、100k 三档内联 RULE-SET，等比例混合 `DOMAIN`、`DOMAIN-SUFFIX`、IPv4 `IP-CIDR` 和 IPv6 `IP-CIDR6`，外加有序的元数据规则与 `FINAL`。每档在独立子进程中记录：
+
+- Profile 展开与 matcher 构建时间；
+- 输入文本大小与进程 resident bytes；
+- 尾部 domain 命中、尾部 CIDR 命中和 miss-to-FINAL 的 requests/s、p50、p99。
+
+运行完整基线：
+
+```bash
+cargo test --locked --release --features bench-internals \
+  --test router_performance -- --ignored --exact \
+  router_performance_baseline --nocapture
+```
+
+CI 使用非常宽松的上限，只拦截失控的复杂度、内存膨胀或近似挂死，不把共享 runner 的抖动当成性能退化。需要比较优化前后差异时，在同一台空闲机器上使用 Criterion：
+
+```bash
+cargo bench --features bench-internals -- router_gateway_rules
+```
+
+Criterion 的 `router_gateway_rules` 同样覆盖三档规模和三种匹配路径。任何索引优化都必须先通过路由语义测试，再在相同编译配置、硬件和 fixture 上比较；不能以改变首条命中、逻辑规则或 DNS resolve 顺序换取数字。
+
+Router 在构建 snapshot 时为普通 `DOMAIN`/`DOMAIN-SUFFIX` 与 `IP-CIDR`/`IP-CIDR6` 建立索引，并把最早的 domain、CIDR 和非索引候选按原始 rule index 合并。需要 DNS 的 CIDR 仍在其声明位置才触发解析；解析前跳过的 `no-resolve` 规则不会在得到地址后倒序生效。逻辑规则、GEOIP/IP-ASN、metadata matcher 与 FINAL 保留在有序候选列表，因此首条命中语义不变。构建时间、输入大小和 RSS 由上述基线持续报告。
+
+## 双栈路由与策略查找
+
+Criterion 另外覆盖两类容易被单地址规则基线遗漏的路径：
+
+- `router_address_compatibility`：同一域名返回 2/8 个地址时，验证候选地址过滤不会退化为重复扫描全部规则，并记录 address-dependent rule 数量带来的放大；
+- `policy_lookup`：大小写不一致且命中表尾的 policy 查找，用于约束 case-folded lookup 的复杂度；
+- `smart_priority`：Smart 组按成员顺序执行多个 priority regex 的成本，用于判断是否值得引入预计算映射。
+
+这些 benchmark 分别隔离路由、名字索引和 regex 求值，不把 profile 构建时间计入测量。它们只用于同机前后比较，不能作为跨硬件延迟承诺。
+
+新 benchmark group 首次进入主分支前在 policy 中标记为 `required: false`，因为旧 base ref 不会生成对应 Criterion baseline；一旦 base ref 已包含该 group，有比较证据时阈值仍照常执行。后续提交再将其切换为 required，避免首次引入时产生虚假的 missing-group 失败。
+
+## DNS 淘汰与日志分页
+
+Criterion 的 `dns_cache_eviction` 覆盖 256/4096/16384 项缓存的精确最旧项淘汰；
+`event_log_snapshot` 覆盖相同规模的日志和事件保留窗口，分别测最近日志、增量日志和混合事件分页。
+两个 group 均提供同一二进制中的旧算法参考与当前实现，方便隔离算法差异。参考实现只在测试或
+`bench-internals` 下编译，不进入普通发布物。
+
+DNS 淘汰保留当前访问时钟与域名排序的精确选择，仅去掉全量域名复制和堆重建；日志分页保留
+sequence、next_sequence、truncated 和过滤语义，以双有序 ring 合并代替收集全部匹配项后排序。
+这些微基准不包含真实 DNS 网络等待，也不能代替多客户端并发下的锁等待和连接尾延迟测量。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- \
+  'dns_cache_eviction|event_log_snapshot'
+```
+
+## 构建依赖边界
+
+默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用
+`--no-default-features` 排除 QuickJS、jaq 及其传递依赖；配置使用被排除的能力时必须明确失败，不能静默
+no-op。release workflow 仍构建默认 feature，最小构建不改变官方发布物的能力合同。
+
+依赖取舍遵循运行时职责，而不是只按 crate 数量判断：
+
+| 依赖面 | 结论 | 依据 |
+|--------|------|------|
+| SSH 密码学 | 移除 DSA，保留 RSA 和上游固定启用的 P-256/P-384/P-521 | 运行时 KEX 固定为 Curve25519，reference key 为 Ed25519；DSA 没有实现或 interop 需求。三条 NIST 曲线是 SSH 库的非可选依赖，单独裁剪需要长期维护 fork；RSA 仍用于现有 OpenSSH 私钥认证 |
+| jaq / jiff | 默认保留，最小构建整体排除 | `jaq-std::funs()` 只有 format/log/math/regex/time 全部启用时才提供；直接关闭 time 会同时丢失已支持的 native jq 函数。最小构建通过排除完整 jq 能力安全移除 `jiff` |
+| QuickJS | 默认保留，最小构建整体排除 | JavaScript runtime 是已经接线的可选扩展能力。单独替换引擎没有明确收益；feature 边界可以在不改变默认行为的前提下跳过 C runtime 构建 |
+| reqwest blocking | 保留 | 同步 `ControlApiClient` 是公开 API，也是同步 CLI 的复用实现。blocking feature 只增加已经存在于图中的 futures channel/util 与 Tokio sync 能力，不引入第二套 TLS/HTTP 栈；改成 async 会破坏 API，拆出独立 CLI package 才能真正隔离，收益不足以覆盖迁移成本 |
+| regex / fancy-regex | 两者均保留 | `regex` 用于 router、URL/header/body rewrite 等线性时间热路径；`fancy-regex` 只用于需要 look-around 的 policy filter/priority。两者共享 `regex-automata`/`regex-syntax`，把热路径改成回溯引擎会损害性能和错误模型；Unicode feature 也由 fancy 侧统一启用，单改一侧没有构建收益，双侧关闭则破坏 `\\x{...}` 与 Unicode Profile 模式 |
+
+2026-09-03 在同一台 arm64 macOS 主机、Rust 1.98.0、互相独立的冷 `CARGO_TARGET_DIR` 下，使用正式
+release profile 测得：
+
+| 构建 | wall time | user CPU | stripped binary | normal dependency entries |
+|------|-----------|----------|-----------------|---------------------------|
+| 默认 feature | 159.20 s | 383.86 s | 14,927,856 bytes | 489 |
+| `--no-default-features` | 124.47 s | 270.07 s | 13,278,464 bytes | 468 |
+
+最小构建在这一轮减少 21 个 normal dependency entry、约 29.6% user CPU 和 11.0% 二进制大小；墙钟
+减少约 21.8%。timings 中 QuickJS C build script 为 13.8 秒，`jiff` 为 8.7 秒，说明两条 feature
+边界确实覆盖了可观成本。机器上仍有其他进程，因此这些 wall time 只用于本轮同机判断，不能作为 CI
+阈值或跨机器承诺。
+
+DSA 调整另用相邻冷构建比较：wall time 从 135.37 秒变为 132.70 秒，二进制从 14,944,416 bytes
+变为 14,927,856 bytes。时间差处于冷构建噪声范围，价值主要是删除未使用的 legacy algorithm 和缩小
+供应链面，而不是显著提速。

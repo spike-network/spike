@@ -106,8 +106,8 @@ fn assert_schema_matches_registry(
 #[test]
 fn customer_facing_matrices_match_capability_inventory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let compatibility = root.join("docs/surge-compatibility.md");
-    let maturity = root.join("docs/protocol-maturity.md");
+    let compatibility = root.join("docs/reference/surge-compatibility.md");
+    let maturity = root.join("docs/reference/protocol-maturity.md");
 
     assert_documented_inventory(
         CapabilityCategory::GeneralKey,

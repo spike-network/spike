@@ -1,6 +1,6 @@
 [Unit]
 Description=Spike Linux headless Surge runtime
-Documentation=https://github.com/spike-network/spike/blob/main/docs/systemd.md
+Documentation=https://github.com/spike-network/spike/blob/main/docs/guides/systemd.md
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=60s

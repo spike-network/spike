@@ -29,8 +29,9 @@ fn fault_injection_harness_has_named_bounded_recovery_cases() {
 
 #[test]
 fn fault_injection_documentation_maps_cases_to_invariants() {
-    let documentation = std::fs::read_to_string(repository_root().join("docs/fault-injection.md"))
-        .expect("fault injection documentation");
+    let documentation =
+        std::fs::read_to_string(repository_root().join("docs/guides/fault-injection.md"))
+            .expect("fault injection documentation");
     for required in [
         "`reload`",
         "`provider`",

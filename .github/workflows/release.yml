@@ -181,7 +181,7 @@ jobs:
           package="spike-v${RELEASE_VERSION}-${RUST_TARGET}"
           test -s "${archive}"
           archive_entries="$(tar --list --gzip --file "${archive}")"
-          for required in spike README.md README.zh-CN.md VERSION docs/release.md; do
+          for required in spike README.md README.zh-CN.md VERSION docs/guides/release.md; do
             grep -Fx "${package}/${required}" <<< "${archive_entries}" > /dev/null
           done
           tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${RUST_TARGET}" > /dev/null

@@ -72,20 +72,28 @@ archive_path="${output_dir}/${archive_name}"
 archive_tmp="${release_tmp}/${archive_name}"
 [[ ! -e "${archive_path}" && ! -L "${archive_path}" ]] || fail "refusing to overwrite ${archive_path}"
 
-install -d -m 0755 "${package_dir}/docs" "${package_dir}/systemd"
+install -d -m 0755 \
+  "${package_dir}/docs/reference" \
+  "${package_dir}/docs/guides" \
+  "${package_dir}/systemd"
 install -m 0755 "${binary_path}" "${package_dir}/spike"
 install -m 0644 \
   "${project_root}/README.md" \
   "${project_root}/README.zh-CN.md" \
   "${package_dir}/"
 install -m 0644 \
-  "${project_root}/docs/surge-compatibility.md" \
-  "${project_root}/docs/protocol-maturity.md" \
-  "${project_root}/docs/container.md" \
-  "${project_root}/docs/linux-capture.md" \
-  "${project_root}/docs/release.md" \
-  "${project_root}/docs/systemd.md" \
+  "${project_root}/docs/README.md" \
   "${package_dir}/docs/"
+install -m 0644 \
+  "${project_root}/docs/reference/surge-compatibility.md" \
+  "${project_root}/docs/reference/protocol-maturity.md" \
+  "${package_dir}/docs/reference/"
+install -m 0644 \
+  "${project_root}/docs/guides/container.md" \
+  "${project_root}/docs/guides/linux-capture.md" \
+  "${project_root}/docs/guides/release.md" \
+  "${project_root}/docs/guides/systemd.md" \
+  "${package_dir}/docs/guides/"
 install -m 0644 \
   "${project_root}/packaging/systemd/spike.service" \
   "${project_root}/packaging/systemd/spike.sysusers" \

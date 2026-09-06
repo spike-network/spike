@@ -750,7 +750,7 @@ pub(super) fn choose_random_load_balance_member(
 ///    warns the result is inaccurate without reuse).
 /// 5. Any HTTP status counts; floor 1 ms.
 ///
-/// See `docs/notes/024-proxy-test-rtt-alignment.md`.
+/// See `docs/decisions/004-proxy-test-semantics.md`.
 pub(super) async fn probe_policy_url(
     engine: &Arc<PolicyEngine>,
     policy: &str,
