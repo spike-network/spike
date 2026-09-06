@@ -785,7 +785,7 @@ pub(super) async fn probe_policy_without_group(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
     );
-    let (mut stream, forward) = if is_https_url {
+    let (stream, forward) = if is_https_url {
         let stream = engine
             .dial_with_resolution(
                 policy,
@@ -807,19 +807,7 @@ pub(super) async fn probe_policy_without_group(
     };
     let target = if forward.is_some() { &absolute } else { &path };
     let req = build_probe_request(target, &authority, forward.as_ref());
-    let round1_start = Instant::now();
-    stream.write_all(req.as_bytes()).await?;
-    let _ = stream.flush().await;
-    let round1_headers = read_http_response_headers(&mut stream).await?;
-    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
-    if !response_allows_connection_reuse(&round1_headers) {
-        return Ok(round1_ms);
-    }
-    let round2_start = Instant::now();
-    stream.write_all(req.as_bytes()).await?;
-    let _ = stream.flush().await;
-    let _ = read_http_response_headers(&mut stream).await?;
-    Ok((round2_start.elapsed().as_millis() as u64).max(1))
+    measure_probe_rounds(stream, &req, policy).await
 }
 
 pub(super) async fn probe_policy(
@@ -848,7 +836,7 @@ pub(super) async fn probe_policy(
         .then_some(group.underlying.as_deref())
         .flatten();
     // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
-    let (mut stream, forward) = if is_https_url {
+    let (stream, forward) = if is_https_url {
         let stream = if group_underlying.is_some() {
             engine
                 .dial_group_member(
@@ -912,7 +900,10 @@ pub(super) async fn probe_policy(
     };
     let target = if forward.is_some() { &absolute } else { &path };
     let req = build_probe_request(target, &authority, forward.as_ref());
+    measure_probe_rounds(stream, &req, policy).await
+}
 
+async fn measure_probe_rounds(mut stream: AnyStream, req: &str, policy: &str) -> Result<u64> {
     // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
     let round1_start = Instant::now();
     stream.write_all(req.as_bytes()).await?;
@@ -1257,6 +1248,66 @@ impl ProbeUrl {
 pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
     let url = ProbeUrl::parse(url)?;
     Ok((url.host, url.port, url.path, url.https))
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn successful_first_round_survives_second_round_eof_or_timeout() {
+        const REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\nHost: probe.example.test\r\n\r\n";
+        for stalled in [false, true] {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let task = tokio::spawn(async move {
+                let mut request = vec![0; REQUEST.len()];
+                server.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                server
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                server.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                if stalled {
+                    server.write_all(b"HTTP/1.1").await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+            });
+            let result = timeout(
+                Duration::from_secs(7),
+                measure_probe_rounds(
+                    AnyStream::new(client),
+                    std::str::from_utf8(REQUEST).unwrap(),
+                    "mock-policy",
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(result.unwrap() >= 1);
+            if stalled {
+                task.abort();
+                let _ = task.await;
+            } else {
+                task.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_first_round_remains_a_failure() {
+        let (client, server) = tokio::io::duplex(1024);
+        drop(server);
+        assert!(
+            measure_probe_rounds(
+                AnyStream::new(client),
+                "HEAD / HTTP/1.1\r\n\r\n",
+                "mock-policy"
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
