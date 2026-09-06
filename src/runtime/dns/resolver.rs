@@ -603,6 +603,7 @@ impl DnsResolver {
             }
             return ClientAddressResolution {
                 ips,
+                expires_at: resolution.expires_at,
                 fake: false,
                 upstream_failed: resolution.upstream_failed,
             };
@@ -613,6 +614,7 @@ impl DnsResolver {
             28 => {
                 return ClientAddressResolution {
                     ips: Vec::new(),
+                    expires_at: None,
                     fake: false,
                     upstream_failed: false,
                 };
@@ -620,6 +622,7 @@ impl DnsResolver {
             _ => {
                 return ClientAddressResolution {
                     ips: self.resolve_inner(&host_l, false).await,
+                    expires_at: None,
                     fake: false,
                     upstream_failed: false,
                 };
@@ -628,6 +631,7 @@ impl DnsResolver {
         if client_family.is_some_and(|client_family| client_family != family) {
             return ClientAddressResolution {
                 ips: Vec::new(),
+                expires_at: None,
                 fake: false,
                 upstream_failed: false,
             };
@@ -635,6 +639,7 @@ impl DnsResolver {
         if !matches!(qtype, 1 | 28) {
             return ClientAddressResolution {
                 ips: self.resolve_inner(&host_l, false).await,
+                expires_at: None,
                 fake: false,
                 upstream_failed: false,
             };
@@ -642,6 +647,7 @@ impl DnsResolver {
         match self.allocate_fake_ip(&host_l, family).await {
             Some(fake) => ClientAddressResolution {
                 ips: vec![fake],
+                expires_at: None,
                 fake: true,
                 upstream_failed: false,
             },
@@ -655,6 +661,7 @@ impl DnsResolver {
                 });
                 ClientAddressResolution {
                     ips,
+                    expires_at: resolution.expires_at,
                     fake: false,
                     upstream_failed: resolution.upstream_failed,
                 }
@@ -924,6 +931,7 @@ impl DnsResolver {
                 );
                 return RealResolution {
                     ips: Vec::new(),
+                    expires_at: None,
                     source: "none",
                     cached: false,
                     upstream_failed: false,
@@ -936,6 +944,7 @@ impl DnsResolver {
             record_dns_step(&mut steps, trace, "input", "invalid", Instant::now());
             return RealResolution {
                 ips: Vec::new(),
+                expires_at: None,
                 source: "none",
                 cached: false,
                 upstream_failed: false,
@@ -947,6 +956,7 @@ impl DnsResolver {
             record_dns_step(&mut steps, trace, "literal", "hit", started);
             return RealResolution {
                 ips: vec![ip],
+                expires_at: None,
                 source: "literal",
                 cached: false,
                 upstream_failed: false,
@@ -970,6 +980,11 @@ impl DnsResolver {
                     record_dns_step(&mut steps, trace, "cache", "hit", started);
                     return RealResolution {
                         ips: entry.ips.clone(),
+                        expires_at: Some(if entry.has_upstream_ttl {
+                            entry.expires
+                        } else {
+                            entry.expires.min(now + DEFAULT_CLIENT_TTL)
+                        }),
                         source: "cache",
                         cached: true,
                         upstream_failed: false,
@@ -986,6 +1001,7 @@ impl DnsResolver {
             self.spawn_optimistic_refresh(original_host.clone(), resolution_epoch);
             return RealResolution {
                 ips,
+                expires_at: Some(Instant::now()),
                 source: "cache-stale",
                 cached: true,
                 upstream_failed: false,
@@ -996,7 +1012,7 @@ impl DnsResolver {
 
         let mut ips = Vec::new();
         let mut source = "none";
-        let mut ttl = None;
+        let mut expires_at = None;
         let mut upstream_failed = false;
 
         let started = Instant::now();
@@ -1051,7 +1067,7 @@ impl DnsResolver {
             }
             ips = outcome.ips.clone();
             source = outcome.source;
-            ttl = outcome.ttl;
+            expires_at = outcome.expires_at;
             upstream_failed = outcome.failed;
         }
 
@@ -1061,12 +1077,13 @@ impl DnsResolver {
 
         if !ips.is_empty() && led_upstream {
             let _ = self
-                .store_positive_cache(original_host, ips.clone(), ttl, resolution_epoch)
+                .store_positive_cache(original_host, ips.clone(), expires_at, resolution_epoch)
                 .await;
         }
         RealResolution {
             source: if ips.is_empty() { "none" } else { source },
             ips,
+            expires_at,
             cached: false,
             upstream_failed,
             steps,
@@ -1103,7 +1120,7 @@ impl DnsResolver {
                 return;
             }
             if resolver
-                .store_positive_cache(host, outcome.ips.clone(), outcome.ttl, epoch)
+                .store_positive_cache(host, outcome.ips.clone(), outcome.expires_at, epoch)
                 .await
             {
                 resolver
@@ -1128,7 +1145,7 @@ impl DnsResolver {
                     if let Some(addresses) = result.addresses {
                         return Arc::new(UpstreamOutcome {
                             ips: addresses,
-                            ttl: result.ttl,
+                            expires_at: result.ttl.and_then(|ttl| Instant::now().checked_add(ttl)),
                             source: "script",
                             failed: false,
                             steps: Vec::new(),
@@ -1147,7 +1164,10 @@ impl DnsResolver {
                             if let Some(found) = found {
                                 return Arc::new(UpstreamOutcome {
                                     ips: found.ips,
-                                    ttl: found.ttl.or(result.ttl),
+                                    expires_at: found
+                                        .ttl
+                                        .or(result.ttl)
+                                        .and_then(|ttl| Instant::now().checked_add(ttl)),
                                     source: "script-server",
                                     failed: false,
                                     steps: Vec::new(),
@@ -1174,7 +1194,7 @@ impl DnsResolver {
             HostLookup::Invalid => {
                 return Arc::new(UpstreamOutcome {
                     ips: Vec::new(),
-                    ttl: None,
+                    expires_at: None,
                     source: "none",
                     failed: false,
                     steps: Vec::new(),
@@ -1190,7 +1210,7 @@ impl DnsResolver {
         if !ips.is_empty() {
             return Arc::new(UpstreamOutcome {
                 ips,
-                ttl: None,
+                expires_at: None,
                 source: "static-host",
                 failed: false,
                 steps: Vec::new(),
@@ -1208,7 +1228,7 @@ impl DnsResolver {
         &self,
         host: String,
         ips: Vec<IpAddr>,
-        ttl: Option<Duration>,
+        expires_at: Option<Instant>,
         epoch: u64,
     ) -> bool {
         let mut cache = self.cache.write().await;
@@ -1216,13 +1236,20 @@ impl DnsResolver {
             return false;
         }
         let now = Instant::now();
-        let ttl = ttl.unwrap_or(DEFAULT_TTL);
+        let expires = expires_at.unwrap_or(now + DEFAULT_TTL);
+        if expires <= now {
+            // TTL-zero refreshes must also remove the old stale entry, rather
+            // than keeping it available indefinitely through optimistic reads.
+            cache.remove(&host);
+            return true;
+        }
         insert_cache_entry(
             &mut cache,
             host,
             CacheEntry {
                 ips,
-                expires: now + ttl,
+                expires,
+                has_upstream_ttl: expires_at.is_some(),
                 last_access: AtomicU64::new(self.cache_clock.fetch_add(1, Ordering::Relaxed)),
             },
             MAX_DNS_CACHE_ENTRIES,
@@ -1325,7 +1352,7 @@ impl DnsResolver {
     ) -> Arc<UpstreamOutcome> {
         let mut steps = Vec::new();
         let mut ips = Vec::new();
-        let mut ttl = None;
+        let mut expires_at = None;
         let mut source = "none";
         let mut upstream_failed = false;
 
@@ -1352,7 +1379,7 @@ impl DnsResolver {
             upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
-                ttl = found.ttl;
+                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
             }
             record_dns_step(
@@ -1378,7 +1405,7 @@ impl DnsResolver {
             upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
-                ttl = found.ttl;
+                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
             }
             record_dns_step(
@@ -1412,7 +1439,7 @@ impl DnsResolver {
             upstream_failed = match query_system_addresses(host, self.cfg.ipv6).await {
                 Ok(found) => {
                     ips = found.ips;
-                    ttl = found.ttl;
+                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     if !ips.is_empty() {
                         source = "system-special";
                     }
@@ -1432,7 +1459,7 @@ impl DnsResolver {
             };
             return Arc::new(UpstreamOutcome {
                 ips,
-                ttl,
+                expires_at,
                 source,
                 failed: upstream_failed,
                 steps,
@@ -1459,7 +1486,7 @@ impl DnsResolver {
                 upstream_failed = failed;
                 if let Some(found) = found {
                     ips = found.ips;
-                    ttl = found.ttl;
+                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "encrypted";
                 }
                 record_dns_step(
@@ -1499,7 +1526,7 @@ impl DnsResolver {
                 upstream_failed = failed;
                 if let Some(found) = found {
                     ips = found.ips;
-                    ttl = found.ttl;
+                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "plain";
                 }
                 record_dns_step(
@@ -1534,7 +1561,7 @@ impl DnsResolver {
                     Ok(found) => {
                         upstream_failed = false;
                         ips = found.ips;
-                        ttl = found.ttl;
+                        expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                         if !ips.is_empty() {
                             source = "system";
                         }
@@ -1583,7 +1610,7 @@ impl DnsResolver {
             upstream_failed = failed;
             if let Some(found) = found {
                 ips = found.ips;
-                ttl = found.ttl;
+                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "failed-server";
             }
             record_dns_step(
@@ -1603,7 +1630,7 @@ impl DnsResolver {
 
         Arc::new(UpstreamOutcome {
             ips,
-            ttl,
+            expires_at,
             source,
             failed: upstream_failed,
             steps,

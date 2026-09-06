@@ -13,6 +13,7 @@
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
+mod answer;
 mod cache;
 mod config;
 mod resolver;
@@ -21,6 +22,7 @@ mod resolver;
 #[doc(hidden)]
 pub use cache::bench as cache_bench;
 
+pub(crate) use answer::parse_address_response;
 use cache::*;
 use config::*;
 #[allow(unused_imports)] // Preserve the existing `runtime::dns` API surface.
@@ -134,8 +136,11 @@ pub(crate) struct TransparentDnsTarget {
 
 const MAX_DISTINCT_UPSTREAM_FLIGHTS: usize = 256;
 
+const DEFAULT_CLIENT_TTL: Duration = Duration::from_secs(60);
+
 struct RealResolution {
     ips: Vec<IpAddr>,
+    expires_at: Option<Instant>,
     source: &'static str,
     cached: bool,
     upstream_failed: bool,
@@ -144,6 +149,7 @@ struct RealResolution {
 
 struct ClientAddressResolution {
     ips: Vec<IpAddr>,
+    expires_at: Option<Instant>,
     fake: bool,
     upstream_failed: bool,
 }
@@ -168,16 +174,16 @@ enum HostLookup<'a> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct AddressAnswer {
-    ips: Vec<IpAddr>,
-    ttl: Option<Duration>,
+pub(crate) struct AddressAnswer {
+    pub(crate) ips: Vec<IpAddr>,
+    pub(crate) ttl: Option<Duration>,
 }
 
 /// Result of one upstream-ladder run, shared with concurrent same-name
 /// queries through singleflight.
 struct UpstreamOutcome {
     ips: Vec<IpAddr>,
-    ttl: Option<Duration>,
+    expires_at: Option<Instant>,
     source: &'static str,
     failed: bool,
     steps: Vec<ControlDnsStep>,
@@ -2070,7 +2076,16 @@ async fn answer_query_for_client(
     // question
     out.extend_from_slice(&req[12..question.end]);
     // answers
-    let answer_ttl = if resolution.fake { 30_u32 } else { 60_u32 };
+    let answer_ttl = if resolution.fake {
+        30_u32
+    } else {
+        resolution
+            .expires_at
+            .map(|expires| expires.saturating_duration_since(Instant::now()))
+            .unwrap_or(DEFAULT_CLIENT_TTL)
+            .as_secs()
+            .min(u64::from(u32::MAX)) as u32
+    };
     for ip in resolution.ips {
         // name pointer to offset 12
         out.extend_from_slice(&[0xc0, 0x0c]);
@@ -2212,6 +2227,11 @@ fn parse_dns_question(msg: &[u8]) -> Result<DnsQuestion> {
 }
 
 fn parse_dns_name(msg: &[u8], start: usize) -> Result<(String, usize)> {
+    let (labels, end) = parse_dns_labels(msg, start)?;
+    Ok((labels.join("."), end))
+}
+
+fn parse_dns_labels(msg: &[u8], start: usize) -> Result<(Vec<String>, usize)> {
     let mut offset = start;
     let mut next = None;
     let mut labels = Vec::new();
@@ -2226,7 +2246,7 @@ fn parse_dns_name(msg: &[u8], start: usize) -> Result<(String, usize)> {
         let length = msg[offset];
         if length == 0 {
             let end = next.unwrap_or(offset + 1);
-            return Ok((labels.join(".").to_ascii_lowercase(), end));
+            return Ok((labels, end));
         }
         if length & 0xc0 == 0xc0 {
             if offset + 1 >= msg.len() {
@@ -2258,7 +2278,7 @@ fn parse_dns_name(msg: &[u8], start: usize) -> Result<(String, usize)> {
         }
         let label =
             std::str::from_utf8(&msg[offset..offset + length]).context("DNS label is not UTF-8")?;
-        labels.push(label.to_string());
+        labels.push(label.to_ascii_lowercase());
         offset += length;
     }
 }
@@ -2841,7 +2861,7 @@ fn validate_dns_response_envelope(
     }
     let query_question = parse_dns_question(query)?;
     let response_question = parse_dns_question(response)?;
-    if query_question.name != response_question.name
+    if parse_dns_labels(query, 12)?.0 != parse_dns_labels(response, 12)?.0
         || query_question.qtype != response_question.qtype
         || query_question.qclass != response_question.qclass
     {
@@ -2880,57 +2900,10 @@ fn validate_dns_message_structure(message: &[u8]) -> Result<()> {
 }
 
 fn parse_answers(msg: &[u8], want_type: u16) -> Result<AddressAnswer> {
-    if msg.len() < 12 {
-        bail!("dns short");
-    }
-    let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
-    let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
-    let mut off = 12;
-    for _ in 0..qdcount {
-        off = skip_name(msg, off)?;
-        if off + 4 > msg.len() {
-            bail!("truncated DNS question");
-        }
-        off += 4;
-    }
-    let mut ips = Vec::new();
-    let mut min_ttl: Option<u32> = None;
-    for _ in 0..ancount {
-        off = skip_name(msg, off)?;
-        if off + 10 > msg.len() {
-            bail!("truncated DNS answer header");
-        }
-        let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
-        let ttl = u32::from_be_bytes([msg[off + 4], msg[off + 5], msg[off + 6], msg[off + 7]]);
-        let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > msg.len() {
-            bail!("truncated DNS answer data");
-        }
-        min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
-        if rtype == want_type {
-            if want_type == 1 && rdlen == 4 {
-                ips.push(IpAddr::V4(Ipv4Addr::new(
-                    msg[off],
-                    msg[off + 1],
-                    msg[off + 2],
-                    msg[off + 3],
-                )));
-            } else if want_type == 28 && rdlen == 16 {
-                let mut a = [0u8; 16];
-                a.copy_from_slice(&msg[off..off + 16]);
-                ips.push(IpAddr::V6(Ipv6Addr::from(a)));
-            }
-        }
-        off += rdlen;
-    }
-    Ok(AddressAnswer {
-        ips,
-        ttl: min_ttl.map(|seconds| Duration::from_secs(u64::from(seconds))),
-    })
+    answer::parse_addresses(msg, want_type)
 }
 
-async fn query_address_families<V4, V6>(v4: V4, v6: V6) -> Result<AddressAnswer>
+pub(crate) async fn query_address_families<V4, V6>(v4: V4, v6: V6) -> Result<AddressAnswer>
 where
     V4: std::future::Future<Output = Result<AddressAnswer>>,
     V6: std::future::Future<Output = Result<AddressAnswer>>,
@@ -3022,3 +2995,6 @@ fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ttl_tests;

@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct CacheEntry {
     pub(super) ips: Vec<IpAddr>,
     pub(super) expires: Instant,
+    pub(super) has_upstream_ttl: bool,
     pub(super) last_access: AtomicU64,
 }
 
@@ -43,6 +44,7 @@ mod cache_eviction_tests {
         CacheEntry {
             ips: Vec::new(),
             expires: Instant::now() + Duration::from_secs(60),
+            has_upstream_ttl: true,
             last_access: AtomicU64::new(access),
         }
     }
@@ -123,6 +125,7 @@ pub mod bench {
                             CacheEntry {
                                 ips: Vec::new(),
                                 expires,
+                                has_upstream_ttl: true,
                                 last_access: AtomicU64::new(index as u64),
                             },
                         )

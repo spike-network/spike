@@ -2446,6 +2446,7 @@ async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
         CacheEntry {
             ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))],
             expires: Instant::now() - Duration::from_secs(1),
+            has_upstream_ttl: true,
             last_access: AtomicU64::new(1),
         },
     );
@@ -2515,6 +2516,7 @@ async fn failed_dns_refresh_retains_the_stale_answer() {
         CacheEntry {
             ips: vec![stale_address],
             expires: Instant::now() - Duration::from_secs(1),
+            has_upstream_ttl: true,
             last_access: AtomicU64::new(1),
         },
     );
@@ -2751,6 +2753,7 @@ fn dns_cache_evicts_least_recently_used_entries() {
             CacheEntry {
                 ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 expires: now + Duration::from_secs(seconds),
+                has_upstream_ttl: true,
                 last_access: AtomicU64::new(access),
             },
             2,
@@ -2765,6 +2768,7 @@ fn dns_cache_evicts_least_recently_used_entries() {
         CacheEntry {
             ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             expires: now + Duration::from_secs(30),
+            has_upstream_ttl: true,
             last_access: AtomicU64::new(100),
         },
         2,
@@ -2833,6 +2837,7 @@ async fn flush_clears_dns_cache_and_fake_ip_mappings() {
         CacheEntry {
             ips: vec!["203.0.113.8".parse().unwrap()],
             expires: Instant::now() + DEFAULT_TTL,
+            has_upstream_ttl: false,
             last_access: AtomicU64::new(1),
         },
     );
@@ -2879,6 +2884,7 @@ async fn network_change_clears_real_cache_but_preserves_fake_ip_leases() {
         CacheEntry {
             ips: vec!["203.0.113.1".parse().unwrap()],
             expires: Instant::now() + Duration::from_secs(60),
+            has_upstream_ttl: true,
             last_access: AtomicU64::new(1),
         },
     );
