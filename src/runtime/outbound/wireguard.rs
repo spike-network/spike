@@ -5,7 +5,11 @@
 //! No host interface or route is installed.
 
 use crate::profile::{Entry, Profile};
-use crate::runtime::dns::DnsResolver;
+mod dns_flight;
+
+use crate::runtime::dns::{
+    AddressAnswer, DnsResolver, parse_address_response, query_address_families,
+};
 use crate::runtime::outbound::EcnMode;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
@@ -14,6 +18,7 @@ use base64::Engine as _;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519;
 use bytes::Bytes;
+use dns_flight::DnsFlights;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -44,8 +49,9 @@ const NETWORK_PACKET_QUEUE: usize = 256;
 const MAX_POOLED_SESSIONS: usize = 128;
 const MAX_ENDPOINT_ADDRESSES: usize = 32;
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+const MAX_UDP_NAME_ENTRIES: usize = 1024;
+const UDP_NAME_IDLE_TTL: Duration = Duration::from_secs(300);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
 const ENDPOINT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const EPHEMERAL_PORT_START: u16 = 49_152;
@@ -1535,6 +1541,7 @@ pub(crate) struct WireGuardSession {
     active_udp: Arc<AtomicUsize>,
     next_port: AtomicU16,
     dns_cache: RwLock<HashMap<String, DnsCacheEntry>>,
+    dns_flights: DnsFlights,
     stack_task: JoinHandle<()>,
     driver_task: JoinHandle<()>,
     peer_tasks: Vec<JoinHandle<()>>,
@@ -1700,6 +1707,7 @@ impl WireGuardSession {
             active_udp: Arc::new(AtomicUsize::new(0)),
             next_port: AtomicU16::new(rand::random()),
             dns_cache: RwLock::new(HashMap::new()),
+            dns_flights: DnsFlights::default(),
             stack_task,
             driver_task,
             peer_tasks,
@@ -2157,13 +2165,66 @@ enum UdpReceive {
     Error(String),
 }
 
+#[derive(Default)]
+struct UdpNameCache {
+    entries: HashMap<SocketAddr, (String, Instant)>,
+}
+
+impl UdpNameCache {
+    fn record(&mut self, remote: SocketAddr, host: &str, now: Instant) {
+        // Numeric destinations already round-trip through the IP fallback.
+        // Remove any old domain mapping when the caller switches to an IP.
+        if host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok()
+        {
+            self.entries.remove(&remote);
+            return;
+        }
+        if let Some((name, touched)) = self.entries.get_mut(&remote) {
+            host.clone_into(name);
+            *touched = now;
+            return;
+        }
+        // Hits do not scan the table. Expired entries are necessarily older
+        // than live entries, so capacity eviction reclaims them first.
+        if self.entries.len() >= MAX_UDP_NAME_ENTRIES {
+            let oldest = self
+                .entries
+                .iter()
+                .map(|(remote, (_, touched))| (*touched, *remote))
+                .min()
+                .map(|(_, remote)| remote);
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(remote, (host.to_string(), now));
+    }
+
+    fn lookup(&mut self, remote: SocketAddr, now: Instant) -> Option<String> {
+        if self.entries.get(&remote).is_some_and(|(_, touched)| {
+            now.saturating_duration_since(*touched) >= UDP_NAME_IDLE_TTL
+        }) {
+            self.entries.remove(&remote);
+            return None;
+        }
+        self.entries.get_mut(&remote).map(|(name, touched)| {
+            *touched = now;
+            name.clone()
+        })
+    }
+}
+
 pub(crate) struct WireGuardUdp {
     session: Arc<WireGuardSession>,
     ipv4: Option<Arc<ts_netstack_smoltcp::netsock::UdpSocket>>,
     ipv6: Option<Arc<ts_netstack_smoltcp::netsock::UdpSocket>>,
     incoming: mpsc::Receiver<UdpReceive>,
     tasks: Vec<JoinHandle<()>>,
-    names: HashMap<SocketAddr, String>,
+    names: UdpNameCache,
 }
 
 impl WireGuardUdp {
@@ -2212,7 +2273,7 @@ impl WireGuardUdp {
             ipv6,
             incoming,
             tasks,
-            names: HashMap::new(),
+            names: UdpNameCache::default(),
         })
     }
 
@@ -2234,7 +2295,7 @@ impl WireGuardUdp {
             let remote = SocketAddr::new(address, port);
             match socket.send_to(remote, payload).await {
                 Ok(()) => {
-                    self.names.insert(remote, host.to_string());
+                    self.names.record(remote, host, Instant::now());
                     return Ok(());
                 }
                 Err(error) => last_error = Some(anyhow::anyhow!(error)),
@@ -2249,8 +2310,7 @@ impl WireGuardUdp {
         match self.incoming.recv().await {
             Some(UdpReceive::Packet(remote, packet)) => Ok((
                 self.names
-                    .get(&remote)
-                    .cloned()
+                    .lookup(remote, Instant::now())
                     .unwrap_or_else(|| remote.ip().to_string()),
                 remote.port(),
                 packet.to_vec(),
@@ -2267,6 +2327,89 @@ impl Drop for WireGuardUdp {
         for task in &self.tasks {
             task.abort();
         }
+    }
+}
+
+// One deadline includes bind/send/UDP receive and every TCP fallback read.
+// UDP callers cannot rely on the outer TCP connect deadline for protection.
+async fn complete_dns_exchange<T>(exchange: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(DNS_QUERY_TIMEOUT, exchange)
+        .await
+        .context("tunneled DNS exchange timed out")?
+}
+
+#[cfg(test)]
+mod udp_name_cache_tests {
+    use super::*;
+
+    fn endpoint(port: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 1], port))
+    }
+
+    #[test]
+    fn name_cache_is_bounded_and_keeps_recently_used_destinations() {
+        let mut cache = UdpNameCache::default();
+        let now = Instant::now();
+        for port in 0..MAX_UDP_NAME_ENTRIES as u16 {
+            cache.record(endpoint(port), "probe.example.test", now);
+        }
+        let later = now + Duration::from_secs(1);
+        assert!(cache.lookup(endpoint(0), later).is_some());
+        cache.record(
+            endpoint(MAX_UDP_NAME_ENTRIES as u16),
+            "next.example.test",
+            later,
+        );
+        assert_eq!(cache.entries.len(), MAX_UDP_NAME_ENTRIES);
+        assert!(cache.lookup(endpoint(0), later).is_some());
+        assert!(cache.lookup(endpoint(1), later).is_none());
+        for port in 0..(MAX_UDP_NAME_ENTRIES as u16 + 64) {
+            cache.record(endpoint(port), "churn.example.test", later);
+            assert!(cache.entries.len() <= MAX_UDP_NAME_ENTRIES);
+        }
+    }
+
+    #[test]
+    fn idle_entries_expire_and_numeric_destinations_clear_old_names() {
+        let mut cache = UdpNameCache::default();
+        let now = Instant::now();
+        cache.record(endpoint(1), "probe.example.test", now);
+        assert!(cache.lookup(endpoint(1), now + UDP_NAME_IDLE_TTL).is_none());
+        assert!(cache.entries.is_empty());
+        cache.record(endpoint(1), "probe.example.test", now);
+        cache.record(endpoint(1), "203.0.113.1", now);
+        assert!(cache.lookup(endpoint(1), now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod dns_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dns_exchange_preserves_success_and_errors() {
+        assert_eq!(complete_dns_exchange(async { Ok(42) }).await.unwrap(), 42);
+        let error: Result<()> = complete_dns_exchange(async { bail!("mock DNS error") }).await;
+        assert!(error.unwrap_err().to_string().contains("mock DNS error"));
+    }
+
+    #[tokio::test]
+    async fn dns_exchange_bounds_stalled_tcp_response_body() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            server.write_all(&32u16.to_be_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = complete_dns_exchange(async {
+            let len = client.read_u16().await?;
+            let mut body = vec![0; usize::from(len)];
+            client.read_exact(&mut body).await?;
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        writer.abort();
+        let _ = writer.await;
     }
 }
 
@@ -2296,36 +2439,50 @@ impl WireGuardSession {
             return Ok(entry.addresses.clone());
         }
 
+        let flight = self.dns_flights.join(&cache_key)?;
+        flight
+            .run(|| self.resolve_target_uncached(&cache_key))
+            .await
+    }
+
+    async fn resolve_target_uncached(self: &Arc<Self>, host: &str) -> Result<Vec<IpAddr>> {
+        // Close the race between the initial cache check and joining a flight.
+        if let Some(entry) = self.dns_cache.read().await.get(host)
+            && entry.expires > Instant::now()
+        {
+            return Ok(entry.addresses.clone());
+        }
         let servers = self.effective_dns_servers()?;
         if servers.is_empty() {
             bail!(
                 "WireGuard policy has no dns-server; hostname destination `{host}` is unavailable"
             );
         }
-        let mut query_types = Vec::new();
-        if self.config.prefer_ipv6 && self.config.self_ipv6.is_some() {
-            query_types.push(28);
-        }
-        if self.config.self_ipv4.is_some() {
-            query_types.push(1);
-        }
-        if !self.config.prefer_ipv6 && self.config.self_ipv6.is_some() {
-            query_types.push(28);
-        }
-
-        let mut addresses = Vec::new();
-        let mut errors = Vec::new();
-        for query_type in query_types {
-            for server in &servers {
-                match self.query_dns(*server, host, query_type).await {
-                    Ok(found) => {
-                        addresses.extend(found);
-                        break;
-                    }
-                    Err(error) => errors.push(format!("{server}: {error:#}")),
-                }
-            }
-        }
+        let started = Instant::now();
+        let answer = query_address_families(
+            async {
+                let answer = if self.config.self_ipv4.is_some() {
+                    self.query_dns_family(host, 1, &servers).await
+                } else {
+                    Ok(AddressAnswer::default())
+                }?;
+                Ok(retain_routable_addresses(&self.config, answer))
+            },
+            async {
+                let answer = if self.config.self_ipv6.is_some() {
+                    self.query_dns_family(host, 28, &servers).await
+                } else {
+                    Ok(AddressAnswer::default())
+                }?;
+                Ok(retain_routable_addresses(&self.config, answer))
+            },
+        )
+        .await
+        .with_context(|| format!("WireGuard DNS resolution of `{host}`"))?;
+        // Age conservatively from before the queries, so waiting for the other
+        // address family never extends a short TTL. TTL zero is never cached.
+        let expires = answer.ttl.and_then(|ttl| started.checked_add(ttl));
+        let mut addresses = answer.ips;
         addresses.retain(|address| {
             self.config.local_ip_for(*address).is_some() && self.config.peer_for(*address).is_some()
         });
@@ -2338,14 +2495,12 @@ impl WireGuardSession {
         });
         addresses.dedup();
         if addresses.is_empty() {
-            let detail = if errors.is_empty() {
-                "no matching A/AAAA answers".to_string()
-            } else {
-                errors.join("; ")
-            };
-            bail!("WireGuard DNS resolution of `{host}` failed: {detail}");
+            bail!("WireGuard DNS resolution of `{host}` returned no routable A/AAAA answers");
         }
 
+        let Some(expires) = expires.filter(|expires| *expires > Instant::now()) else {
+            return Ok(addresses);
+        };
         let mut cache = self.dns_cache.write().await;
         cache.retain(|_, entry| entry.expires > Instant::now());
         if cache.len() >= MAX_DNS_CACHE_ENTRIES
@@ -2354,13 +2509,29 @@ impl WireGuardSession {
             cache.remove(&evicted);
         }
         cache.insert(
-            cache_key,
+            host.to_string(),
             DnsCacheEntry {
                 addresses: addresses.clone(),
-                expires: Instant::now() + DNS_CACHE_TTL,
+                expires,
             },
         );
         Ok(addresses)
+    }
+
+    async fn query_dns_family(
+        self: &Arc<Self>,
+        host: &str,
+        query_type: u16,
+        servers: &[SocketAddr],
+    ) -> Result<AddressAnswer> {
+        let mut last_error = None;
+        for server in servers {
+            match self.query_dns(*server, host, query_type).await {
+                Ok(answer) => return Ok(answer),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no tunneled DNS servers available")))
     }
 
     fn effective_dns_servers(&self) -> Result<Vec<SocketAddr>> {
@@ -2382,8 +2553,8 @@ impl WireGuardSession {
             self.config.local_ip_for(server.ip()).is_some()
                 && self.config.peer_for(server.ip()).is_some()
         });
-        servers.sort();
-        servers.dedup();
+        let mut seen = std::collections::HashSet::new();
+        servers.retain(|server| seen.insert(*server));
         Ok(servers)
     }
 
@@ -2392,7 +2563,18 @@ impl WireGuardSession {
         server: SocketAddr,
         host: &str,
         query_type: u16,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<AddressAnswer> {
+        complete_dns_exchange(self.query_dns_inner(server, host, query_type))
+            .await
+            .with_context(|| format!("tunneled DNS exchange with {server}"))
+    }
+
+    async fn query_dns_inner(
+        self: &Arc<Self>,
+        server: SocketAddr,
+        host: &str,
+        query_type: u16,
+    ) -> Result<AddressAnswer> {
         self.route_for(server.ip())?;
         let id = rand::random::<u16>();
         let query = build_dns_query(id, host, query_type)?;
@@ -2417,9 +2599,8 @@ impl WireGuardSession {
                 received.0
             );
         }
-        let parsed = parse_dns_response(&received.1, id, query_type)?;
-        if !parsed.truncated {
-            return Ok(parsed.addresses);
+        if let Some(answer) = parse_address_response(&query, &received.1, true)? {
+            return Ok(answer);
         }
 
         let mut stream = self.connect_ip(server, DNS_QUERY_TIMEOUT).await?;
@@ -2429,8 +2610,16 @@ impl WireGuardSession {
         let response_length = stream.inner.read_u16().await?;
         let mut response = vec![0; usize::from(response_length)];
         stream.inner.read_exact(&mut response).await?;
-        Ok(parse_dns_response(&response, id, query_type)?.addresses)
+        parse_address_response(&query, &response, false)?
+            .context("truncated DNS response after TCP fallback")
     }
+}
+
+fn retain_routable_addresses(config: &WireGuardConfig, mut answer: AddressAnswer) -> AddressAnswer {
+    answer.ips.retain(|address| {
+        config.local_ip_for(*address).is_some() && config.peer_for(*address).is_some()
+    });
+    answer
 }
 
 fn system_dns_servers() -> Result<Vec<SocketAddr>> {
@@ -2477,106 +2666,6 @@ fn build_dns_query(id: u16, host: &str, query_type: u16) -> Result<Vec<u8>> {
     query.extend_from_slice(&query_type.to_be_bytes());
     query.extend_from_slice(&1u16.to_be_bytes());
     Ok(query)
-}
-
-struct ParsedDnsResponse {
-    addresses: Vec<IpAddr>,
-    truncated: bool,
-}
-
-fn parse_dns_response(message: &[u8], id: u16, query_type: u16) -> Result<ParsedDnsResponse> {
-    if message.len() < 12 {
-        bail!("short WireGuard DNS response");
-    }
-    if u16::from_be_bytes([message[0], message[1]]) != id {
-        bail!("WireGuard DNS response ID does not match its query");
-    }
-    let flags = u16::from_be_bytes([message[2], message[3]]);
-    if flags & 0x8000 == 0 {
-        bail!("WireGuard DNS packet is not a response");
-    }
-    if flags & 0x000f != 0 {
-        bail!("WireGuard DNS response returned rcode {}", flags & 0x000f);
-    }
-    let questions = usize::from(u16::from_be_bytes([message[4], message[5]]));
-    let answers = usize::from(u16::from_be_bytes([message[6], message[7]]));
-    let mut offset = 12;
-    for _ in 0..questions {
-        offset = skip_dns_name(message, offset)?;
-        if offset + 4 > message.len() {
-            bail!("truncated WireGuard DNS question");
-        }
-        offset += 4;
-    }
-    let mut addresses = Vec::new();
-    for _ in 0..answers {
-        offset = skip_dns_name(message, offset)?;
-        if offset + 10 > message.len() {
-            bail!("truncated WireGuard DNS answer header");
-        }
-        let record_type = u16::from_be_bytes([message[offset], message[offset + 1]]);
-        let class = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
-        let length = usize::from(u16::from_be_bytes([
-            message[offset + 8],
-            message[offset + 9],
-        ]));
-        offset += 10;
-        let end = offset
-            .checked_add(length)
-            .context("WireGuard DNS answer length overflow")?;
-        if end > message.len() {
-            bail!("truncated WireGuard DNS answer data");
-        }
-        if class == 1 && record_type == query_type {
-            match (record_type, length) {
-                (1, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
-                    message[offset],
-                    message[offset + 1],
-                    message[offset + 2],
-                    message[offset + 3],
-                ))),
-                (28, 16) => {
-                    let octets: [u8; 16] = message[offset..end]
-                        .try_into()
-                        .expect("AAAA record length checked");
-                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
-                }
-                _ => {}
-            }
-        }
-        offset = end;
-    }
-    Ok(ParsedDnsResponse {
-        addresses,
-        truncated: flags & 0x0200 != 0,
-    })
-}
-
-fn skip_dns_name(message: &[u8], mut offset: usize) -> Result<usize> {
-    loop {
-        let length = *message
-            .get(offset)
-            .context("truncated WireGuard DNS name")?;
-        if length & 0xc0 == 0xc0 {
-            if offset + 2 > message.len() {
-                bail!("truncated WireGuard DNS name pointer");
-            }
-            return Ok(offset + 2);
-        }
-        if length & 0xc0 != 0 {
-            bail!("invalid WireGuard DNS name label");
-        }
-        offset += 1;
-        if length == 0 {
-            return Ok(offset);
-        }
-        offset = offset
-            .checked_add(usize::from(length))
-            .context("WireGuard DNS name length overflow")?;
-        if offset > message.len() {
-            bail!("truncated WireGuard DNS name label");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2632,6 +2721,47 @@ mod tests {
         assert!(!debug.contains(&key(2)));
         assert!(!debug.contains(&key(4)));
         assert!(!config.uses_native_probe());
+    }
+
+    #[tokio::test]
+    async fn unroutable_family_does_not_consume_the_response_grace() {
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             self-ip-v6 = 2001:db8::2\n\
+             peer = (public-key = {}, allowed-ips = 0.0.0.0/0, endpoint = 203.0.113.2:51820)",
+            key(1),
+            key(2),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            query_address_families(
+                async {
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    Ok(retain_routable_addresses(
+                        &config,
+                        AddressAnswer {
+                            ips: vec![IpAddr::from([203, 0, 113, 7])],
+                            ttl: Some(Duration::from_secs(60)),
+                        },
+                    ))
+                },
+                async {
+                    Ok(retain_routable_addresses(
+                        &config,
+                        AddressAnswer {
+                            ips: vec!["2001:db8::7".parse().unwrap()],
+                            ttl: Some(Duration::from_secs(60)),
+                        },
+                    ))
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 7])]);
     }
 
     #[tokio::test]
@@ -2782,12 +2912,17 @@ mod tests {
         response.extend_from_slice(&60u32.to_be_bytes());
         response.extend_from_slice(&4u16.to_be_bytes());
         response.extend_from_slice(&[203, 0, 113, 9]);
-        let parsed = parse_dns_response(&response, id, 1).unwrap();
-        assert_eq!(
-            parsed.addresses,
-            vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
+        assert!(
+            parse_address_response(&query, &response, true)
+                .unwrap()
+                .is_none()
         );
-        assert!(parsed.truncated);
+        response[2] &= !2;
+        let parsed = parse_address_response(&query, &response, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.ips, vec!["203.0.113.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(parsed.ttl, Some(Duration::from_secs(60)));
     }
 
     #[test]
