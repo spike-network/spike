@@ -503,39 +503,44 @@ pub(crate) struct RecordedResolvedRoute {
 #[derive(Debug)]
 struct LiveConn {
     id: u64,
-    peer: String,
-    host: String,
-    /// Host used for dial-time policy resolution. Differs from `host` when the
-    /// display label carries annotations (e.g. MTProto `(Telegram DC n …)`).
+    view: Arc<ControlConnection>,
+    /// Host used for dial-time policy resolution, without display annotations.
     dial_host: String,
-    port: u16,
-    /// Rule-matched entry policy (group or leaf) at connection start.
-    policy: String,
-    /// Exit leaf (or builtin) used after group resolution at dial time.
     resolved_leaf: String,
-    /// Formatted route chain captured at dial time for mismatch comparison.
     resolved_chain: String,
-    /// Structured dial-time route identity used for policy mismatch retests.
     resolved_route: Option<ResolvedRouteIdentity>,
-    /// Group retests that began before this connection completed its dial.
     pending_route_retests: std::collections::BTreeSet<String>,
-    kind: String,
     started: Instant,
-    started_unix_ms: u128,
     cancellation: watch::Sender<ConnectionCancellation>,
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
     finished: Arc<AtomicBool>,
-    process: Option<crate::runtime::ControlProcessMetadata>,
-    client: Option<crate::runtime::ControlClientMetadata>,
-    decision_trace: Option<crate::runtime::ControlConnectionDecisionTrace>,
+}
+
+struct LiveConnectionSnapshot {
+    view: Arc<ControlConnection>,
+    duration_ms: u128,
+    kill_requested: bool,
+    upload_bytes: u64,
+    download_bytes: u64,
+}
+
+impl LiveConnectionSnapshot {
+    fn materialize(self) -> ControlConnection {
+        let mut record = (*self.view).clone();
+        record.duration_ms = Some(self.duration_ms);
+        record.kill_requested = self.kill_requested;
+        record.upload_bytes = self.upload_bytes;
+        record.download_bytes = self.download_bytes;
+        record
+    }
 }
 
 #[derive(Debug, Default)]
 struct ConnectionState {
     sequence: u64,
     live: HashMap<u64, LiveConn>,
-    recent: VecDeque<ControlConnection>,
+    recent: VecDeque<Arc<ControlConnection>>,
     started_total: u64,
     finished_total: u64,
     succeeded_total: u64,
@@ -576,6 +581,9 @@ pub(crate) struct ShutdownConnectionSnapshot {
 pub struct ConnectionLog {
     next_id: AtomicU64,
     state: RwLock<ConnectionState>,
+    // Bound concurrent deep-copy work without holding the connection table
+    // lock while readers wait. This is separate from connection admission.
+    snapshot_permits: tokio::sync::Semaphore,
     max_recent: usize,
     events: Option<Arc<RuntimeEventLog>>,
     runtime_metrics: Arc<RuntimeMetrics>,
@@ -602,6 +610,7 @@ impl ConnectionLog {
     ) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
+            snapshot_permits: tokio::sync::Semaphore::new(2),
             state: RwLock::new(ConnectionState {
                 sequence: 0,
                 live: HashMap::new(),
@@ -639,25 +648,35 @@ impl ConnectionLog {
             id,
             LiveConn {
                 id,
-                peer: peer.clone(),
-                host: host.clone(),
+                view: Arc::new(ControlConnection {
+                    id,
+                    peer: peer.clone(),
+                    host: host.clone(),
+                    port,
+                    policy: policy.clone(),
+                    kind: kind.to_owned(),
+                    ok: true,
+                    error: None,
+                    end_reason: None,
+                    started_unix_ms,
+                    duration_ms: None,
+                    kill_requested: false,
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    process: None,
+                    client: None,
+                    decision_trace: None,
+                }),
                 dial_host: host.clone(),
-                port,
-                policy: policy.clone(),
                 resolved_leaf: String::new(),
                 resolved_chain: String::new(),
                 resolved_route: None,
                 pending_route_retests: std::collections::BTreeSet::new(),
-                kind: kind.to_string(),
                 started: Instant::now(),
-                started_unix_ms,
                 cancellation,
                 cancellation_reason: ConnectionCancellation::None,
                 activity: activity.clone(),
                 finished: Arc::clone(&finished),
-                process: None,
-                client: None,
-                decision_trace: None,
             },
         );
         state.started_total = state.started_total.saturating_add(1);
@@ -695,7 +714,7 @@ impl ConnectionLog {
         let event_process = process.clone();
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
-            connection.process = process;
+            Arc::make_mut(&mut connection.view).process = process;
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
             if let Some(events) = &self.events {
@@ -715,7 +734,7 @@ impl ConnectionLog {
         let event_client = client.clone();
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
-            connection.client = client;
+            Arc::make_mut(&mut connection.view).client = client;
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
             if let Some(events) = &self.events {
@@ -776,29 +795,18 @@ impl ConnectionLog {
                 ),
             };
             let idle_timeout = end_reason.as_deref() == Some("idle_timeout");
-            let record = ControlConnection {
-                id: connection.id,
-                peer: connection.peer,
-                host: connection.host,
-                port: connection.port,
-                policy: connection.policy,
-                kind: connection.kind,
-                ok,
-                error,
-                end_reason,
-                started_unix_ms: connection.started_unix_ms,
-                duration_ms: Some(connection.started.elapsed().as_millis()),
-                kill_requested: matches!(
-                    connection.cancellation_reason,
-                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
-                ),
-                upload_bytes: connection.activity.bytes().0,
-                download_bytes: connection.activity.bytes().1,
-                process: connection.process,
-                client: connection.client,
-                decision_trace: connection.decision_trace,
-            };
-            state.recent.push_front(record.clone());
+            let mut record = Arc::unwrap_or_clone(connection.view);
+            record.ok = ok;
+            record.error = error;
+            record.end_reason = end_reason;
+            record.duration_ms = Some(connection.started.elapsed().as_millis());
+            record.kill_requested = matches!(
+                connection.cancellation_reason,
+                ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+            );
+            (record.upload_bytes, record.download_bytes) = connection.activity.bytes();
+            let record = Arc::new(record);
+            state.recent.push_front(Arc::clone(&record));
             while state.recent.len() > self.max_recent {
                 state.recent.pop_back();
             }
@@ -814,7 +822,7 @@ impl ConnectionLog {
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
             if let Some(events) = &self.events {
-                events.publish("connection.finished", &record);
+                events.publish("connection.finished", record.as_ref());
             }
         }
     }
@@ -852,7 +860,7 @@ impl ConnectionLog {
         connection.resolved_leaf = identity.node.clone();
         connection.resolved_chain = display_chain;
         connection.resolved_route = Some(identity.clone());
-        if let Some(trace) = connection.decision_trace.as_mut() {
+        if let Some(trace) = Arc::make_mut(&mut connection.view).decision_trace.as_mut() {
             trace.route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
                 identity.policy_chain.clone(),
                 Some(identity.node.clone()),
@@ -875,7 +883,7 @@ impl ConnectionLog {
     ) {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
-            connection.decision_trace = Some(trace);
+            Arc::make_mut(&mut connection.view).decision_trace = Some(trace);
             state.sequence = state.sequence.saturating_add(1);
         }
     }
@@ -972,30 +980,48 @@ impl ConnectionLog {
     }
 
     pub async fn snapshot(&self) -> (u64, Vec<ControlConnection>, Vec<ControlConnection>) {
+        let _permit = self
+            .snapshot_permits
+            .acquire()
+            .await
+            .expect("snapshot semaphore closed");
         let state = self.state.read().await;
         let sequence = state.sequence;
-        let mut live = snapshot_live_connections(&state);
-        let recent = state.recent.iter().cloned().collect();
+        let live = snapshot_live_connections(&state);
+        let recent: Vec<_> = state.recent.iter().cloned().collect();
         drop(state);
-        // The former Vec/BTreeMap storage exposed connections in start order.
-        // Keep that stable API order while using a hash index for hot lookups;
-        // sort after releasing the state lock so snapshots do not stall writes.
-        live.sort_unstable_by_key(|connection| connection.id);
+        let live = materialize_live_connections(live);
+        let recent = recent.into_iter().map(|record| (*record).clone()).collect();
         (sequence, live, recent)
     }
 
     pub(crate) async fn snapshot_live(&self) -> (u64, Vec<ControlConnection>) {
+        let _permit = self
+            .snapshot_permits
+            .acquire()
+            .await
+            .expect("snapshot semaphore closed");
         let state = self.state.read().await;
         let sequence = state.sequence;
-        let mut live = snapshot_live_connections(&state);
+        let live = snapshot_live_connections(&state);
         drop(state);
-        live.sort_unstable_by_key(|connection| connection.id);
-        (sequence, live)
+        (sequence, materialize_live_connections(live))
     }
 
     pub(crate) async fn snapshot_recent(&self) -> (u64, Vec<ControlConnection>) {
+        let _permit = self
+            .snapshot_permits
+            .acquire()
+            .await
+            .expect("snapshot semaphore closed");
         let state = self.state.read().await;
-        (state.sequence, state.recent.iter().cloned().collect())
+        let sequence = state.sequence;
+        let recent: Vec<_> = state.recent.iter().cloned().collect();
+        drop(state);
+        (
+            sequence,
+            recent.into_iter().map(|record| (*record).clone()).collect(),
+        )
     }
 
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
@@ -1025,39 +1051,47 @@ impl ConnectionLog {
     }
 }
 
-fn snapshot_live_connections(state: &ConnectionState) -> Vec<ControlConnection> {
+// Capture one metadata version and the live scalar values under the state lock.
+// Deep cloning and sorting happen only after releasing it.
+fn snapshot_live_connections(state: &ConnectionState) -> Vec<LiveConnectionSnapshot> {
     state
         .live
         .values()
-        .map(|connection| ControlConnection {
-            id: connection.id,
-            peer: connection.peer.clone(),
-            host: connection.host.clone(),
-            port: connection.port,
-            policy: connection.policy.clone(),
-            kind: connection.kind.clone(),
-            ok: true,
-            error: None,
-            end_reason: None,
-            started_unix_ms: connection.started_unix_ms,
-            duration_ms: Some(connection.started.elapsed().as_millis()),
-            kill_requested: matches!(
-                connection.cancellation_reason,
-                ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
-            ),
-            upload_bytes: connection.activity.bytes().0,
-            download_bytes: connection.activity.bytes().1,
-            process: connection.process.clone(),
-            client: connection.client.clone(),
-            decision_trace: connection.decision_trace.clone(),
+        .map(|connection| {
+            let (upload_bytes, download_bytes) = connection.activity.bytes();
+            LiveConnectionSnapshot {
+                view: Arc::clone(&connection.view),
+                duration_ms: connection.started.elapsed().as_millis(),
+                kill_requested: matches!(
+                    connection.cancellation_reason,
+                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+                ),
+                upload_bytes,
+                download_bytes,
+            }
         })
         .collect()
 }
+
+fn materialize_live_connections(snapshots: Vec<LiveConnectionSnapshot>) -> Vec<ControlConnection> {
+    let mut records: Vec<_> = snapshots
+        .into_iter()
+        .map(LiveConnectionSnapshot::materialize)
+        .collect();
+    records.sort_unstable_by_key(|record| record.id);
+    records
+}
+
+#[cfg(test)]
+#[path = "stats/snapshot_tests.rs"]
+mod snapshot_tests;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod bench {
     use super::*;
+
+    pub mod contention;
 
     pub struct ConnectionLogFixture {
         runtime: tokio::runtime::Runtime,
