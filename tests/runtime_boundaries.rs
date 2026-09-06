@@ -749,6 +749,14 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let started: serde_json::Value = serde_json::from_slice(response_body(&started)).unwrap();
     let task_id = started["id"].as_u64().unwrap();
     assert_eq!(started["status"], "queued");
+    assert!(
+        started["task_namespace"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert_eq!(started["update_sequence"], 1);
+    assert_eq!(started["requested_member"], "REJECT");
+    assert_eq!(started["targets"][0], "REJECT");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let completed = loop {
@@ -771,6 +779,8 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert_eq!(completed["result_ok"], false);
     assert_eq!(completed["results"][0]["member"], "REJECT");
     assert_eq!(completed["results"][0]["ok"], false);
+    assert!(completed["results"][0]["tested_at_unix_ms"].is_u64());
+    assert!(completed["update_sequence"].as_u64().unwrap() > 1);
 
     let tasks = raw_control_request(
         api_port,
@@ -781,6 +791,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     let tasks: serde_json::Value = serde_json::from_slice(response_body(&tasks)).unwrap();
     assert_eq!(tasks["schema_version"], 1);
     assert_eq!(tasks["tasks"][0]["id"], task_id);
+    assert_eq!(tasks["active_tasks"].as_array().unwrap().len(), 0);
 
     let metrics_json = raw_control_request(
         api_port,

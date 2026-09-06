@@ -40,10 +40,12 @@ struct TaskState {
 
 pub(crate) struct GroupTestTaskManager {
     next_id: AtomicU64,
+    task_namespace: String,
     state: Mutex<TaskState>,
     active: Arc<Semaphore>,
     events: Arc<RuntimeEventLog>,
     max_recent: usize,
+    max_pending: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ struct GroupTestProgressEvent {
     schema_version: u32,
     id: u64,
     revision: u64,
+    task_namespace: String,
+    update_sequence: u64,
     group: String,
     total: usize,
     completed: usize,
@@ -75,6 +79,12 @@ impl GroupTestTaskManager {
     ) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
+            task_namespace: format!(
+                "{}-{}-{}",
+                std::process::id(),
+                unix_time_ms(),
+                NEXT_TASK_NAMESPACE.fetch_add(1, Ordering::Relaxed)
+            ),
             state: Mutex::new(TaskState {
                 revision,
                 tasks: BTreeMap::new(),
@@ -83,6 +93,7 @@ impl GroupTestTaskManager {
             active: Arc::new(Semaphore::new(max_active.max(1))),
             events,
             max_recent: max_recent.max(16),
+            max_pending: max_recent.max(max_active).max(16),
         })
     }
 
@@ -112,32 +123,13 @@ impl GroupTestTaskManager {
                 .as_ref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(&leaves[0]))
         {
-            requested
+            requested.clone()
         } else if leaves.len() == 1 {
             Some(leaves[0].clone())
         } else {
             None
         };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel, receiver) = watch::channel(false);
-        let task = ControlGroupTestTask {
-            schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
-            id,
-            revision,
-            group: definition.name.clone(),
-            member,
-            status: ControlGroupTestTaskStatus::Queued,
-            cancel_requested: false,
-            created_at_unix_ms: unix_time_ms(),
-            started_at_unix_ms: None,
-            completed_at_unix_ms: None,
-            total,
-            completed: 0,
-            result_ok: None,
-            results: Vec::with_capacity(total),
-            error: None,
-        };
-        {
+        let (id, task, receiver) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.revision != revision {
                 bail!(
@@ -145,7 +137,50 @@ impl GroupTestTaskManager {
                     state.revision
                 );
             }
+            if let Some(existing) = state.tasks.values().find_map(|entry| {
+                (!task_status_is_terminal(entry.task.status)
+                    && entry.task.revision == revision
+                    && entry.task.group.eq_ignore_ascii_case(&definition.name)
+                    && entry.task.requested_member == requested)
+                    .then(|| entry.task.clone())
+            }) {
+                return Ok(existing);
+            }
+            let pending = state
+                .tasks
+                .values()
+                .filter(|entry| !task_status_is_terminal(entry.task.status))
+                .count();
+            if pending >= self.max_pending {
+                bail!(
+                    "group test queue is full ({pending} unfinished tasks; limit {})",
+                    self.max_pending
+                );
+            }
             prune_completed(&mut state, self.max_recent);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (cancel, receiver) = watch::channel(false);
+            let task = ControlGroupTestTask {
+                schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
+                id,
+                revision,
+                task_namespace: self.task_namespace.clone(),
+                update_sequence: 1,
+                group: definition.name.clone(),
+                member,
+                requested_member: requested,
+                targets: leaves.clone(),
+                status: ControlGroupTestTaskStatus::Queued,
+                cancel_requested: false,
+                created_at_unix_ms: unix_time_ms(),
+                started_at_unix_ms: None,
+                completed_at_unix_ms: None,
+                total,
+                completed: 0,
+                result_ok: None,
+                results: Vec::with_capacity(total),
+                error: None,
+            };
             state.order.push_back(id);
             state.tasks.insert(
                 id,
@@ -154,7 +189,8 @@ impl GroupTestTaskManager {
                     cancel,
                 },
             );
-        }
+            (id, task, receiver)
+        };
         self.events.publish("group-test.queued", &task);
         let manager = Arc::clone(self);
         tokio::spawn(async move {
@@ -193,6 +229,7 @@ impl GroupTestTaskManager {
                         return None;
                     }
                     entry.task.cancel_requested = true;
+                    entry.task.update_sequence = entry.task.update_sequence.saturating_add(1);
                     entry.cancel.send_replace(true);
                     Some(entry.task.clone())
                 })
@@ -214,6 +251,14 @@ impl GroupTestTaskManager {
 
     pub(crate) fn list(&self, limit: usize) -> ControlGroupTestTasks {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let active_tasks = state
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| state.tasks.get(id))
+            .filter(|entry| !task_status_is_terminal(entry.task.status))
+            .map(|entry| entry.task.clone())
+            .collect();
         let tasks = state
             .order
             .iter()
@@ -224,6 +269,8 @@ impl GroupTestTaskManager {
         ControlGroupTestTasks {
             schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
             ok: true,
+            task_namespace: self.task_namespace.clone(),
+            active_tasks,
             tasks,
         }
     }
@@ -239,6 +286,7 @@ impl GroupTestTaskManager {
             ) && !entry.task.cancel_requested
             {
                 entry.task.cancel_requested = true;
+                entry.task.update_sequence = entry.task.update_sequence.saturating_add(1);
                 entry.cancel.send_replace(true);
                 newly_requested = true;
             }
@@ -406,11 +454,14 @@ impl GroupTestTaskManager {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let entry = state.tasks.get_mut(&id)?;
         entry.task.completed = entry.task.completed.saturating_add(1);
+        entry.task.update_sequence = entry.task.update_sequence.saturating_add(1);
         let progress = should_publish_progress(entry.task.completed, entry.task.total).then(|| {
             GroupTestProgressEvent {
                 schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
                 id: entry.task.id,
                 revision: entry.task.revision,
+                task_namespace: entry.task.task_namespace.clone(),
+                update_sequence: entry.task.update_sequence,
                 group: entry.task.group.clone(),
                 total: entry.task.total,
                 completed: entry.task.completed,
@@ -429,6 +480,7 @@ impl GroupTestTaskManager {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let entry = state.tasks.get_mut(&id)?;
         update(&mut entry.task);
+        entry.task.update_sequence = entry.task.update_sequence.saturating_add(1);
         Some(entry.task.clone())
     }
 
@@ -456,6 +508,16 @@ impl GroupTestTaskManager {
 }
 
 const GROUP_TEST_PROGRESS_EVENT_INTERVAL: usize = 32;
+static NEXT_TASK_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+fn task_status_is_terminal(status: ControlGroupTestTaskStatus) -> bool {
+    matches!(
+        status,
+        ControlGroupTestTaskStatus::Completed
+            | ControlGroupTestTaskStatus::Cancelled
+            | ControlGroupTestTaskStatus::Failed
+    )
+}
 
 fn should_publish_progress(completed: usize, total: usize) -> bool {
     completed == 1
@@ -483,6 +545,8 @@ mod progress_event_tests {
             schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
             id: 7,
             revision: 3,
+            task_namespace: "test-namespace".into(),
+            update_sequence: 4,
             group: "Auto".into(),
             total: 1_000,
             completed: 512,
@@ -491,6 +555,7 @@ mod progress_event_tests {
                 ok: true,
                 latency_ms: Some(20),
                 error: None,
+                tested_at_unix_ms: Some(1),
                 udp_ok: None,
                 udp_latency_ms: None,
                 udp_error: None,
@@ -556,6 +621,7 @@ fn spawn_leaf_probe(
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
+                tested_at_unix_ms: Some(unix_time_ms()),
                 udp_ok: udp.as_ref().map(|udp| udp.ok),
                 udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
                 udp_error: udp.and_then(|udp| udp.error),
@@ -565,6 +631,7 @@ fn spawn_leaf_probe(
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(format!("{error:#}")),
+                tested_at_unix_ms: Some(unix_time_ms()),
                 udp_ok: udp.as_ref().map(|udp| udp.ok),
                 udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
                 udp_error: udp.and_then(|udp| udp.error),
@@ -605,7 +672,7 @@ fn prune_completed(state: &mut TaskState, max_recent: usize) {
     }
 }
 
-fn unix_time_ms() -> u64 {
+pub(crate) fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
@@ -629,6 +696,73 @@ mod tests {
         )
         .unwrap();
         PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    fn nested_engine() -> Arc<PolicyEngine> {
+        let profile = parse_str(
+            "[Proxy Group]\nParent = select, Child\nChild = select, DIRECT, REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    }
+
+    #[tokio::test]
+    async fn duplicate_active_requests_reuse_the_same_task() {
+        let events = RuntimeEventLog::new(64);
+        let manager = GroupTestTaskManager::new(events, 16, 1, 1);
+        let permit = Arc::clone(&manager.active).acquire_owned().await.unwrap();
+        let first = manager
+            .start(
+                engine(),
+                DnsResolver::new(Default::default()),
+                1,
+                "G",
+                Some("DIRECT"),
+            )
+            .await
+            .unwrap();
+        let duplicate = manager
+            .start(
+                engine(),
+                DnsResolver::new(Default::default()),
+                1,
+                "G",
+                Some("DIRECT"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(duplicate.id, first.id);
+        assert_eq!(manager.list(100).active_tasks.len(), 1);
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn nested_requests_preserve_requested_member_and_leaf_targets() {
+        let events = RuntimeEventLog::new(64);
+        let manager = GroupTestTaskManager::new(events, 16, 1, 1);
+        let permit = Arc::clone(&manager.active).acquire_owned().await.unwrap();
+        let task = manager
+            .start(
+                nested_engine(),
+                DnsResolver::new(Default::default()),
+                1,
+                "Parent",
+                Some("Child"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(task.requested_member.as_deref(), Some("Child"));
+        assert_eq!(task.member.as_deref(), Some("DIRECT"));
+        assert_eq!(task.targets, ["DIRECT"]);
+        assert!(!task.task_namespace.is_empty());
+        assert_eq!(task.update_sequence, 1);
+        drop(permit);
     }
 
     #[tokio::test]
@@ -693,8 +827,12 @@ mod tests {
             schema_version: CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION,
             id: 1,
             revision: 1,
+            task_namespace: manager.task_namespace.clone(),
+            update_sequence: 1,
             group: "G".into(),
             member: None,
+            requested_member: None,
+            targets: vec!["DIRECT".into()],
             status: ControlGroupTestTaskStatus::Running,
             cancel_requested: false,
             created_at_unix_ms: 1,

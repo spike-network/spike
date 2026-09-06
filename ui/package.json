@@ -11,7 +11,7 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "typecheck": "tsc --noEmit",
-    "contract:check": "node --test tests/control-api-contract.test.mjs"
+    "contract:check": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "react": "19.2.8",

@@ -820,6 +820,8 @@ pub struct ControlGroupTestResult {
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_latency_ms: Option<u64>,
@@ -851,9 +853,17 @@ pub struct ControlGroupTestTask {
     pub schema_version: u32,
     pub id: u64,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_namespace: String,
+    #[serde(default)]
+    pub update_sequence: u64,
     pub group: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     pub status: ControlGroupTestTaskStatus,
     pub cancel_requested: bool,
     pub created_at_unix_ms: u64,
@@ -874,6 +884,10 @@ pub struct ControlGroupTestTask {
 pub struct ControlGroupTestTasks {
     pub schema_version: u32,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_namespace: String,
+    #[serde(default)]
+    pub active_tasks: Vec<ControlGroupTestTask>,
     pub tasks: Vec<ControlGroupTestTask>,
 }
 
@@ -1851,6 +1865,19 @@ impl ControlApiClient {
         for task in &tasks.tasks {
             validate_group_test_task(task)?;
         }
+        for task in &tasks.active_tasks {
+            validate_group_test_task(task)?;
+            if matches!(
+                task.status,
+                ControlGroupTestTaskStatus::Completed
+                    | ControlGroupTestTaskStatus::Cancelled
+                    | ControlGroupTestTaskStatus::Failed
+            ) {
+                return Err(ControlClientError::InvalidGroup(
+                    "group test active task list contains a terminal task".into(),
+                ));
+            }
+        }
         Ok(tasks)
     }
 
@@ -2637,6 +2664,7 @@ mod tests {
             ok: true,
             latency_ms: Some(20),
             error: None,
+            tested_at_unix_ms: Some(1),
             udp_ok: Some(false),
             udp_latency_ms: Some(500),
             udp_error: Some("timeout".into()),

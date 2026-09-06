@@ -78,6 +78,9 @@ export interface GroupMemberInfo {
   last_test_ok?: boolean | null;
   last_test_ms?: number | null;
   last_test_at_unix_ms?: number | null;
+  last_udp_test_ok?: boolean | null;
+  last_udp_test_ms?: number | null;
+  last_udp_test_at_unix_ms?: number | null;
 }
 
 export interface Group {
@@ -194,15 +197,26 @@ export interface ControlGroupTestResult {
   ok: boolean;
   latency_ms?: number | null;
   error?: string | null;
+  tested_at_unix_ms?: number | null;
+  udp_ok?: boolean | null;
+  udp_latency_ms?: number | null;
+  udp_error?: string | null;
 }
 
 export interface ControlGroupTestTask {
   id: number;
   revision: number;
+  task_namespace?: string;
+  update_sequence?: number;
   group: string;
   member?: string;
+  requested_member?: string;
+  targets?: string[];
   status: ControlGroupTestStatus;
   cancel_requested: boolean;
+  created_at_unix_ms?: number;
+  started_at_unix_ms?: number;
+  completed_at_unix_ms?: number;
   total: number;
   completed: number;
   result_ok?: boolean;
@@ -211,6 +225,8 @@ export interface ControlGroupTestTask {
 }
 
 export interface ControlGroupTestTasks {
+  task_namespace?: string;
+  active_tasks?: ControlGroupTestTask[];
   tasks: ControlGroupTestTask[];
 }
 

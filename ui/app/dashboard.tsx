@@ -49,6 +49,7 @@ import {
   fanOutProbeResults,
   isTerminalGroupTest,
   mergePersistedProbeResults,
+  shouldAcceptGroupTask,
 } from "./dashboard-model";
 
 // UI-facing aliases for the upstream types; shapes match the old BFF exactly.
@@ -65,7 +66,10 @@ export function Dashboard() {
   const [busy, setBusy] = useState("");
   const [probeResults, setProbeResults] = useState<Record<string, ProbeResult[]>>({});
   const [groupTasks, setGroupTasks] = useState<Record<string, GroupTestTask>>({});
-  /** Latest group membership for fanning probe results across include-other-group. */
+  const acceptedGroupTasks = useRef<Record<string, GroupTestTask>>({});
+  const groupTaskNamespace = useRef("");
+  const connectionEpoch = useRef(0);
+  /** Latest group membership passed to the legacy result adapter. */
   const groupsRef = useRef<Group[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [events, setEvents] = useState<OperationalEvent[]>([]);
@@ -79,12 +83,15 @@ export function Dashboard() {
 
   /** Handshake `GET /spike/status`; persists the connection only after success. */
   const connectWith = useCallback(async (candidate: ConnectionConfig) => {
+    const epoch = ++connectionEpoch.current;
     try {
       await apiFetch<StatusResponse>(candidate, "/spike/status");
+      if (connectionEpoch.current !== epoch) return;
       saveConnection(candidate);
       setConnection(candidate);
       setPhase("connected");
     } catch (connectError) {
+      if (connectionEpoch.current !== epoch) return;
       setAuthError(
         connectError instanceof SpikeClientError && connectError.kind === "unauthorized"
           ? "spike rejected the connection secret (HTTP 401)"
@@ -209,22 +216,41 @@ export function Dashboard() {
     groupsRef.current = overview?.groups.groups ?? [];
   }, [overview?.groups.groups]);
 
+  const adoptGroupTaskNamespace = useCallback((namespace: string | undefined) => {
+    if (!namespace || groupTaskNamespace.current === namespace) return;
+    groupTaskNamespace.current = namespace;
+    acceptedGroupTasks.current = {};
+    setGroupTasks({});
+    setProbeResults({});
+  }, []);
+
   const recordGroupTask = useCallback((task: GroupTestTask) => {
-    setGroupTasks((current) => {
-      const previous = current[task.group];
-      if (previous && previous.id !== task.id && previous.id > task.id) {
-        return current;
-      }
-      if (previous?.id === task.id && previous.revision > task.revision) {
-        return current;
-      }
-      return { ...current, [task.group]: task };
-    });
+    if (
+      task.task_namespace &&
+      groupTaskNamespace.current &&
+      task.task_namespace !== groupTaskNamespace.current
+    ) {
+      return false;
+    }
+    const previous = acceptedGroupTasks.current[task.group];
+    if (!shouldAcceptGroupTask(previous, task)) return false;
+    if (
+      previous?.task_namespace &&
+      task.task_namespace &&
+      previous.task_namespace !== task.task_namespace
+    ) {
+      acceptedGroupTasks.current = {};
+      setGroupTasks({});
+      setProbeResults({});
+    }
+    acceptedGroupTasks.current[task.group] = task;
+    setGroupTasks((current) => ({ ...current, [task.group]: task }));
     if (task.results.length) {
       setProbeResults((current) =>
         fanOutProbeResults(current, task.group, task.results, task.member, groupsRef.current),
       );
     }
+    return true;
   }, []);
 
   const activeGroupTaskIds = useMemo(
@@ -246,7 +272,10 @@ export function Dashboard() {
     void apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100")
       .then((response) => {
         if (cancelled) return;
-        for (const task of response.tasks.slice().sort((a, b) => a.id - b.id)) {
+        adoptGroupTaskNamespace(response.task_namespace);
+        const tasks = [...(response.tasks ?? []), ...(response.active_tasks ?? [])];
+        const unique = Array.from(new Map(tasks.map((task) => [task.id, task])).values());
+        for (const task of unique.sort((a, b) => a.id - b.id)) {
           recordGroupTask(task);
         }
       })
@@ -257,7 +286,7 @@ export function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [phase, connection, recordGroupTask]);
+  }, [phase, connection, recordGroupTask, adoptGroupTaskNamespace]);
 
   // Boot: read the stored connection (client-only, after SSR for
   // deterministic HTML) and handshake when one exists.
@@ -414,7 +443,9 @@ export function Dashboard() {
         ids.map(async (id) => {
           try {
             const task = await apiFetch<GroupTestTask>(connection, `/spike/group-tests/${id}`);
-            if (!stopped) recordGroupTask(task);
+            if (!stopped && recordGroupTask(task) && isTerminalGroupTest(task.status)) {
+              await loadOverview(true);
+            }
           } catch (pollError) {
             if (!stopped) {
               if (pollError instanceof SpikeClientError && pollError.status === 404) {
@@ -443,7 +474,7 @@ export function Dashboard() {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, connection, activeGroupTaskKey, activeGroupTaskIds, recordGroupTask]);
+  }, [phase, connection, activeGroupTaskKey, activeGroupTaskIds, recordGroupTask, loadOverview]);
 
   useEffect(
     () => () => {
@@ -467,10 +498,13 @@ export function Dashboard() {
   };
 
   const disconnect = () => {
+    connectionEpoch.current += 1;
     clearConnection();
     setConnection(null);
     setOverview(null);
     setGroupTasks({});
+    acceptedGroupTasks.current = {};
+    groupTaskNamespace.current = "";
     setProbeResults({});
     setLogs([]);
     setLogStreamState("idle");
@@ -515,6 +549,7 @@ export function Dashboard() {
 
   const testGroup = async (group: string, member?: string) => {
     if (!connection) return;
+    const epoch = connectionEpoch.current;
     const taskBody = { group, ...(member ? { member } : {}) };
     const result = await mutate<GroupTestActionResponse>(
       `test:${group}:${member ?? "*"}`,
@@ -545,7 +580,9 @@ export function Dashboard() {
         }
       },
     );
+    if (connectionEpoch.current !== epoch) return;
     if (result?.mode === "async" && result.task) {
+      adoptGroupTaskNamespace(result.task.task_namespace);
       recordGroupTask(result.task);
       return;
     }
@@ -559,12 +596,13 @@ export function Dashboard() {
 
   const cancelGroupTest = async (task: GroupTestTask) => {
     if (!connection) return;
+    const epoch = connectionEpoch.current;
     const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, () =>
       apiFetch<GroupTestTask>(connection, `/spike/group-tests/${task.id}`, {
         method: "DELETE",
       }),
     );
-    if (result) recordGroupTask(result);
+    if (result && connectionEpoch.current === epoch) recordGroupTask(result);
   };
 
   const killConnection = async (id: number) => {

@@ -13,6 +13,19 @@ import {
   type Group,
   type GroupMemberInfo,
 } from "@/lib/spike-api";
+import {
+  fanOutProbeResults,
+  mergeProbeResultsByMember,
+  resolveMemberProbeResult,
+  shouldAcceptGroupTask,
+} from "./group-test-state";
+
+export {
+  fanOutProbeResults,
+  mergeProbeResultsByMember,
+  resolveMemberProbeResult,
+  shouldAcceptGroupTask,
+};
 
 export type ExternalProvider = ControlProvider;
 export type ProbeResult = ControlGroupTestResult;
@@ -221,18 +234,6 @@ export function outboundPolicyNames(
   return [...names];
 }
 
-/** Merge probe rows by member name (incoming wins). */
-export function mergeProbeResultsByMember(
-  existing: ProbeResult[],
-  incoming: ProbeResult[],
-): ProbeResult[] {
-  const map = new Map(existing.map((result) => [result.member, result]));
-  for (const result of incoming) {
-    map.set(result.member, result);
-  }
-  return Array.from(map.values());
-}
-
 /** Restore the core's in-memory probe snapshots after a page reconnect. */
 export function mergePersistedProbeResults(
   current: Record<string, ProbeResult[]>,
@@ -247,97 +248,13 @@ export function mergePersistedProbeResults(
         ok: info.last_test_ok === true,
         latency_ms: info.last_test_ms ?? null,
         error: null,
+        tested_at_unix_ms: info.last_test_at_unix_ms ?? null,
+        udp_ok: info.last_udp_test_ok ?? null,
+        udp_latency_ms: info.last_udp_test_ms ?? null,
       }));
     if (!persisted.length) continue;
     if (next === current) next = { ...current };
     next[group.name] = mergeProbeResultsByMember(next[group.name] ?? [], persisted);
   }
   return next;
-}
-
-/**
- * Apply probe results to every group that lists those members (leaf policies).
- * Nested-group Test all expands to leaves in the core; this fans the leaf RTT
- * onto SG / FCLD / OIXC / … panels that share those leaves.
- */
-export function fanOutProbeResults(
-  current: Record<string, ProbeResult[]>,
-  targetGroup: string,
-  results: ProbeResult[],
-  member: string | undefined,
-  groups: Group[],
-): Record<string, ProbeResult[]> {
-  if (!results.length) return current;
-  const next: Record<string, ProbeResult[]> = { ...current };
-
-  // Always keep a copy on the tested group (may be expanded leaves not listed
-  // as direct members — still useful for bookkeeping / derived lookups).
-  next[targetGroup] = member
-    ? mergeProbeResultsByMember(
-        (next[targetGroup] ?? []).filter((item) => item.member !== member),
-        results,
-      )
-    : mergeProbeResultsByMember(next[targetGroup] ?? [], results);
-
-  for (const group of groups) {
-    if (group.name === targetGroup) continue;
-    const relevant = results.filter((result) =>
-      group.members.some((name) => name === result.member),
-    );
-    if (!relevant.length) continue;
-    next[group.name] = mergeProbeResultsByMember(next[group.name] ?? [], relevant);
-  }
-  return next;
-}
-
-/**
- * Resolve the probe row for a member through arbitrarily nested groups. Use
- * each group's selected route first, then its best successful descendant.
- */
-export function resolveMemberProbeResult(
-  member: string,
-  resultMap: Map<string, ProbeResult>,
-  groups: Group[],
-  probeResults: Record<string, ProbeResult[]>,
-  visited: ReadonlySet<string> = new Set(),
-): ProbeResult | undefined {
-  const direct = resultMap.get(member);
-  if (direct) return direct;
-
-  const nested = groups.find(
-    (group) => group.name.toLocaleLowerCase() === member.toLocaleLowerCase(),
-  );
-  if (!nested) return undefined;
-  const identity = nested.name.toLocaleLowerCase();
-  if (visited.has(identity)) return undefined;
-  const nextVisited = new Set(visited);
-  nextVisited.add(identity);
-
-  const nestedMap = new Map(
-    (probeResults[nested.name] ?? []).map((result) => [result.member, result]),
-  );
-  if (nested.selected) {
-    const selected = resolveMemberProbeResult(
-      nested.selected,
-      nestedMap,
-      groups,
-      probeResults,
-      nextVisited,
-    );
-    if (selected) return selected;
-  }
-
-  let best: ProbeResult | undefined;
-  for (const name of nested.members) {
-    const result = resolveMemberProbeResult(name, nestedMap, groups, probeResults, nextVisited);
-    if (!result) continue;
-    if (result.ok && result.latency_ms != null) {
-      if (!best || !best.ok || best.latency_ms == null || result.latency_ms < best.latency_ms) {
-        best = result;
-      }
-    } else if (!best) {
-      best = result;
-    }
-  }
-  return best;
 }

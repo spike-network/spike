@@ -595,9 +595,9 @@ function GroupGrid({
                     group.member_info?.find((entry) => entry.name === member) ??
                     group.member_info?.[memberIndex];
                   const typeLabel = memberTypeLabel(info);
-                  const testedAt = info?.last_test_at_unix_ms
-                    ? dateTime(info.last_test_at_unix_ms, true)
-                    : null;
+                  const testedAtUnixMs =
+                    result?.tested_at_unix_ms ?? info?.last_test_at_unix_ms ?? null;
+                  const testedAt = testedAtUnixMs ? dateTime(testedAtUnixMs, true) : null;
                   const overridden = group.override_member === member;
                   const active = group.selected === member;
                   const testing = busy === `test:${group.name}:${member}`;
@@ -608,9 +608,17 @@ function GroupGrid({
                       : result?.latency_ms != null
                         ? `${result.latency_ms}`
                         : null;
+                  const udpOk = result?.udp_ok ?? info?.last_udp_test_ok;
+                  const udpLatency = result?.udp_latency_ms ?? info?.last_udp_test_ms;
+                  const udpLabel =
+                    udpOk === true
+                      ? ` · UDP ${udpLatency != null ? `${udpLatency} ms` : "ok"}`
+                      : udpOk === false
+                        ? " · UDP failed"
+                        : "";
                   const lastResultTitle =
                     latencyLabel != null
-                      ? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"}${testedAt ? ` · ${testedAt}` : ""} — click to retest`
+                      ? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"}${udpLabel}${testedAt ? ` · ${testedAt}` : ""} — click to retest`
                       : "Test latency";
                   return (
                     <div
