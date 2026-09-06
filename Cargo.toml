@@ -191,6 +191,11 @@ name = "hotpath"
 harness = false
 required-features = ["bench-internals"]
 
+[[bench]]
+name = "connection_contention"
+harness = false
+required-features = ["bench-internals"]
+
 [profile.dev]
 debug = "line-tables-only"
 

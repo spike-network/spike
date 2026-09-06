@@ -64,6 +64,19 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
   'dns_cache_eviction|event_log_snapshot'
 ```
 
+## Connection snapshot contention
+
+`connection_contention` 是独立的并发测量 target。它在 1 万和 5 万条活跃连接下，
+分别使用 0、1、3、10 个并发 snapshot reader，对 256 次连接创建/结束操作记录
+p50、p95、p99 和最大延迟，并逐组输出 JSON：
+
+```bash
+cargo bench --locked --features bench-internals --bench connection_contention
+```
+
+该测量用于同机比较 connection snapshot 读取对生命周期写入的争用，不是产品使用
+示例，也不构成跨硬件性能承诺。
+
 ## 构建依赖边界
 
 默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用
