@@ -76,6 +76,11 @@ target/release/spike --version
 默认启用；两者均不使用的受限部署可通过 `cargo build --locked --release --no-default-features`
 排除 QuickJS、jaq 及其传递依赖。此类构建遇到 `[Script]` 或 jq body rewrite 配置时会明确拒绝启动。
 
+`spike-app` package 负责 CLI、`crates/spike-app/build.rs` 和内嵌 UI 资源；`spike-core` 与
+`spike-profile` 是可独立构建的 library，不需要 Node/npm（`cargo build -p spike-core --lib`、
+`cargo test -p spike-profile`）。library caller 如果启用 dashboard，应通过
+`run_with_dashboard_assets` 提供静态资源；`run` 继续作为不嵌入应用资源时的兼容 wrapper。
+
 ## 部署
 
 | 模式 | 推荐场景 | 指南 |
@@ -177,12 +182,12 @@ Reload      -> 构建并验证候选 snapshot -> 原子切换或保留旧状态
 
 ```bash
 cargo fmt --all -- --check
-cargo check --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo nextest run --profile ci --all-features
-cargo test --doc
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --profile ci --all-features
+cargo test --workspace --doc --all-features
 ```
 
-未安装 `cargo-nextest` 时使用 `cargo test --all-targets --all-features`。普通测试不访问公网，也不依赖真实代理凭据。reference interop、Linux 特权 capture 和 soak 测试按文档显式运行。
+未安装 `cargo-nextest` 时使用 `cargo test --workspace --all-targets --all-features`。普通测试不访问公网，也不依赖真实代理凭据。reference interop、Linux 特权 capture 和 soak 测试按文档显式运行。
 
 普通 CI 与互操作 workflow 按当前项目策略保持手工触发。规范 `v*` tag 仍会自动进入 release validation。

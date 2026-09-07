@@ -104,7 +104,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated ShadowTLS interop job"]
 async fn shadow_tls_v2_v3_auth_and_tcp_interoperate() {
     let network = DockerNetwork::start("shadow-tls", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadow-tls-origin",
@@ -212,7 +212,7 @@ async fn shadow_tls_v2_v3_auth_and_tcp_interoperate() {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn shadow_tls_chain_endurance() {
     let network = DockerNetwork::start("shadow-tls-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadow-tls-endurance-origin",

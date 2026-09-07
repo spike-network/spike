@@ -3,6 +3,7 @@
 mod api;
 pub(crate) mod client;
 pub(crate) mod compat;
+mod dashboard;
 pub(crate) mod doctor;
 pub(crate) mod effective;
 pub(crate) mod events;
@@ -23,6 +24,7 @@ use api::{
     surge_unsupported_value,
 };
 pub use api::{serve_control_api, serve_control_api_unix};
+pub use dashboard::DashboardAssets;
 pub(crate) use scheduler::{
     run_group_runtime_scheduler, run_managed_profile_scheduler, run_provider_refresh_scheduler,
 };

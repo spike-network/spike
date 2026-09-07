@@ -7,7 +7,7 @@ use std::process::Command;
 #[test]
 fn effective_command_outputs_redacted_stable_json() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/fixtures/synthetic/effective-config.conf");
+        .join("../../testdata/fixtures/synthetic/effective-config.conf");
     let writable = std::env::temp_dir().join("spike-effective-directories");
     let cache = writable.join("cache");
     let state = writable.join("state");
@@ -73,7 +73,7 @@ fn effective_command_outputs_redacted_stable_json() {
 #[test]
 fn effective_command_reports_runtime_limit_overrides() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/fixtures/synthetic/effective-config.conf");
+        .join("../../testdata/fixtures/synthetic/effective-config.conf");
     let output = Command::new(env!("CARGO_BIN_EXE_spike"))
         .arg("effective")
         .arg("-f")
@@ -109,7 +109,7 @@ fn effective_command_reports_runtime_limit_overrides() {
 #[test]
 fn effective_command_enforces_public_listener_security() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/fixtures/synthetic/effective-config.conf");
+        .join("../../testdata/fixtures/synthetic/effective-config.conf");
     let unsafe_output = Command::new(env!("CARGO_BIN_EXE_spike"))
         .arg("effective")
         .arg("-f")
@@ -139,7 +139,7 @@ fn effective_command_enforces_public_listener_security() {
 #[test]
 fn effective_command_rejects_runtime_limits_outside_boundaries() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/fixtures/synthetic/effective-config.conf");
+        .join("../../testdata/fixtures/synthetic/effective-config.conf");
     for (flag, value, message) in [
         (
             "--max-connections",
@@ -176,7 +176,7 @@ fn effective_command_rejects_runtime_limits_outside_boundaries() {
 #[test]
 fn directory_overrides_must_be_absolute() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/fixtures/synthetic/effective-config.conf");
+        .join("../../testdata/fixtures/synthetic/effective-config.conf");
     let output = Command::new(env!("CARGO_BIN_EXE_spike"))
         .args(["effective", "-f"])
         .arg(fixture)

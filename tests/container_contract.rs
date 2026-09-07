@@ -68,7 +68,7 @@ fn docker_context_only_contains_locked_build_inputs() {
             "**",
             "!Cargo.toml",
             "!Cargo.lock",
-            "!build.rs",
+            "!crates/spike-app/build.rs",
             "!crates/",
             "!crates/**",
             "!src/",

@@ -3814,6 +3814,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-app"
+version = "0.1.0-beta.3"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "boringtun",
+ "brotli",
+ "brotli-decompressor",
+ "bytes",
+ "clap",
+ "futures-util",
+ "h2",
+ "http",
+ "libc",
+ "p12-keystore",
+ "rand",
+ "rcgen",
+ "reqwest",
+ "russh",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spike-core",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "spike-core"
 version = "0.1.0-beta.3"
 dependencies = [
@@ -3827,14 +3857,11 @@ dependencies = [
  "blake2 0.10.6",
  "blake3",
  "boringtun",
- "brotli",
- "brotli-decompressor",
  "bytes",
  "chacha20 0.10.1",
  "chacha20poly1305 0.11.0",
  "chrono",
  "cipher 0.5.2",
- "clap",
  "crc32fast",
  "criterion",
  "croner",
@@ -3864,7 +3891,6 @@ dependencies = [
  "md-5",
  "notify",
  "p12-keystore",
- "pretty_assertions",
  "quinn",
  "quinn-proto",
  "rand",

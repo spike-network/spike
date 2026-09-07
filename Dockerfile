@@ -20,13 +20,12 @@ ENV SPIKE_BUILD_GIT_COMMIT=${REVISION}
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-COPY build.rs ./
 COPY crates ./crates
 COPY src ./src
 COPY benches ./benches
-# SPA sources plus the dependency tree and dist produced above. build.rs
-# skips `npm ci` when node_modules is present and re-runs the vite build
-# here so the payloads are fingerprint-fresh for this checkout.
+# SPA sources plus the dependency tree and dist produced above. The app
+# build.rs skips `npm ci` when node_modules is present and re-runs the Vite
+# build here so the payloads are fingerprint-fresh for this checkout.
 COPY --from=ui-builder /ui ./ui
 # Node/npm for build.rs (vite + in-process brotli). Both stages are Debian
 # 12 slim, so the self-contained node binary runs unmodified.
@@ -34,7 +33,7 @@ COPY --from=ui-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=ui-builder /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
-RUN cargo build --locked --release \
+RUN cargo build --locked --release --package spike-app \
     && strip target/release/spike
 
 FROM ${RUNTIME_IMAGE} AS runtime

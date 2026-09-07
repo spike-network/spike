@@ -1,0 +1,116 @@
+[package]
+name = "spike-app"
+version.workspace = true
+edition = "2024"
+description = "Spike command-line application"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+default-run = "spike"
+build = "build.rs"
+
+[[bin]]
+name = "spike"
+path = "src/main.rs"
+
+[features]
+default = ["jq-rewrite", "scripting"]
+bench-internals = ["spike-core/bench-internals"]
+jq-rewrite = ["spike-core/jq-rewrite"]
+scripting = ["spike-core/scripting"]
+interop-tests = ["spike-core/interop-tests"]
+interop-standard-proxy = ["interop-tests", "spike-core/interop-standard-proxy"]
+interop-shadowsocks = ["interop-tests", "spike-core/interop-shadowsocks"]
+interop-shadow-tls = ["interop-tests", "spike-core/interop-shadow-tls"]
+interop-ssh = ["interop-tests", "spike-core/interop-ssh"]
+interop-wireguard = ["interop-tests", "spike-core/interop-wireguard"]
+interop-tailscale = ["interop-tests", "spike-core/interop-tailscale"]
+interop-external = ["interop-tests", "spike-core/interop-external"]
+interop-trojan = ["interop-tests", "spike-core/interop-trojan"]
+interop-vmess = ["interop-tests", "spike-core/interop-vmess"]
+interop-hysteria2 = ["interop-tests", "spike-core/interop-hysteria2"]
+interop-h2-connect = ["interop-tests", "spike-core/interop-h2-connect"]
+interop-tuic = ["interop-tests", "spike-core/interop-tuic"]
+interop-anytls = ["interop-tests", "spike-core/interop-anytls"]
+interop-snell = ["interop-tests", "spike-core/interop-snell"]
+interop-trust-tunnel = ["interop-tests", "spike-core/interop-trust-tunnel"]
+interop-masque = ["interop-tests", "spike-core/interop-masque"]
+interop-dns = ["interop-tests", "spike-core/interop-dns"]
+interop-mtproto = ["interop-tests", "spike-core/interop-mtproto"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+spike-core = { path = "../..", default-features = false }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "signal",
+  "fs",
+  "process",
+] }
+
+[build-dependencies]
+brotli = "8"
+
+[dev-dependencies]
+anyhow = "1"
+axum = "0.8.9"
+base64 = "0.22"
+bytes = "1"
+boringtun = { version = "0.7.1", default-features = false }
+brotli-decompressor = "5"
+h2 = "0.4"
+http = "1"
+futures-util = "0.3"
+libc = "0.2"
+p12-keystore = "0.3.1"
+rand = "0.10"
+rcgen = { version = "0.14", default-features = false, features = [
+  "crypto",
+  "pem",
+  "ring",
+  "x509-parser",
+] }
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls-no-provider",
+  "gzip",
+  "http2",
+  "blocking",
+  "stream",
+  "query",
+] }
+russh = { version = "0.62.5", default-features = false, features = [
+  "ring",
+  "rsa",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "signal",
+  "fs",
+  "process",
+  "test-util",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "logging",
+  "ring",
+  "tls12",
+] }

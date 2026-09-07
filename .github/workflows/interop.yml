@@ -37,20 +37,20 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate pinned reference inventory
-        run: cargo test --all-features --test interop_harness
+        run: cargo test --package spike-app --all-features --test interop_harness
 
       - name: Run reference-server harness smoke test
         run: >-
-          cargo test --all-features --test interop_harness
+          cargo test --package spike-app --all-features --test interop_harness
           docker_harness_allocates_ports_captures_logs_and_cleans_up
           -- --ignored --exact --nocapture
 
       - name: Validate standard-proxy suite without Docker startup
-        run: cargo test --all-features --test interop_standard_proxy
+        run: cargo test --package spike-app --all-features --test interop_standard_proxy
 
       - name: Run HTTP and SOCKS5 reference suite
         run: >-
-          cargo test --all-features --test interop_standard_proxy
+          cargo test --package spike-app --all-features --test interop_standard_proxy
           http_and_socks5_reference_servers_interoperate
           -- --ignored --exact --nocapture
 
@@ -102,17 +102,17 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Shadowsocks suite without Docker startup
-        run: cargo test --all-features --test interop_shadowsocks
+        run: cargo test --package spike-app --all-features --test interop_shadowsocks
 
       - name: Run Shadowsocks reference suite
         run: >-
-          cargo test --all-features --test interop_shadowsocks
+          cargo test --package spike-app --all-features --test interop_shadowsocks
           shadowsocks_2017_2022_and_simple_obfs_interoperate
           -- --ignored --exact --nocapture
 
       - name: Run Shadowsocks 2022 multi-user reference suite
         run: >-
-          cargo test --all-features --test interop_shadowsocks
+          cargo test --package spike-app --all-features --test interop_shadowsocks
           shadowsocks_2022_multi_user_interoperates
           -- --ignored --exact --nocapture
 
@@ -164,11 +164,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate ShadowTLS suite without Docker startup
-        run: cargo test --all-features --test interop_shadow_tls
+        run: cargo test --package spike-app --all-features --test interop_shadow_tls
 
       - name: Run ShadowTLS reference suite
         run: >-
-          cargo test --all-features --test interop_shadow_tls
+          cargo test --package spike-app --all-features --test interop_shadow_tls
           shadow_tls_v2_v3_auth_and_tcp_interoperate
           -- --ignored --exact --nocapture
 
@@ -220,11 +220,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate SSH suite without Docker startup
-        run: cargo test --all-features --test interop_ssh
+        run: cargo test --package spike-app --all-features --test interop_ssh
 
       - name: Run OpenSSH reference suite
         run: >-
-          cargo test --all-features --test interop_ssh
+          cargo test --package spike-app --all-features --test interop_ssh
           ssh_password_key_pin_reuse_idle_and_underlying_interoperate
           -- --ignored --exact --nocapture
 
@@ -276,11 +276,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate WireGuard suite without Docker startup
-        run: cargo test --all-features --test interop_wireguard
+        run: cargo test --package spike-app --all-features --test interop_wireguard
 
       - name: Run WireGuard reference suite
         run: >-
-          cargo test --all-features --test interop_wireguard
+          cargo test --package spike-app --all-features --test interop_wireguard
           wireguard_tcp_udp_dns_auth_and_underlying_interoperate
           -- --ignored --exact --nocapture
 
@@ -356,11 +356,11 @@ jobs:
           printf 'SPIKE_INTEROP_TAILSCALE_DERPER=%s\n' "${tool_dir}/derper" >> "${GITHUB_ENV}"
 
       - name: Validate Tailscale suite without Docker startup
-        run: cargo test --all-features --test interop_tailscale
+        run: cargo test --package spike-app --all-features --test interop_tailscale
 
       - name: Run Tailscale and Headscale reference suite
         run: >-
-          cargo test --all-features --test interop_tailscale
+          cargo test --package spike-app --all-features --test interop_tailscale
           tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate
           -- --ignored --exact --nocapture
 
@@ -417,11 +417,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate External suite without Docker startup
-        run: cargo test --all-features --test interop_external
+        run: cargo test --package spike-app --all-features --test interop_external
 
       - name: Run External process reference suite
         run: >-
-          cargo test --all-features --test interop_external
+          cargo test --package spike-app --all-features --test interop_external
           external_tcp_udp_restart_and_shutdown_interoperate
           -- --ignored --exact --nocapture
 
@@ -473,20 +473,20 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Snell v1-v5 suite without Docker startup
-        run: cargo test --all-features --test interop_snell
+        run: cargo test --package spike-app --all-features --test interop_snell
 
       - name: Validate Snell v6 suite without Docker startup
-        run: cargo test --all-features --test interop_snell_v6
+        run: cargo test --package spike-app --all-features --test interop_snell_v6
 
       - name: Run Snell v1-v5 reference suite
         run: >-
-          cargo test --all-features --test interop_snell
+          cargo test --package spike-app --all-features --test interop_snell
           snell_v1_v5_tcp_udp_port_underlying_reuse_obfs_auth_interoperate
           -- --ignored --exact --nocapture
 
       - name: Run official Snell v6 reference suite
         run: >-
-          cargo test --all-features --test interop_snell_v6
+          cargo test --package spike-app --all-features --test interop_snell_v6
           snell_v6_three_modes_interoperate
           -- --ignored --exact --nocapture
 
@@ -546,18 +546,18 @@ jobs:
 
       - name: Validate HTTP/2 CONNECT suite without Docker startup
         run: >-
-          cargo test --all-features
+          cargo test --package spike-app --all-features
           --test interop_h2_connect --test interop_h2_connect_udp
 
       - name: Run HTTP/2 CONNECT reference suite
         run: >-
-          cargo test --all-features --test interop_h2_connect
+          cargo test --package spike-app --all-features --test interop_h2_connect
           h2_connect_tls_auth_headers_pool_and_limits_interoperate
           -- --ignored --exact --nocapture
 
       - name: Run HTTP/2 CONNECT-UDP reference suite
         run: >-
-          cargo test --all-features --test interop_h2_connect_udp
+          cargo test --package spike-app --all-features --test interop_h2_connect_udp
           -- --ignored --nocapture
 
       - name: Remove leaked interop resources
@@ -622,23 +622,23 @@ jobs:
           echo "SPIKE_INTEROP_TRUST_TUNNEL_ENDPOINT=${install_dir}/trusttunnel_endpoint" >> "${GITHUB_ENV}"
 
       - name: Validate Trust Tunnel suite without Docker startup
-        run: cargo test --all-features --test interop_trust_tunnel
+        run: cargo test --package spike-app --all-features --test interop_trust_tunnel
 
       - name: Run Trust Tunnel reference suite
         run: >-
-          cargo test --all-features --test interop_trust_tunnel
+          cargo test --package spike-app --all-features --test interop_trust_tunnel
           trust_tunnel_auth_headers_and_session_reuse_interoperate
           -- --ignored --exact --nocapture
 
       - name: Run Trust Tunnel HTTP/3 official endpoint suite
         run: >-
-          cargo test --all-features --test interop_trust_tunnel
+          cargo test --package spike-app --all-features --test interop_trust_tunnel
           trust_tunnel_http3_interoperates_with_official_endpoint
           -- --ignored --exact --nocapture
 
       - name: Run chained Trust Tunnel HTTP/3 suite
         run: >-
-          cargo test --all-features --test interop_trust_tunnel
+          cargo test --package spike-app --all-features --test interop_trust_tunnel
           trust_tunnel_http3_datagram_underlying_interoperates
           -- --ignored --exact --nocapture
 
@@ -704,23 +704,23 @@ jobs:
           echo "SPIKE_INTEROP_MASQUE_PROXY=${install_dir}/proxy" >> "${GITHUB_ENV}"
 
       - name: Validate MASQUE suite without reference startup
-        run: cargo test --all-features --test interop_masque
+        run: cargo test --package spike-app --all-features --test interop_masque
 
       - name: Run MASQUE CONNECT-UDP reference suite
         run: >-
-          cargo test --all-features --test interop_masque
+          cargo test --package spike-app --all-features --test interop_masque
           masque_connect_udp_interoperates_with_quic_go
           -- --ignored --exact --nocapture
 
       - name: Run MASQUE ordinary CONNECT matrix
         run: >-
-          cargo test --all-features --test interop_masque
+          cargo test --package spike-app --all-features --test interop_masque
           masque_tcp_auth_mtls_hopping_and_recovery_interoperate
           -- --ignored --exact --nocapture
 
       - name: Run MASQUE CONNECT-UDP and datagram-underlying matrix
         run: >-
-          cargo test --all-features --test interop_masque
+          cargo test --package spike-app --all-features --test interop_masque
           masque_udp_auth_recovery_and_datagram_underlying_interoperate
           -- --ignored --exact --nocapture
 
@@ -773,11 +773,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Trojan suite without Docker startup
-        run: cargo test --all-features --test interop_trojan
+        run: cargo test --package spike-app --all-features --test interop_trojan
 
       - name: Run Trojan reference suite
         run: >-
-          cargo test --all-features --test interop_trojan
+          cargo test --package spike-app --all-features --test interop_trojan
           trojan_tls_udp_websocket_auth_and_certificate_interoperate
           -- --ignored --exact --nocapture
 
@@ -830,11 +830,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate VMess suite without Docker startup
-        run: cargo test --all-features --test interop_vmess
+        run: cargo test --package spike-app --all-features --test interop_vmess
 
       - name: Run VMess reference suite
         run: >-
-          cargo test --all-features --test interop_vmess
+          cargo test --package spike-app --all-features --test interop_vmess
           vmess_tcp_websocket_and_udp_interoperate
           -- --ignored --exact --nocapture
 
@@ -887,11 +887,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Hysteria2 suite without Docker startup
-        run: cargo test --all-features --test interop_hysteria2
+        run: cargo test --package spike-app --all-features --test interop_hysteria2
 
       - name: Run Hysteria2 reference suite
         run: >-
-          cargo test --all-features --test interop_hysteria2
+          cargo test --package spike-app --all-features --test interop_hysteria2
           hysteria2_quic_tcp_udp_and_salamander_interoperate
           -- --ignored --exact --nocapture
 
@@ -944,11 +944,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate TUIC suite without Docker startup
-        run: cargo test --all-features --test interop_tuic
+        run: cargo test --package spike-app --all-features --test interop_tuic
 
       - name: Run TUIC reference suite
         run: >-
-          cargo test --all-features --test interop_tuic
+          cargo test --package spike-app --all-features --test interop_tuic
           -- --ignored --nocapture
 
       - name: Remove leaked interop resources
@@ -1000,11 +1000,11 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate AnyTLS suite without Docker startup
-        run: cargo test --all-features --test interop_anytls
+        run: cargo test --package spike-app --all-features --test interop_anytls
 
       - name: Run AnyTLS reference suite
         run: >-
-          cargo test --all-features --test interop_anytls
+          cargo test --package spike-app --all-features --test interop_anytls
           anytls_tls_reuse_tcp_and_udp_interoperate
           -- --ignored --exact --nocapture
 
@@ -1056,41 +1056,41 @@ jobs:
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate dedicated-DNS suite without Docker startup
-        run: cargo test --all-features --test interop_dns
+        run: cargo test --package spike-app --all-features --test interop_dns
 
       - name: Run DNS-over-UDP reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           dns_over_udp_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-TCP reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           dns_over_tcp_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-HTTPS reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           doh_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-TLS reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           dot_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-QUIC reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           doq_reference_server_interoperates
           -- --ignored --exact --nocapture
 
       - name: Run DNS-over-HTTP/3 reference suite
         run: >-
-          cargo test --all-features --test interop_dns
+          cargo test --package spike-app --all-features --test interop_dns
           doh3_reference_server_interoperates
           -- --ignored --exact --nocapture
 
@@ -1153,13 +1153,13 @@ jobs:
       - name: Validate MTProto suite without listener startup
         env:
           SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
-        run: cargo test --all-features --test interop_mtproto
+        run: cargo test --package spike-app --all-features --test interop_mtproto
 
       - name: Run MTProto reference suite
         env:
           SPIKE_INTEROP_TELETHON_ROOT: ${{ runner.temp }}/telethon-reference-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
-          cargo test --all-features --test interop_mtproto
+          cargo test --package spike-app --all-features --test interop_mtproto
           mtproto_reference_client_interoperates
           -- --ignored --exact --nocapture
 

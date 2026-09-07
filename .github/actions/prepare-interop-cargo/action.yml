@@ -42,7 +42,7 @@ runs:
             printf '%s\n' "${run_key}" >"${marker}"
           fi
           mkdir -p "${target_dir}"
-          cargo test --all-features --no-run --jobs 4 \
+          cargo test --package spike-app --all-features --no-run --jobs 4 \
             --test interop_harness \
             --test interop_standard_proxy \
             --test interop_shadowsocks \

@@ -6,13 +6,15 @@ const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
 const CAPTURE_HARNESS: &str = include_str!("../scripts/privileged-capture-endurance.sh");
 const CI_WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
-const H2_CONNECT_TESTS: &str = include_str!("interop_h2_connect.rs");
-const H2_CONNECT_UDP_TESTS: &str = include_str!("interop_h2_connect_udp.rs");
-const TRUST_TUNNEL_TESTS: &str = include_str!("interop_trust_tunnel.rs");
-const MASQUE_TESTS: &str = include_str!("interop_masque.rs");
-const STANDARD_PROXY_TESTS: &str = include_str!("interop_standard_proxy.rs");
-const SHADOWSOCKS_TESTS: &str = include_str!("interop_shadowsocks.rs");
-const EXTERNAL_TESTS: &str = include_str!("interop_external.rs");
+const H2_CONNECT_TESTS: &str = include_str!("../crates/spike-app/tests/interop_h2_connect.rs");
+const H2_CONNECT_UDP_TESTS: &str =
+    include_str!("../crates/spike-app/tests/interop_h2_connect_udp.rs");
+const TRUST_TUNNEL_TESTS: &str = include_str!("../crates/spike-app/tests/interop_trust_tunnel.rs");
+const MASQUE_TESTS: &str = include_str!("../crates/spike-app/tests/interop_masque.rs");
+const STANDARD_PROXY_TESTS: &str =
+    include_str!("../crates/spike-app/tests/interop_standard_proxy.rs");
+const SHADOWSOCKS_TESTS: &str = include_str!("../crates/spike-app/tests/interop_shadowsocks.rs");
+const EXTERNAL_TESTS: &str = include_str!("../crates/spike-app/tests/interop_external.rs");
 
 fn async_test_body<'a>(source: &'a str, name: &str) -> &'a str {
     let signature = format!("async fn {name}()");
@@ -209,7 +211,7 @@ fn bundle_builder_pins_and_exports_h2_udp_reference() {
 
 #[test]
 fn bundle_builder_exports_shadowsocks_sip003_fixture() {
-    assert!(BUNDLE_BUILDER.contains("tests/support/sip003_passthrough.rs"));
+    assert!(BUNDLE_BUILDER.contains("crates/spike-app/tests/support/sip003_passthrough.rs"));
     assert!(BUNDLE_BUILDER.contains("testdata/interop/bin/sip003-passthrough"));
     assert!(SHADOWSOCKS_TESTS.contains("testdata/interop/bin/sip003-passthrough"));
 }
@@ -268,9 +270,9 @@ fn bundled_endurance_fixtures_resolve_manifest_at_runtime() {
         STANDARD_PROXY_TESTS,
         SHADOWSOCKS_TESTS,
         EXTERNAL_TESTS,
-        include_str!("interop_tailscale.rs"),
-        include_str!("interop_ssh.rs"),
-        include_str!("interop_wireguard.rs"),
+        include_str!("../crates/spike-app/tests/interop_tailscale.rs"),
+        include_str!("../crates/spike-app/tests/interop_ssh.rs"),
+        include_str!("../crates/spike-app/tests/interop_wireguard.rs"),
     ] {
         assert!(!source.contains("env!(\"CARGO_MANIFEST_DIR\")"));
     }
@@ -296,9 +298,9 @@ fn bundled_endurance_uses_runtime_spike_binary() {
         STANDARD_PROXY_TESTS,
         SHADOWSOCKS_TESTS,
         EXTERNAL_TESTS,
-        include_str!("interop_tailscale.rs"),
-        include_str!("interop_ssh.rs"),
-        include_str!("interop_wireguard.rs"),
+        include_str!("../crates/spike-app/tests/interop_tailscale.rs"),
+        include_str!("../crates/spike-app/tests/interop_ssh.rs"),
+        include_str!("../crates/spike-app/tests/interop_wireguard.rs"),
     ] {
         assert!(source.contains("interop::spike_binary()"));
         assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));
@@ -308,13 +310,13 @@ fn bundled_endurance_uses_runtime_spike_binary() {
 #[test]
 fn privileged_linux_tests_use_runtime_spike_binary() {
     for source in [
-        include_str!("tun_device_linux.rs"),
-        include_str!("tun_tcp_linux.rs"),
-        include_str!("tun_udp_linux.rs"),
-        include_str!("tun_dns_linux.rs"),
-        include_str!("tun_route_linux.rs"),
-        include_str!("tun_loop_linux.rs"),
-        include_str!("tproxy_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_device_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_tcp_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_udp_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_dns_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_route_linux.rs"),
+        include_str!("../crates/spike-app/tests/tun_loop_linux.rs"),
+        include_str!("../crates/spike-app/tests/tproxy_linux.rs"),
     ] {
         assert!(source.contains("test_binary::spike_binary()"));
         assert!(!source.contains("env!(\"CARGO_BIN_EXE_spike\")"));
@@ -391,7 +393,7 @@ fn explicit_inbound_endurance_covers_protocol_dispatch_and_authentication() {
 #[test]
 fn dns_hijack_endurance_covers_dual_stack_fakes_and_persistence() {
     let body = async_test_body(
-        include_str!("interop_dns.rs"),
+        include_str!("../crates/spike-app/tests/interop_dns.rs"),
         "dns_hijack_listener_endurance",
     );
     for value in [
@@ -411,7 +413,10 @@ fn dns_hijack_endurance_covers_dual_stack_fakes_and_persistence() {
 
 #[test]
 fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
-    let body = async_test_body(include_str!("interop_ssh.rs"), "ssh_channel_endurance");
+    let body = async_test_body(
+        include_str!("../crates/spike-app/tests/interop_ssh.rs"),
+        "ssh_channel_endurance",
+    );
     for value in [
         "interop::SoakSchedule::start().await",
         "schedule.should_run()",
@@ -426,7 +431,7 @@ fn ssh_endurance_uses_duration_schedule_and_resource_markers() {
 #[test]
 fn wireguard_endurance_uses_one_duration_and_resource_window() {
     let body = async_test_body(
-        include_str!("interop_wireguard.rs"),
+        include_str!("../crates/spike-app/tests/interop_wireguard.rs"),
         "wireguard_l3_endurance",
     );
     for value in [
@@ -443,7 +448,7 @@ fn wireguard_endurance_uses_one_duration_and_resource_window() {
     }
     assert!(!body.contains("interop::soak_iterations()"));
     assert!(
-        include_str!("interop_wireguard.rs")
+        include_str!("../crates/spike-app/tests/interop_wireguard.rs")
             .contains("testdata/interop/shadowsocks-rust-aes128.json")
     );
     let final_marker = body.find("schedule.finish().await").unwrap();

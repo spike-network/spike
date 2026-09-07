@@ -1,10 +1,9 @@
 //! Build the embedded spike-web SPA on demand.
 //!
-//! The brotli payloads under `src/embedded/ui/` are generated artifacts and
-//! never committed: this script rebuilds them from `ui/` whenever the SPA
-//! sources change (fingerprint mismatch) or the payloads are missing. Node
-//! (>= 26) is required on the build machine for the vite step; the brotli
-//! compression itself runs in-process.
+//! This script rebuilds the compressed payloads under Cargo's `OUT_DIR` from
+//! the workspace `ui/` sources whenever the SPA fingerprint changes or the
+//! payloads are missing. Node (>= 26) is required on the build machine for
+//! the Vite step; Brotli compression itself runs in-process.
 //!
 //! The fingerprint is a content hash of the `ui/` sources, so touching any
 //! file under `ui/` (excluding `node_modules`/`dist`) triggers a rebuild.
@@ -15,24 +14,42 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BINARY_INPUTS: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "src", "crates"];
+const BINARY_INPUTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/spike-app/Cargo.toml",
+    "crates/spike-app/build.rs",
+    "crates/spike-app/src",
+    "src",
+    "crates/spike-profile",
+];
 const DIRTY_BINARY_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
-    "build.rs",
+    "crates/spike-app/Cargo.toml",
+    "crates/spike-app/build.rs",
+    "crates/spike-app/src",
     "src",
     "ui",
-    "crates",
+    "crates/spike-profile",
 ];
 
 fn main() {
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("spike-app must live under crates/")
+        .to_path_buf();
     emit_git_version(&root);
 
     let ui_dir = root.join("ui");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui");
 
-    println!("cargo:rerun-if-changed=ui/package.json");
+    println!(
+        "cargo:rerun-if-changed={}",
+        ui_dir.join("package.json").display()
+    );
     if !ui_dir.join("package.json").exists() {
         println!("cargo:warning=ui/ sources missing; the web dashboard will not be embedded");
         return;
@@ -107,12 +124,12 @@ fn watch_binary_inputs(root: &Path) {
 
 fn watch_git_revision(root: &Path) {
     if let Some(path) = git_output(root, &["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={path}");
+        println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
     if let Some(reference) = git_output(root, &["symbolic-ref", "-q", "HEAD"])
         && let Some(path) = git_output(root, &["rev-parse", "--git-path", &reference])
     {
-        println!("cargo:rerun-if-changed={path}");
+        println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
 }
 

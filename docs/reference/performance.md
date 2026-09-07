@@ -21,7 +21,7 @@
 运行完整基线：
 
 ```bash
-cargo test --locked --release --features bench-internals \
+cargo test --package spike-core --locked --release --features bench-internals \
   --test router_performance -- --ignored --exact \
   router_performance_baseline --nocapture
 ```

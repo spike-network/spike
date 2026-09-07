@@ -9,7 +9,7 @@ Spike 提供面向普通显式代理的 hardened system service。默认 unit �
 先构建 release binary，再安装 system user、配置目录声明、Profile 和 unit：
 
 ```bash
-cargo build --locked --release
+cargo build --package spike-app --locked --release
 
 sudo install -Dm0644 packaging/systemd/spike.sysusers \
   /usr/local/lib/sysusers.d/spike.conf

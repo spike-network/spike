@@ -1,7 +1,7 @@
 **
 !Cargo.toml
 !Cargo.lock
-!build.rs
+!crates/spike-app/build.rs
 !crates/
 !crates/**
 !src/

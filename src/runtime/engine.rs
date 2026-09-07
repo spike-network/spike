@@ -10,7 +10,7 @@ use crate::runtime::capture::tun_udp::TunUdpRuntime;
 use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
 use crate::runtime::control::readiness::RuntimeReadiness;
 use crate::runtime::control::{
-    self, ControlPlane, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
+    self, ControlPlane, DashboardAssets, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
@@ -200,6 +200,17 @@ impl Drop for TunRouteCleanup {
 }
 
 pub async fn run(opts: RunOptions) -> Result<()> {
+    run_with_dashboard_assets(opts, None).await
+}
+
+/// Run the proxy runtime with optional application-owned dashboard assets.
+///
+/// The compatibility wrapper [`run`] keeps library callers that do not ship
+/// the dashboard working when it is disabled in their profile.
+pub async fn run_with_dashboard_assets(
+    opts: RunOptions,
+    dashboard_assets: Option<DashboardAssets>,
+) -> Result<()> {
     let mut opts = opts;
     ensure!(
         !(opts.tun.is_some() && opts.tproxy.is_some()),
@@ -361,6 +372,7 @@ pub async fn run(opts: RunOptions) -> Result<()> {
 
     // Listen plan from profile
     let plan = listener_security.plan(&snap.profile);
+    let dashboard_assets = dashboard_assets_for_plan(plan.api_web_dashboard, dashboard_assets)?;
     let reload_config = ReloadRuntimeConfig::new(
         &plan,
         &snap.profile,
@@ -571,16 +583,15 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let tls = state.load().control_tls.clone();
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
-        let dashboard = plan.api_web_dashboard;
         let connection_permits = Arc::clone(&control_permits);
         control_tasks.spawn(async move {
             if let Err(e) = control::serve_control_api(
                 plane_api,
                 addr,
                 password,
-                dashboard,
                 connection_permits,
                 tls,
+                dashboard_assets,
             )
             .await
             {
@@ -593,7 +604,6 @@ pub async fn run(opts: RunOptions) -> Result<()> {
         let listener = crate::runtime::control::socket::ControlUnixListener::bind(config).await?;
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
-        let dashboard = plan.api_web_dashboard;
         let connection_permits = Arc::clone(&control_permits);
         let path = config.path.clone();
         let mode = config.mode;
@@ -604,8 +614,8 @@ pub async fn run(opts: RunOptions) -> Result<()> {
                 path,
                 mode,
                 password,
-                dashboard,
                 connection_permits,
+                dashboard_assets,
             )
             .await
             {
@@ -961,6 +971,17 @@ pub async fn run(opts: RunOptions) -> Result<()> {
     route_rollback?;
     tproxy_rollback?;
     Ok(())
+}
+
+fn dashboard_assets_for_plan(
+    web_dashboard: bool,
+    dashboard_assets: Option<DashboardAssets>,
+) -> Result<Option<DashboardAssets>> {
+    ensure!(
+        !web_dashboard || dashboard_assets.is_some(),
+        "http-api-web-dashboard is enabled but no application dashboard assets were provided"
+    );
+    Ok(web_dashboard.then_some(dashboard_assets).flatten())
 }
 
 fn capture_outbound_interface(
@@ -2014,6 +2035,17 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn dashboard_plan_requires_assets_when_enabled() {
+        let error = dashboard_assets_for_plan(true, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no application dashboard assets were provided")
+        );
+        assert!(dashboard_assets_for_plan(false, None).unwrap().is_none());
+    }
 
     #[test]
     fn rollback_lock_recovers_poisoned_manager_state() {

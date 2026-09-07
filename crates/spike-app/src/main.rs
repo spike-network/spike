@@ -20,7 +20,7 @@ use spike_core::runtime::{
     LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
     RuntimeLimits, TproxyConfig, TproxyMode, TproxyPlanReport, TunDeviceConfig, TunIpv4Address,
     TunIpv6Address, current_effective_uid, doctor, effective_config, load_profile_with_modules,
-    run as runtime_run,
+    run_with_dashboard_assets as runtime_run,
 };
 use std::fmt;
 use std::io::Write as _;
@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
+
+mod embedded;
 
 const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
@@ -1512,30 +1514,33 @@ fn run() -> Result<ExitCode> {
                 .transpose()?;
 
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(runtime_run(RunOptions {
-                profile: file,
-                listen,
-                mixed_port,
-                http_port,
-                socks_port,
-                api_port,
-                wifi_access,
-                wifi_http_port,
-                mtproto_port,
-                api_socket,
-                profile_watch: !no_profile_watch,
-                disable_skip_proxy,
-                log_level: log_level.map(Into::into),
-                log_format: log_format.into(),
-                directories,
-                proxy_auth,
-                tun,
-                routes,
-                tproxy,
-                gateway: gateway.into_config(),
-                limits: limits.into_limits()?,
-                selects: parsed_selects,
-            }))?;
+            rt.block_on(runtime_run(
+                RunOptions {
+                    profile: file,
+                    listen,
+                    mixed_port,
+                    http_port,
+                    socks_port,
+                    api_port,
+                    wifi_access,
+                    wifi_http_port,
+                    mtproto_port,
+                    api_socket,
+                    profile_watch: !no_profile_watch,
+                    disable_skip_proxy,
+                    log_level: log_level.map(Into::into),
+                    log_format: log_format.into(),
+                    directories,
+                    proxy_auth,
+                    tun,
+                    routes,
+                    tproxy,
+                    gateway: gateway.into_config(),
+                    limits: limits.into_limits()?,
+                    selects: parsed_selects,
+                },
+                Some(embedded::ui::assets()),
+            ))?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Status { client, json } => {

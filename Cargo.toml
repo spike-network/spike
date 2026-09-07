@@ -1,6 +1,6 @@
 [package]
 name = "spike-core"
-version = "0.1.0-beta.3"
+version.workspace = true
 edition = "2024"
 description = "Linux headless runtime for Surge profiles"
 license = "MIT"
@@ -10,12 +10,12 @@ keywords = ["proxy", "surge", "network", "routing", "vpn"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
-members = [".", "crates/spike-profile"]
+members = [".", "crates/spike-profile", "crates/spike-app"]
+default-members = [".", "crates/spike-profile", "crates/spike-app"]
 resolver = "3"
 
-[[bin]]
-name = "spike"
-path = "src/main.rs"
+[workspace.package]
+version = "0.1.0-beta.3"
 
 [features]
 default = ["jq-rewrite", "scripting"]
@@ -48,7 +48,6 @@ spike-profile = { path = "crates/spike-profile" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
-clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -172,13 +171,8 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43
   "tokio",
 ] }
 
-[build-dependencies]
-brotli = "8"
-
 [dev-dependencies]
-brotli-decompressor = "5"
 criterion = "0.8"
-pretty_assertions = "1"
 tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]

@@ -63,7 +63,7 @@ jobs:
           fi
 
           metadata="$(cargo metadata --locked --no-deps --format-version 1)"
-          version="$(jq -er '.packages[] | select(.name == "spike-core") | .version' <<< "${metadata}")"
+          version="$(jq -er '.packages[] | select(.name == "spike-app") | .version' <<< "${metadata}")"
           test "${tag}" = "v${version}"
           commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
           test "${commit}" = "$(git rev-parse 'HEAD^{commit}')"
@@ -80,8 +80,8 @@ jobs:
       - name: Run release quality gates
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo test --locked --all-targets --all-features
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-targets --all-features
 
   build:
     name: Build ${{ matrix.target }}
@@ -147,9 +147,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
-            cargo zigbuild --locked --release --target "${RUST_TARGET}"
+            cargo zigbuild --locked --package spike-app --release --target "${RUST_TARGET}"
           else
-            cargo build --locked --release --target "${RUST_TARGET}"
+            cargo build --locked --package spike-app --release --target "${RUST_TARGET}"
           fi
 
           binary="target/${RUST_TARGET}/release/spike"

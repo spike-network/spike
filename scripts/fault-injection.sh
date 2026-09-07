@@ -76,20 +76,20 @@ mkdir -p "${output_dir}"
 cd "${root_dir}"
 
 if case_enabled reload; then
-  run_case reload "${cargo_bin}" test --all-features --test reload_cli \
+  run_case reload "${cargo_bin}" test --package spike-app --all-features --test reload_cli \
     reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure -- \
     --exact --nocapture
 fi
 if case_enabled provider; then
-  run_case provider "${cargo_bin}" test --all-features --test provider_refresh \
+  run_case provider "${cargo_bin}" test --package spike-app --all-features --test provider_refresh \
     provider_refresh_swaps_atomically_backs_off_and_recovers -- --exact --nocapture
 fi
 if case_enabled dns; then
-  run_case dns "${cargo_bin}" test --all-features --lib \
+  run_case dns "${cargo_bin}" test --package spike-core --all-features --lib \
     runtime::dns::tests::failed_dns_refresh_retains_the_stale_answer -- --exact --nocapture
 fi
 if case_enabled pool; then
-  run_case pool "${cargo_bin}" test --all-features --lib \
+  run_case pool "${cargo_bin}" test --package spike-core --all-features --lib \
     runtime::outbound::quic_session::tests::initialization_failure_is_retryable_and_updates_lifecycle_metrics \
     -- --exact --nocapture
 fi

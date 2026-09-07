@@ -1,5 +1,6 @@
 const MANIFEST: &str = include_str!("../Cargo.toml");
-const BUILD_SCRIPT: &str = include_str!("../build.rs");
+const APP_MANIFEST: &str = include_str!("../crates/spike-app/Cargo.toml");
+const BUILD_SCRIPT: &str = include_str!("../crates/spike-app/build.rs");
 
 #[test]
 fn release_and_fast_profiles_keep_distinct_optimization_contracts() {
@@ -18,9 +19,17 @@ fn revision_tracking_is_limited_to_binary_inputs() {
         "cargo:rerun-if-env-changed=SPIKE_BUILD_GIT_DIRTY",
         "const BINARY_INPUTS:",
         "git_binary_inputs_are_dirty",
+        "root.join(path)",
     ] {
         assert!(BUILD_SCRIPT.contains(required), "missing `{required}`");
     }
     assert!(!BUILD_SCRIPT.contains("ls-files"));
     assert!(!BUILD_SCRIPT.contains("\"--git-path\", \"index\""));
+}
+
+#[test]
+fn app_uses_the_workspace_version_and_disables_core_defaults() {
+    assert!(MANIFEST.contains("[workspace.package]\nversion = \""));
+    assert!(APP_MANIFEST.contains("version.workspace = true"));
+    assert!(APP_MANIFEST.contains("spike-core = { path = \"../..\", default-features = false }"));
 }

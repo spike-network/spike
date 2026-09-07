@@ -9,14 +9,14 @@ Spike runs external reference servers in dedicated Linux CI jobs. Most suites us
 Validate the local image inventory and harness code without starting Docker:
 
 ```bash
-cargo test --features interop-tests --test interop_harness
+cargo test --package spike-app --features interop-tests --test interop_harness
 ```
 
 Run the ignored Docker smoke test. Without `SPIKE_INTEROP_ALLOW_PULL=1`, the digest-pinned image must already exist locally.
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-tests --test interop_harness \
+  cargo test --package spike-app --features interop-tests --test interop_harness \
   docker_harness_allocates_ports_captures_logs_and_cleans_up \
   -- --ignored --exact --nocapture
 ```
@@ -27,7 +27,7 @@ Run the HTTP(S) and SOCKS5(-TLS) suite against GOST `3.2.6`:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-standard-proxy --test interop_standard_proxy \
+  cargo test --package spike-app --features interop-standard-proxy --test interop_standard_proxy \
   http_and_socks5_reference_servers_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -38,7 +38,7 @@ Run the Shadowsocks suite against `shadowsocks-rust` `v1.24.0`, shadowsocks-libe
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-shadowsocks --test interop_shadowsocks \
+  cargo test --package spike-app --features interop-shadowsocks --test interop_shadowsocks \
   shadowsocks_2017_2022_and_simple_obfs_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -49,7 +49,7 @@ Run the ShadowTLS suite against the official `shadow-tls v0.2.25` image:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-shadow-tls --test interop_shadow_tls \
+  cargo test --package spike-app --features interop-shadow-tls --test interop_shadow_tls \
   shadow_tls_v2_v3_auth_and_tcp_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -60,7 +60,7 @@ Run the SSH suite against OpenSSH `10.3p1` in the digest-pinned LinuxServer imag
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-ssh --test interop_ssh \
+  cargo test --package spike-app --features interop-ssh --test interop_ssh \
   ssh_password_key_pin_reuse_idle_and_underlying_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -73,7 +73,7 @@ Run the WireGuard suite against LinuxServer WireGuard `1.0.20260223-r0-ls120`:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-wireguard --test interop_wireguard \
+  cargo test --package spike-app --features interop-wireguard --test interop_wireguard \
   wireguard_tcp_udp_dns_auth_and_underlying_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -86,7 +86,7 @@ Run the Tailscale suite against official Tailscale `v1.102.2` and Headscale `0.2
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-tailscale --test interop_tailscale \
+  cargo test --package spike-app --features interop-tailscale --test interop_tailscale \
   tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -99,7 +99,7 @@ Run the External policy suite against GOST `3.2.6`:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-external --test interop_external \
+  cargo test --package spike-app --features interop-external --test interop_external \
   external_tcp_udp_restart_and_shutdown_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -112,7 +112,7 @@ Run the Trojan suite against Trojan-Go `v0.10.6`:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-trojan --test interop_trojan \
+  cargo test --package spike-app --features interop-trojan --test interop_trojan \
   trojan_tls_udp_websocket_auth_and_certificate_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -147,12 +147,12 @@ Run the plain DNS-over-UDP and DNS-over-TCP reference suites with:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-dns --test interop_dns \
+  cargo test --package spike-app --features interop-dns --test interop_dns \
   dns_over_udp_reference_server_interoperates \
   -- --ignored --exact --nocapture
 
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-dns --test interop_dns \
+  cargo test --package spike-app --features interop-dns --test interop_dns \
   dns_over_tcp_reference_server_interoperates \
   -- --ignored --exact --nocapture
 ```
@@ -161,7 +161,7 @@ The same job runs the DoQ reference suite with:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-dns --test interop_dns \
+  cargo test --package spike-app --features interop-dns --test interop_dns \
   doq_reference_server_interoperates \
   -- --ignored --exact --nocapture
 ```
@@ -170,7 +170,7 @@ It also runs the DoH3 reference suite with:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-dns --test interop_dns \
+  cargo test --package spike-app --features interop-dns --test interop_dns \
   doh3_reference_server_interoperates \
   -- --ignored --exact --nocapture
 ```
@@ -178,7 +178,7 @@ SPIKE_INTEROP_ALLOW_PULL=1 \
 The dedicated Snell GitHub Actions job also downloads the official `snell-server v6.0.0rc` binary from the vendor URL, verifies the checked-in SHA-256 even for a cached binary, and covers all three transport modes plus TCP, UDP, `reuse=true`, and independent `udp-port`:
 
 ```bash
-cargo test --features interop-snell --test interop_snell_v6 \
+cargo test --package spike-app --features interop-snell --test interop_snell_v6 \
   snell_v6_three_modes_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -189,7 +189,7 @@ Run one suite locally by selecting its feature and ignored test, for example:
 
 ```bash
 SPIKE_INTEROP_ALLOW_PULL=1 \
-  cargo test --features interop-hysteria2 --test interop_hysteria2 \
+  cargo test --package spike-app --features interop-hysteria2 --test interop_hysteria2 \
   hysteria2_quic_tcp_udp_and_salamander_interoperate \
   -- --ignored --exact --nocapture
 ```
@@ -209,7 +209,7 @@ python3 -m pip install --disable-pip-version-check --require-hashes \
   --requirement testdata/interop/mtproto-requirements.txt
 
 SPIKE_INTEROP_TELETHON_ROOT=target/telethon-reference \
-  cargo test --features interop-mtproto --test interop_mtproto \
+  cargo test --package spike-app --features interop-mtproto --test interop_mtproto \
   mtproto_reference_client_interoperates \
   -- --ignored --exact --nocapture
 ```
@@ -266,8 +266,9 @@ Build the current binaries as the regular user before entering the privileged
 runner:
 
 ```bash
-cargo build --all-features --bin spike
-cargo test --all-features --lib --test tun_macos --test tun_route_macos --no-run
+cargo build --package spike-app --all-features --bin spike
+cargo test --package spike-core --all-features --lib --no-run
+cargo test --package spike-app --all-features --test tun_macos --test tun_route_macos --no-run
 sudo env \
   SPIKE_TEST_SPIKE_BINARY="$PWD/target/debug/spike" \
   SPIKE_MACOS_TUN_SOAK_DURATION_SECONDS=600 \
@@ -676,7 +677,7 @@ growth and a failing workload can be correlated without parsing console text.
 ## Add a reference service
 
 1. Add its exact version, target platform, and digest-pinned reference to `testdata/interop/images.json`.
-2. Build a `DockerServiceSpec` from [`tests/support/interop.rs`](../../tests/support/interop.rs). Declare each TCP/UDP container port; add environment, command arguments, or read-only config mounts as needed.
+2. Build a `DockerServiceSpec` from [`crates/spike-app/tests/support/interop.rs`](../../crates/spike-app/tests/support/interop.rs). Declare each TCP/UDP container port; add environment, command arguments, or read-only config mounts as needed.
 3. Wait for the service-specific readiness condition before exercising Spike.
 4. Keep the `DockerService` guard in scope and call `stop()` when the test needs to assert captured logs. Panic paths are still cleaned by `Drop`.
 5. Put Docker tests behind the `interop-tests` feature and mark them ignored. Run them explicitly from a dedicated Linux job; do not add registry access to the default test job.

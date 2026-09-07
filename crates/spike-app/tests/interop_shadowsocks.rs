@@ -855,7 +855,7 @@ fn compile_sip003_plugin() -> PathBuf {
     if bundled.is_file() {
         return bundled;
     }
-    let source = root.join("tests/support/sip003_passthrough.rs");
+    let source = root.join("crates/spike-app/tests/support/sip003_passthrough.rs");
     let executable = unique_temp_path("sip003-plugin", std::env::consts::EXE_EXTENSION);
     let status = Command::new("rustc")
         .args(["--edition=2024", "-o"])

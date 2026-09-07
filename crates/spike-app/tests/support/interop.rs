@@ -441,7 +441,7 @@ fn load_image_manifest() -> Result<ImageManifest> {
 pub fn manifest_dir() -> PathBuf {
     std::env::var_os("SPIKE_INTEROP_MANIFEST_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 pub fn spike_binary() -> PathBuf {

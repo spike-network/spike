@@ -78,6 +78,12 @@ use neither capability may omit QuickJS, jaq, and their transitive dependencies 
 `cargo build --locked --release --no-default-features`. A profile that configures `[Script]` or a
 jq body rewrite is rejected explicitly by such a build.
 
+The `spike-app` package owns the CLI, `crates/spike-app/build.rs`, and embedded UI assets;
+`spike-core` and `spike-profile` are standalone libraries and can be built or tested without
+Node/npm (`cargo build -p spike-core --lib`, `cargo test -p spike-profile`). Library callers that
+enable the dashboard provide their static payloads with `run_with_dashboard_assets`; `run` remains
+the compatibility wrapper for callers that do not embed application assets.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |
@@ -179,12 +185,12 @@ Review [feature scope](docs/reference/feature-scope.md), [systemd hardening](doc
 
 ```bash
 cargo fmt --all -- --check
-cargo check --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo nextest run --profile ci --all-features
-cargo test --doc
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --profile ci --all-features
+cargo test --workspace --doc --all-features
 ```
 
-Use `cargo test --all-targets --all-features` when `cargo-nextest` is unavailable. Ordinary tests do not require public network access or real proxy credentials. Reference interoperability, privileged Linux capture, and soak suites are opt-in and documented separately.
+Use `cargo test --workspace --all-targets --all-features` when `cargo-nextest` is unavailable. Ordinary tests do not require public network access or real proxy credentials. Reference interoperability, privileged Linux capture, and soak suites are opt-in and documented separately.
 
 The regular CI and interoperability workflows are intentionally manual. Tag-driven release validation remains automatic for canonical `v*` tags.

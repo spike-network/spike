@@ -58,7 +58,7 @@ jobs:
 
       - name: Guard large-rule routing performance
         run: >-
-          cargo test --locked --release --features bench-internals
+          cargo test --locked --package spike-core --release --features bench-internals
           --test router_performance -- --ignored --exact
           router_performance_baseline --nocapture
 
@@ -68,7 +68,7 @@ jobs:
       - name: Verify deterministic release packaging
         shell: bash
         run: |
-          cargo build --locked --release
+          cargo build --locked --package spike-app --release
           release_root="${RUNNER_TEMP:?}/spike-release-contract"
           first="${release_root}/first"
           second="${release_root}/second"
@@ -76,7 +76,7 @@ jobs:
           install -d "${first}" "${second}" "${extracted}"
 
           metadata="$(cargo metadata --locked --no-deps --format-version 1)"
-          version="$(jq -er '.packages[] | select(.name == "spike-core") | .version' <<< "${metadata}")"
+          version="$(jq -er '.packages[] | select(.name == "spike-app") | .version' <<< "${metadata}")"
           commit="$(git rev-parse HEAD)"
           source_date_epoch="$(git show --no-patch --format=%ct "${commit}")"
           target="x86_64-unknown-linux-gnu"
@@ -143,7 +143,7 @@ jobs:
       - name: Compile capture runtime and selected tests
         shell: bash
         run: |
-          cargo build --locked --bin spike
+          cargo build --locked --package spike-app --bin spike
           test -x "${GITHUB_WORKSPACE}/target/debug/spike"
           printf 'SPIKE_TEST_SPIKE_BINARY=%s\n' \
             "${GITHUB_WORKSPACE}/target/debug/spike" >> "${GITHUB_ENV}"
@@ -169,7 +169,7 @@ jobs:
               exit 1
               ;;
           esac
-          cargo test --locked --no-run --message-format=json "${test_args[@]}" \
+          cargo test --locked --package spike-app --no-run --message-format=json "${test_args[@]}" \
             > "${artifact_json}"
 
           export_test_binary() {
@@ -331,7 +331,7 @@ jobs:
         run: rustup default 1.98.0
 
       - name: Build release binary
-        run: cargo build --locked --release
+        run: cargo build --locked --package spike-app --release
 
       - name: Install systemd packaging in the runner
         run: |

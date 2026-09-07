@@ -23,8 +23,8 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
         WORKFLOW.matches(". scripts/ci-ensure-rustup.sh").count(),
         WORKFLOW.matches("rustup toolchain install").count()
     );
-    assert!(WORKFLOW.contains("cargo build --locked --release --target"));
-    assert!(WORKFLOW.contains("cargo zigbuild --locked --release --target"));
+    assert!(WORKFLOW.contains("cargo build --locked --package spike-app --release --target"));
+    assert!(WORKFLOW.contains("cargo zigbuild --locked --package spike-app --release --target"));
     assert!(WORKFLOW.contains("actual_version=\"$(qemu-aarch64 \"${binary}\" --version)\""));
     assert!(WORKFLOW.contains("test \"${actual_version}\" = \"spike ${RELEASE_VERSION}"));
     assert!(WORKFLOW.contains("readelf --program-headers"));

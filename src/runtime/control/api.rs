@@ -13,7 +13,7 @@ const MAX_GROUP_TEST_TASK_LIMIT: usize = 100;
 struct ControlApiState {
     plane: Arc<ControlPlane>,
     password: Option<Arc<str>>,
-    web_dashboard: bool,
+    dashboard_assets: Option<DashboardAssets>,
     require_local_host: bool,
 }
 
@@ -21,18 +21,19 @@ pub async fn serve_control_api(
     plane: Arc<ControlPlane>,
     addr: std::net::SocketAddr,
     password: Option<String>,
-    web_dashboard: bool,
     connection_permits: Arc<Semaphore>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    dashboard_assets: Option<DashboardAssets>,
 ) -> Result<()> {
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind(addr).await?;
     let require_local_host = password.is_none();
+    let web_dashboard = dashboard_assets.is_some();
     let state = ControlApiState {
         plane,
         password: password.map(Arc::from),
-        web_dashboard,
+        dashboard_assets,
         require_local_host,
     };
     let app = control_router(state.clone());
@@ -77,13 +78,14 @@ pub async fn serve_control_api_unix(
     path: std::path::PathBuf,
     mode: u32,
     password: Option<String>,
-    web_dashboard: bool,
     connection_permits: Arc<Semaphore>,
+    dashboard_assets: Option<DashboardAssets>,
 ) -> Result<()> {
+    let web_dashboard = dashboard_assets.is_some();
     let state = ControlApiState {
         plane,
         password: password.map(Arc::from),
-        web_dashboard,
+        dashboard_assets,
         require_local_host: false,
     };
     let app = control_router(state.clone());
@@ -426,7 +428,7 @@ async fn control_guard(
         // browser navigation cannot carry an Authorization header); every API
         // call inside the page still does. The connection secret is entered in
         // the UI and stored in localStorage, matching the spike-web design.
-        let is_ui_request = state.web_dashboard
+        let is_ui_request = state.dashboard_assets.is_some()
             && request.method() == Method::GET
             && (request.uri().path() == "/" || request.uri().path().starts_with("/assets/"));
         if !is_ui_request {
@@ -634,10 +636,9 @@ fn parse_retest_active(value: &Value) -> Result<bool, &'static str> {
 }
 
 async fn control_root(State(state): State<ControlApiState>) -> Response {
-    if state.web_dashboard {
-        crate::embedded::ui::serve_index()
-    } else {
-        control_status(State(state)).await
+    match state.dashboard_assets {
+        Some(assets) => assets.serve_index(),
+        None => control_status(State(state)).await,
     }
 }
 
@@ -646,10 +647,10 @@ async fn control_ui_asset(
     AxumPath(name): AxumPath<String>,
     State(state): State<ControlApiState>,
 ) -> Response {
-    if !state.web_dashboard {
-        return control_not_found().await;
-    }
-    match crate::embedded::ui::serve_asset(&name) {
+    match state
+        .dashboard_assets
+        .and_then(|assets| assets.serve_asset(&name))
+    {
         Some(response) => response,
         None => control_not_found().await,
     }

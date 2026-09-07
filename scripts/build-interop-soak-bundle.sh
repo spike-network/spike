@@ -53,6 +53,7 @@ build_args=(
     build
     --release
     --manifest-path "${manifest}"
+    --package spike-app
     --features "${features}"
     --bin spike
     --message-format json-render-diagnostics
@@ -87,7 +88,7 @@ if [[ ",${tests_csv}," == *,interop_shadowsocks,* ]]; then
         --volume "${source_root}:/source:ro" \
         --volume "${auxiliary_root}:/output" \
         "${builder_image}" \
-        bash -lc 'rustc --edition=2024 -O -o /output/sip003-passthrough /source/tests/support/sip003_passthrough.rs'
+        bash -lc 'rustc --edition=2024 -O -o /output/sip003-passthrough /source/crates/spike-app/tests/support/sip003_passthrough.rs'
 fi
 if [[ ",${tests_csv}," == *,interop_h2_connect_udp,* ]]; then
     docker run --rm --platform linux/amd64 \

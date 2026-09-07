@@ -10,13 +10,13 @@ provider-refresh = { max-threads = 1 }
 runtime-boundaries = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "binary_id(spike-core::control_ui)"
+filter = "binary_id(spike-app::control_ui)"
 test-group = "control-ui"
 
 [[profile.default.overrides]]
-filter = "binary_id(spike-core::provider_refresh)"
+filter = "binary_id(spike-app::provider_refresh)"
 test-group = "provider-refresh"
 
 [[profile.default.overrides]]
-filter = "binary_id(spike-core::runtime_boundaries)"
+filter = "binary_id(spike-app::runtime_boundaries)"
 test-group = "runtime-boundaries"
