@@ -48,13 +48,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Run tests in parallel
-        run: cargo nextest run --profile ci --all-features
+        run: cargo nextest run --workspace --profile ci --all-features
 
       - name: Run documentation tests
-        run: cargo test --doc
+        run: cargo test --workspace --doc --all-features
 
       - name: Guard large-rule routing performance
         run: >-
@@ -63,7 +63,7 @@ jobs:
           router_performance_baseline --nocapture
 
       - name: Check release build
-        run: cargo check --release --all-targets --all-features
+        run: cargo check --workspace --release --all-targets --all-features
 
       - name: Verify deterministic release packaging
         shell: bash

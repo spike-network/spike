@@ -1,4 +1,4 @@
-use spike_core::profile::{ExpandOptions, ParseOptions, expand_profile_rules, parse_str};
+use spike_profile::profile::{ExpandOptions, ParseOptions, expand_profile_rules, parse_str};
 use std::fs;
 
 #[test]

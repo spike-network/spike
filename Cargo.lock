@@ -3902,6 +3902,7 @@ dependencies = [
  "anyhow",
  "fancy-regex",
  "http",
+ "pretty_assertions",
  "rand",
  "serde",
  "thiserror",

@@ -17,3 +17,15 @@ fn actions_pin_node_26() {
         assert!(workflow.contains("node-version: 26"));
     }
 }
+
+#[test]
+fn general_ci_commands_select_every_workspace_package() {
+    for required in [
+        "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+        "cargo nextest run --workspace --profile ci --all-features",
+        "cargo test --workspace --doc --all-features",
+        "cargo check --workspace --release --all-targets --all-features",
+    ] {
+        assert!(CI.contains(required), "CI is missing `{required}`");
+    }
+}
