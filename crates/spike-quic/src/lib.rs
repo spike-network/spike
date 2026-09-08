@@ -4,6 +4,7 @@ pub mod brutal;
 pub mod connect_udp;
 pub mod ecn_udp;
 pub mod gecko;
+pub mod h3_connect;
 pub mod hysteria2;
 pub mod port_hopping;
 pub mod proxy_headers;

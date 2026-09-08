@@ -3975,6 +3975,7 @@ name = "spike-quic"
 version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
+ "base64",
  "blake2 0.10.6",
  "blake3",
  "bytes",
@@ -3985,9 +3986,13 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "spike-transport",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

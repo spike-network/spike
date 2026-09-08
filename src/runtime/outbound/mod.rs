@@ -36,7 +36,7 @@ use crate::runtime::outbound::vmess::VmessSecurity;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::PolicyDatagram;
 pub(crate) use crate::runtime::transport::socket::{
-    MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std,
+    MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket,
 };
 use crate::runtime::transport::socket::{
     connect_candidates, interleave_families_limited, order_dial_candidates,

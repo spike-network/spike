@@ -128,10 +128,10 @@ runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
 crate independently.
 
 `spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
-obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2/TUIC
-drivers. Core retains resolver installation, policy selection, runtime scope,
-and metric registries; H3 remains for later extraction. Run `cargo test -p
-spike-quic` to test the QUIC crate independently.
+obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2,
+TUIC, and HTTP/3 CONNECT drivers. Core retains resolver installation, policy
+selection, runtime scope, metric registries, and DNS request ownership. Run
+`cargo test -p spike-quic` to test the QUIC crate independently.
 
 ## Deploy
 
