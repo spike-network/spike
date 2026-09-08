@@ -21,6 +21,7 @@ members = [
   "crates/spike-snell",
   "crates/spike-trojan",
   "crates/spike-anytls",
+  "crates/spike-quic",
   "crates/spike-app",
 ]
 default-members = [
@@ -34,6 +35,7 @@ default-members = [
   "crates/spike-snell",
   "crates/spike-trojan",
   "crates/spike-anytls",
+  "crates/spike-quic",
   "crates/spike-app",
 ]
 resolver = "3"
@@ -80,6 +82,7 @@ spike-vmess = { path = "crates/spike-vmess" }
 spike-snell = { path = "crates/spike-snell" }
 spike-trojan = { path = "crates/spike-trojan" }
 spike-anytls = { path = "crates/spike-anytls" }
+spike-quic = { path = "crates/spike-quic" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -156,12 +159,10 @@ rcgen = { version = "0.14", default-features = false, features = [
   "x509-parser",
 ] }
 hmac = "0.13"
-blake2 = "0.10"
 h2 = "0.4"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 http-body-util = "0.1"
-quinn-proto = { version = "0.11", default-features = false }
 maxminddb = "0.30"
 p12-keystore = "0.3.1"
 arc-swap = "1"
@@ -198,6 +199,7 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43
 criterion = "0.8"
 spike-snell = { path = "crates/spike-snell", features = ["test-support"] }
 spike-anytls = { path = "crates/spike-anytls", features = ["test-support"] }
+spike-quic = { path = "crates/spike-quic", features = ["test-support"] }
 spike-transport = { path = "crates/spike-transport", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 

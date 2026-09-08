@@ -126,6 +126,11 @@ framing, backpressure, and UoT packet codec. Its only workspace dependency is
 runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
 crate independently.
 
+`spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
+obfuscation, port hopping, and CONNECT-UDP framing helpers. QUIC protocol
+drivers and physical dialing remain in core. Run `cargo test -p spike-quic` to
+test the shared crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

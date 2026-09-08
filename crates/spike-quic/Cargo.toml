@@ -1,0 +1,29 @@
+[package]
+name = "spike-quic"
+publish = false
+version.workspace = true
+edition = "2024"
+description = "Shared QUIC session, UDP, and wire helpers for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+blake2 = "0.10"
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = [
+  "runtime-tokio",
+  "rustls",
+  "ring",
+] }
+quinn-proto = { version = "0.11", default-features = false }
+rand = "0.10"
+spike-transport = { path = "../spike-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

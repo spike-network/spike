@@ -91,11 +91,21 @@ static SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2Session>> = OnceLo
 static UDP_SESSION_CACHE: OnceLock<SessionCache<Hy2SessionKey, Hy2UdpSession>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2Session> {
-    SESSION_CACHE.get_or_init(|| SessionCache::new("hysteria2-tcp", MAX_CACHED_SESSIONS))
+    SESSION_CACHE.get_or_init(|| {
+        SessionCache::new(
+            MAX_CACHED_SESSIONS,
+            super::pool_metrics::telemetry("hysteria2-tcp"),
+        )
+    })
 }
 
 fn udp_session_cache() -> &'static SessionCache<Hy2SessionKey, Hy2UdpSession> {
-    UDP_SESSION_CACHE.get_or_init(|| SessionCache::new("hysteria2-udp", MAX_CACHED_SESSIONS))
+    UDP_SESSION_CACHE.get_or_init(|| {
+        SessionCache::new(
+            MAX_CACHED_SESSIONS,
+            super::pool_metrics::telemetry("hysteria2-udp"),
+        )
+    })
 }
 
 /// Drop cached sessions whose runtime scope starts with `prefix`.

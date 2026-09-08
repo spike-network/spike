@@ -129,7 +129,12 @@ struct H3SessionPool {
 static SESSION_CACHE: OnceLock<SessionCache<H3SessionKey, H3SessionPool>> = OnceLock::new();
 
 fn session_cache() -> &'static SessionCache<H3SessionKey, H3SessionPool> {
-    SESSION_CACHE.get_or_init(|| SessionCache::new("h3-connect", MAX_CACHED_SESSIONS))
+    SESSION_CACHE.get_or_init(|| {
+        SessionCache::new(
+            MAX_CACHED_SESSIONS,
+            super::pool_metrics::telemetry("h3-connect"),
+        )
+    })
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {

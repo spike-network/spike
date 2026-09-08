@@ -185,8 +185,14 @@ impl DnsResolver {
             http: arc_swap::ArcSwap::from_pointee(http),
             tcp_pool: PlainTcpPool::default(),
             dot_pool: DotPool::default(),
-            doq_pool: SessionCache::new("dns-doq", DOQ_POOL_CAPACITY),
-            doh3_pool: SessionCache::new("dns-doh3", DOH3_POOL_CAPACITY),
+            doq_pool: SessionCache::new(
+                DOQ_POOL_CAPACITY,
+                crate::runtime::outbound::pool_metrics::telemetry("dns-doq"),
+            ),
+            doh3_pool: SessionCache::new(
+                DOH3_POOL_CAPACITY,
+                crate::runtime::outbound::pool_metrics::telemetry("dns-doh3"),
+            ),
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,

@@ -1,0 +1,11 @@
+//! Shared QUIC session, datagram, obfuscation, and HTTP capsule helpers.
+
+pub mod brutal;
+pub mod connect_udp;
+pub mod ecn_udp;
+pub mod gecko;
+pub mod port_hopping;
+pub mod proxy_headers;
+pub mod quinn_datagram;
+pub mod salamander;
+pub mod session;

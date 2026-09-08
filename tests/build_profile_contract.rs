@@ -109,3 +109,14 @@ fn revision_tracking_includes_extracted_anytls_crate_sources() {
         );
     }
 }
+
+#[test]
+fn revision_tracking_includes_extracted_quic_crate_sources() {
+    for input in ["crates/spike-quic/Cargo.toml", "crates/spike-quic/src"] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+}
