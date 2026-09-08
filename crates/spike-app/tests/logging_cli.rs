@@ -1,13 +1,19 @@
 //! End-to-end contract for selectable text/JSON runtime logging.
 
 use serde_json::Value;
+use spike_control_client::ControlApiClient;
+use spike_control_types::ControlReadiness;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
 const AUTH_SECRET: &str = "secret";
@@ -17,15 +23,37 @@ struct OriginServer {
     address: SocketAddr,
     request: Receiver<String>,
     thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl OriginServer {
     fn start() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let (sender, request) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            // Allow all three bounded runtime startup attempts before the request.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "origin did not receive a connection"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("origin accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -52,6 +80,7 @@ impl OriginServer {
             address,
             request,
             thread: Some(thread),
+            stop,
         }
     }
 
@@ -64,6 +93,7 @@ impl OriginServer {
 
 impl Drop for OriginServer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -74,6 +104,7 @@ struct LoggedRuntime {
     child: Option<Child>,
     profile: PathBuf,
     mixed_address: SocketAddr,
+    startup_attempts: usize,
 }
 
 impl LoggedRuntime {
@@ -92,9 +123,17 @@ impl LoggedRuntime {
         cli_log_level: Option<(&str, &str)>,
         rust_log: Option<&str>,
     ) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mixed_address = listener.local_addr().unwrap();
-        drop(listener);
+        Self::start_with_first_address(format, loglevel, group, cli_log_level, rust_log, None)
+    }
+
+    fn start_with_first_address(
+        format: Option<&str>,
+        loglevel: &str,
+        group: &str,
+        cli_log_level: Option<(&str, &str)>,
+        rust_log: Option<&str>,
+        first_address: Option<SocketAddr>,
+    ) -> Self {
         let profile = std::env::temp_dir().join(format!(
             "spike-logging-cli-{}-{}.conf",
             std::process::id(),
@@ -112,53 +151,108 @@ impl LoggedRuntime {
             ),
         )
         .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command.args([
-            "run",
-            "--file",
-            profile.to_str().unwrap(),
-            "--listen",
-            "127.0.0.1",
-            "--mixed-port",
-            &mixed_address.port().to_string(),
-            "--proxy-auth",
-            &format!("user:{AUTH_SECRET}"),
-        ]);
-        if let Some(format) = format {
-            command.args(["--log-format", format]);
-        }
-        if let Some((flag, level)) = cli_log_level {
-            command.args([flag, level]);
-        }
-        match rust_log {
-            Some(filter) => {
-                command.env("RUST_LOG", filter);
-            }
-            None => {
-                command.env_remove("RUST_LOG");
-            }
-        }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let profile = profile.canonicalize().unwrap();
         let mut runtime = Self {
-            child: Some(child),
-            profile,
-            mixed_address,
+            child: None,
+            profile: profile.clone(),
+            mixed_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            startup_attempts: 0,
         };
-        for _ in 0..200 {
-            if TcpStream::connect(mixed_address).is_ok() {
-                return runtime;
+        for attempt in 1..=3 {
+            // Hold both reservations until the command is ready to spawn.
+            let mixed_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mixed_address = if attempt == 1 {
+                first_address.unwrap_or_else(|| mixed_reservation.local_addr().unwrap())
+            } else {
+                mixed_reservation.local_addr().unwrap()
+            };
+            let api_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let api_address = api_reservation.local_addr().unwrap();
+            let client = ControlApiClient::new(
+                &format!("http://{api_address}"),
+                None,
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+            command.args([
+                "run",
+                "--file",
+                profile.to_str().unwrap(),
+                "--listen",
+                "127.0.0.1",
+                "--mixed-port",
+                &mixed_address.port().to_string(),
+                "--api-port",
+                &api_address.port().to_string(),
+                "--proxy-auth",
+                &format!("user:{AUTH_SECRET}"),
+            ]);
+            if let Some(format) = format {
+                command.args(["--log-format", format]);
             }
-            if let Some(status) = runtime.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("Spike exited before proxy startup: {status}");
+            if let Some((flag, level)) = cli_log_level {
+                command.args([flag, level]);
             }
-            std::thread::sleep(Duration::from_millis(25));
+            match rust_log {
+                Some(filter) => {
+                    command.env("RUST_LOG", filter);
+                }
+                None => {
+                    command.env_remove("RUST_LOG");
+                }
+            }
+
+            drop(mixed_reservation);
+            drop(api_reservation);
+            runtime.child = Some(
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            runtime.mixed_address = mixed_address;
+            runtime.startup_attempts = attempt;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if runtime
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                if client
+                    .status()
+                    .is_ok_and(|status| status.profile == profile.to_string_lossy())
+                    && client
+                        .get_json::<ControlReadiness>("/ready")
+                        .is_ok_and(|ready| ready.ok)
+                    && runtime
+                        .child
+                        .as_mut()
+                        .unwrap()
+                        .try_wait()
+                        .unwrap()
+                        .is_none()
+                {
+                    return runtime;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let logs = runtime.stop();
+            let bind_conflict = logs.contains("bind ") && logs.contains("Address already in use");
+            assert!(
+                bind_conflict && attempt < 3,
+                "Spike startup failed on attempt {attempt}: {logs}"
+            );
         }
-        panic!("Spike proxy on {mixed_address} did not become ready");
+        unreachable!("the final startup attempt either succeeds or reports its logs")
     }
 
     fn request(&self, origin: SocketAddr) {
@@ -229,8 +323,12 @@ impl LoggedRuntime {
     }
 
     fn finish(mut self) -> String {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> String {
         let mut child = self.child.take().unwrap();
-        child.kill().unwrap();
+        let _ = child.kill();
         let output = child.wait_with_output().unwrap();
         let mut logs = String::from_utf8(output.stdout).unwrap();
         logs.push_str(&String::from_utf8(output.stderr).unwrap());
@@ -246,6 +344,50 @@ impl Drop for LoggedRuntime {
         }
         let _ = std::fs::remove_file(&self.profile);
     }
+}
+
+#[test]
+fn occupied_candidate_does_not_mistake_another_runtime_for_its_child() {
+    let other = LoggedRuntime::start(None, "info");
+    let runtime = LoggedRuntime::start_with_first_address(
+        None,
+        "info",
+        "ROUTE",
+        None,
+        None,
+        Some(other.mixed_address),
+    );
+    assert_ne!(runtime.mixed_address, other.mixed_address);
+    assert!(runtime.startup_attempts >= 2);
+    let origin = OriginServer::start();
+    runtime.request(origin.address);
+    origin.finish();
+    assert!(runtime.finish().contains("HTTP request"));
+    assert!(!other.finish().contains("HTTP request"));
+}
+
+#[test]
+#[should_panic(expected = "Spike startup failed on attempt 1:")]
+fn non_bind_startup_failure_is_not_retried() {
+    LoggedRuntime::start_with_options(
+        None,
+        "info",
+        "ROUTE",
+        Some(("--log-level", "invalid-level")),
+        None,
+    );
+}
+
+#[test]
+fn unused_origin_can_be_dropped_without_waiting_for_a_request() {
+    let (finished, completion) = mpsc::channel();
+    let origin = OriginServer::start();
+    let cleanup = std::thread::spawn(move || {
+        drop(origin);
+        finished.send(()).unwrap();
+    });
+    completion.recv_timeout(Duration::from_secs(2)).unwrap();
+    cleanup.join().unwrap();
 }
 
 #[test]
