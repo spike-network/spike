@@ -33,7 +33,7 @@ use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
     Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,
 };
-use crate::runtime::outbound::tuic::{TuicConfig, TuicUdpLease};
+use crate::runtime::outbound::tuic::{TuicConfig, connect_tuic_udp, connect_tuic_udp_over_policy};
 use crate::runtime::outbound::{DialOptions, Outbound};
 use crate::runtime::policy::LeafPolicy;
 use crate::runtime::router::classify_udp_protocol;

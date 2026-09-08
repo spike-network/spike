@@ -2426,9 +2426,9 @@ async fn session_tuic(
 ) -> Result<()> {
     let mut conn = match underlying {
         Some(underlying) => {
-            TuicUdpLease::connect_over_policy(&cfg, opts, &reuse_scope, underlying).await?
+            connect_tuic_udp_over_policy(&cfg, opts, &reuse_scope, underlying).await?
         }
-        None => TuicUdpLease::connect(&cfg, opts, &reuse_scope).await?,
+        None => connect_tuic_udp(&cfg, opts, &reuse_scope).await?,
     };
     loop {
         tokio::select! {

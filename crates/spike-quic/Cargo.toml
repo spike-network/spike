@@ -13,6 +13,7 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
+blake3 = "1"
 blake2 = "0.10"
 bytes = "1"
 hex = "0.4"

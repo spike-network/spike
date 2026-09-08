@@ -3976,6 +3976,7 @@ version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "blake2 0.10.6",
+ "blake3",
  "bytes",
  "h3",
  "h3-quinn",

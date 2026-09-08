@@ -11,3 +11,4 @@ pub mod quinn_datagram;
 pub mod resolver;
 pub mod salamander;
 pub mod session;
+pub mod tuic;

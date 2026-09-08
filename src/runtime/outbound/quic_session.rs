@@ -1,1 +1,1 @@
-pub(crate) use spike_quic::session::{SessionCache, SessionCell};
+pub(crate) use spike_quic::session::SessionCache;
