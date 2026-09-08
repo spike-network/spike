@@ -105,6 +105,11 @@ UDP sessions. Its only workspace dependency is `spike-transport`; core retains
 physical dialing, simple-obfs orchestration, and compatibility reexports. Run
 `cargo test -p spike-shadowsocks` to test the protocol crate independently.
 
+`spike-vmess` owns VMess framing, cryptography, and stream state machines. Its
+only workspace dependency is `spike-transport`; core retains physical dialing,
+TLS/WebSocket wrapping, and UDP orchestration. Run `cargo test -p spike-vmess`
+to test the protocol crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

@@ -65,3 +65,14 @@ fn revision_tracking_includes_extracted_shadowsocks_crate_sources() {
         );
     }
 }
+
+#[test]
+fn revision_tracking_includes_extracted_vmess_crate_sources() {
+    for input in ["crates/spike-vmess/Cargo.toml", "crates/spike-vmess/src"] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+}

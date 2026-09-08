@@ -17,6 +17,7 @@ members = [
   "crates/spike-control-client",
   "crates/spike-transport",
   "crates/spike-shadowsocks",
+  "crates/spike-vmess",
   "crates/spike-app",
 ]
 default-members = [
@@ -26,6 +27,7 @@ default-members = [
   "crates/spike-control-client",
   "crates/spike-transport",
   "crates/spike-shadowsocks",
+  "crates/spike-vmess",
   "crates/spike-app",
 ]
 resolver = "3"
@@ -36,7 +38,10 @@ version = "0.1.0-beta.3"
 [features]
 default = ["jq-rewrite", "scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
-bench-internals = ["spike-shadowsocks/bench-internals"]
+bench-internals = [
+  "spike-shadowsocks/bench-internals",
+  "spike-vmess/bench-internals",
+]
 jq-rewrite = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std"]
 scripting = ["dep:rquickjs"]
 interop-tests = []
@@ -65,6 +70,7 @@ spike-control-types = { path = "crates/spike-control-types" }
 spike-control-client = { path = "crates/spike-control-client" }
 spike-transport = { path = "crates/spike-transport" }
 spike-shadowsocks = { path = "crates/spike-shadowsocks" }
+spike-vmess = { path = "crates/spike-vmess" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -91,7 +97,6 @@ tower-http = { version = "0.7", features = ["cors", "limit", "timeout"] }
 aes-gcm = { version = "0.11", features = ["aes"] }
 chacha20poly1305 = "0.11"
 sha1 = "0.11"
-md-5 = "0.11"
 rand = "0.10"
 # Trojan TLS
 tokio-rustls = { version = "0.26", default-features = false, features = [
@@ -146,7 +151,6 @@ rcgen = { version = "0.14", default-features = false, features = [
   "ring",
   "x509-parser",
 ] }
-crc32fast = "1"
 hmac = "0.13"
 blake2 = "0.10"
 h2 = "0.4"

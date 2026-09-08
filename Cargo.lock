@@ -3885,7 +3885,6 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "chrono",
  "cipher 0.5.2",
- "crc32fast",
  "criterion",
  "croner",
  "ctr",
@@ -3910,7 +3909,6 @@ dependencies = [
  "jaq-std",
  "libc",
  "maxminddb",
- "md-5",
  "notify",
  "p12-keystore",
  "quinn",
@@ -3934,6 +3932,7 @@ dependencies = [
  "spike-profile",
  "spike-shadowsocks",
  "spike-transport",
+ "spike-vmess",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -3997,6 +3996,24 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+]
+
+[[package]]
+name = "spike-vmess"
+version = "0.1.0-beta.3"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "chacha20poly1305 0.11.0",
+ "crc32fast",
+ "hex",
+ "hmac 0.13.0",
+ "md-5",
+ "rand",
+ "sha2",
+ "spike-transport",
+ "tokio",
 ]
 
 [[package]]
