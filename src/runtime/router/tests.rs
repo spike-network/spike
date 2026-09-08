@@ -1,6 +1,118 @@
 use super::*;
 use crate::profile::{ParseOptions, parse_str};
+use crate::runtime::dns::DnsResolver;
+use crate::runtime::geoip::GeoDb;
 
+#[test]
+fn compilation_preserves_expanded_indices_without_runtime_services() {
+    use crate::profile::{ExpandedRule, parse_rule_line};
+
+    let expanded = [
+        "FINAL,OLD",
+        "DOMAIN,blocked.example.test,REJECT,pre-matching",
+        "DOMAIN,hit.example.test,DOMAIN_POLICY",
+        "IP-CIDR,203.0.113.0/24,NO_RESOLVE,no-resolve",
+        "IP-CIDR,203.0.113.0/24,RESOLVING",
+        "FINAL,FALLBACK",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, text)| ExpandedRule {
+        rule: parse_rule_line(text).unwrap(),
+        origin: "prepared fixture".into(),
+        line: Some(100 + index),
+        file: Some(PathBuf::from("unavailable-source.list")),
+    })
+    .collect();
+    let compiled = CompiledRules::from_expanded_rules(expanded, HashMap::new());
+
+    assert_eq!(compiled.rules.len(), 6);
+    assert_eq!(compiled.pre_matching_rules, [1]);
+    assert_eq!(compiled.unindexed_rules, [0, 5]);
+    assert_eq!(compiled.first_resolving_cidr_rule, Some(4));
+    assert_eq!(compiled.domain_index_hit("blocked.example.test"), None);
+    assert_eq!(compiled.domain_index_hit("hit.example.test"), Some(2));
+    let ip = Some("203.0.113.7".parse().unwrap());
+    assert_eq!(compiled.indexed_hit("miss.example.test", ip, 0), Some(3));
+    assert_eq!(compiled.indexed_hit("miss.example.test", ip, 4), Some(4));
+
+    let first = Router::from_compiled(compiled.clone());
+    let second = Router::from_compiled(compiled);
+    first.set_outbound_mode(OutboundMode::Direct, None);
+    let detail = second.match_detail(&RequestMeta::default(), None);
+    assert_eq!(detail.rule_index, Some(5));
+    assert_eq!(detail.policy, "FALLBACK");
+    assert_eq!(first.outbound_mode().0, OutboundMode::Direct);
+    assert_eq!(second.outbound_mode().0, OutboundMode::Rule);
+}
+
+#[tokio::test]
+async fn prepared_resources_survive_source_removal_before_compilation() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-router-prepared-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("rules.list"), "DOMAIN,prepared.example.test\n").unwrap();
+    let profile = parse_str(
+        "[Rule]\nRULE-SET,rules.list,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let result = resources::load(
+        &profile,
+        root.clone(),
+        RemoteCacheOptions::default(),
+        Duration::from_secs(60),
+        &remote_cache::RemoteFetchPolicy::default(),
+    )
+    .await;
+    std::fs::remove_dir_all(root).unwrap();
+    let (report, remote_texts, loaded) = result.unwrap();
+    assert!(remote_texts.is_empty());
+    assert_eq!(loaded, 0);
+    let router = Router::from_expand_report(report, &profile);
+    let detail = router.match_detail(
+        &RequestMeta {
+            host: "prepared.example.test".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(detail.policy, "REJECT");
+    assert_eq!(detail.rule_index, Some(0));
+}
+
+#[tokio::test]
+async fn resource_preparation_rejects_invalid_expanded_early_rules() {
+    let profile = parse_str(
+        "[Ruleset Early]\nPROTOCOL,TCP\n[Rule]\nRULE-SET,Early,REJECT,pre-matching\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = resources::load(
+        &profile,
+        PathBuf::from("."),
+        RemoteCacheOptions::default(),
+        Duration::from_secs(60),
+        &remote_cache::RemoteFetchPolicy::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid expanded pre-matching rules")
+    );
+    assert!(error.to_string().contains("PROTOCOL"));
+}
 fn router(conf: &str) -> Router {
     let profile = parse_str(
         conf,
@@ -1106,7 +1218,7 @@ FINAL,DIRECT
     let ctx = MatchCtx::new(
         &meta,
         None,
-        &r.scripts,
+        &r.compiled.scripts,
         r.current_script_runtime(),
         meta.ip,
         &host,
@@ -2113,8 +2225,8 @@ fn large_cidr_table_skips_nonmatching_exact_rules() {
     config.push_str("FINAL,FALLBACK\n");
     let router = router(&config);
 
-    assert_eq!(router.rules.len(), cidr_count + 2);
-    assert_eq!(router.unindexed_rules, [0, cidr_count + 1]);
+    assert_eq!(router.compiled.rules.len(), cidr_count + 2);
+    assert_eq!(router.compiled.unindexed_rules, [0, cidr_count + 1]);
     let address = format!("2001:db8:0:{:x}::1", cidr_count - 1)
         .parse::<IpAddr>()
         .unwrap();
@@ -2205,8 +2317,8 @@ fn large_domain_table_scans_only_non_indexed_candidates() {
     config.push_str("FINAL,FALLBACK\n");
     let router = router(&config);
 
-    assert_eq!(router.rules.len(), domain_count + 2);
-    assert_eq!(router.unindexed_rules, [0, domain_count + 1]);
+    assert_eq!(router.compiled.rules.len(), domain_count + 2);
+    assert_eq!(router.compiled.unindexed_rules, [0, domain_count + 1]);
     let early = router.match_detail(
         &RequestMeta {
             host: format!("host-{}.example.test", domain_count - 1),
