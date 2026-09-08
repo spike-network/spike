@@ -19,6 +19,7 @@ members = [
   "crates/spike-shadowsocks",
   "crates/spike-vmess",
   "crates/spike-snell",
+  "crates/spike-trojan",
   "crates/spike-app",
 ]
 default-members = [
@@ -30,6 +31,7 @@ default-members = [
   "crates/spike-shadowsocks",
   "crates/spike-vmess",
   "crates/spike-snell",
+  "crates/spike-trojan",
   "crates/spike-app",
 ]
 resolver = "3"
@@ -74,6 +76,7 @@ spike-transport = { path = "crates/spike-transport" }
 spike-shadowsocks = { path = "crates/spike-shadowsocks" }
 spike-vmess = { path = "crates/spike-vmess" }
 spike-snell = { path = "crates/spike-snell" }
+spike-trojan = { path = "crates/spike-trojan" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"

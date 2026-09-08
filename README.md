@@ -115,6 +115,11 @@ workspace dependency is `spike-transport`; core retains physical dialing,
 obfuscation wrapping, and v6 connection reuse. Run `cargo test -p spike-snell`
 to test the protocol crate independently.
 
+`spike-trojan` owns Trojan authentication, framing, and UDP packet codec. Its
+only workspace dependency is `spike-transport`; core retains physical dialing,
+TLS/WebSocket wrapping, and UDP orchestration. Run `cargo test -p spike-trojan`
+to test the protocol crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

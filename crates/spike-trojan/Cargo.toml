@@ -1,0 +1,19 @@
+[package]
+name = "spike-trojan"
+publish = false
+version.workspace = true
+edition = "2024"
+description = "Trojan framing and UDP association for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+sha2 = "0.11"
+spike-transport = { path = "../spike-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

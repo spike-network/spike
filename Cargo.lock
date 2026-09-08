@@ -3931,6 +3931,7 @@ dependencies = [
  "spike-shadowsocks",
  "spike-snell",
  "spike-transport",
+ "spike-trojan",
  "spike-vmess",
  "thiserror",
  "tokio",
@@ -4011,6 +4012,17 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+]
+
+[[package]]
+name = "spike-trojan"
+version = "0.1.0-beta.3"
+dependencies = [
+ "anyhow",
+ "hex",
+ "sha2",
+ "spike-transport",
+ "tokio",
 ]
 
 [[package]]
