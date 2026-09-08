@@ -96,9 +96,10 @@ with the same JSON fields and no runtime compilation methods.
 `spike-transport` owns shared stream/datagram I/O, physical socket settings,
 TLS, and TCP retransmission sampling. Run `cargo test -p spike-transport` without
 Node/npm or the core protocol stack. DNS resolution, routing, Smart feedback,
-and Quinn-specific adapters remain in core; existing core transport paths are
-compatibility exports. Its `test-support` feature is enabled by core's development
-dependency only, not ordinary application builds.
+and runtime policy selection remain in core; QUIC-specific adapters are provided
+by `spike-quic`, with existing core transport paths kept as compatibility
+exports. Its `test-support` feature is enabled by core's development dependency
+only, not ordinary application builds.
 
 `spike-shadowsocks` owns Shadowsocks framing, cryptography, stream wrappers, and
 UDP sessions. Its only workspace dependency is `spike-transport`; core retains
@@ -127,9 +128,10 @@ runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
 crate independently.
 
 `spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
-obfuscation, port hopping, and CONNECT-UDP framing helpers. QUIC protocol
-drivers and physical dialing remain in core. Run `cargo test -p spike-quic` to
-test the shared crate independently.
+obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2
+driver. Core retains resolver installation, policy selection, runtime scope, and
+metric registries; TUIC/H3 drivers remain for later extraction. Run `cargo test
+-p spike-quic` to test the QUIC crate independently.
 
 ## Deploy
 

@@ -15,6 +15,12 @@ test-support = []
 anyhow = "1"
 blake2 = "0.10"
 bytes = "1"
+hex = "0.4"
+h3 = { version = "0.0.8", features = [
+  "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
+] }
+h3-quinn = "0.0.10"
+http = "1"
 quinn = { version = "0.11", default-features = false, features = [
   "runtime-tokio",
   "rustls",
@@ -23,7 +29,9 @@ quinn = { version = "0.11", default-features = false, features = [
 quinn-proto = { version = "0.11", default-features = false }
 rand = "0.10"
 spike-transport = { path = "../spike-transport" }
+thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

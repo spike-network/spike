@@ -26,7 +26,9 @@ use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, proxy_target_host};
-use crate::runtime::outbound::hysteria2::{Hy2Config, Hy2UdpLease};
+use crate::runtime::outbound::hysteria2::{
+    Hy2Config, connect_hysteria2_udp, connect_hysteria2_udp_over_policy,
+};
 use crate::runtime::outbound::shadow_tls::ShadowTlsConfig;
 use crate::runtime::outbound::ss::{
     Ss2022UdpSession, SsAead2017Udp, SsMethod, SsStreamUdp, encode_addr, parse_addr,

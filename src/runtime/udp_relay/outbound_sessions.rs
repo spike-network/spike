@@ -2382,9 +2382,9 @@ async fn session_hy2(
 ) -> Result<()> {
     let mut conn = match underlying {
         Some(underlying) => {
-            Hy2UdpLease::connect_over_policy(&cfg, opts, &reuse_scope, underlying).await?
+            connect_hysteria2_udp_over_policy(&cfg, opts, &reuse_scope, underlying).await?
         }
-        None => Hy2UdpLease::connect(&cfg, opts, &reuse_scope).await?,
+        None => connect_hysteria2_udp(&cfg, opts, &reuse_scope).await?,
     };
     loop {
         tokio::select! {
