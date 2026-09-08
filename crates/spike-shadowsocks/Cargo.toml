@@ -1,0 +1,36 @@
+[package]
+name = "spike-shadowsocks"
+publish = false
+version.workspace = true
+edition = "2024"
+description = "Shadowsocks framing and cryptography for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+
+[features]
+default = []
+# Exposes private framing/crypto hot paths for criterion benches only.
+bench-internals = []
+
+[dependencies]
+anyhow = "1"
+aes = "0.9"
+aes-gcm = { version = "0.11", features = ["aes"] }
+bytes = "1"
+chacha20 = { version = "0.10", features = ["legacy"] }
+chacha20poly1305 = "0.11"
+cipher = "0.5"
+ctr = "0.10"
+hkdf = "0.13"
+md-5 = "0.11"
+rand = "0.10"
+rc4 = "0.2"
+salsa20 = "0.11"
+sha1 = "0.11"
+spike-transport = { path = "../spike-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+blake3 = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

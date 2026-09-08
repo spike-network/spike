@@ -3882,7 +3882,6 @@ dependencies = [
  "blake3",
  "boringtun",
  "bytes",
- "chacha20 0.10.1",
  "chacha20poly1305 0.11.0",
  "chrono",
  "cipher 0.5.2",
@@ -3900,7 +3899,6 @@ dependencies = [
  "h3",
  "h3-quinn",
  "hex",
- "hkdf",
  "hmac 0.13.0",
  "http",
  "http-body-util",
@@ -3918,7 +3916,6 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rand",
- "rc4",
  "rcgen",
  "regex",
  "reqwest",
@@ -3926,7 +3923,6 @@ dependencies = [
  "russh",
  "rustls",
  "rustls-pki-types",
- "salsa20",
  "serde",
  "serde_json",
  "sha1",
@@ -3936,6 +3932,7 @@ dependencies = [
  "spike-control-client",
  "spike-control-types",
  "spike-profile",
+ "spike-shadowsocks",
  "spike-transport",
  "thiserror",
  "tokio",
@@ -3960,6 +3957,29 @@ dependencies = [
  "serde",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "spike-shadowsocks"
+version = "0.1.0-beta.3"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anyhow",
+ "blake3",
+ "bytes",
+ "chacha20 0.10.1",
+ "chacha20poly1305 0.11.0",
+ "cipher 0.5.2",
+ "ctr",
+ "hkdf",
+ "md-5",
+ "rand",
+ "rc4",
+ "salsa20",
+ "sha1",
+ "spike-transport",
+ "tokio",
 ]
 
 [[package]]

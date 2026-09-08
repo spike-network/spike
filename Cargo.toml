@@ -16,6 +16,7 @@ members = [
   "crates/spike-control-types",
   "crates/spike-control-client",
   "crates/spike-transport",
+  "crates/spike-shadowsocks",
   "crates/spike-app",
 ]
 default-members = [
@@ -24,6 +25,7 @@ default-members = [
   "crates/spike-control-types",
   "crates/spike-control-client",
   "crates/spike-transport",
+  "crates/spike-shadowsocks",
   "crates/spike-app",
 ]
 resolver = "3"
@@ -34,7 +36,7 @@ version = "0.1.0-beta.3"
 [features]
 default = ["jq-rewrite", "scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
-bench-internals = []
+bench-internals = ["spike-shadowsocks/bench-internals"]
 jq-rewrite = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std"]
 scripting = ["dep:rquickjs"]
 interop-tests = []
@@ -62,6 +64,7 @@ spike-profile = { path = "crates/spike-profile" }
 spike-control-types = { path = "crates/spike-control-types" }
 spike-control-client = { path = "crates/spike-control-client" }
 spike-transport = { path = "crates/spike-transport" }
+spike-shadowsocks = { path = "crates/spike-shadowsocks" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -86,9 +89,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "limit", "timeout"] }
 # Shadowsocks AEAD crypto
 aes-gcm = { version = "0.11", features = ["aes"] }
-chacha20 = { version = "0.10", features = ["legacy"] }
 chacha20poly1305 = "0.11"
-hkdf = "0.13"
 sha1 = "0.11"
 md-5 = "0.11"
 rand = "0.10"
@@ -138,8 +139,6 @@ blake3 = "1"
 boringtun = { version = "0.7.1", default-features = false }
 aes = "0.9"
 ctr = "0.10"
-salsa20 = "0.11"
-rc4 = "0.2"
 cipher = "0.5"
 rcgen = { version = "0.14", default-features = false, features = [
   "crypto",

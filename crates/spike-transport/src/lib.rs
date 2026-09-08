@@ -1,7 +1,8 @@
 //! Shared transport mechanics used by Spike's runtime.
 //!
 //! This crate deliberately contains no policy resolution, routing state, or
-//! concrete proxy protocol.  Those responsibilities stay in `spike-core`.
+//! concrete proxy protocol.  Routing and policy stay in `spike-core`, while
+//! protocol implementations may live in core or a dedicated protocol crate.
 
 mod datagram;
 mod socket;

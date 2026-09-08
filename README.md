@@ -100,6 +100,11 @@ and Quinn-specific adapters remain in core; existing core transport paths are
 compatibility exports. Its `test-support` feature is enabled by core's development
 dependency only, not ordinary application builds.
 
+`spike-shadowsocks` owns Shadowsocks framing, cryptography, stream wrappers, and
+UDP sessions. Its only workspace dependency is `spike-transport`; core retains
+physical dialing, simple-obfs orchestration, and compatibility reexports. Run
+`cargo test -p spike-shadowsocks` to test the protocol crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |
