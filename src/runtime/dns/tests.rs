@@ -2999,8 +2999,8 @@ async fn fake_ip_flush_reports_persistent_state_removal_failure() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open(&profile, &state_root).await;
-    std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
-    std::fs::create_dir(&store.path).unwrap();
+    std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    std::fs::create_dir(store.path()).unwrap();
     let resolver = DnsResolver::new_inner_persistent(
         DnsConfig {
             read_etc_hosts: false,
@@ -3035,8 +3035,8 @@ async fn corrupt_fake_ip_state_is_discarded_safely() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open(&profile, &state_root).await;
-    std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
-    std::fs::write(&store.path, b"corrupt").unwrap();
+    std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    std::fs::write(store.path(), b"corrupt").unwrap();
     let store = FakeIpStore::open(&profile, &state_root).await;
 
     let resolver = DnsResolver::new_inner_persistent(

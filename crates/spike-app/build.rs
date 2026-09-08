@@ -38,6 +38,8 @@ const BINARY_INPUTS: &[&str] = &[
     "crates/spike-anytls/src",
     "crates/spike-quic/Cargo.toml",
     "crates/spike-quic/src",
+    "crates/spike-state/Cargo.toml",
+    "crates/spike-state/src",
     "src",
     "crates/spike-profile",
 ];
@@ -65,6 +67,8 @@ const DIRTY_BINARY_INPUTS: &[&str] = &[
     "crates/spike-anytls/src",
     "crates/spike-quic/Cargo.toml",
     "crates/spike-quic/src",
+    "crates/spike-state/Cargo.toml",
+    "crates/spike-state/src",
     "src",
     "ui",
     "crates/spike-profile",

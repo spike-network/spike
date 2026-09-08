@@ -140,35 +140,7 @@ fn fallback_root() -> PathBuf {
     std::env::temp_dir().join(format!("spike-{}", &digest[..16]))
 }
 
-pub(crate) fn ensure_private_directory(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_dir() {
-                bail!("{} is not a directory", path.display());
-            }
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
-    }
-
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect created directory {}", path.display()))?;
-    if !metadata.file_type().is_dir() {
-        bail!("{} is not a directory", path.display());
-    }
-    Ok(())
-}
+pub(crate) use spike_state::directory::ensure_private_directory;
 
 pub(crate) fn probe_writable_directory(path: &Path) -> Result<()> {
     ensure_private_directory(path)?;

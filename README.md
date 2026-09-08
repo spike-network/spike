@@ -127,6 +127,12 @@ framing, backpressure, and UoT packet codec. Its only workspace dependency is
 runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
 crate independently.
 
+`spike-state` owns profile-scoped selection, group, device, and fake-IP
+persistence, including schema handling and deferred lease writes. It depends on
+`spike-profile` for shared device validation and atomic-file cleanup; core retains
+store assembly and application of restored state to runtime policy and DNS.
+Run `cargo test -p spike-state` to test persistence independently of the app and UI.
+
 `spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
 obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2,
 TUIC, and HTTP/3 CONNECT drivers. Core retains resolver installation, policy

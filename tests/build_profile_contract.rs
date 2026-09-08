@@ -3,6 +3,25 @@ const APP_MANIFEST: &str = include_str!("../crates/spike-app/Cargo.toml");
 const BUILD_SCRIPT: &str = include_str!("../crates/spike-app/build.rs");
 
 #[test]
+fn revision_tracking_includes_extracted_state_crate_sources() {
+    for input in ["crates/spike-state/Cargo.toml", "crates/spike-state/src"] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+    let manifest = include_str!("../crates/spike-state/Cargo.toml");
+    assert!(manifest.contains("spike-profile = { path = \"../spike-profile\" }"));
+    for forbidden in ["spike-core", "spike-app", "spike-transport", "build ="] {
+        assert!(
+            !manifest.contains(forbidden),
+            "state must not depend on {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn release_and_fast_profiles_keep_distinct_optimization_contracts() {
     for required in [
         "[profile.release]\nlto = true\ncodegen-units = 1",
