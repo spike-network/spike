@@ -439,13 +439,13 @@ impl Profile {
             );
         }
         let payload_tag_len = if payload_len > 0 {
-            crate::runtime::outbound::snell::v6::AEAD_TAG_LEN
+            super::AEAD_TAG_LEN
         } else {
             0
         };
         let frame_len = total_len
             + prefix_len
-            + crate::runtime::outbound::snell::v6::HEADER_CIPHER_LEN
+            + super::HEADER_CIPHER_LEN
             + padding_len
             + payload_len
             + payload_tag_len;

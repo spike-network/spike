@@ -100,8 +100,6 @@ impl BlockQuicMode {
     }
 }
 
-pub(crate) use crate::runtime::transport::stream::finish_pending_write;
-
 pub(crate) fn terminate_child_in_background(
     mut child: tokio::process::Child,
     process_group_id: Option<i32>,
@@ -182,7 +180,7 @@ fn reap_child_blocking(mut child: tokio::process::Child) {
 
 #[cfg(test)]
 mod pending_write_tests {
-    use super::finish_pending_write;
+    use spike_transport::finish_pending_write;
 
     #[test]
     fn completed_pending_write_requires_the_original_plaintext() {

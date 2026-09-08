@@ -1,0 +1,32 @@
+[package]
+name = "spike-snell"
+publish = false
+version.workspace = true
+edition = "2024"
+description = "Snell framing and cryptography for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+
+[features]
+default = []
+# Exposes raw framing only for core's protocol fixture tests.
+test-support = []
+
+[dependencies]
+aes-gcm = { version = "0.11", features = ["aes"] }
+anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = [
+  "alloc",
+  "password-hash",
+] }
+blake2 = "0.10"
+bytes = "1"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+rand = "0.10"
+spike-transport = { path = "../spike-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

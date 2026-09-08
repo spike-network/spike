@@ -110,6 +110,11 @@ only workspace dependency is `spike-transport`; core retains physical dialing,
 TLS/WebSocket wrapping, and UDP orchestration. Run `cargo test -p spike-vmess`
 to test the protocol crate independently.
 
+`spike-snell` owns Snell framing, cryptography, and protocol clients. Its only
+workspace dependency is `spike-transport`; core retains physical dialing,
+obfuscation wrapping, and v6 connection reuse. Run `cargo test -p spike-snell`
+to test the protocol crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

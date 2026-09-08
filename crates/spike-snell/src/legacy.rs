@@ -4,7 +4,6 @@ use super::{
     CMD_CONNECT, CMD_CONNECT_V2, CMD_UDP, MAX_PAYLOAD, NONCE_SIZE, RESP_ERROR, RESP_PONG,
     RESP_TUNNEL, ReplyError, SALT_SIZE, aead, incr_nonce, snell_kdf, snell_kdf32,
 };
-use crate::runtime::stream::AnyStream;
 use aes_gcm::{
     Aes128Gcm,
     aead::{Aead, KeyInit},
@@ -12,6 +11,7 @@ use aes_gcm::{
 use anyhow::{Result, bail};
 use bytes::BytesMut;
 use rand::Rng;
+use spike_transport::{AnyStream, finish_pending_write};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -320,7 +320,7 @@ impl AsyncWrite for SnellLegacyConn {
             Poll::Ready(Ok(())) => {
                 if this.pending_write_accepted != 0 {
                     this.pending_write_accepted = 0;
-                    return Poll::Ready(crate::runtime::outbound::finish_pending_write(
+                    return Poll::Ready(finish_pending_write(
                         &mut this.pending_write_plain,
                         buf,
                         "snell legacy",

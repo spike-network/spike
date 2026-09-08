@@ -3875,7 +3875,6 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "arc-swap",
- "argon2 0.5.3",
  "axum",
  "base64",
  "blake2 0.10.6",
@@ -3893,7 +3892,6 @@ dependencies = [
  "flate2",
  "futures-util",
  "geiserx_ts_netstack_smoltcp",
- "getrandom 0.4.3",
  "h2",
  "h3",
  "h3-quinn",
@@ -3931,6 +3929,7 @@ dependencies = [
  "spike-control-types",
  "spike-profile",
  "spike-shadowsocks",
+ "spike-snell",
  "spike-transport",
  "spike-vmess",
  "thiserror",
@@ -3977,6 +3976,22 @@ dependencies = [
  "rc4",
  "salsa20",
  "sha1",
+ "spike-transport",
+ "tokio",
+]
+
+[[package]]
+name = "spike-snell"
+version = "0.1.0-beta.3"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2 0.5.3",
+ "blake2 0.10.6",
+ "bytes",
+ "chacha20poly1305 0.11.0",
+ "getrandom 0.4.3",
+ "rand",
  "spike-transport",
  "tokio",
 ]

@@ -13,6 +13,7 @@ use super::{
     put_header,
 };
 use anyhow::{Context, Result, bail};
+use spike_transport::AnyStream;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -28,6 +29,44 @@ pub(crate) enum Writer {
     Raw(RawWriter),
     Unshaped(UnshapedWriter),
     Shaped(ShapedWriter),
+}
+
+/// Opaque record reader used by the connection and reuse adapters.
+pub struct RecordReader(Reader);
+
+impl RecordReader {
+    pub async fn read_record(&mut self) -> Result<Option<Vec<u8>>> {
+        self.0.read_record().await
+    }
+}
+
+/// Opaque record writer used by the connection and reuse adapters.
+pub struct RecordWriter(Writer);
+
+impl RecordWriter {
+    pub async fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.0.write_bytes(data).await
+    }
+
+    pub async fn write_zero_chunk(&mut self) -> Result<()> {
+        self.0.write_zero_chunk().await
+    }
+
+    pub(crate) async fn write_packet(&mut self, data: &[u8]) -> Result<()> {
+        self.0.write_packet(data).await
+    }
+}
+
+impl From<Reader> for RecordReader {
+    fn from(reader: Reader) -> Self {
+        Self(reader)
+    }
+}
+
+impl From<Writer> for RecordWriter {
+    fn from(writer: Writer) -> Self {
+        Self(writer)
+    }
 }
 
 impl Reader {
@@ -137,20 +176,20 @@ fn parse_header(header: &[u8]) -> Result<(usize, usize)> {
 // raw mode: plaintext, 7-byte header
 // ---------------------------------------------------------------------------
 
-pub(crate) struct RawReader {
-    upstream: tokio::io::ReadHalf<super::super::AnyStream>,
+pub struct RawReader {
+    upstream: tokio::io::ReadHalf<AnyStream>,
     header: [u8; HEADER_PLAIN_LEN],
 }
 
 impl RawReader {
-    pub(crate) fn new(upstream: tokio::io::ReadHalf<super::super::AnyStream>) -> Self {
+    pub fn new(upstream: tokio::io::ReadHalf<AnyStream>) -> Self {
         Self {
             upstream,
             header: [0u8; HEADER_PLAIN_LEN],
         }
     }
 
-    pub(crate) async fn read_record(&mut self) -> Result<Option<Vec<u8>>> {
+    pub async fn read_record(&mut self) -> Result<Option<Vec<u8>>> {
         if read_header_or_eof(&mut self.upstream, &mut self.header, "raw header").await? == 0 {
             return Ok(None);
         }
@@ -165,16 +204,16 @@ impl RawReader {
     }
 }
 
-pub(crate) struct RawWriter {
-    upstream: tokio::io::WriteHalf<super::super::AnyStream>,
+pub struct RawWriter {
+    upstream: tokio::io::WriteHalf<AnyStream>,
 }
 
 impl RawWriter {
-    pub(crate) fn new(upstream: tokio::io::WriteHalf<super::super::AnyStream>) -> Self {
+    pub fn new(upstream: tokio::io::WriteHalf<AnyStream>) -> Self {
         Self { upstream }
     }
 
-    pub(crate) async fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+    pub async fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
         for chunk in data.chunks(MAX_PAYLOAD) {
             let mut header = [0u8; HEADER_PLAIN_LEN];
             put_header(&mut header, 0, chunk.len());
@@ -184,7 +223,7 @@ impl RawWriter {
         Ok(())
     }
 
-    pub(crate) async fn write_zero_chunk(&mut self) -> Result<()> {
+    pub async fn write_zero_chunk(&mut self) -> Result<()> {
         let mut header = [0u8; HEADER_PLAIN_LEN];
         put_header(&mut header, 0, 0);
         self.upstream.write_all(&header).await?;
@@ -203,15 +242,12 @@ impl RawWriter {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct UnshapedReader {
-    upstream: tokio::io::ReadHalf<super::super::AnyStream>,
+    upstream: tokio::io::ReadHalf<AnyStream>,
     aead: V6Aead,
 }
 
 impl UnshapedReader {
-    pub(crate) fn new(
-        upstream: tokio::io::ReadHalf<super::super::AnyStream>,
-        key: [u8; 16],
-    ) -> Self {
+    pub(crate) fn new(upstream: tokio::io::ReadHalf<AnyStream>, key: [u8; 16]) -> Self {
         Self {
             upstream,
             aead: V6Aead::new(&key),
@@ -238,17 +274,14 @@ impl UnshapedReader {
 }
 
 pub(crate) struct UnshapedWriter {
-    upstream: tokio::io::WriteHalf<super::super::AnyStream>,
+    upstream: tokio::io::WriteHalf<AnyStream>,
     aead: V6Aead,
 }
 
 impl UnshapedWriter {
     /// Build over an existing AEAD whose nonce is already advanced (used
     /// after the handshake assembled the first record set in place).
-    pub(crate) fn with_aead(
-        upstream: tokio::io::WriteHalf<super::super::AnyStream>,
-        aead: V6Aead,
-    ) -> Self {
+    pub(crate) fn with_aead(upstream: tokio::io::WriteHalf<AnyStream>, aead: V6Aead) -> Self {
         Self { upstream, aead }
     }
 

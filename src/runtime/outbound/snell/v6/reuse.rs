@@ -15,11 +15,10 @@
 //! stale or unresponsive READY session is dropped and the physical
 //! transport is rebuilt once. Reference: sing-box `sing-snell/internal/reuse`.
 
-use super::client::{SnellV6Client, build_tcp_reader, parse_reply};
-use super::record::{Reader, Writer};
-use super::{CMD_CONNECT_V2, Mode};
+use super::Mode;
 use crate::runtime::outbound::AnyStream;
 use anyhow::{Context, Result};
+use spike_snell::v6::{RecordReader, RecordWriter, SnellV6Client, build_tcp_reader, parse_reply};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -136,9 +135,9 @@ fn pool_key(
         scope: scope.to_string(),
         server: server.to_string(),
         port,
-        psk: String::from_utf8_lossy(&client.psk).into_owned(),
-        user_key: String::from_utf8_lossy(&client.user_key).into_owned(),
-        mode: client.mode,
+        psk: String::from_utf8_lossy(client.psk()).into_owned(),
+        user_key: String::from_utf8_lossy(client.user_key()).into_owned(),
+        mode: client.mode(),
         physical_dial,
     }
 }
@@ -305,8 +304,8 @@ pub(crate) struct V6ReuseSession {
     client: SnellV6Client,
     read: tokio::sync::Mutex<Option<tokio::io::ReadHalf<AnyStream>>>,
     write: tokio::sync::Mutex<Option<tokio::io::WriteHalf<AnyStream>>>,
-    reader: tokio::sync::Mutex<Option<Reader>>,
-    writer: tokio::sync::Mutex<Option<Writer>>,
+    reader: tokio::sync::Mutex<Option<RecordReader>>,
+    writer: tokio::sync::Mutex<Option<RecordWriter>>,
     /// Dial-time hop list copied from the physical transport, including
     /// `underlying-proxy` members. Later logical CONNECTs reuse this chain
     /// so logs keep showing the via path after a pool hit.
@@ -500,9 +499,7 @@ impl V6ReuseConn {
 /// the handshake; later writes use the established record writer).
 async fn write_request(session: &Arc<V6ReuseSession>, host: &str, port: u16) -> Result<()> {
     let mut request = Vec::with_capacity(host.len() + 8);
-    session
-        .client
-        .encode_request(CMD_CONNECT_V2, host, port, &mut request)?;
+    session.client.encode_connect(host, port, &mut request)?;
     let mut writer_guard = session.writer.lock().await;
     if writer_guard.is_none() {
         let half = session
@@ -513,7 +510,7 @@ async fn write_request(session: &Arc<V6ReuseSession>, host: &str, port: u16) -> 
             .ok_or_else(|| anyhow::anyhow!("snell v6 write half taken"))?;
         let writer = session
             .client
-            .write_first_record_on(half, &request)
+            .write_first_record(half, &request)
             .await
             .with_context(|| "snell v6 reuse request")?;
         *writer_guard = Some(writer);
@@ -892,7 +889,6 @@ mod tests {
 
     #[tokio::test]
     async fn physical_eof_never_returns_session_to_pool() {
-        use crate::runtime::outbound::snell::v6::record::RawReader;
         use tokio::io::AsyncReadExt as _;
 
         let scope = "snell-v6-physical-eof";
@@ -909,7 +905,10 @@ mod tests {
         let (read, write) = split(AnyStream::new(stream));
         let session = Arc::new(V6ReuseSession::new(client, read, write, Vec::new()));
         let read = session.read.lock().await.take().unwrap();
-        *session.reader.lock().await = Some(Reader::Raw(RawReader::new(read)));
+        let reader = spike_snell::v6::build_tcp_reader(read, &session.client)
+            .await
+            .unwrap();
+        *session.reader.lock().await = Some(reader);
         let mut conn = V6ReuseConn {
             session: Arc::clone(&session),
             key: key.clone(),
@@ -952,3 +951,7 @@ mod tests {
         assert!(!pool.scope_epochs.contains_key(scope));
     }
 }
+
+#[cfg(test)]
+#[path = "reuse_tests.rs"]
+mod reuse_tests;

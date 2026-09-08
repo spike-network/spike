@@ -23,7 +23,6 @@ pub(crate) mod socket {
 }
 
 pub(crate) mod stream {
-    pub(crate) use spike_transport::finish_pending_write;
     #[allow(unused_imports)]
     pub use spike_transport::{AnyStream, AsyncRw, OutboundRoute, format_route_chain};
 }

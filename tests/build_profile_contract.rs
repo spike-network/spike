@@ -76,3 +76,14 @@ fn revision_tracking_includes_extracted_vmess_crate_sources() {
         );
     }
 }
+
+#[test]
+fn revision_tracking_includes_extracted_snell_crate_sources() {
+    for input in ["crates/spike-snell/Cargo.toml", "crates/spike-snell/src"] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+}

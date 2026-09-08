@@ -5,10 +5,10 @@ use super::{
     INITIAL_PAD_SPAN, MAX_PAYLOAD, NONCE_SIZE, RESP_ERROR, RESP_PONG, RESP_TUNNEL, ReplyError,
     SALT_SIZE, aead, incr_nonce, read_exact_or_clean_eof, snell_kdf,
 };
-use crate::runtime::stream::AnyStream;
 use aes_gcm::{Aes128Gcm, aead::Aead};
 use anyhow::{Context, Result, bail};
 use rand::Rng;
+use spike_transport::{AnyStream, finish_pending_write};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -415,11 +415,7 @@ impl AsyncWrite for SnellConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.write_future.is_none() && self.write_plain.is_some() {
-            return Poll::Ready(crate::runtime::outbound::finish_pending_write(
-                &mut self.write_plain,
-                buf,
-                "snell",
-            ));
+            return Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell"));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -441,11 +437,9 @@ impl AsyncWrite for SnellConn {
             }));
         }
         match self.poll_write_completion(cx) {
-            Poll::Ready(Ok(_)) => Poll::Ready(crate::runtime::outbound::finish_pending_write(
-                &mut self.write_plain,
-                buf,
-                "snell",
-            )),
+            Poll::Ready(Ok(_)) => {
+                Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell"))
+            }
             other => other,
         }
     }
