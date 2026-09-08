@@ -1,4 +1,4 @@
-//! Shared runtime state + control API (reload, select, rule match).
+//! Runtime coordination and control API (reload, select, rule match).
 
 mod api;
 pub(crate) mod client;
@@ -30,24 +30,21 @@ pub(crate) use scheduler::{
 };
 
 use crate::profile::ParseOptions;
-use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
+use crate::runtime::capture::gateway::GatewayRuntimeConfig;
 use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::capture::route_manager::TunRouteManager;
 use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::control::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
-use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
-use crate::runtime::general::GeneralSettings;
-use crate::runtime::geoip::{self, GeoDb};
-use crate::runtime::group::PolicyEngine;
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::listen::{ListenPlan, ListenerOverrides, ListenerSecurityConfig};
-use crate::runtime::policy::{PolicyPathReport, PolicyTable};
+use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::refresh::{
-    ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, RULESET_REFRESH_INTERVAL,
-    find_external_provider, list_external_providers,
+    ExternalProvider, ProviderRefreshState, find_external_provider, list_external_providers,
 };
-use crate::runtime::router::Router;
-use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
+use crate::runtime::snapshot::{
+    RuntimeSnapshot, RuntimeStores, SnapshotLoadOptions, apply_group_selections,
+    load_snapshot_at_revision, log_selection_warning_entries,
+};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::throughput_tasks::ThroughputTaskManager;
 use anyhow::{Context, Result, bail, ensure};
@@ -77,7 +74,7 @@ use tower::ServiceExt;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const POLICY_STATUS_CONCURRENCY: usize = 4;
@@ -88,43 +85,6 @@ fn unix_time_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
-}
-
-/// Immutable snapshot swapped on reload.
-pub struct RuntimeSnapshot {
-    pub revision: u64,
-    pub profile: Arc<crate::profile::Profile>,
-    pub general: Arc<GeneralSettings>,
-    pub router: Arc<Router>,
-    pub engine: Arc<PolicyEngine>,
-    pub dns: Arc<DnsResolver>,
-    pub geoip: Arc<GeoDb>,
-    pub(crate) process_metadata: Arc<crate::runtime::process::ProcessMetadataResolver>,
-    pub(crate) client_metadata: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
-    pub(crate) devices: Arc<crate::runtime::device::DeviceRegistry>,
-    pub(crate) gateway: Option<Arc<GatewayRuntimePolicy>>,
-    pub profile_path: PathBuf,
-    pub loaded_at_unix: u64,
-    /// hijack-dns listeners; aborted on reload when this snapshot is replaced.
-    pub hijack: HijackServers,
-    /// Optional Telegram MTProxy inbound (`[MTProto]`).
-    pub mtproto: Option<Arc<crate::runtime::inbound::mtproto::MtprotoRuntime>>,
-    pub(crate) port_forwarding: Arc<[crate::profile::PortForwardingConfig]>,
-    pub(crate) control_tls: Option<Arc<rustls::ServerConfig>>,
-    pub(crate) selection_warnings: Vec<SelectionWarning>,
-    pub(crate) provider_refresh: ProviderRefreshPlan,
-    pub(crate) testing: crate::profile::TestingConfig,
-    pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
-    pub(crate) scripts: Arc<crate::runtime::script::ScriptRuntime>,
-    reload_facts: std::sync::OnceLock<reload::ReloadFacts>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SelectionWarning {
-    source: &'static str,
-    group: Option<String>,
-    member: Option<String>,
-    detail: String,
 }
 
 pub(crate) struct TransparentControl {
@@ -341,33 +301,6 @@ pub struct ControlPlane {
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
     managed_notify: tokio::sync::Notify,
-}
-
-#[derive(Clone)]
-pub(crate) struct RuntimeStores {
-    profile: PathBuf,
-    selection: Arc<SelectionStore>,
-    group_runtime: Arc<GroupRuntimeStore>,
-    fake_ip: Arc<FakeIpStore>,
-    device: Arc<DeviceStore>,
-}
-
-impl RuntimeStores {
-    pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
-        let (selection, group_runtime, fake_ip, device) = tokio::join!(
-            SelectionStore::open(profile, state_root),
-            GroupRuntimeStore::open(profile, state_root),
-            FakeIpStore::open(profile, state_root),
-            DeviceStore::open(profile, state_root)
-        );
-        Self {
-            profile: profile.to_path_buf(),
-            selection,
-            group_runtime,
-            fake_ip,
-            device,
-        }
-    }
 }
 
 impl ControlPlane {
@@ -3249,60 +3182,6 @@ fn control_provider_source(source: String) -> String {
     }
 }
 
-#[cfg(test)]
-mod control_provider_source_tests {
-    use super::{control_provider_from_external, control_provider_source};
-    use crate::runtime::provider::refresh::ExternalProvider;
-    use crate::runtime::{ControlProviderAvailability, ControlProviderFreshness};
-
-    #[test]
-    fn remote_source_hides_credentials_path_and_query() {
-        let source = control_provider_source(
-            "https://mock-user:mock-pass@provider.example.test/private/list?token=mock-secret"
-                .into(),
-        );
-
-        assert!(source.starts_with("https://provider.example.test"));
-        for sensitive in ["mock-user", "mock-pass", "private", "token", "mock-secret"] {
-            assert!(
-                !source.contains(sensitive),
-                "source leaked {sensitive}: {source}"
-            );
-        }
-    }
-
-    #[test]
-    fn local_source_remains_actionable() {
-        let source = "rules/local.list";
-        assert_eq!(control_provider_source(source.into()), source);
-    }
-
-    #[test]
-    fn refreshing_provider_keeps_availability_and_freshness_dimensions() {
-        let provider = control_provider_from_external(
-            ExternalProvider {
-                id: "ruleset-example".into(),
-                type_name: "ruleset".into(),
-                source: "https://rules.example.test/list".into(),
-                source_kind: "remote".into(),
-                group: None,
-                status: "ready".into(),
-                last_updated_unix: Some(1),
-                update_interval_seconds: 1,
-            },
-            true,
-        );
-
-        assert_eq!(provider.status, "refreshing");
-        assert!(provider.refreshing);
-        assert_eq!(
-            provider.availability,
-            Some(ControlProviderAvailability::Available)
-        );
-        assert_eq!(provider.freshness, Some(ControlProviderFreshness::Stale));
-    }
-}
-
 fn readiness_report(
     revision: u64,
     runtime: crate::runtime::control::readiness::RuntimeReadinessSnapshot,
@@ -3510,493 +3389,56 @@ fn bind_script_runtime(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn load_snapshot(
-    profile_path: &Path,
-    selects: Vec<(String, String)>,
-    stores: &RuntimeStores,
-    directories: &crate::runtime::RuntimeDirectories,
-    gateway_config: Option<&GatewayRuntimeConfig>,
-    listener_security: &ListenerSecurityConfig,
-    mtproto_port: Option<u16>,
-    disable_skip_proxy: bool,
-    transparent_hijack_port: Option<u16>,
-    runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
-) -> Result<Arc<RuntimeSnapshot>> {
-    load_snapshot_at_revision(
-        profile_path,
-        selects,
-        1,
-        &stores.selection,
-        &stores.group_runtime,
-        &stores.fake_ip,
-        &stores.device,
-        directories,
-        SnapshotLoadOptions {
-            gateway_config,
-            listener_security: Some(listener_security),
-            candidate_listener_security: None,
-            mtproto_port,
-            disable_skip_proxy,
-            transparent_hijack_port,
-            allow_stale_on_error: true,
-            force_provider_refresh: false,
-            policy_path_cache_only: true,
-            remote_cache_only: false,
-            remote_cache_writes: true,
-            require_complete_policy_paths: false,
-            activate_runtime_state: true,
-            activate_selection_state: true,
-            remote_policy: None,
-            reuse_geoip: None,
-            installed_modules_dir: None,
-            runtime_metrics,
-        },
-    )
-    .await
-}
+#[cfg(test)]
+mod control_provider_source_tests {
+    use super::{control_provider_from_external, control_provider_source};
+    use crate::runtime::provider::refresh::ExternalProvider;
+    use crate::runtime::{ControlProviderAvailability, ControlProviderFreshness};
 
-#[derive(Clone, Copy)]
-struct SnapshotLoadOptions<'a> {
-    gateway_config: Option<&'a GatewayRuntimeConfig>,
-    listener_security: Option<&'a ListenerSecurityConfig>,
-    candidate_listener_security: Option<&'a ListenerSecurityConfig>,
-    mtproto_port: Option<u16>,
-    disable_skip_proxy: bool,
-    transparent_hijack_port: Option<u16>,
-    allow_stale_on_error: bool,
-    force_provider_refresh: bool,
-    policy_path_cache_only: bool,
-    remote_cache_only: bool,
-    remote_cache_writes: bool,
-    require_complete_policy_paths: bool,
-    activate_runtime_state: bool,
-    activate_selection_state: bool,
-    remote_policy: Option<&'a RuntimeSnapshot>,
-    reuse_geoip: Option<&'a Arc<GeoDb>>,
-    installed_modules_dir: Option<&'a Path>,
-    runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn load_snapshot_at_revision(
-    profile_path: &Path,
-    selects: Vec<(String, String)>,
-    revision: u64,
-    selection_store: &SelectionStore,
-    group_runtime_store: &GroupRuntimeStore,
-    fake_ip_store: &Arc<FakeIpStore>,
-    device_store: &DeviceStore,
-    directories: &crate::runtime::RuntimeDirectories,
-    options: SnapshotLoadOptions<'_>,
-) -> Result<Arc<RuntimeSnapshot>> {
-    let fetch_policy = options.remote_policy.map_or_else(
-        crate::runtime::provider::remote_cache::RemoteFetchPolicy::default,
-        |snapshot| {
-            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
-                Arc::clone(&snapshot.router),
-                Arc::clone(&snapshot.engine),
-                Arc::clone(&snapshot.geoip),
-            )
-        },
-    );
-    let installed_dir = options
-        .installed_modules_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| directories.state_dir.join("modules"));
-    let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
-        profile_path,
-        &ParseOptions {
-            expand_includes: true,
-            ..Default::default()
-        },
-        &directories.cache_dir,
-        options.remote_cache_only,
-        options.remote_cache_writes,
-        &fetch_policy,
-        Some(installed_dir.as_path()),
-    )
-    .await
-    .with_context(|| format!("load {}", profile_path.display()))?;
-
-    if options.activate_runtime_state
-        && let Some(error) = device_store.take_load_warning()
-    {
-        warn!(%error, "device override state is invalid; using profile mappings only");
-    }
-    let device_overrides = device_store.snapshot().await;
-    let devices = crate::runtime::device::DeviceRegistry::new(
-        crate::profile::parse_devices(&profile).context("parse [Device]")?,
-        &device_overrides,
-    )
-    .context("build effective device mappings")?;
-
-    let mut general = GeneralSettings::from_profile(&profile);
-    general.skip_proxy_enabled = !options.disable_skip_proxy;
-    // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
-    // an unsafe or invalid public listener must leave network/capture state untouched.
-    for listener_security in [
-        options.listener_security,
-        options.candidate_listener_security,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        listener_security
-            .validate(&profile, general.proxy_restricted_to_lan)
-            .context("validate listener security")?;
-    }
-    if let Some(candidate) = options.candidate_listener_security {
-        let candidate = candidate.plan(&profile);
-        if candidate.api_tls
-            && let Some(address) = candidate.api_addr()
-        {
-            crate::runtime::control::tls::control_tls_config(&profile, address)
-                .context("validate candidate control API TLS")?;
-        }
-    }
-    let control_tls = match options.remote_policy {
-        Some(snapshot) => snapshot.control_tls.clone(),
-        None => {
-            let plan = options
-                .listener_security
-                .context("initial snapshot is missing listener security")?
-                .plan(&profile);
-            match (plan.api_tls, plan.api_addr()) {
-                (true, Some(address)) => {
-                    crate::runtime::control::tls::control_tls_config(&profile, address)
-                        .context("configure control API TLS")?
-                }
-                (true, None) => None,
-                (false, _) => None,
-            }
-        }
-    };
-
-    let gateway = options
-        .gateway_config
-        .map(|config| GatewayRuntimePolicy::activate(&profile, config).map(Arc::new))
-        .transpose()
-        .context("activate Linux gateway policy")?;
-    let base_dir = profile_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-
-    let mut table = PolicyTable::from_profile(&profile)?;
-    let load_opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
-        base_dir: base_dir.clone(),
-        cache_dir: directories.cache_dir.join("policy-path"),
-        allow_stale_on_error: options.allow_stale_on_error,
-        force_refresh: options.force_provider_refresh,
-        cache_only: options.policy_path_cache_only,
-        ..Default::default()
-    };
-    let report = table
-        .load_policy_paths_with_policy(&profile, load_opts, &fetch_policy)
-        .await
-        .context("load policy-path")?;
-    for e in &report.errors {
-        error!(%e, "policy-path error");
-    }
-    if let Err(error) = ensure_policy_paths_complete(&table, &report) {
-        if options.require_complete_policy_paths {
-            return Err(error);
-        }
-        warn!(
-            error = %error,
-            "policy-path unavailable; activating snapshot with DIRECT-substituted empty groups"
+    #[test]
+    fn remote_source_hides_credentials_path_and_query() {
+        let source = control_provider_source(
+            "https://mock-user:mock-pass@provider.example.test/private/list?token=mock-secret"
+                .into(),
         );
-    }
 
-    let engine = PolicyEngine::with_runtime_context(
-        table,
-        crate::runtime::outbound::DialOptions {
-            ipv6: general.ipv6,
-            read_etc_hosts: general.read_etc_hosts,
-            interface: options
-                .gateway_config
-                .and_then(GatewayRuntimeConfig::outbound_interface),
-            ..Default::default()
-        },
-        Arc::clone(options.runtime_metrics),
-        directories.clone(),
-    );
-    if options.activate_runtime_state {
-        if let Some(error) = group_runtime_store.take_load_warning() {
-            warn!(%error, "group runtime state ignored; starting with empty automatic history");
-        }
-        let persisted = group_runtime_store.snapshot().await;
-        engine.restore_group_runtime_state(&persisted).await;
-    }
-
-    let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
-        cache_dir: directories.cache_dir.clone(),
-        allow_stale_on_error: options.allow_stale_on_error,
-        force_refresh: options.force_provider_refresh,
-        cache_only: options.remote_cache_only,
-        cache_writes: options.remote_cache_writes,
-        ..Default::default()
-    };
-    let ruleset_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
-        // Normal activation uses an existing ruleset cache immediately. The
-        // provider scheduler owns revalidation; cold caches and explicit
-        // refreshes still fetch before activation.
-        prefer_stale_cache: options.allow_stale_on_error
-            && !options.force_provider_refresh
-            && !options.remote_cache_only,
-        ..remote_opts.clone()
-    };
-    let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
-        &profile,
-        base_dir.clone(),
-        ruleset_opts,
-        RULESET_REFRESH_INTERVAL,
-        &fetch_policy,
-    )
-    .await
-    .context("load rulesets")?;
-    let router = Arc::new(router);
-    info!(rulesets_loaded, "remote ruleset load finished");
-    let provider_refresh =
-        ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
-    let testing = crate::profile::TestingConfig::from_profile(&profile)
-        .context("load [Testing] throughput settings")?;
-
-    let geoip = match options.reuse_geoip {
-        Some(geoip) => Arc::clone(geoip),
-        None => {
-            geoip::load_geoip(
-                general.geoip_maxmind_url.as_deref(),
-                general.disable_geoip_db_auto_update,
-                &directories.cache_dir,
-                &fetch_policy,
-            )
-            .await
-        }
-    };
-    engine.attach_runtime_router(&router, &geoip);
-
-    let dns_cfg = DnsConfig::from_general(&profile, &general)
-        .with_host_set_mappings(&profile, base_dir, &ruleset_texts)
-        .context("load [Host] rule-set bindings")?;
-    let dns = if options.activate_runtime_state {
-        DnsResolver::new_persistent_with_outbound(
-            dns_cfg,
-            Arc::clone(&router),
-            Arc::clone(&engine),
-            Arc::clone(&geoip),
-            Arc::clone(fake_ip_store),
-        )
-        .await
-    } else {
-        DnsResolver::new_with_outbound(
-            dns_cfg,
-            Arc::clone(&router),
-            Arc::clone(&engine),
-            Arc::clone(&geoip),
-        )
-    };
-    if options.activate_runtime_state {
-        engine.warm_dynamic_policy_routes(Arc::clone(&dns)).await;
-    }
-    // Apply and persist selections only after every fallible snapshot dependency
-    // has loaded, so a failed reload cannot mutate the state used by the next one.
-    let selection_warnings = if options.activate_selection_state {
-        apply_group_selections(&engine, selection_store, selects).await
-    } else {
-        Vec::new()
-    };
-
-    let mtproto = match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(
-        &profile,
-        options.mtproto_port,
-    ) {
-        Ok(Some(cfg)) => {
-            info!(
-                interface = %cfg.interface,
-                port = cfg.port,
-                ipv6 = cfg.ipv6,
-                secret_chars = cfg.secret_hex.len(),
-                dc_config_url = %cfg.dc_config_url,
-                "[MTProto] configured"
+        assert!(source.starts_with("https://provider.example.test"));
+        for sensitive in ["mock-user", "mock-pass", "private", "token", "mock-secret"] {
+            assert!(
+                !source.contains(sensitive),
+                "source leaked {sensitive}: {source}"
             );
-            // Cache + bundled snapshot always. Live runtime attaches policy so
-            // DC updates follow profile rules (Surge SGHTTPClient path).
-            let policy = options
-                .activate_runtime_state
-                .then(|| (Arc::clone(&router), Arc::clone(&engine), Arc::clone(&geoip)));
-            Some(
-                crate::runtime::inbound::mtproto::MtprotoRuntime::load(
-                    cfg,
-                    &directories.cache_dir,
-                    policy,
-                )
-                .await,
-            )
-        }
-        Ok(None) => None,
-        Err(error) => {
-            return Err(error).context("parse [MTProto]");
-        }
-    };
-    let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
-    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(
-        &profile,
-        profile_path.parent().unwrap_or_else(|| Path::new(".")),
-        &remote_opts,
-        &fetch_policy,
-    )
-    .await
-    .context("load [Map Local]")?;
-    let scripts = crate::runtime::script::ScriptRuntime::load(
-        &profile,
-        profile_path.parent().unwrap_or_else(|| Path::new(".")),
-        crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
-        &remote_opts,
-        &fetch_policy,
-        revision,
-    )
-    .await
-    .context("load [Script]")?;
-    router.attach_scripts(Arc::clone(&scripts));
-    scripts.attach(
-        Arc::clone(&router),
-        Arc::clone(&engine),
-        Arc::clone(&dns),
-        Arc::clone(&geoip),
-        crate::runtime::control::events::RuntimeEventLog::new(256),
-        None,
-    );
-
-    let loaded_at_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // Bind hijack-dns only after every fallible snapshot dependency has
-    // loaded. Reusable sockets let the candidate overlap the active snapshot
-    // until the atomic swap aborts the previous listeners.
-    let hijack = if options.activate_runtime_state {
-        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns), options.transparent_hijack_port)
-    } else {
-        HijackServers::empty()
-    };
-
-    Ok(Arc::new(RuntimeSnapshot {
-        revision,
-        profile: Arc::new(profile),
-        general: Arc::new(general),
-        router,
-        engine,
-        dns,
-        geoip,
-        process_metadata: options.remote_policy.map_or_else(
-            || Arc::new(crate::runtime::process::ProcessMetadataResolver::default()),
-            |snapshot| Arc::clone(&snapshot.process_metadata),
-        ),
-        client_metadata: options.remote_policy.map_or_else(
-            || Arc::new(crate::runtime::client_metadata::ClientMetadataResolver::default()),
-            |snapshot| Arc::clone(&snapshot.client_metadata),
-        ),
-        devices,
-        gateway,
-        profile_path: profile_path.to_path_buf(),
-        loaded_at_unix,
-        hijack,
-        mtproto,
-        port_forwarding,
-        control_tls,
-        selection_warnings,
-        provider_refresh,
-        testing,
-        http_inspect,
-        scripts,
-        reload_facts: std::sync::OnceLock::new(),
-    }))
-}
-
-async fn apply_group_selections(
-    engine: &Arc<PolicyEngine>,
-    selection_store: &SelectionStore,
-    startup_selects: Vec<(String, String)>,
-) -> Vec<SelectionWarning> {
-    let mut warnings = Vec::new();
-    if let Some(detail) = selection_store.take_load_warning() {
-        warnings.push(SelectionWarning {
-            source: "state-file",
-            group: None,
-            member: None,
-            detail,
-        });
-    }
-
-    let persisted = selection_store.snapshot().await;
-    let mut valid = BTreeMap::new();
-    for (group, member) in &persisted {
-        match engine.select_member(group, member).await {
-            Ok((group, member)) => {
-                valid.insert(group, member);
-            }
-            Err(error) => warnings.push(SelectionWarning {
-                source: "persisted",
-                group: Some(group.clone()),
-                member: Some(member.clone()),
-                detail: error.to_string(),
-            }),
         }
     }
 
-    for (group, member) in startup_selects {
-        match engine.select_member(&group, &member).await {
-            Ok((group, member)) => {
-                valid.insert(group, member);
-            }
-            Err(error) => warnings.push(SelectionWarning {
-                source: "cli",
-                group: Some(group),
-                member: Some(member),
-                detail: error.to_string(),
-            }),
-        }
+    #[test]
+    fn local_source_remains_actionable() {
+        let source = "rules/local.list";
+        assert_eq!(control_provider_source(source.into()), source);
     }
 
-    if valid != persisted
-        && let Err(error) = selection_store.replace(valid).await
-    {
-        warnings.push(SelectionWarning {
-            source: "state-write",
-            group: None,
-            member: None,
-            detail: error.to_string(),
-        });
-    }
-    warnings
-}
-
-pub(crate) fn log_selection_warnings(snapshot: &RuntimeSnapshot) {
-    log_selection_warning_entries(&snapshot.selection_warnings);
-}
-
-fn log_selection_warning_entries(warnings: &[SelectionWarning]) {
-    for warning in warnings {
-        warn!(
-            source = warning.source,
-            group = warning.group.as_deref().unwrap_or(""),
-            member = warning.member.as_deref().unwrap_or(""),
-            error = %warning.detail,
-            "group selection state ignored; using profile fallback"
+    #[test]
+    fn refreshing_provider_keeps_availability_and_freshness_dimensions() {
+        let provider = control_provider_from_external(
+            ExternalProvider {
+                id: "ruleset-example".into(),
+                type_name: "ruleset".into(),
+                source: "https://rules.example.test/list".into(),
+                source_kind: "remote".into(),
+                group: None,
+                status: "ready".into(),
+                last_updated_unix: Some(1),
+                update_interval_seconds: 1,
+            },
+            true,
         );
-    }
-}
 
-fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
-    if !report.errors.is_empty() {
-        bail!(
-            "policy-path loading failed with {} error(s): {}",
-            report.errors.len(),
-            report.errors.join("; ")
+        assert_eq!(provider.status, "refreshing");
+        assert!(provider.refreshing);
+        assert_eq!(
+            provider.availability,
+            Some(ControlProviderAvailability::Available)
         );
+        assert_eq!(provider.freshness, Some(ControlProviderFreshness::Stale));
     }
-    Ok(())
 }

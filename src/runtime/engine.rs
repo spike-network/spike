@@ -10,10 +10,11 @@ use crate::runtime::capture::tun_udp::TunUdpRuntime;
 use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
 use crate::runtime::control::readiness::RuntimeReadiness;
 use crate::runtime::control::{
-    self, ControlPlane, DashboardAssets, ReloadRuntimeConfig, RuntimeSnapshot, TransparentControl,
+    self, ControlPlane, DashboardAssets, ReloadRuntimeConfig, TransparentControl,
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
+use crate::runtime::snapshot::{self, RuntimeSnapshot};
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::{
     ControlSocketConfig, GatewayConfig, LinuxRouteConfig, LogLevel, ProxyAuth, RuntimeDirectories,
@@ -241,7 +242,7 @@ pub async fn run_with_dashboard_assets(
         opts.proxy_auth.is_some(),
     );
     // Initial load (also sets up tracing)
-    let stores = control::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
+    let stores = snapshot::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
     let capture_outbound_interface = capture_outbound_interface(opts.routes.is_some())?;
     let capture_outbound_interface_name = capture_outbound_interface
         .as_ref()
@@ -263,7 +264,7 @@ pub async fn run_with_dashboard_assets(
         .as_ref()
         .filter(|config| config.mode == TproxyMode::Managed)
         .and_then(|config| config.dns_redirect_port);
-    let snap = control::load_snapshot(
+    let snap = snapshot::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
         &stores,
@@ -337,7 +338,7 @@ pub async fn run_with_dashboard_assets(
             "transparent gateway policy active"
         );
     }
-    control::log_selection_warnings(&snap);
+    snapshot::log_selection_warnings(&snap);
     snap.general
         .log_deferred(opts.routes.is_some() || opts.tproxy.is_some());
     info!(

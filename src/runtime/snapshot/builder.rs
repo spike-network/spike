@@ -1,0 +1,551 @@
+//! Snapshot construction shared by startup, reload, and preview.
+
+use super::{RuntimeSnapshot, RuntimeStores, SelectionWarning};
+use crate::profile::ParseOptions;
+use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
+use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
+use crate::runtime::general::GeneralSettings;
+use crate::runtime::geoip::{self, GeoDb};
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::listen::ListenerSecurityConfig;
+use crate::runtime::policy::{PolicyPathReport, PolicyTable};
+use crate::runtime::provider::refresh::{ProviderRefreshPlan, RULESET_REFRESH_INTERVAL};
+use crate::runtime::router::Router;
+use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_snapshot(
+    profile_path: &Path,
+    selects: Vec<(String, String)>,
+    stores: &RuntimeStores,
+    directories: &crate::runtime::RuntimeDirectories,
+    gateway_config: Option<&GatewayRuntimeConfig>,
+    listener_security: &ListenerSecurityConfig,
+    mtproto_port: Option<u16>,
+    disable_skip_proxy: bool,
+    transparent_hijack_port: Option<u16>,
+    runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
+) -> Result<Arc<RuntimeSnapshot>> {
+    load_snapshot_at_revision(
+        profile_path,
+        selects,
+        1,
+        &stores.selection,
+        &stores.group_runtime,
+        &stores.fake_ip,
+        &stores.device,
+        directories,
+        SnapshotLoadOptions {
+            gateway_config,
+            listener_security: Some(listener_security),
+            candidate_listener_security: None,
+            mtproto_port,
+            disable_skip_proxy,
+            transparent_hijack_port,
+            allow_stale_on_error: true,
+            force_provider_refresh: false,
+            policy_path_cache_only: true,
+            remote_cache_only: false,
+            remote_cache_writes: true,
+            require_complete_policy_paths: false,
+            activate_runtime_state: true,
+            activate_selection_state: true,
+            remote_policy: None,
+            reuse_geoip: None,
+            installed_modules_dir: None,
+            runtime_metrics,
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
+    pub(in crate::runtime) gateway_config: Option<&'a GatewayRuntimeConfig>,
+    pub(in crate::runtime) listener_security: Option<&'a ListenerSecurityConfig>,
+    pub(in crate::runtime) candidate_listener_security: Option<&'a ListenerSecurityConfig>,
+    pub(in crate::runtime) mtproto_port: Option<u16>,
+    pub(in crate::runtime) disable_skip_proxy: bool,
+    pub(in crate::runtime) transparent_hijack_port: Option<u16>,
+    pub(in crate::runtime) allow_stale_on_error: bool,
+    pub(in crate::runtime) force_provider_refresh: bool,
+    pub(in crate::runtime) policy_path_cache_only: bool,
+    pub(in crate::runtime) remote_cache_only: bool,
+    pub(in crate::runtime) remote_cache_writes: bool,
+    pub(in crate::runtime) require_complete_policy_paths: bool,
+    pub(in crate::runtime) activate_runtime_state: bool,
+    pub(in crate::runtime) activate_selection_state: bool,
+    pub(in crate::runtime) remote_policy: Option<&'a RuntimeSnapshot>,
+    pub(in crate::runtime) reuse_geoip: Option<&'a Arc<GeoDb>>,
+    pub(in crate::runtime) installed_modules_dir: Option<&'a Path>,
+    pub(in crate::runtime) runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) async fn load_snapshot_at_revision(
+    profile_path: &Path,
+    selects: Vec<(String, String)>,
+    revision: u64,
+    selection_store: &SelectionStore,
+    group_runtime_store: &GroupRuntimeStore,
+    fake_ip_store: &Arc<FakeIpStore>,
+    device_store: &DeviceStore,
+    directories: &crate::runtime::RuntimeDirectories,
+    options: SnapshotLoadOptions<'_>,
+) -> Result<Arc<RuntimeSnapshot>> {
+    let fetch_policy = options.remote_policy.map_or_else(
+        crate::runtime::provider::remote_cache::RemoteFetchPolicy::default,
+        |snapshot| {
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+                Arc::clone(&snapshot.router),
+                Arc::clone(&snapshot.engine),
+                Arc::clone(&snapshot.geoip),
+            )
+        },
+    );
+    let installed_dir = options
+        .installed_modules_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| directories.state_dir.join("modules"));
+    let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
+        profile_path,
+        &ParseOptions {
+            expand_includes: true,
+            ..Default::default()
+        },
+        &directories.cache_dir,
+        options.remote_cache_only,
+        options.remote_cache_writes,
+        &fetch_policy,
+        Some(installed_dir.as_path()),
+    )
+    .await
+    .with_context(|| format!("load {}", profile_path.display()))?;
+
+    if options.activate_runtime_state
+        && let Some(error) = device_store.take_load_warning()
+    {
+        warn!(%error, "device override state is invalid; using profile mappings only");
+    }
+    let device_overrides = device_store.snapshot().await;
+    let devices = crate::runtime::device::DeviceRegistry::new(
+        crate::profile::parse_devices(&profile).context("parse [Device]")?,
+        &device_overrides,
+    )
+    .context("build effective device mappings")?;
+
+    let mut general = GeneralSettings::from_profile(&profile);
+    general.skip_proxy_enabled = !options.disable_skip_proxy;
+    // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
+    // an unsafe or invalid public listener must leave network/capture state untouched.
+    for listener_security in [
+        options.listener_security,
+        options.candidate_listener_security,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        listener_security
+            .validate(&profile, general.proxy_restricted_to_lan)
+            .context("validate listener security")?;
+    }
+    if let Some(candidate) = options.candidate_listener_security {
+        let candidate = candidate.plan(&profile);
+        if candidate.api_tls
+            && let Some(address) = candidate.api_addr()
+        {
+            crate::runtime::control::tls::control_tls_config(&profile, address)
+                .context("validate candidate control API TLS")?;
+        }
+    }
+    let control_tls = match options.remote_policy {
+        Some(snapshot) => snapshot.control_tls.clone(),
+        None => {
+            let plan = options
+                .listener_security
+                .context("initial snapshot is missing listener security")?
+                .plan(&profile);
+            match (plan.api_tls, plan.api_addr()) {
+                (true, Some(address)) => {
+                    crate::runtime::control::tls::control_tls_config(&profile, address)
+                        .context("configure control API TLS")?
+                }
+                (true, None) => None,
+                (false, _) => None,
+            }
+        }
+    };
+
+    let gateway = options
+        .gateway_config
+        .map(|config| GatewayRuntimePolicy::activate(&profile, config).map(Arc::new))
+        .transpose()
+        .context("activate Linux gateway policy")?;
+    let base_dir = profile_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut table = PolicyTable::from_profile(&profile)?;
+    let load_opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+        base_dir: base_dir.clone(),
+        cache_dir: directories.cache_dir.join("policy-path"),
+        allow_stale_on_error: options.allow_stale_on_error,
+        force_refresh: options.force_provider_refresh,
+        cache_only: options.policy_path_cache_only,
+        ..Default::default()
+    };
+    let report = table
+        .load_policy_paths_with_policy(&profile, load_opts, &fetch_policy)
+        .await
+        .context("load policy-path")?;
+    for e in &report.errors {
+        error!(%e, "policy-path error");
+    }
+    if let Err(error) = ensure_policy_paths_complete(&table, &report) {
+        if options.require_complete_policy_paths {
+            return Err(error);
+        }
+        warn!(
+            error = %error,
+            "policy-path unavailable; activating snapshot with DIRECT-substituted empty groups"
+        );
+    }
+
+    let engine = PolicyEngine::with_runtime_context(
+        table,
+        crate::runtime::outbound::DialOptions {
+            ipv6: general.ipv6,
+            read_etc_hosts: general.read_etc_hosts,
+            interface: options
+                .gateway_config
+                .and_then(GatewayRuntimeConfig::outbound_interface),
+            ..Default::default()
+        },
+        Arc::clone(options.runtime_metrics),
+        directories.clone(),
+    );
+    if options.activate_runtime_state {
+        if let Some(error) = group_runtime_store.take_load_warning() {
+            warn!(%error, "group runtime state ignored; starting with empty automatic history");
+        }
+        let persisted = group_runtime_store.snapshot().await;
+        engine.restore_group_runtime_state(&persisted).await;
+    }
+
+    let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        cache_dir: directories.cache_dir.clone(),
+        allow_stale_on_error: options.allow_stale_on_error,
+        force_refresh: options.force_provider_refresh,
+        cache_only: options.remote_cache_only,
+        cache_writes: options.remote_cache_writes,
+        ..Default::default()
+    };
+    let ruleset_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        // Normal activation uses an existing ruleset cache immediately. The
+        // provider scheduler owns revalidation; cold caches and explicit
+        // refreshes still fetch before activation.
+        prefer_stale_cache: options.allow_stale_on_error
+            && !options.force_provider_refresh
+            && !options.remote_cache_only,
+        ..remote_opts.clone()
+    };
+    let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
+        &profile,
+        base_dir.clone(),
+        ruleset_opts,
+        RULESET_REFRESH_INTERVAL,
+        &fetch_policy,
+    )
+    .await
+    .context("load rulesets")?;
+    let router = Arc::new(router);
+    info!(rulesets_loaded, "remote ruleset load finished");
+    let provider_refresh =
+        ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
+    let testing = crate::profile::TestingConfig::from_profile(&profile)
+        .context("load [Testing] throughput settings")?;
+
+    let geoip = match options.reuse_geoip {
+        Some(geoip) => Arc::clone(geoip),
+        None => {
+            geoip::load_geoip(
+                general.geoip_maxmind_url.as_deref(),
+                general.disable_geoip_db_auto_update,
+                &directories.cache_dir,
+                &fetch_policy,
+            )
+            .await
+        }
+    };
+    engine.attach_runtime_router(&router, &geoip);
+
+    let dns_cfg = DnsConfig::from_general(&profile, &general)
+        .with_host_set_mappings(&profile, base_dir, &ruleset_texts)
+        .context("load [Host] rule-set bindings")?;
+    let dns = if options.activate_runtime_state {
+        DnsResolver::new_persistent_with_outbound(
+            dns_cfg,
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&geoip),
+            Arc::clone(fake_ip_store),
+        )
+        .await
+    } else {
+        DnsResolver::new_with_outbound(
+            dns_cfg,
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&geoip),
+        )
+    };
+    if options.activate_runtime_state {
+        engine.warm_dynamic_policy_routes(Arc::clone(&dns)).await;
+    }
+    // Apply and persist selections only after every fallible snapshot dependency
+    // has loaded, so a failed reload cannot mutate the state used by the next one.
+    let selection_warnings = if options.activate_selection_state {
+        apply_group_selections(&engine, selection_store, selects).await
+    } else {
+        Vec::new()
+    };
+
+    let mtproto = match crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(
+        &profile,
+        options.mtproto_port,
+    ) {
+        Ok(Some(cfg)) => {
+            info!(
+                interface = %cfg.interface,
+                port = cfg.port,
+                ipv6 = cfg.ipv6,
+                secret_chars = cfg.secret_hex.len(),
+                dc_config_url = %cfg.dc_config_url,
+                "[MTProto] configured"
+            );
+            // Cache + bundled snapshot always. Live runtime attaches policy so
+            // DC updates follow profile rules (Surge SGHTTPClient path).
+            let policy = options
+                .activate_runtime_state
+                .then(|| (Arc::clone(&router), Arc::clone(&engine), Arc::clone(&geoip)));
+            Some(
+                crate::runtime::inbound::mtproto::MtprotoRuntime::load(
+                    cfg,
+                    &directories.cache_dir,
+                    policy,
+                )
+                .await,
+            )
+        }
+        Ok(None) => None,
+        Err(error) => {
+            return Err(error).context("parse [MTProto]");
+        }
+    };
+    let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
+    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(
+        &profile,
+        profile_path.parent().unwrap_or_else(|| Path::new(".")),
+        &remote_opts,
+        &fetch_policy,
+    )
+    .await
+    .context("load [Map Local]")?;
+    let scripts = crate::runtime::script::ScriptRuntime::load(
+        &profile,
+        profile_path.parent().unwrap_or_else(|| Path::new(".")),
+        crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
+        &remote_opts,
+        &fetch_policy,
+        revision,
+    )
+    .await
+    .context("load [Script]")?;
+    router.attach_scripts(Arc::clone(&scripts));
+    scripts.attach(
+        Arc::clone(&router),
+        Arc::clone(&engine),
+        Arc::clone(&dns),
+        Arc::clone(&geoip),
+        crate::runtime::control::events::RuntimeEventLog::new(256),
+        None,
+    );
+
+    let loaded_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // Bind hijack-dns only after every fallible snapshot dependency has
+    // loaded. Reusable sockets let the candidate overlap the active snapshot
+    // until the atomic swap aborts the previous listeners.
+    let hijack = if options.activate_runtime_state {
+        crate::runtime::dns::spawn_hijack_servers(Arc::clone(&dns), options.transparent_hijack_port)
+    } else {
+        HijackServers::empty()
+    };
+
+    Ok(Arc::new(RuntimeSnapshot {
+        revision,
+        profile: Arc::new(profile),
+        general: Arc::new(general),
+        router,
+        engine,
+        dns,
+        geoip,
+        process_metadata: options.remote_policy.map_or_else(
+            || Arc::new(crate::runtime::process::ProcessMetadataResolver::default()),
+            |snapshot| Arc::clone(&snapshot.process_metadata),
+        ),
+        client_metadata: options.remote_policy.map_or_else(
+            || Arc::new(crate::runtime::client_metadata::ClientMetadataResolver::default()),
+            |snapshot| Arc::clone(&snapshot.client_metadata),
+        ),
+        devices,
+        gateway,
+        profile_path: profile_path.to_path_buf(),
+        loaded_at_unix,
+        hijack,
+        mtproto,
+        port_forwarding,
+        control_tls,
+        selection_warnings,
+        provider_refresh,
+        testing,
+        http_inspect,
+        scripts,
+        reload_facts: std::sync::OnceLock::new(),
+    }))
+}
+
+pub(in crate::runtime) async fn apply_group_selections(
+    engine: &Arc<PolicyEngine>,
+    selection_store: &SelectionStore,
+    startup_selects: Vec<(String, String)>,
+) -> Vec<SelectionWarning> {
+    let mut warnings = Vec::new();
+    if let Some(detail) = selection_store.take_load_warning() {
+        warnings.push(SelectionWarning {
+            source: "state-file",
+            group: None,
+            member: None,
+            detail,
+        });
+    }
+
+    let persisted = selection_store.snapshot().await;
+    let mut valid = BTreeMap::new();
+    for (group, member) in &persisted {
+        match engine.select_member(group, member).await {
+            Ok((group, member)) => {
+                valid.insert(group, member);
+            }
+            Err(error) => warnings.push(SelectionWarning {
+                source: "persisted",
+                group: Some(group.clone()),
+                member: Some(member.clone()),
+                detail: error.to_string(),
+            }),
+        }
+    }
+
+    for (group, member) in startup_selects {
+        match engine.select_member(&group, &member).await {
+            Ok((group, member)) => {
+                valid.insert(group, member);
+            }
+            Err(error) => warnings.push(SelectionWarning {
+                source: "cli",
+                group: Some(group),
+                member: Some(member),
+                detail: error.to_string(),
+            }),
+        }
+    }
+
+    if valid != persisted
+        && let Err(error) = selection_store.replace(valid).await
+    {
+        warnings.push(SelectionWarning {
+            source: "state-write",
+            group: None,
+            member: None,
+            detail: error.to_string(),
+        });
+    }
+    warnings
+}
+
+pub(crate) fn log_selection_warnings(snapshot: &RuntimeSnapshot) {
+    log_selection_warning_entries(&snapshot.selection_warnings);
+}
+
+pub(in crate::runtime) fn log_selection_warning_entries(warnings: &[SelectionWarning]) {
+    for warning in warnings {
+        warn!(
+            source = warning.source,
+            group = warning.group.as_deref().unwrap_or(""),
+            member = warning.member.as_deref().unwrap_or(""),
+            error = %warning.detail,
+            "group selection state ignored; using profile fallback"
+        );
+    }
+}
+
+fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
+    if !report.errors.is_empty() {
+        bail!(
+            "policy-path loading failed with {} error(s): {}",
+            report.errors.len(),
+            report.errors.join("; ")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::parse_str;
+
+    fn table_with_external_group() -> PolicyTable {
+        let profile = parse_str(
+            "[Proxy Group]\nRemote = select, policy-path=https://example.test/list\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyTable::from_profile(&profile).unwrap()
+    }
+
+    #[test]
+    fn incomplete_policy_paths_are_detected_for_strict_provider_refreshes() {
+        let table = table_with_external_group();
+        let empty_report = PolicyPathReport::default();
+        assert!(ensure_policy_paths_complete(&table, &empty_report).is_ok());
+
+        let failed_report = PolicyPathReport {
+            errors: vec!["Remote: fetch failed".to_string()],
+            ..Default::default()
+        };
+        let error = ensure_policy_paths_complete(&table, &failed_report).unwrap_err();
+        assert!(error.to_string().contains("loading failed"));
+
+        let mut complete = table_with_external_group();
+        complete
+            .groups
+            .get_mut("Remote")
+            .unwrap()
+            .members
+            .push("DIRECT".to_string());
+        assert!(ensure_policy_paths_complete(&complete, &PolicyPathReport::default()).is_ok());
+    }
+}

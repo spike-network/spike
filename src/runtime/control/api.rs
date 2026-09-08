@@ -2336,7 +2336,6 @@ async fn control_not_found() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn group_runtime_persistence_honors_minimum_interval() {
@@ -2392,18 +2391,6 @@ mod tests {
             failures_total: u64::from(consecutive_failures),
             consecutive_failures,
         }
-    }
-
-    fn table_with_external_group() -> PolicyTable {
-        let profile = parse_str(
-            "[Proxy Group]\nRemote = select, policy-path=https://example.test/list\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        PolicyTable::from_profile(&profile).unwrap()
     }
 
     fn external_provider(
@@ -2579,29 +2566,6 @@ mod tests {
             provider_refresh_results(&before, &after, Some("policy-group-selected"), true, None);
         assert_eq!(results[0].status, Succeeded);
         assert_eq!(results[1].status, Skipped);
-    }
-
-    #[test]
-    fn incomplete_policy_paths_are_detected_for_strict_provider_refreshes() {
-        let table = table_with_external_group();
-        let empty_report = PolicyPathReport::default();
-        assert!(ensure_policy_paths_complete(&table, &empty_report).is_ok());
-
-        let failed_report = PolicyPathReport {
-            errors: vec!["Remote: fetch failed".to_string()],
-            ..Default::default()
-        };
-        let error = ensure_policy_paths_complete(&table, &failed_report).unwrap_err();
-        assert!(error.to_string().contains("loading failed"));
-
-        let mut complete = table_with_external_group();
-        complete
-            .groups
-            .get_mut("Remote")
-            .unwrap()
-            .members
-            .push("DIRECT".to_string());
-        assert!(ensure_policy_paths_complete(&complete, &PolicyPathReport::default()).is_ok());
     }
 
     #[test]

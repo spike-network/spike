@@ -29,6 +29,7 @@ mod provider;
 mod reject;
 mod router;
 mod script;
+mod snapshot;
 mod state;
 mod stats;
 mod stream;

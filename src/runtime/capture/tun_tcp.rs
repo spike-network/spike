@@ -1,8 +1,8 @@
 //! Dual-stack TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::runtime::control::RuntimeSnapshot;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
+use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
