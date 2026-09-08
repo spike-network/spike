@@ -84,6 +84,15 @@ Node/npm (`cargo build -p spike-core --lib`, `cargo test -p spike-profile`). Lib
 enable the dashboard provide their static payloads with `run_with_dashboard_assets`; `run` remains
 the compatibility wrapper for callers that do not embed application assets.
 
+`spike-control-types` contains the versioned Control API data contracts, and
+`spike-control-client` provides the blocking HTTP/Unix-socket client without
+depending on core or profile parsing. Test them independently with
+`cargo test -p spike-control-types -p spike-control-client`. Existing
+`spike_core::runtime` client and DTO exports remain supported; core therefore
+still depends on the client for compatibility. Its legacy status keeps the
+runtime `GatewayPlan`, while the standalone client returns `ControlGatewayPlan`
+with the same JSON fields and no runtime compilation methods.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

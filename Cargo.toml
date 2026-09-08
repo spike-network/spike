@@ -10,8 +10,20 @@ keywords = ["proxy", "surge", "network", "routing", "vpn"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
-members = [".", "crates/spike-profile", "crates/spike-app"]
-default-members = [".", "crates/spike-profile", "crates/spike-app"]
+members = [
+  ".",
+  "crates/spike-profile",
+  "crates/spike-control-types",
+  "crates/spike-control-client",
+  "crates/spike-app",
+]
+default-members = [
+  ".",
+  "crates/spike-profile",
+  "crates/spike-control-types",
+  "crates/spike-control-client",
+  "crates/spike-app",
+]
 resolver = "3"
 
 [workspace.package]
@@ -45,6 +57,8 @@ interop-mtproto = ["interop-tests"]
 
 [dependencies]
 spike-profile = { path = "crates/spike-profile" }
+spike-control-types = { path = "crates/spike-control-types" }
+spike-control-client = { path = "crates/spike-control-client" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -96,7 +110,6 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "gzip",
   "http2",
-  "blocking",
   "stream",
   "query",
 ] }

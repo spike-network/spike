@@ -6,6 +6,7 @@ use crate::runtime::capture::tun::TunDeviceConfig;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+pub use spike_control_types::GatewayClientRestriction;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -88,15 +89,6 @@ pub struct GatewayPlan {
     pub restricted_to_lan: bool,
     pub client_restriction: GatewayClientRestriction,
     pub client_cidrs: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GatewayClientRestriction {
-    Disabled,
-    Lan,
-    Explicit,
-    Unrestricted,
 }
 
 impl GatewayPlan {
@@ -246,17 +238,6 @@ impl GatewayPlan {
 
     fn allows_forwarded_source(&self, source: IpAddr) -> bool {
         self.client_prefixes().any(|prefix| prefix.contains(source))
-    }
-}
-
-impl GatewayClientRestriction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Lan => "lan",
-            Self::Explicit => "explicit",
-            Self::Unrestricted => "unrestricted",
-        }
     }
 }
 

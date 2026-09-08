@@ -90,7 +90,7 @@ no-op。release workflow 仍构建默认 feature，最小构建不改变官方�
 | SSH 密码学 | 移除 DSA，保留 RSA 和上游固定启用的 P-256/P-384/P-521 | 运行时 KEX 固定为 Curve25519，reference key 为 Ed25519；DSA 没有实现或 interop 需求。三条 NIST 曲线是 SSH 库的非可选依赖，单独裁剪需要长期维护 fork；RSA 仍用于现有 OpenSSH 私钥认证 |
 | jaq / jiff | 默认保留，最小构建整体排除 | `jaq-std::funs()` 只有 format/log/math/regex/time 全部启用时才提供；直接关闭 time 会同时丢失已支持的 native jq 函数。最小构建通过排除完整 jq 能力安全移除 `jiff` |
 | QuickJS | 默认保留，最小构建整体排除 | JavaScript runtime 是已经接线的可选扩展能力。单独替换引擎没有明确收益；feature 边界可以在不改变默认行为的前提下跳过 C runtime 构建 |
-| reqwest blocking | 保留 | 同步 `ControlApiClient` 是公开 API，也是同步 CLI 的复用实现。blocking feature 只增加已经存在于图中的 futures channel/util 与 Tokio sync 能力，不引入第二套 TLS/HTTP 栈；改成 async 会破坏 API，拆出独立 CLI package 才能真正隔离，收益不足以覆盖迁移成本 |
+| reqwest blocking | 保留 | blocking transport 已移入独立的 `spike-control-client` package；core 为保留旧 API 仍提供兼容 alias，因此 core 的有效依赖图仍包含该 client。blocking client 继续复用现有 TLS/HTTP 栈，不引入第二套实现；移除它会破坏同步 `ControlApiClient` 兼容性 |
 | regex / fancy-regex | 两者均保留 | `regex` 用于 router、URL/header/body rewrite 等线性时间热路径；`fancy-regex` 只用于需要 look-around 的 policy filter/priority。两者共享 `regex-automata`/`regex-syntax`，把热路径改成回溯引擎会损害性能和错误模型；Unicode feature 也由 fancy 侧统一启用，单改一侧没有构建收益，双侧关闭则破坏 `\\x{...}` 与 Unicode Profile 模式 |
 
 2026-09-03 在同一台 arm64 macOS 主机、Rust 1.98.0、互相独立的冷 `CARGO_TARGET_DIR` 下，使用正式

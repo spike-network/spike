@@ -42,6 +42,8 @@ interop-mtproto = ["interop-tests", "spike-core/interop-mtproto"]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1"
+spike-control-client = { path = "../spike-control-client" }
+spike-control-types = { path = "../spike-control-types" }
 spike-core = { path = "../..", default-features = false }
 tokio = { version = "1", features = [
   "rt-multi-thread",

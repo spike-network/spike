@@ -271,7 +271,7 @@ impl RuntimeEventLog {
         let entries = events
             .events
             .into_iter()
-            .filter_map(ControlLogEntry::from_event)
+            .filter_map(control_log_entry_from_event)
             .collect();
         ControlLogs {
             schema_version: CONTROL_LOG_SCHEMA_VERSION,
@@ -483,29 +483,27 @@ mod metadata_tests {
     }
 }
 
-impl ControlLogEntry {
-    pub(crate) fn from_event(event: ControlEvent) -> Option<Self> {
-        if event.kind != "log" {
-            return None;
-        }
-        let payload: LogPayload = serde_json::from_value(event.data).ok()?;
-        Some(Self {
-            sequence: event.sequence,
-            occurred_at_unix_ms: event.occurred_at_unix_ms,
-            level: payload.level,
-            target: payload.target,
-            message: payload.message,
-            fields: payload.fields,
-        })
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 struct LogPayload {
     level: String,
     target: String,
     message: String,
     fields: BTreeMap<String, Value>,
+}
+
+pub(crate) fn control_log_entry_from_event(event: ControlEvent) -> Option<ControlLogEntry> {
+    if event.kind != "log" {
+        return None;
+    }
+    let payload: LogPayload = serde_json::from_value(event.data).ok()?;
+    Some(ControlLogEntry {
+        sequence: event.sequence,
+        occurred_at_unix_ms: event.occurred_at_unix_ms,
+        level: payload.level,
+        target: payload.target,
+        message: payload.message,
+        fields: payload.fields,
+    })
 }
 
 fn unix_time_ms() -> u64 {

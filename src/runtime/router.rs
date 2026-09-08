@@ -17,6 +17,7 @@ use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Result, bail};
 use futures_util::stream::{self, StreamExt};
 use regex::Regex;
+pub use spike_control_types::OutboundMode;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -66,25 +67,6 @@ pub(crate) struct DynamicPolicyRoutes {
 struct OwnedDynamicPolicyRoutes {
     owner: u64,
     routes: DynamicPolicyRoutes,
-}
-
-/// Process-wide rule evaluation mode controlled through the runtime API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutboundMode {
-    Direct,
-    Global,
-    Rule,
-}
-
-impl OutboundMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Global => "global",
-            Self::Rule => "rule",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

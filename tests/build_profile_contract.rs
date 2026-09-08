@@ -33,3 +33,19 @@ fn app_uses_the_workspace_version_and_disables_core_defaults() {
     assert!(APP_MANIFEST.contains("version.workspace = true"));
     assert!(APP_MANIFEST.contains("spike-core = { path = \"../..\", default-features = false }"));
 }
+
+#[test]
+fn revision_tracking_includes_extracted_control_crate_sources() {
+    for input in [
+        "crates/spike-control-types/Cargo.toml",
+        "crates/spike-control-types/src",
+        "crates/spike-control-client/Cargo.toml",
+        "crates/spike-control-client/src",
+    ] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+}

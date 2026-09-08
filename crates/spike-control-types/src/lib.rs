@@ -1,0 +1,1393 @@
+//! Versioned, transport-independent Control API wire contracts.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_READINESS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
+/// Process-wide rule evaluation mode controlled through the runtime API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMode {
+    Direct,
+    Global,
+    Rule,
+}
+
+impl OutboundMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Global => "global",
+            Self::Rule => "rule",
+        }
+    }
+}
+
+/// Pure wire representation of the effective gateway policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGatewayPlan {
+    pub forwarding_enabled: bool,
+    pub interfaces: Vec<String>,
+    pub restricted_to_lan: bool,
+    pub client_restriction: GatewayClientRestriction,
+    pub client_cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GatewayClientRestriction {
+    Disabled,
+    Lan,
+    Explicit,
+    Unrestricted,
+}
+
+impl GatewayClientRestriction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Lan => "lan",
+            Self::Explicit => "explicit",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+}
+/// Version of the native Control API HTTP contract.
+pub const CONTROL_API_VERSION: u32 = 1;
+/// Oldest native Control API version accepted by this runtime.
+pub const CONTROL_API_MIN_VERSION: u32 = 1;
+/// Schema version of `GET /spike/api`.
+pub const CONTROL_API_INFO_SCHEMA_VERSION: u32 = 1;
+/// Optional request and response header used for native API negotiation.
+pub const CONTROL_API_VERSION_HEADER: &str = "spike-control-api-version";
+pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_LOG_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_POLICIES_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_DEVICE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlApiInfo {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub api_version: u32,
+    pub minimum_supported_api_version: u32,
+    pub features: BTreeMap<String, u32>,
+}
+
+impl ControlApiInfo {
+    pub fn current() -> Self {
+        Self {
+            schema_version: CONTROL_API_INFO_SCHEMA_VERSION,
+            ok: true,
+            api_version: CONTROL_API_VERSION,
+            minimum_supported_api_version: CONTROL_API_MIN_VERSION,
+            features: BTreeMap::from([
+                ("connection_decision_trace".into(), 1),
+                ("group_test_tasks".into(), 1),
+                ("provider_refresh_tasks".into(), 2),
+                ("reload_preview".into(), 1),
+                ("operational_event_metadata".into(), 1),
+                ("runtime_event_stream".into(), 1),
+                ("runtime_log_stream".into(), 1),
+                ("session_pool_metrics".into(), 1),
+            ]),
+        }
+    }
+}
+
+/// One active listener exposed by `/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlListener {
+    /// Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`,
+    /// `port-forward`).
+    pub kind: String,
+    /// Bind address (`127.0.0.1:6152`, `[::1]:6152`, `0.0.0.0:6152`, …).
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNetworkChange {
+    pub supported: bool,
+    pub events_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_changed_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<String>,
+}
+
+/// Process-wide rule evaluation mode exposed by `/outbound`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOutbound {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub mode: OutboundMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_policy: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOutboundRequest {
+    pub mode: OutboundMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+}
+
+/// Stable `/status` response consumed by `spike status`.
+///
+/// The gateway parameter supports the runtime's legacy payload type. Standalone
+/// consumers normally use the concrete [`ControlStatus`] alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(serialize = "G: Serialize", deserialize = "G: Deserialize<'de>"))]
+pub struct ControlStatusPayload<G> {
+    pub schema_version: u32,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub profile: String,
+    pub loaded_at_unix: u64,
+    pub groups: usize,
+    pub leaves: usize,
+    pub rules: usize,
+    pub geoip_loaded: bool,
+    pub dns_servers: Vec<String>,
+    /// Active explicit proxy and TCP forwarding listeners.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<ControlListener>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<G>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_refresh: Option<ControlProviderRefresh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_change: Option<ControlNetworkChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<ControlOutbound>,
+}
+
+/// Default wire status used by the standalone client.
+pub type ControlStatus = ControlStatusPayload<ControlGatewayPlan>;
+
+fn connection_schema_version() -> u32 {
+    CONTROL_CONNECTION_SCHEMA_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Stable policy inventory and protocol-specific runtime diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPolicies {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub policies: Vec<ControlPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPolicy {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub udp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<ControlTailscaleStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<ControlWireGuardStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWireGuardStatus {
+    /// `idle`, `starting`, `ready`, or `failed`.
+    pub state: String,
+    /// `direct` or `underlying_policy`.
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers: Vec<String>,
+    pub active_tcp: usize,
+    pub active_udp: usize,
+    pub peers: Vec<ControlWireGuardPeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWireGuardPeerStatus {
+    pub endpoint: String,
+    /// `direct` or `underlying_policy`.
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_endpoint: Option<String>,
+    pub allowed_ip_routes: usize,
+    /// `idle`, `waiting`, `initiating`, `ready`, or `failed`.
+    pub handshake_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handshake_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTailscaleStatus {
+    /// `idle`, `starting`, `ready`, or `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_state: Option<String>,
+    pub control_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    pub active_connections: usize,
+    /// `direct_or_relay` or `derp_only`.
+    pub transport: String,
+    pub exit_node_selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_exit_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_derp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_dns_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_servers: Vec<String>,
+    pub health_issues: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<ControlTailscalePeerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTailscalePeerStatus {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    pub online: bool,
+    pub active: bool,
+    /// `direct`, `relay`, `unknown`, or `offline`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handshake: Option<String>,
+    pub exit_node_candidate: bool,
+}
+
+/// Overall and per-check state returned by `/ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlReadinessStatus {
+    Ready,
+    Degraded,
+    NotReady,
+}
+
+/// One stable, low-cardinality runtime readiness check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReadinessCheck {
+    pub name: String,
+    pub status: ControlReadinessStatus,
+    /// Stable machine-readable reason code. It never contains paths or addresses.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+}
+
+/// Stable `/ready` response for supervisors and orchestration probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReadiness {
+    pub schema_version: u32,
+    /// Whether the runtime may receive new traffic. Degraded runtimes remain ready.
+    pub ok: bool,
+    pub status: ControlReadinessStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub checks: Vec<ControlReadinessCheck>,
+}
+
+/// Scheduler state and cumulative provider refresh counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefresh {
+    pub enabled: bool,
+    pub policy_providers: usize,
+    pub ruleset_providers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_unix: Option<u64>,
+    pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+    pub attempts_total: u64,
+    pub successes_total: u64,
+    pub failures_total: u64,
+    pub consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshResult {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub reload: ControlReload,
+    pub provider_refresh: ControlProviderRefresh,
+    /// Present when a single provider was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_id: Option<String>,
+    /// Fresh inventory after a successful refresh (mtime/status).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ControlProvider>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderRefreshTaskStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderRefreshItemStatus {
+    Pending,
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+/// Outcome for one source participating in an operator refresh task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshItem {
+    pub provider_id: String,
+    pub status: ControlProviderRefreshItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One asynchronous operator-requested provider refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderRefreshTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub status: ControlProviderRefreshTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    pub started_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Per-source outcome. A failed aggregate task can still contain sources
+    /// that refreshed successfully before another source stopped activation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_results: Vec<ControlProviderRefreshItem>,
+}
+
+/// One external policy-path or remote ruleset source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderAvailability {
+    Available,
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderFreshness {
+    Fresh,
+    Stale,
+    Unmanaged,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProvider {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub source: String,
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// `ready` | `missing` | `refreshing`
+    pub status: String,
+    /// Whether a usable local file or cached remote source exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<ControlProviderAvailability>,
+    /// Whether an available source is inside its configured refresh interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<ControlProviderFreshness>,
+    /// Whether this source is currently part of a refresh operation.
+    #[serde(default)]
+    pub refreshing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_unix: Option<u64>,
+    pub update_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviders {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub refreshing: bool,
+    pub providers: Vec<ControlProvider>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ControlProviderRefreshRequest {
+    /// When set, only this provider is force-fetched before reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnectionMetrics {
+    pub live: usize,
+    pub started_total: u64,
+    pub finished_total: u64,
+    pub succeeded_total: u64,
+    pub failed_total: u64,
+    #[serde(default)]
+    pub idle_timeouts_total: u64,
+    pub kill_requests_total: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficMetrics {
+    pub upload_bytes_total: u64,
+    pub download_bytes_total: u64,
+    pub active_upload_bytes: u64,
+    pub active_download_bytes: u64,
+    #[serde(default)]
+    pub upload_bytes_per_second: u64,
+    #[serde(default)]
+    pub download_bytes_per_second: u64,
+    #[serde(default)]
+    pub sampled_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyBucket {
+    pub upper_bound_ms: u64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyHistogram {
+    pub buckets: Vec<ControlLatencyBucket>,
+    pub count: u64,
+    pub sum_microseconds: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlLatencyMetrics {
+    pub outbound_connect: ControlLatencyHistogram,
+    pub first_remote_byte: ControlLatencyHistogram,
+    pub group_probe: ControlLatencyHistogram,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSmartTcpRetransmissionMetrics {
+    pub samples_total: u64,
+    pub retransmitted_segments_total: u64,
+    pub segments_out_total: u64,
+    pub unsupported_platform_total: u64,
+    pub unsupported_transport_total: u64,
+    pub sampling_errors_total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsMetrics {
+    pub cache_entries: usize,
+    #[serde(default)]
+    pub stale_cache_entries: usize,
+    #[serde(default)]
+    pub refreshing_entries: usize,
+    #[serde(default)]
+    pub refresh_successes_total: u64,
+    #[serde(default)]
+    pub refresh_failures_total: u64,
+    pub fake_ip_entries: usize,
+    #[serde(default)]
+    pub real_ip_mappings: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEventMetrics {
+    pub sequence: u64,
+    pub retained: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTaskMetrics {
+    pub queued: usize,
+    pub running: usize,
+    pub completed: usize,
+    pub cancelled: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSessionPoolMetrics {
+    pub name: String,
+    pub max_keys: usize,
+    pub max_sessions_per_key: usize,
+    pub keys: usize,
+    pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+    pub reuses_total: u64,
+    pub misses_total: u64,
+    pub created_total: u64,
+    pub rebuilds_total: u64,
+    pub evictions_total: u64,
+    pub failures_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMetrics {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub started_at_unix: u64,
+    pub uptime_seconds: u64,
+    pub connections: ControlConnectionMetrics,
+    #[serde(default)]
+    pub traffic: ControlTrafficMetrics,
+    #[serde(default)]
+    pub latency: ControlLatencyMetrics,
+    #[serde(default)]
+    pub smart_tcp_retransmissions: ControlSmartTcpRetransmissionMetrics,
+    pub dns: ControlDnsMetrics,
+    pub events: ControlEventMetrics,
+    pub group_tests: ControlGroupTestTaskMetrics,
+    pub provider_refresh: ControlProviderRefresh,
+    #[serde(default)]
+    pub session_pools: Vec<ControlSessionPoolMetrics>,
+}
+
+/// Stable successful `/reload` response consumed by `spike reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReload {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub message: String,
+    pub revision: u64,
+    pub profile: String,
+    pub loaded_at_unix: u64,
+    pub groups: usize,
+    pub leaves: usize,
+    pub rules: usize,
+    pub classification: ControlReloadClassification,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_applied: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required: Vec<ControlReloadChange>,
+}
+
+/// Stable, secret-free reload result classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlReloadClassification {
+    NoChange,
+    HotApply,
+    RestartRequired,
+    Mixed,
+    Invalid,
+}
+
+/// One bounded reload difference. Values are summaries, never raw configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadChange {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+/// Stable result returned by `POST /reload/preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadPreview {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub classification: ControlReloadClassification,
+    pub current_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_applied: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required: Vec<ControlReloadChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ControlReloadIssue>,
+}
+
+/// Stable invalid-candidate issue without parser lines or secret-bearing values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlReloadIssue {
+    pub code: String,
+    pub message: String,
+}
+
+/// Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupMemberInfo {
+    pub name: String,
+    /// Stable protocol / nested-group kind (`trojan`, `shadowsocks`, `select`, …).
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// Whether this member can carry UDP when used as a leaf (or nested group).
+    #[serde(default)]
+    pub udp: bool,
+    /// Outcome of the most recent explicit latency probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ok: Option<bool>,
+    /// Reported probe latency, or elapsed time before the last failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ms: Option<u64>,
+    /// Wall-clock time of the most recent explicit probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_at_unix_ms: Option<u64>,
+    /// Outcome of the most recent UDP DNS round-trip, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_ok: Option<bool>,
+    /// UDP DNS round-trip latency, or elapsed time before the last failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_ms: Option<u64>,
+    /// Wall-clock time of the most recent UDP relay probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_udp_test_at_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlGroup {
+    pub name: String,
+    pub kind: String,
+    pub members: Vec<String>,
+    /// Parallel metadata for [`members`], same order. Additive; older clients ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_info: Vec<ControlGroupMemberInfo>,
+    #[serde(default)]
+    pub hidden: bool,
+    pub selected: Option<String>,
+    /// Stable reason code describing how `selected` was obtained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_member: Option<String>,
+    /// Underlying policy applied when this group selects a concrete proxy member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<ControlSmartGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlGroups {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub groups: Vec<ControlGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSmartGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_selected: Option<String>,
+    pub site_records: usize,
+    pub members: Vec<ControlSmartMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlSmartMember {
+    pub member: String,
+    pub priority_adjustment: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_data_delay_ms: Option<f64>,
+    /// Combined score loss: application failures plus measured TCP
+    /// retransmissions, capped at 100%.
+    pub packet_loss_percent: f64,
+    #[serde(default)]
+    pub application_failure_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_retransmission_percent: Option<f64>,
+    /// `linux-tcp-info`, an explicit unsupported state, or `not-observed`.
+    #[serde(default)]
+    pub tcp_retransmission_source: String,
+    #[serde(default)]
+    pub tcp_retransmission_samples: u64,
+    #[serde(default)]
+    pub tcp_retransmitted_segments: u64,
+    #[serde(default)]
+    pub tcp_segments_out: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_site_delay_ms: Option<u64>,
+    pub use_score: f64,
+    pub alive: bool,
+    pub fail_streak: u32,
+    pub usage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlActiveRetest {
+    pub examined: usize,
+    pub pending: usize,
+    pub unaffected: usize,
+    pub unchanged: usize,
+    pub kill_requested: usize,
+    pub indeterminate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupSelection {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub group: String,
+    pub member: String,
+    #[serde(default)]
+    pub override_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_retest: Option<ControlActiveRetest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestResult {
+    pub member: String,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTest {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub group: String,
+    pub results: Vec<ControlGroupTestResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlGroupTestTaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_namespace: String,
+    #[serde(default)]
+    pub update_sequence: u64,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    pub status: ControlGroupTestTaskStatus,
+    pub cancel_requested: bool,
+    pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    pub total: usize,
+    pub completed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ok: Option<bool>,
+    pub results: Vec<ControlGroupTestResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGroupTestTasks {
+    pub schema_version: u32,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_namespace: String,
+    #[serde(default)]
+    pub active_tasks: Vec<ControlGroupTestTask>,
+    pub tasks: Vec<ControlGroupTestTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlThroughputDirection {
+    Download,
+    Upload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestRequest {
+    pub direction: ControlThroughputDirection,
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlThroughputTestStatus {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl ControlThroughputTestStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestTask {
+    pub schema_version: u32,
+    pub id: u64,
+    pub revision: u64,
+    pub direction: ControlThroughputDirection,
+    pub policy: String,
+    pub url: String,
+    pub concurrency: usize,
+    pub duration_ms: u64,
+    pub byte_limit: u64,
+    pub status: ControlThroughputTestStatus,
+    pub cancel_requested: bool,
+    pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    pub bytes: u64,
+    pub bytes_per_second: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlThroughputTestTasks {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub tasks: Vec<ControlThroughputTestTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnection {
+    pub id: u64,
+    pub peer: String,
+    pub host: String,
+    pub port: u16,
+    pub policy: String,
+    pub kind: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    pub started_unix_ms: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_requested: bool,
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ControlProcessMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ControlClientMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_trace: Option<ControlConnectionDecisionTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionDecisionTrace {
+    pub rule: String,
+    pub rule_policy: String,
+    pub pre_matching: bool,
+    pub dns: ControlConnectionDnsDecision,
+    pub route: ControlConnectionRouteDecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionDnsDecision {
+    pub mode: String,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionRouteDecision {
+    pub policy_chain: Vec<String>,
+    pub node: Option<String>,
+    pub group_steps: Vec<ControlConnectionGroupStep>,
+    pub underlying_chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionGroupStep {
+    pub group: String,
+    pub selected: String,
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual: Option<bool>,
+}
+
+impl ControlConnectionRouteDecision {
+    pub fn from_policy_chain(policy_chain: Vec<String>, node: Option<String>) -> Self {
+        let node_index = node.as_ref().and_then(|node| {
+            policy_chain
+                .iter()
+                .position(|policy| policy.eq_ignore_ascii_case(node))
+        });
+        let primary_chain = node_index
+            .and_then(|index| policy_chain.get(..=index))
+            .unwrap_or(&policy_chain);
+        let group_steps = primary_chain
+            .windows(2)
+            .map(|step| ControlConnectionGroupStep {
+                group: step[0].clone(),
+                selected: step[1].clone(),
+                stage: "policy".into(),
+                manual: None,
+            })
+            .chain(
+                node_index
+                    .and_then(|index| policy_chain.get(index + 1..))
+                    .unwrap_or_default()
+                    .windows(2)
+                    .map(|step| ControlConnectionGroupStep {
+                        group: step[0].clone(),
+                        selected: step[1].clone(),
+                        stage: "underlying".into(),
+                        manual: None,
+                    }),
+            )
+            .collect();
+        let underlying_chain = node_index
+            .and_then(|index| policy_chain.get(index + 1..))
+            .unwrap_or_default()
+            .to_vec();
+        Self {
+            policy_chain,
+            node,
+            group_steps,
+            underlying_chain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProcessMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// `matched`, `not_found`, `permission_denied`, `forwarded`, or a bounded failure mode.
+    pub lookup: String,
+}
+
+/// Best-effort source metadata available to transparent gateway traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlClientMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// `matched`, `not_found`, `local`, `timeout`, or another bounded failure mode.
+    pub lookup: String,
+}
+
+/// Effective gateway device name keyed by a canonical MAC address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDevice {
+    pub mac_address: String,
+    pub name: String,
+    /// `profile` or `override`.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDevices {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub devices: Vec<ControlDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnections {
+    #[serde(default = "connection_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub sequence: u64,
+    pub live: Vec<ControlConnection>,
+    pub recent: Vec<ControlConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnectionKill {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub id: u64,
+    pub already_requested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsStep {
+    pub stage: String,
+    pub status: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsQuery {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub name: String,
+    pub qtype: String,
+    pub mode: String,
+    pub source: String,
+    pub cached: bool,
+    pub addresses: Vec<String>,
+    pub steps: Vec<ControlDnsStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlDnsFlush {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub cache_entries_removed: usize,
+    pub fake_ip_entries_removed: usize,
+    #[serde(default)]
+    pub real_ip_mappings_removed: usize,
+}
+
+/// Input accepted by the versioned runtime route explanation endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteExplainRequest {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cgroup: Option<String>,
+}
+
+/// Normalized request context returned with every route explanation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteContext {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cgroup: Option<String>,
+}
+
+/// The ordered rule selected by the active router.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMatchedRule {
+    /// Stable runtime label, matching the data-plane log convention.
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_ip: Option<IpAddr>,
+}
+
+/// One policy-group decision made while previewing the current route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteGroupStep {
+    pub name: String,
+    pub kind: String,
+    pub selected: String,
+    /// `policy` for the rule policy path, `underlying` for a transport path.
+    pub stage: String,
+    pub basis: String,
+}
+
+/// Read-only resolution of the rule policy through groups and underlying proxies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteResolution {
+    /// Dial-order policy names, including group, leaf, and underlying layers.
+    pub policy_chain: Vec<String>,
+    pub groups: Vec<ControlRouteGroupStep>,
+    /// The suffix of `policy_chain` used to reach the outer proxy's server.
+    pub underlying_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_type: Option<String>,
+    /// `direct` or `reject` when the route terminates in a built-in action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Stable schema returned by `POST /rules/explain` and `spike rule match`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRouteExplanation {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub context: ControlRouteContext,
+    pub matched_rule: ControlMatchedRule,
+    pub rule_policy: String,
+    pub resolution: ControlRouteResolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEvent {
+    pub sequence: u64,
+    pub occurred_at_unix_ms: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ControlEventAction>,
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEventAction {
+    pub target: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlEvents {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Current journal high-water mark.
+    pub sequence: u64,
+    /// Oldest sequence still retained by the bounded journal.
+    #[serde(default)]
+    pub oldest_sequence: u64,
+    /// Cursor to pass as `after` for the next page or stream connection.
+    #[serde(default)]
+    pub next_sequence: u64,
+    /// The requested cursor predates the retained journal window.
+    #[serde(default)]
+    pub truncated: bool,
+    pub events: Vec<ControlEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLogEntry {
+    pub sequence: u64,
+    pub occurred_at_unix_ms: u64,
+    pub level: String,
+    pub target: String,
+    pub message: String,
+    pub fields: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlLogs {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Current journal high-water mark.
+    pub sequence: u64,
+    /// Oldest sequence still retained by the bounded journal.
+    #[serde(default)]
+    pub oldest_sequence: u64,
+    /// Cursor to pass as `after` for the next page or stream connection.
+    #[serde(default)]
+    pub next_sequence: u64,
+    /// The requested cursor predates the retained journal window.
+    #[serde(default)]
+    pub truncated: bool,
+    pub entries: Vec<ControlLogEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serializes_wire_enums_with_stable_values() {
+        assert_eq!(
+            serde_json::to_string(&OutboundMode::Direct).unwrap(),
+            "\"direct\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OutboundMode::Global).unwrap(),
+            "\"global\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GatewayClientRestriction::Unrestricted).unwrap(),
+            "\"unrestricted\""
+        );
+        assert_eq!(OutboundMode::Rule.as_str(), "rule");
+        assert_eq!(GatewayClientRestriction::Lan.as_str(), "lan");
+    }
+
+    #[test]
+    fn decodes_status_with_nested_gateway_and_omitted_optional_fields() {
+        let value = serde_json::json!({
+            "schema_version": CONTROL_STATUS_SCHEMA_VERSION,
+            "ok": true,
+            "profile": "profile.conf",
+            "loaded_at_unix": 123,
+            "groups": 2,
+            "leaves": 3,
+            "rules": 4,
+            "geoip_loaded": false,
+            "dns_servers": ["198.51.100.53"],
+            "gateway": {
+                "forwarding_enabled": true,
+                "interfaces": ["eth0"],
+                "restricted_to_lan": true,
+                "client_restriction": "lan",
+                "client_cidrs": ["192.0.2.0/24"]
+            }
+        });
+        let status: ControlStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            status.gateway.as_ref().unwrap().client_restriction,
+            GatewayClientRestriction::Lan
+        );
+        assert!(status.revision.is_none());
+        assert!(status.listeners.is_empty());
+
+        let explicit: ControlStatusPayload<ControlGatewayPlan> = status;
+        assert_eq!(explicit.profile, "profile.conf");
+    }
+
+    #[test]
+    fn applies_legacy_connection_defaults_when_fields_are_omitted() {
+        let connections: ControlConnections =
+            serde_json::from_value(serde_json::json!({ "live": [], "recent": [] })).unwrap();
+        assert_eq!(
+            connections.schema_version,
+            CONTROL_CONNECTION_SCHEMA_VERSION
+        );
+        assert!(connections.ok);
+        assert_eq!(connections.sequence, 0);
+    }
+}

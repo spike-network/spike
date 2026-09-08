@@ -81,6 +81,13 @@ target/release/spike --version
 `cargo test -p spike-profile`）。library caller 如果启用 dashboard，应通过
 `run_with_dashboard_assets` 提供静态资源；`run` 继续作为不嵌入应用资源时的兼容 wrapper。
 
+`spike-control-types` 提供版本化的 Control API 数据合同，`spike-control-client` 提供
+不依赖 core 或 profile 解析器的同步 HTTP/Unix socket 客户端，可通过
+`cargo test -p spike-control-types -p spike-control-client` 独立测试。
+原有 `spike_core::runtime` 客户端和 DTO 导出保持兼容，因此 core 暂时仍依赖 client。
+旧 status 保留运行时 `GatewayPlan`；独立客户端返回 JSON 字段相同、但没有运行时
+编译方法的 `ControlGatewayPlan`。
+
 ## 部署
 
 | 模式 | 推荐场景 | 指南 |

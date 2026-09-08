@@ -1338,7 +1338,7 @@ fn sse_event(event: crate::runtime::ControlEvent, mode: ControlStreamMode) -> Op
                 .data(serde_json::to_string(&event).ok()?),
         ),
         ControlStreamMode::Logs => {
-            let entry = crate::runtime::ControlLogEntry::from_event(event)?;
+            let entry = crate::runtime::control::events::control_log_entry_from_event(event)?;
             Some(
                 SseEvent::default()
                     .event("log")

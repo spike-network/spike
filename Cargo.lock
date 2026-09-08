@@ -3838,9 +3838,33 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spike-control-client",
+ "spike-control-types",
  "spike-core",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "spike-control-client"
+version = "0.1.0-beta.3"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "spike-control-types",
+ "thiserror",
+ "webpki-roots",
+]
+
+[[package]]
+name = "spike-control-types"
+version = "0.1.0-beta.3"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3909,6 +3933,8 @@ dependencies = [
  "sha2",
  "smoltcp",
  "socket2",
+ "spike-control-client",
+ "spike-control-types",
  "spike-profile",
  "thiserror",
  "tokio",

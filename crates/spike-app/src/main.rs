@@ -2,19 +2,21 @@
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use spike_control_client::{ControlApiClient, ControlAuth, ControlClientError, ControlFailureKind};
+use spike_control_types::{
+    ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlDnsQuery,
+    ControlGroupSelection, ControlGroupTest, ControlGroups, ControlOutbound,
+    ControlOutboundRequest, ControlPolicies, ControlReload, ControlReloadPreview,
+    ControlRouteExplainRequest, ControlRouteExplanation, ControlStatus, ControlThroughputDirection,
+    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
+};
 use spike_core::profile::{ParseOptions, Profile, Severity, ValidateOptions, validate};
 use spike_core::runtime::{
     CapabilityCategory, CapabilityFinding, CapabilityStatus, CapturePlanReport,
-    CaptureRecoveryReport, CompatReport, ControlApiClient, ControlAuth, ControlClientError,
-    ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlDnsQuery,
-    ControlFailureKind, ControlGroupSelection, ControlGroupTest, ControlGroups, ControlOutbound,
-    ControlOutboundRequest, ControlPolicies, ControlReload, ControlReloadPreview,
-    ControlRouteExplainRequest, ControlRouteExplanation, ControlSocketConfig, ControlStatus,
-    ControlThroughputDirection, ControlThroughputTestRequest, ControlThroughputTestStatus,
-    ControlThroughputTestTask, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
-    DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE, DEFAULT_TCP_IDLE_TIMEOUT,
-    DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
+    CaptureRecoveryReport, CompatReport, ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE,
+    DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
+    DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
     DEFAULT_TPROXY_RULE_PRIORITY, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, DirectoryOverrides,
     DoctorOptions, DoctorReport, EffectiveConfigOptions, GatewayConfig, GatewayPlan,
     LinuxRouteConfig, LogFormat, LogLevel, OutboundMode, ProxyAuth, RunOptions, RuntimeDirectories,
