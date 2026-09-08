@@ -195,7 +195,7 @@ fn client_cert_loads_pkcs12_from_keystore_and_builds_tls_config() {
         } => identity,
         other => panic!("expected HTTPS client identity, got {other:?}"),
     };
-    crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+    crate::runtime::transport::tls::cached_tls_config_alpn_with_identity(
         true,
         None,
         &[],

@@ -40,7 +40,7 @@ pub struct H2ConnectConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
-    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
+    pub client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
     pub headers: Option<String>,
@@ -324,7 +324,7 @@ fn pool_key(
         client_identity: cfg
             .client_identity
             .as_deref()
-            .map(crate::runtime::outbound::trojan::TlsClientIdentity::cache_key),
+            .map(crate::runtime::transport::tls::TlsClientIdentity::cache_key),
         server_cert_verify_name: cfg.server_cert_verify_name.clone(),
         physical_dial: opts.physical_identity(),
         headers: cfg.headers.clone().unwrap_or_default(),
@@ -428,7 +428,7 @@ impl H2Session {
         } else {
             cfg.alpn.clone()
         };
-        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+        let tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &cfg.server,
             cfg.sni.as_deref(),

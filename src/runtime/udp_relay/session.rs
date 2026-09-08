@@ -1,6 +1,7 @@
 use super::*;
 
-pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
+pub(crate) use crate::runtime::transport::datagram::UdpSessionPacket;
+use crate::runtime::transport::datagram::{DatagramFeedback, DatagramObserver};
 
 pub(super) type PolicyDatagramFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PolicyDatagram>> + Send + 'a>>;
@@ -167,18 +168,6 @@ pub(super) async fn finish_udp_session_tracking(
     }
 }
 
-/// Bidirectional datagram session provided by one resolved policy leaf.
-///
-/// Each packet retains its destination/source address and message boundary, so
-/// another UDP-capable outbound can use this session as its transport.
-pub(crate) struct PolicyDatagram {
-    pub(super) tx: mpsc::Sender<UdpSessionPacket>,
-    pub(super) rx: mpsc::Receiver<UdpSessionPacket>,
-    pub(super) done: oneshot::Receiver<Result<()>>,
-    pub(super) task: JoinHandle<()>,
-    pub(super) smart_observer: Option<SmartDatagramObserver>,
-}
-
 pub(super) struct SmartDatagramObserver {
     pub(super) engine: Weak<PolicyEngine>,
     pub(super) group: String,
@@ -187,6 +176,54 @@ pub(super) struct SmartDatagramObserver {
     pub(super) first_sent_at: Option<Instant>,
     pub(super) feedback_reported: bool,
     pub(super) suppress_failure: Arc<AtomicBool>,
+}
+
+impl DatagramObserver for SmartDatagramObserver {
+    fn sent(&mut self) {
+        if self.first_sent_at.is_none() {
+            self.first_sent_at = Some(Instant::now());
+        }
+    }
+
+    fn response_timeout(&self) -> Option<Duration> {
+        (!self.feedback_reported)
+            .then_some(self.first_sent_at)
+            .flatten()
+            .map(|sent_at| {
+                crate::runtime::group::SMART_SILENT_RESPONSE_TIMEOUT
+                    .saturating_sub(sent_at.elapsed())
+            })
+    }
+
+    fn success(&mut self) -> Option<DatagramFeedback<'_>> {
+        if self.feedback_reported {
+            return None;
+        }
+        self.feedback_reported = true;
+        let delay = self.first_sent_at.unwrap_or_else(Instant::now).elapsed();
+        let engine = self.engine.upgrade()?;
+        Some(Box::pin(async move {
+            engine
+                .record_smart_first_rx(&self.group, &self.member, &self.target_host, "UDP", delay)
+                .await;
+        }))
+    }
+
+    fn failure(&mut self) -> Option<DatagramFeedback<'_>> {
+        if self.feedback_reported
+            || self.first_sent_at.is_none()
+            || self.suppress_failure.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.feedback_reported = true;
+        let engine = self.engine.upgrade()?;
+        Some(Box::pin(async move {
+            engine
+                .record_smart_failure(&self.group, &self.member, &self.target_host, "UDP")
+                .await;
+        }))
+    }
 }
 
 pub(super) struct SmartDatagramContext {
@@ -206,6 +243,8 @@ pub(super) struct OpenDatagramContext {
     pub(super) resolvers: DatagramResolvers,
 }
 
+// Keep the existing inline stream route; the observer extraction only shrinks datagrams.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedUnderlying {
     None,
     Datagram(PolicyDatagram),
@@ -327,167 +366,6 @@ impl DatagramUnderlying {
             let underlying = self.clone();
             Box::pin(async move { underlying.dial().await })
         })
-    }
-}
-
-impl PolicyDatagram {
-    #[cfg(test)]
-    pub(crate) async fn loopback_for_test() -> Result<Self> {
-        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let (tx, mut requests) = mpsc::channel::<UdpSessionPacket>(64);
-        let (replies, rx) = mpsc::channel::<UdpSessionPacket>(64);
-        let (done_tx, done) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let result = async {
-                let mut buffer = vec![0_u8; 65_535];
-                loop {
-                    tokio::select! {
-                        request = requests.recv() => {
-                            let Some((_host, port, payload)) = request else {
-                                return Ok(());
-                            };
-                            socket
-                                .send_to(&payload, (std::net::Ipv4Addr::LOCALHOST, port))
-                                .await?;
-                        }
-                        received = socket.recv_from(&mut buffer) => {
-                            let (length, peer) = received?;
-                            replies
-                                .send((peer.ip().to_string(), peer.port(), buffer[..length].to_vec()))
-                                .await
-                                .map_err(|_| anyhow::anyhow!("test policy datagram receiver closed"))?;
-                        }
-                    }
-                }
-            }
-            .await;
-            let _ = done_tx.send(result);
-        });
-        Ok(Self {
-            tx,
-            rx,
-            done,
-            task,
-            smart_observer: None,
-        })
-    }
-
-    pub(crate) async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
-        if let Some(observer) = self.smart_observer.as_mut()
-            && observer.first_sent_at.is_none()
-        {
-            observer.first_sent_at = Some(Instant::now());
-        }
-        let result = self
-            .tx
-            .send((host, port, payload))
-            .await
-            .map_err(|_| anyhow::anyhow!("policy datagram transport closed"));
-        if result.is_err() {
-            self.report_smart_failure().await;
-        }
-        result
-    }
-
-    pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
-        loop {
-            let silent_remaining = self.smart_observer.as_ref().and_then(|observer| {
-                (!observer.feedback_reported)
-                    .then_some(observer.first_sent_at)
-                    .flatten()
-                    .map(|sent_at| {
-                        crate::runtime::group::SMART_SILENT_RESPONSE_TIMEOUT
-                            .saturating_sub(sent_at.elapsed())
-                    })
-            });
-            let packet = if let Some(remaining) = silent_remaining {
-                tokio::select! {
-                    packet = self.rx.recv() => packet,
-                    () = tokio::time::sleep(remaining) => {
-                        self.report_smart_failure().await;
-                        continue;
-                    }
-                }
-            } else {
-                self.rx.recv().await
-            };
-            if let Some(packet) = packet {
-                self.report_smart_success().await;
-                return Ok(packet);
-            }
-            break;
-        }
-        match (&mut self.done).await {
-            // Every policy layer owns the same idle timeout. A clean inner
-            // timeout must remain quiescent until the caller's timeout wins;
-            // translating it into an error makes nested sessions race and
-            // records successful UDP flows as failed.
-            Ok(Ok(())) => std::future::pending().await,
-            Ok(Err(error)) => {
-                self.report_smart_failure().await;
-                Err(error)
-            }
-            Err(_) => {
-                self.report_smart_failure().await;
-                bail!("policy datagram transport task stopped unexpectedly")
-            }
-        }
-    }
-
-    async fn report_smart_success(&mut self) {
-        let Some(observer) = self.smart_observer.as_mut() else {
-            return;
-        };
-        if observer.feedback_reported {
-            return;
-        }
-        observer.feedback_reported = true;
-        let delay = observer
-            .first_sent_at
-            .unwrap_or_else(Instant::now)
-            .elapsed();
-        let Some(engine) = observer.engine.upgrade() else {
-            return;
-        };
-        engine
-            .record_smart_first_rx(
-                &observer.group,
-                &observer.member,
-                &observer.target_host,
-                "UDP",
-                delay,
-            )
-            .await;
-    }
-
-    async fn report_smart_failure(&mut self) {
-        let Some(observer) = self.smart_observer.as_mut() else {
-            return;
-        };
-        if observer.feedback_reported
-            || observer.first_sent_at.is_none()
-            || observer.suppress_failure.load(Ordering::Acquire)
-        {
-            return;
-        }
-        observer.feedback_reported = true;
-        let Some(engine) = observer.engine.upgrade() else {
-            return;
-        };
-        engine
-            .record_smart_failure(
-                &observer.group,
-                &observer.member,
-                &observer.target_host,
-                "UDP",
-            )
-            .await;
-    }
-}
-
-impl Drop for PolicyDatagram {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

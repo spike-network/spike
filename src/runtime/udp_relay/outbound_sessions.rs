@@ -694,7 +694,7 @@ async fn session_anytls(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     reuse: bool,
     shadow_tls: Option<ShadowTlsConfig>,
     reuse_scope: String,
@@ -730,7 +730,7 @@ async fn session_anytls(
                     opts,
                 )
                 .await?;
-                crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                     stream,
                     server,
                     sni,
@@ -750,7 +750,7 @@ async fn session_anytls(
             dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
                 .await?;
         let stream =
-            crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+            crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                 stream,
                 server,
                 sni,
@@ -864,7 +864,7 @@ struct VmessUdpDial {
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: Vec<String>,
     verify_name: Option<String>,
-    client_identity: Option<crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<String>,
@@ -888,7 +888,7 @@ async fn session_vmess(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -1628,7 +1628,7 @@ pub(crate) async fn session_socks5(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     shadow_tls: Option<&ShadowTlsConfig>,
     control: Option<AnyStream>,
     datagram: Option<PolicyDatagram>,
@@ -1651,7 +1651,7 @@ pub(crate) async fn session_socks5(
             .context("SOCKS5 UDP control over ShadowTLS")?;
     }
     if tls {
-        control = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+        control = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             control,
             server,
             sni,
@@ -2292,7 +2292,7 @@ async fn session_trojan(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,

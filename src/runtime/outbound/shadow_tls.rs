@@ -5,8 +5,8 @@
 //! <https://github.com/ihciah/shadow-tls/blob/master/docs/protocol-en.md>
 //! <https://github.com/ihciah/shadow-tls/blob/master/docs/protocol-v3-en.md>
 
-use crate::runtime::outbound::trojan;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::transport::tls;
 use anyhow::{Context, Result, bail};
 use hmac::{Hmac, Mac};
 use rand::RngExt as _;
@@ -229,7 +229,7 @@ async fn handshake_v2(
         .iter()
         .map(|value| value.as_bytes().to_vec())
         .collect::<Vec<_>>();
-    let tls_config = trojan::cached_tls_config_alpn(
+    let tls_config = tls::cached_tls_config_alpn(
         config.skip_cert_verify,
         config.server_cert_fingerprint_sha256,
         &alpn,
@@ -266,7 +266,7 @@ async fn handshake_v3(
         .iter()
         .map(|value| value.as_bytes().to_vec())
         .collect::<Vec<_>>();
-    let tls_config = trojan::cached_tls_config_alpn(
+    let tls_config = tls::cached_tls_config_alpn(
         config.skip_cert_verify,
         config.server_cert_fingerprint_sha256,
         &alpn,
@@ -998,7 +998,7 @@ mod tests {
     #[tokio::test]
     async fn v2_first_frame_carries_handshake_signature_once() {
         let (transport, peer) = tokio::io::duplex(65_536);
-        let tls_config = trojan::cached_tls_config_alpn(true, None, &[], None, false).unwrap();
+        let tls_config = tls::cached_tls_config_alpn(true, None, &[], None, false).unwrap();
         let session = ClientConnection::new(
             tls_config,
             ServerName::try_from("camouflage.example.test".to_string()).unwrap(),

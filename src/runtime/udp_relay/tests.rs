@@ -1103,7 +1103,7 @@ async fn clean_inner_datagram_close_waits_for_the_outer_idle_timeout() {
         rx: reply_rx,
         done,
         task,
-        smart_observer: None,
+        observer: None,
     };
 
     assert!(
@@ -1138,7 +1138,7 @@ Adaptive = smart, A, B
         rx: reply_rx,
         done,
         task,
-        smart_observer: Some(SmartDatagramObserver {
+        observer: Some(Box::new(SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1146,7 +1146,7 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        }),
+        })),
     };
 
     datagram
@@ -1192,7 +1192,7 @@ Adaptive = smart, A, B
         rx: reply_rx,
         done,
         task,
-        smart_observer: Some(SmartDatagramObserver {
+        observer: Some(Box::new(SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1200,7 +1200,7 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        }),
+        })),
     };
 
     datagram
@@ -1272,7 +1272,7 @@ Adaptive = smart, A, B
         rx: reply_rx,
         done,
         task: datagram_task,
-        smart_observer: Some(SmartDatagramObserver {
+        observer: Some(Box::new(SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1280,7 +1280,8 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::clone(&suppress_smart_failure),
-        }),
+        })
+            as Box<dyn crate::runtime::transport::datagram::DatagramObserver>),
     };
     datagram
         .send("dns.example".into(), 53, b"query".to_vec())
@@ -1342,7 +1343,7 @@ Adaptive = smart, A, B
         rx: reply_rx,
         done,
         task,
-        smart_observer: Some(SmartDatagramObserver {
+        observer: Some(Box::new(SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1350,7 +1351,7 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        }),
+        })),
     };
 
     assert!(
@@ -1689,7 +1690,7 @@ async fn quinn_socket_applies_bounded_policy_backpressure() {
         rx: reply_rx,
         done,
         task,
-        smart_observer: None,
+        observer: None,
     };
     let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
@@ -1759,7 +1760,7 @@ async fn quinn_socket_keeps_sending_when_policy_receive_queue_is_full() {
         rx: reply_rx,
         done,
         task,
-        smart_observer: None,
+        observer: None,
     };
     let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);

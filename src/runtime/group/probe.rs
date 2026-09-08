@@ -1162,7 +1162,7 @@ pub(super) fn validate_http_status_line(line: &str) -> Result<()> {
 
 async fn wrap_probe_tls(stream: AnyStream, host: &str) -> Result<AnyStream> {
     // Origin verification is independent of the proxy's TLS settings.
-    outbound::trojan::wrap_tls_stream_proxy_configured(
+    crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
         stream,
         host,
         None,

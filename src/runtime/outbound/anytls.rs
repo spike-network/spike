@@ -6,8 +6,8 @@
 //! (`cmdSYN` / `cmdPSH` / `cmdFIN`). A background reader demuxes frames by
 //! `streamId`. With `reuse=true`, sessions are pooled across dials.
 
-use crate::runtime::outbound::trojan::TlsClientIdentity;
 use crate::runtime::stream::AnyStream;
+use crate::runtime::transport::tls::TlsClientIdentity;
 use anyhow::{Context, Result, bail};
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -642,8 +642,8 @@ impl Session {
         let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
             .await
             .with_context(|| format!("anytls connect {server}:{port}"))?;
-        let (server_name, _) = crate::runtime::outbound::trojan::resolve_sni(server, sni);
-        let tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+        let (server_name, _) = crate::runtime::transport::tls::resolve_sni(server, sni);
+        let tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             AnyStream::new(tcp),
             server,
             sni,

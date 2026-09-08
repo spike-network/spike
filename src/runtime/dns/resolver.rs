@@ -2069,7 +2069,7 @@ impl DnsResolver {
         let stream = self
             .dial_encrypted_route(&host, addr.port(), &route)
             .await?;
-        let mut tls = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        let mut tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
             sni,
             None,

@@ -3471,7 +3471,7 @@ async fn dial_inspect_origin(
         )
         .await?;
     let stream = if key.tls {
-        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
             &key.host,
             Some(&key.host),

@@ -3350,7 +3350,7 @@ impl PolicyEngine {
                         } else {
                             transport
                         };
-                        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+                        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                             transport,
                             server,
                             sni.as_deref(),

@@ -1329,7 +1329,7 @@ async fn wrap_remote_tls(
 ) -> Result<(crate::runtime::stream::AnyStream, PolicyHttpProtocol)> {
     let alpn = [b"h2".to_vec(), b"http/1.1".to_vec()];
     let config =
-        crate::runtime::outbound::trojan::cached_tls_config_alpn(false, None, &alpn, None, false)?;
+        crate::runtime::transport::tls::cached_tls_config_alpn(false, None, &alpn, None, false)?;
     let connector = tokio_rustls::TlsConnector::from(config);
     let server_name = rustls_pki_types::ServerName::try_from(host.to_string())
         .map_err(|error| anyhow::anyhow!("invalid TLS server name `{host}`: {error}"))?;

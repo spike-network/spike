@@ -67,7 +67,7 @@ pub async fn dial_vmess(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -115,7 +115,7 @@ pub async fn dial_vmess_udp(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -166,7 +166,7 @@ pub async fn dial_vmess_udp_over(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -210,7 +210,7 @@ async fn dial_vmess_cmd(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -260,7 +260,7 @@ async fn dial_vmess_over_transport_cmd(
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
     alpn: &[String],
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     legacy: bool,
     ws: bool,
     ws_path: Option<&str>,
@@ -270,7 +270,7 @@ async fn dial_vmess_over_transport_cmd(
     cmd: u8,
 ) -> Result<AnyStream> {
     let mut stream = if use_tls {
-        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured_with_identity(
+        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             server,
             sni,
@@ -288,7 +288,7 @@ async fn dial_vmess_over_transport_cmd(
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
-        let (host, _) = crate::runtime::outbound::trojan::resolve_sni(server, sni);
+        let (host, _) = crate::runtime::transport::tls::resolve_sni(server, sni);
         stream =
             crate::runtime::outbound::ws::upgrade_websocket(stream, host, port, path, &headers)
                 .await

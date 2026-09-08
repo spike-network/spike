@@ -174,7 +174,7 @@ async fn exchange(
             .with_context(|| format!("dial $httpClient via `{policy}`"))?
     };
     let stream = if https {
-        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
             &host,
             Some(&host),

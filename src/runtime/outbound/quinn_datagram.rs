@@ -1,6 +1,6 @@
 //! Quinn UDP socket backed by a recursively resolved policy datagram.
 
-use crate::runtime::udp_relay::PolicyDatagram;
+use crate::runtime::transport::PolicyDatagram;
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::future::Future;
 use std::io;

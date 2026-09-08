@@ -10,7 +10,7 @@ use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
 use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
-use crate::runtime::udp_relay::PolicyDatagram;
+use crate::runtime::transport::PolicyDatagram;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::{Buf, Bytes};
@@ -71,7 +71,7 @@ pub(crate) struct H3ConnectConfig {
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
+    pub client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     pub headers: Option<String>,
     pub max_streams: usize,
@@ -727,7 +727,7 @@ impl H3Session {
             resolve_addr(&config.server, port, opts).await?
         };
         let (server_name, disable_sni) =
-            crate::runtime::outbound::trojan::resolve_sni(&config.server, config.sni.as_deref());
+            crate::runtime::transport::tls::resolve_sni(&config.server, config.sni.as_deref());
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
                 PolicyUdpSocket::new(datagram, config.server.clone(), peer);
@@ -1147,7 +1147,7 @@ fn make_client_config(
             .map(|protocol| protocol.as_bytes().to_vec())
             .collect()
     };
-    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+    let tls = crate::runtime::transport::tls::cached_tls_config_alpn_with_identity(
         config.skip_cert_verify,
         config.server_cert_fingerprint_sha256,
         &alpn,

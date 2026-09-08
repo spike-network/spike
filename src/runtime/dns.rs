@@ -857,7 +857,7 @@ async fn connect_quic_client(
         runtime,
     )
     .with_context(|| format!("create {label} endpoint"))?;
-    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn(
+    let tls = crate::runtime::transport::tls::cached_tls_config_alpn(
         skip_cert_verify,
         None,
         &[alpn.to_vec()],

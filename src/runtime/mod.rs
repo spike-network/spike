@@ -34,6 +34,7 @@ mod stats;
 mod stream;
 mod systemd;
 mod throughput_tasks;
+pub(crate) mod transport;
 pub(crate) mod udp_relay;
 
 /// Install the process-level rustls crypto provider (ring) once.

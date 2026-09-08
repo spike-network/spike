@@ -237,7 +237,7 @@ impl MitmOriginPool {
                 key.proxy_target,
             )
             .await?;
-        let (stream, negotiated) = crate::runtime::outbound::trojan::wrap_tls_stream_negotiated(
+        let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
             &key.host,
             Some(&key.host),

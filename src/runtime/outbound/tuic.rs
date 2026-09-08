@@ -11,7 +11,7 @@ use crate::runtime::outbound::port_hopping::{
 use crate::runtime::outbound::quic_session::SessionCache;
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
-use crate::runtime::udp_relay::PolicyDatagram;
+use crate::runtime::transport::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
@@ -58,7 +58,7 @@ pub struct TuicConfig {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
-    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
+    pub client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     pub port_hopping: Option<PortHoppingConfig>,
 }
@@ -252,7 +252,7 @@ async fn connect_session(
         resolve_addr(&cfg.server, port, dial_opts).await?
     };
     let (server_name, disable_sni) =
-        crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+        crate::runtime::transport::tls::resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
 
     let policy_transport = datagram.is_some();
@@ -566,7 +566,7 @@ impl TuicUdpSession {
             resolve_addr(&cfg.server, port, dial_opts).await?
         };
         let (server_name, disable_sni) =
-            crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+            crate::runtime::transport::tls::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let policy_transport = datagram.is_some();
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
@@ -912,10 +912,10 @@ fn make_client_config(
     alpn: &[Vec<u8>],
     disable_sni: bool,
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
     policy_transport: bool,
 ) -> Result<ClientConfig> {
-    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+    let tls = crate::runtime::transport::tls::cached_tls_config_alpn_with_identity(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,

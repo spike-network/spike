@@ -799,7 +799,7 @@ async fn fetch_dc_config_via_policy(url: &str, policy: &PolicyRouting) -> Result
         })?;
 
     let stream = if scheme == "https" {
-        crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
             &host,
             None,

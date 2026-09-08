@@ -487,7 +487,7 @@ async fn run_transfer(transfer: ThroughputTransfer) -> Result<()> {
             )
             .await
             .with_context(|| format!("dial throughput policy `{policy}`"))?;
-        let stream = crate::runtime::outbound::trojan::wrap_tls_stream_proxy_configured(
+        let stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
             host,
             None,

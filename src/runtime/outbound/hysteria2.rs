@@ -20,7 +20,7 @@ use crate::runtime::outbound::port_hopping::{
 use crate::runtime::outbound::quic_session::{SessionCache, SessionCell};
 use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::stream::AnyStream;
-use crate::runtime::udp_relay::PolicyDatagram;
+use crate::runtime::transport::PolicyDatagram;
 use anyhow::{Context, Result, bail};
 use bytes::BufMut;
 use http::{Method, Request};
@@ -51,7 +51,7 @@ pub struct Hy2Config {
     pub skip_cert_verify: bool,
     pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
     pub alpn: Vec<String>,
-    pub client_identity: Option<Arc<crate::runtime::outbound::trojan::TlsClientIdentity>>,
+    pub client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
     /// Inclusive range for port hopping, e.g. `(28000, 29000)`.
     pub port_hopping: Option<PortHoppingConfig>,
@@ -273,7 +273,7 @@ async fn connect_session(
         .map(PortHoppingSchedule::current_port)
         .unwrap_or(cfg.port);
     let (server_name, disable_sni) =
-        crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+        crate::runtime::transport::tls::resolve_sni(&cfg.server, cfg.sni.as_deref());
 
     // A policy-backed datagram resolves the outer endpoint remotely. Use a
     // documentation-only peer identity for domain names so the outer leaf's
@@ -570,7 +570,7 @@ impl Hy2UdpSession {
             .map(PortHoppingSchedule::current_port)
             .unwrap_or(cfg.port);
         let (server_name, disable_sni) =
-            crate::runtime::outbound::trojan::resolve_sni(&cfg.server, cfg.sni.as_deref());
+            crate::runtime::transport::tls::resolve_sni(&cfg.server, cfg.sni.as_deref());
         let addr = if datagram.is_some() {
             policy_peer(&cfg.server, port)
         } else {
@@ -1108,7 +1108,7 @@ fn make_client_config(
     upload_bps: Option<u64>,
     disable_sni: bool,
     verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::outbound::trojan::TlsClientIdentity>,
+    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
 ) -> Result<ClientConfig> {
     let alpn = if configured_alpn.is_empty() {
         vec![b"h3".to_vec()]
@@ -1118,7 +1118,7 @@ fn make_client_config(
             .map(|value| value.as_bytes().to_vec())
             .collect()
     };
-    let tls = crate::runtime::outbound::trojan::cached_tls_config_alpn_with_identity(
+    let tls = crate::runtime::transport::tls::cached_tls_config_alpn_with_identity(
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         &alpn,

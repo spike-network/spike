@@ -1,0 +1,1188 @@
+//! Physical socket settings and bounded address racing. No DNS or policy lookup.
+
+use super::tcp_retransmission;
+use anyhow::{Context, Result, bail};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::{HashSet, VecDeque};
+use std::ffi::CString;
+use std::future::Future;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+
+/// Maximum number of physical TCP dial candidates retained per attempt.
+pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
+const MAX_INTERFACE_NAME_BYTES: usize = 63;
+const PREFERRED_FAMILY_FALLBACK_DELAY: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum IpVersion {
+    #[default]
+    Dual,
+    V4Only,
+    V6Only,
+    PreferV4,
+    PreferV6,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EcnMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl EcnMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" | "yes" | "1" => Ok(Self::On),
+            "off" | "false" | "no" | "0" => Ok(Self::Off),
+            value => bail!("invalid ecn `{value}`; expected auto, on, or off"),
+        }
+    }
+
+    /// ECN is enabled by default for QUIC transports. Quinn validates peer
+    /// feedback and disables marking automatically when the path mangles it.
+    pub(crate) fn enables_quic(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Userspace layer-3 transports retain their conservative default: ECN
+    /// must be requested explicitly because their embedded TCP stacks do not
+    /// all negotiate or merge ECN markings yet.
+    pub(crate) fn enables_layer3(self) -> bool {
+        self == Self::On
+    }
+}
+
+impl IpVersion {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dual" => Ok(Self::Dual),
+            "v4-only" => Ok(Self::V4Only),
+            "v6-only" => Ok(Self::V6Only),
+            "prefer-v4" => Ok(Self::PreferV4),
+            "prefer-v6" => Ok(Self::PreferV6),
+            value => bail!(
+                "invalid ip-version `{value}`; expected dual, v4-only, v6-only, prefer-v4, or prefer-v6"
+            ),
+        }
+    }
+
+    fn effective(self, global_ipv6: bool) -> Self {
+        match (self, global_ipv6) {
+            (Self::Dual, false) => Self::V4Only,
+            (Self::Dual, true) => Self::Dual,
+            (configured, _) => configured,
+        }
+    }
+
+    pub(crate) fn allows(self, address: IpAddr, global_ipv6: bool) -> bool {
+        let effective = self.effective(global_ipv6);
+        match self {
+            Self::Dual if effective == Self::V4Only => address.is_ipv4(),
+            Self::V4Only => address.is_ipv4(),
+            Self::V6Only => address.is_ipv6(),
+            Self::Dual | Self::PreferV4 | Self::PreferV6 => true,
+        }
+    }
+
+    fn preferred_ipv6(self) -> Option<bool> {
+        match self {
+            Self::PreferV4 => Some(false),
+            Self::PreferV6 => Some(true),
+            Self::Dual | Self::V4Only | Self::V6Only => None,
+        }
+    }
+}
+
+/// Per-policy physical interface binding carried to TCP, UDP, and DNS dials.
+///
+/// A fixed-size representation keeps [`DialOptions`] cheap and `Copy`, which
+/// matters because those options cross every protocol connector. Interface
+/// availability is deliberately checked when each socket is created: links
+/// may disappear and return during a long-running process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InterfaceBinding {
+    name: [u8; MAX_INTERFACE_NAME_BYTES],
+    len: u8,
+    allow_other: bool,
+    dns_follow: bool,
+}
+
+impl std::fmt::Debug for InterfaceBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InterfaceBinding")
+            .field("name", &self.name())
+            .field("allow_other", &self.allow_other)
+            .field("dns_follow", &self.dns_follow)
+            .finish()
+    }
+}
+
+impl InterfaceBinding {
+    pub fn new(name: &str, allow_other: bool, dns_follow: bool) -> Result<Self> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("interface must not be empty");
+        }
+        if name.as_bytes().contains(&0) {
+            bail!("interface name must not contain NUL bytes");
+        }
+        if name.len() > MAX_INTERFACE_NAME_BYTES {
+            bail!(
+                "interface name is too long ({} bytes; maximum {MAX_INTERFACE_NAME_BYTES})",
+                name.len()
+            );
+        }
+        let mut bytes = [0_u8; MAX_INTERFACE_NAME_BYTES];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self {
+            name: bytes,
+            len: name.len() as u8,
+            allow_other,
+            dns_follow,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        // `new` copies a Rust UTF-8 string without transformation.
+        std::str::from_utf8(&self.name[..usize::from(self.len)])
+            .expect("stored interface name must remain UTF-8")
+    }
+
+    pub fn allow_other(&self) -> bool {
+        self.allow_other
+    }
+
+    pub fn dns_follow(&self) -> bool {
+        self.dns_follow
+    }
+}
+
+/// Shared socket and connection options.
+#[derive(Debug, Clone, Copy)]
+pub struct DialOptions {
+    /// When false, only connect to IPv4 addresses for hostname targets.
+    pub ipv6: bool,
+    /// Prefer OS hosts file mappings before DNS when true.
+    pub read_etc_hosts: bool,
+    /// Maximum time allowed for TCP connect + handshake.
+    pub timeout: Duration,
+    /// Optional physical interface selected by the concrete leaf policy.
+    pub interface: Option<InterfaceBinding>,
+    /// Address-family behavior for sockets created by this policy leaf.
+    pub ip_version: IpVersion,
+    /// Enable client-side TCP Fast Open for newly created TCP sockets.
+    pub tfo: bool,
+    /// Optional IPv4 TOS / IPv6 traffic-class byte.
+    pub tos: Option<u8>,
+    pub ecn: EcnMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicalDialIdentity {
+    ipv6: bool,
+    read_etc_hosts: bool,
+    interface: Option<InterfaceBinding>,
+    ip_version: IpVersion,
+    tfo: bool,
+    tos: Option<u8>,
+    ecn: EcnMode,
+}
+
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self {
+            ipv6: false,
+            read_etc_hosts: true,
+            timeout: Duration::from_secs(10),
+            interface: None,
+            ip_version: IpVersion::Dual,
+            tfo: false,
+            tos: None,
+            ecn: EcnMode::Auto,
+        }
+    }
+}
+
+impl DialOptions {
+    pub(crate) fn physical_identity(self) -> PhysicalDialIdentity {
+        PhysicalDialIdentity {
+            ipv6: self.ipv6,
+            read_etc_hosts: self.read_etc_hosts,
+            interface: self.interface,
+            ip_version: self.ip_version,
+            tfo: self.tfo,
+            tos: self.tos,
+            ecn: self.ecn,
+        }
+    }
+
+    pub fn with_interface(mut self, interface: Option<InterfaceBinding>) -> Self {
+        self.interface = interface;
+        self
+    }
+
+    pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
+        self.ip_version = ip_version;
+        self
+    }
+
+    pub fn with_tcp_settings(self, tfo: bool, tos: Option<u8>) -> Self {
+        self.with_socket_settings(tfo, tos)
+    }
+
+    /// Apply settings shared by physical sockets. TFO affects only TCP;
+    /// traffic class applies to both TCP and UDP.
+    pub fn with_socket_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
+        self.tfo = tfo;
+        self.tos = tos;
+        self
+    }
+
+    pub fn with_ecn(mut self, ecn: EcnMode) -> Self {
+        self.ecn = ecn;
+        self
+    }
+
+    pub fn ipv6_enabled(self) -> bool {
+        self.ip_version != IpVersion::V4Only && (self.ip_version != IpVersion::Dual || self.ipv6)
+    }
+}
+
+pub(crate) async fn connect_candidates(
+    host: &str,
+    port: u16,
+    candidates: Vec<SocketAddr>,
+    opts: DialOptions,
+) -> Result<TcpStream> {
+    if candidates.is_empty() {
+        bail!("no usable addresses for {host}:{port}");
+    }
+    let stream = race_candidates(
+        candidates,
+        opts.ip_version
+            .preferred_ipv6()
+            .map(|_| PREFERRED_FAMILY_FALLBACK_DELAY),
+        |candidate| async move { (candidate, connect_tcp_candidate(candidate, opts).await) },
+    )
+    .await?;
+    let _ = stream.set_nodelay(true);
+    tcp_retransmission::record_stream(&stream);
+    Ok(stream)
+}
+
+async fn connect_tcp_candidate(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<TcpStream> {
+    let socket = configured_tcp_socket(candidate, opts)?;
+    socket.set_nonblocking(true)?;
+    let socket = TcpSocket::from_std_stream(socket.into());
+    let result = socket.connect(candidate).await;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result
+        && should_retry_macos_blocking_connect(candidate, error)
+    {
+        tracing::debug!(
+            address = %candidate,
+            "retrying local TCP connection with blocking connect after macOS rejected nonblocking connect"
+        );
+        return connect_tcp_candidate_blocking(candidate, opts).await;
+    }
+    result
+}
+
+fn configured_tcp_socket(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<socket2::Socket> {
+    let domain = if candidate.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    bind_socket_interface(&socket, candidate.is_ipv6(), opts.interface)?;
+    apply_tcp_socket_settings(&socket, candidate.is_ipv6(), opts)?;
+    Ok(socket)
+}
+
+#[cfg(target_os = "macos")]
+fn should_retry_macos_blocking_connect(candidate: SocketAddr, error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EHOSTUNREACH) && is_local_network_address(candidate.ip())
+}
+
+#[cfg(target_os = "macos")]
+fn is_local_network_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            let first = address.segments()[0];
+            address.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn connect_tcp_candidate_blocking(
+    candidate: SocketAddr,
+    opts: DialOptions,
+) -> std::io::Result<TcpStream> {
+    let stream = tokio::task::spawn_blocking(move || {
+        let socket = configured_tcp_socket(candidate, opts)?;
+        socket.set_write_timeout(Some(opts.timeout.max(Duration::from_millis(1))))?;
+        socket.connect(&socket2::SockAddr::from(candidate))?;
+        socket.set_write_timeout(None)?;
+        socket.set_nonblocking(true)?;
+        Ok::<std::net::TcpStream, std::io::Error>(socket.into())
+    })
+    .await
+    .map_err(|error| {
+        std::io::Error::other(format!("blocking TCP connect task failed: {error}"))
+    })??;
+    TcpStream::from_std(stream)
+}
+
+fn apply_tcp_socket_settings(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    opts: DialOptions,
+) -> std::io::Result<()> {
+    if let Some(tos) = opts.tos {
+        set_socket_tos(socket, ipv6, tos).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "set {} traffic class to {tos}: {error}",
+                    if ipv6 { "IPv6" } else { "IPv4" }
+                ),
+            )
+        })?;
+    }
+    if opts.tfo {
+        enable_tcp_fast_open(socket).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "enable client TCP Fast Open: {error}; verify kernel TCP_FASTOPEN_CONNECT support"
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "cygwin",
+    target_os = "illumos"
+))]
+fn set_socket_tos(socket: &socket2::Socket, ipv6: bool, tos: u8) -> std::io::Result<()> {
+    if ipv6 {
+        socket.set_tclass_v6(u32::from(tos))
+    } else {
+        socket.set_tos_v4(u32::from(tos))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "cygwin",
+    target_os = "illumos"
+)))]
+fn set_socket_tos(_socket: &socket2::Socket, _ipv6: bool, _tos: u8) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "IP traffic class is unsupported on this platform",
+    ))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn enable_tcp_fast_open(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let enabled: libc::c_int = 1;
+    // SAFETY: the socket descriptor is live and `enabled` has the size passed
+    // to `setsockopt` for the duration of the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN_CONNECT,
+            (&enabled as *const libc::c_int).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+fn enable_tcp_fast_open(_socket: &socket2::Socket) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "client TCP Fast Open is currently implemented only on Linux",
+    ))
+}
+
+/// Create a nonblocking UDP socket for the requested address family and apply
+/// the leaf policy's physical interface binding before the wildcard bind.
+pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::UdpSocket> {
+    let domain = if ipv6 {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("create UDP socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("set UDP socket nonblocking")?;
+    bind_socket_interface(&socket, ipv6, opts.interface)?;
+    if let Some(tos) = opts.tos {
+        set_socket_tos(&socket, ipv6, tos).map_err(|error| {
+            anyhow::anyhow!(
+                "set UDP {} traffic class to {tos}: {error}",
+                if ipv6 { "IPv6" } else { "IPv4" }
+            )
+        })?;
+    }
+    let bind = if ipv6 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    socket
+        .bind(&bind.into())
+        .with_context(|| format!("bind UDP socket {bind}"))?;
+    Ok(socket.into())
+}
+
+pub(crate) fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {
+    UdpSocket::from_std(bind_udp_socket_std(ipv6, opts)?)
+        .context("register UDP socket with async runtime")
+}
+
+pub(crate) struct EcnUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    mode: EcnMode,
+}
+
+impl EcnUdpSocket {
+    pub(crate) fn wrap(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        mode: EcnMode,
+    ) -> Arc<dyn quinn::AsyncUdpSocket> {
+        if !mode.enables_quic() {
+            Arc::new(Self { inner, mode })
+        } else {
+            inner
+        }
+    }
+}
+
+impl std::fmt::Debug for EcnUdpSocket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EcnUdpSocket")
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl quinn::AsyncUdpSocket for EcnUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        self.inner.try_send(&quinn::udp::Transmit {
+            destination: transmit.destination,
+            ecn: None,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        context: &mut std::task::Context<'_>,
+        buffers: &mut [std::io::IoSliceMut<'_>],
+        metadata: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.inner.poll_recv(context, buffers, metadata) {
+            std::task::Poll::Ready(Ok(count)) => {
+                for item in &mut metadata[..count] {
+                    item.ecn = None;
+                }
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+fn bind_socket_interface(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    binding: Option<InterfaceBinding>,
+) -> std::io::Result<()> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let Some(index) = interface_index(binding)? else {
+        return Ok(());
+    };
+    bind_socket_interface_index(socket, ipv6, index).or_else(|error| {
+        if binding.allow_other() && interface_became_unavailable(&error) {
+            tracing::debug!(
+                interface = binding.name(),
+                %error,
+                "configured interface disappeared; using the default route"
+            );
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!("bind socket to interface `{}`: {error}", binding.name()),
+            ))
+        }
+    })
+}
+
+fn interface_index(binding: InterfaceBinding) -> std::io::Result<Option<NonZeroU32>> {
+    #[cfg(unix)]
+    {
+        let name = CString::new(binding.name()).expect("validated interface name has no NUL");
+        // SAFETY: `name` is a live, NUL-terminated C string for the duration
+        // of the libc call.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if let Some(index) = NonZeroU32::new(index) {
+            return Ok(Some(index));
+        }
+        let error = std::io::Error::last_os_error();
+        if binding.allow_other() {
+            tracing::debug!(
+                interface = binding.name(),
+                %error,
+                "configured interface is unavailable; using the default route"
+            );
+            return Ok(None);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "configured interface `{}` is unavailable: {error}",
+                binding.name()
+            ),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        if binding.allow_other() {
+            return Ok(None);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "interface binding for `{}` is unsupported on this platform",
+                binding.name()
+            ),
+        ))
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+))]
+fn bind_socket_interface_index(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    index: NonZeroU32,
+) -> std::io::Result<()> {
+    if ipv6 {
+        socket.bind_device_by_index_v6(Some(index))
+    } else {
+        socket.bind_device_by_index_v4(Some(index))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos"
+)))]
+fn bind_socket_interface_index(
+    _socket: &socket2::Socket,
+    _ipv6: bool,
+    _index: NonZeroU32,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "interface binding is unsupported on this platform",
+    ))
+}
+
+fn interface_became_unavailable(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error
+            .raw_os_error()
+            .is_some_and(|code| code == libc::ENODEV || code == libc::ENXIO)
+}
+
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+async fn race_candidates<T, Connect, Connecting>(
+    candidates: Vec<SocketAddr>,
+    alternate_family_delay: Option<Duration>,
+    connect: Connect,
+) -> std::io::Result<T>
+where
+    Connect: Fn(SocketAddr) -> Connecting,
+    Connecting: Future<Output = (SocketAddr, std::io::Result<T>)>,
+{
+    let mut pending = candidates
+        .into_iter()
+        .take(MAX_TCP_DIAL_CANDIDATES)
+        .collect::<Vec<_>>()
+        .into_iter();
+    let first = pending.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no TCP candidates")
+    })?;
+    let first_is_ipv6 = first.is_ipv6();
+    let started = tokio::time::Instant::now();
+    let mut attempts = FuturesUnordered::new();
+    attempts.push(connect(first));
+    let delay = tokio::time::sleep_until(next_candidate_deadline(
+        pending.as_slice().first(),
+        first_is_ipv6,
+        started,
+        alternate_family_delay,
+    ));
+    tokio::pin!(delay);
+
+    loop {
+        tokio::select! {
+            result = attempts.next(), if !attempts.is_empty() => {
+                let Some((address, result)) = result else {
+                    continue;
+                };
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(error) => {
+                        tracing::debug!(%address, %error, "TCP candidate failed");
+                        if attempts.is_empty() {
+                            if let Some(next) = pending.next() {
+                                attempts.push(connect(next));
+                                reset_candidate_delay(
+                                    delay.as_mut(),
+                                    pending.as_slice().first(),
+                                    first_is_ipv6,
+                                    started,
+                                    alternate_family_delay,
+                                );
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = &mut delay, if !pending.as_slice().is_empty() => {
+                if let Some(next) = pending.next() {
+                    attempts.push(connect(next));
+                    reset_candidate_delay(
+                        delay.as_mut(),
+                        pending.as_slice().first(),
+                        first_is_ipv6,
+                        started,
+                        alternate_family_delay,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn reset_candidate_delay(
+    mut delay: std::pin::Pin<&mut tokio::time::Sleep>,
+    next: Option<&SocketAddr>,
+    first_is_ipv6: bool,
+    started: tokio::time::Instant,
+    alternate_family_delay: Option<Duration>,
+) {
+    delay.as_mut().reset(next_candidate_deadline(
+        next,
+        first_is_ipv6,
+        started,
+        alternate_family_delay,
+    ));
+}
+
+fn next_candidate_deadline(
+    next: Option<&SocketAddr>,
+    first_is_ipv6: bool,
+    started: tokio::time::Instant,
+    alternate_family_delay: Option<Duration>,
+) -> tokio::time::Instant {
+    alternate_family_delay
+        .filter(|_| next.is_some_and(|next| next.is_ipv6() != first_is_ipv6))
+        .map(|wait| started + wait)
+        .unwrap_or_else(|| tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY)
+}
+
+pub(crate) fn interleave_address_families(
+    candidates: impl IntoIterator<Item = SocketAddr>,
+) -> Vec<SocketAddr> {
+    interleave_families_limited(
+        candidates,
+        SocketAddr::is_ipv6,
+        MAX_TCP_DIAL_CANDIDATES,
+        MAX_TCP_DIAL_CANDIDATES,
+    )
+}
+
+pub(crate) fn order_dial_candidates(
+    candidates: impl IntoIterator<Item = SocketAddr>,
+    ip_version: IpVersion,
+) -> Vec<SocketAddr> {
+    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let Some(prefer_ipv6) = ip_version.preferred_ipv6() else {
+        return interleave_address_families(candidates);
+    };
+    let mut preferred = Vec::new();
+    let mut alternate = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if !seen.insert(candidate) {
+            continue;
+        }
+        if candidate.is_ipv6() == prefer_ipv6 {
+            if preferred.len() < MAX_TCP_DIAL_CANDIDATES {
+                preferred.push(candidate);
+            }
+        } else if alternate.len() < MAX_TCP_DIAL_CANDIDATES {
+            alternate.push(candidate);
+        }
+    }
+    preferred
+        .into_iter()
+        .chain(alternate)
+        .take(MAX_TCP_DIAL_CANDIDATES)
+        .collect()
+}
+
+pub(crate) fn interleave_families_limited<T, F>(
+    values: impl IntoIterator<Item = T>,
+    is_ipv6: F,
+    family_limit: usize,
+    total_limit: usize,
+) -> Vec<T>
+where
+    T: Copy + Eq + Hash,
+    F: Fn(&T) -> bool,
+{
+    if family_limit == 0 || total_limit == 0 {
+        return Vec::new();
+    }
+
+    // Keep at most `family_limit` entries from either family while scanning.
+    // This preserves the resolver's first-family preference and intra-family
+    // order without letting a long run of one family hide the other behind the
+    // final total cap.
+    let mut seen = HashSet::with_capacity(family_limit.saturating_mul(2));
+    let mut ipv4 = VecDeque::new();
+    let mut ipv6 = VecDeque::new();
+    let mut first_is_ipv6 = None;
+    for value in values {
+        let queue = if is_ipv6(&value) {
+            &mut ipv6
+        } else {
+            &mut ipv4
+        };
+        if queue.len() >= family_limit || !seen.insert(value) {
+            continue;
+        }
+        first_is_ipv6.get_or_insert_with(|| is_ipv6(&value));
+        queue.push_back(value);
+        if ipv4.len() == family_limit && ipv6.len() == family_limit {
+            break;
+        }
+    }
+
+    let mut use_ipv6 = first_is_ipv6.unwrap_or(false);
+    let mut ordered = Vec::with_capacity(total_limit.min(ipv4.len() + ipv6.len()));
+    while ordered.len() < total_limit && (!ipv4.is_empty() || !ipv6.is_empty()) {
+        let candidate = if use_ipv6 {
+            ipv6.pop_front().or_else(|| ipv4.pop_front())
+        } else {
+            ipv4.pop_front().or_else(|| ipv6.pop_front())
+        };
+        if let Some(candidate) = candidate {
+            ordered.push(candidate);
+        }
+        use_ipv6 = !use_ipv6;
+    }
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_interface_falls_back_only_when_allowed() {
+        let missing = "spike-missing-interface";
+        let strict = InterfaceBinding::new(missing, false, false).unwrap();
+        let error = bind_udp_socket_std(false, DialOptions::default().with_interface(Some(strict)))
+            .unwrap_err();
+        assert!(error.to_string().contains(missing));
+
+        let fallback = InterfaceBinding::new(missing, true, false).unwrap();
+        bind_udp_socket_std(false, DialOptions::default().with_interface(Some(fallback))).unwrap();
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "illumos"
+    ))]
+    #[test]
+    fn udp_socket_applies_tos() {
+        let socket = bind_udp_socket_std(
+            false,
+            DialOptions::default().with_socket_settings(false, Some(0xb8)),
+        )
+        .unwrap();
+        assert_eq!(socket2::SockRef::from(&socket).tos_v4().unwrap(), 0xb8);
+    }
+
+    #[test]
+    fn ip_version_filters_and_orders_candidates() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let candidates = [v4, v6];
+
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::PreferV6.allows(address.ip(), false)),
+                IpVersion::PreferV6,
+            ),
+            vec![v6, v4]
+        );
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::V4Only.allows(address.ip(), true)),
+                IpVersion::V4Only,
+            ),
+            vec![v4]
+        );
+        assert_eq!(
+            order_dial_candidates(
+                candidates
+                    .into_iter()
+                    .filter(|address| IpVersion::V6Only.allows(address.ip(), false)),
+                IpVersion::V6Only,
+            ),
+            vec![v6]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_blocking_connect_retry_is_limited_to_local_routes() {
+        let unreachable = std::io::Error::from_raw_os_error(libc::EHOSTUNREACH);
+        let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+
+        assert!(should_retry_macos_blocking_connect(
+            "10.0.0.1:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(should_retry_macos_blocking_connect(
+            "[fd00::1]:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(!should_retry_macos_blocking_connect(
+            "203.0.113.1:443".parse().unwrap(),
+            &unreachable
+        ));
+        assert!(!should_retry_macos_blocking_connect(
+            "10.0.0.1:443".parse().unwrap(),
+            &refused
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_blocking_connect_fallback_preserves_tokio_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let stream = connect_tcp_candidate_blocking(
+            address,
+            DialOptions {
+                timeout: Duration::from_secs(1),
+                ..DialOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap(), address);
+        accept.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tcp_socket_applies_tfo_and_tos() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        let opts = DialOptions::default().with_tcp_settings(true, Some(0xb8));
+        apply_tcp_socket_settings(&socket, false, opts).unwrap();
+        assert_eq!(socket.tos_v4().unwrap(), 0xb8);
+
+        use std::os::fd::AsRawFd;
+        let mut enabled: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&enabled) as libc::socklen_t;
+        // SAFETY: the socket descriptor and output pointers remain valid for
+        // the call and `length` describes the exact destination buffer.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN_CONNECT,
+                (&mut enabled as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(enabled, 1);
+    }
+
+    struct AttemptDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for AttemptDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn candidates_preserve_resolver_preference_and_alternate_families() {
+        let addresses = interleave_address_families(vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "[2001:db8::2]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+            "192.0.2.2:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ]);
+
+        assert_eq!(
+            addresses,
+            vec![
+                "[2001:db8::1]:443".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+                "[2001:db8::2]:443".parse().unwrap(),
+                "192.0.2.2:443".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_race_never_starts_more_than_the_limit() {
+        let candidates = (1..=64)
+            .map(|suffix| SocketAddr::new(std::net::Ipv4Addr::new(192, 0, 2, suffix).into(), 443))
+            .collect();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_count = Arc::clone(&attempts);
+
+        let error = race_candidates(candidates, None, move |address| {
+            attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                (
+                    address,
+                    Err::<SocketAddr, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "simulated refusal",
+                    )),
+                )
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_TCP_DIAL_CANDIDATES
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_first_family_does_not_block_the_other_family() {
+        let slow = "[2001:db8::1]:443".parse().unwrap();
+        let fast = "192.0.2.1:443".parse().unwrap();
+        let started = std::time::Instant::now();
+        let slow_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_drops = Arc::clone(&slow_drops);
+
+        let winner = tokio::time::timeout(
+            Duration::from_secs(1),
+            race_candidates(vec![slow, fast], None, move |address| {
+                let attempt_drops = Arc::clone(&attempt_drops);
+                async move {
+                    let _drop = (address == slow).then(|| AttemptDrop(attempt_drops));
+                    if address == slow {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        (
+                            address,
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "simulated stalled address",
+                            )),
+                        )
+                    } else {
+                        (address, Ok(address))
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("alternate family should start before the first attempt times out")
+        .unwrap();
+
+        assert_eq!(winner, fast);
+        assert!(started.elapsed() >= HAPPY_EYEBALLS_DELAY);
+        assert_eq!(
+            slow_drops.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "returning the winner must drop the stalled connection future"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preferred_family_waits_three_seconds_before_alternate() {
+        let preferred = "192.0.2.1:443".parse().unwrap();
+        let alternate = "[2001:db8::1]:443".parse().unwrap();
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attempts);
+        let dial = tokio::spawn(async move {
+            race_candidates(
+                vec![preferred, alternate],
+                Some(PREFERRED_FAMILY_FALLBACK_DELAY),
+                move |address| {
+                    recorded.lock().unwrap().push(address);
+                    async move {
+                        if address == preferred {
+                            std::future::pending::<()>().await;
+                        }
+                        (address, Ok(address))
+                    }
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[preferred]);
+        tokio::time::advance(Duration::from_millis(2_999)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[preferred]);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(dial.await.unwrap().unwrap(), alternate);
+    }
+
+    #[tokio::test]
+    async fn outer_deadline_drops_pending_connection_attempts() {
+        let address = "192.0.2.1:443".parse().unwrap();
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_drops = Arc::clone(&drops);
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(10),
+            race_candidates(vec![address], None, move |address| {
+                let attempt_drops = Arc::clone(&attempt_drops);
+                async move {
+                    let _drop = AttemptDrop(attempt_drops);
+                    std::future::pending::<()>().await;
+                    (address, Ok(address))
+                }
+            }),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

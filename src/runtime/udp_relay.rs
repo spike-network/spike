@@ -12,14 +12,14 @@ mod cache;
 mod outbound_sessions;
 mod session;
 
+pub(crate) use crate::runtime::transport::PolicyDatagram;
 use cache::*;
 #[allow(unused_imports)] // Preserve the existing crate-local helper path.
 pub(crate) use outbound_sessions::session_socks5;
 use outbound_sessions::*;
 use session::*;
 pub(crate) use session::{
-    PolicyDatagram, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket,
-    UdpSessionRoute,
+    UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket, UdpSessionRoute,
 };
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
@@ -1472,14 +1472,16 @@ async fn open_leaf_datagram(
         rx: reply_rx,
         done,
         task,
-        smart_observer: smart.map(|context| SmartDatagramObserver {
-            engine: Arc::downgrade(engine),
-            group: context.group,
-            member: leaf_name.to_string(),
-            target_host: context.target_host,
-            first_sent_at: None,
-            feedback_reported: false,
-            suppress_failure: Arc::clone(&suppress_smart_failure),
+        observer: smart.map(|context| {
+            Box::new(SmartDatagramObserver {
+                engine: Arc::downgrade(engine),
+                group: context.group,
+                member: leaf_name.to_string(),
+                target_host: context.target_host,
+                first_sent_at: None,
+                feedback_reported: false,
+                suppress_failure: Arc::clone(&suppress_smart_failure),
+            }) as Box<dyn crate::runtime::transport::datagram::DatagramObserver>
         }),
     })
 }
