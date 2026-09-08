@@ -98,3 +98,14 @@ fn revision_tracking_includes_extracted_trojan_crate_sources() {
         );
     }
 }
+
+#[test]
+fn revision_tracking_includes_extracted_anytls_crate_sources() {
+    for input in ["crates/spike-anytls/Cargo.toml", "crates/spike-anytls/src"] {
+        assert_eq!(
+            BUILD_SCRIPT.matches(input).count(),
+            2,
+            "watch and dirty inputs must include {input}"
+        );
+    }
+}

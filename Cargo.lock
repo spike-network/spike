@@ -3814,6 +3814,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-anytls"
+version = "0.1.0-beta.3"
+dependencies = [
+ "anyhow",
+ "rand",
+ "sha2",
+ "spike-transport",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "spike-app"
 version = "0.1.0-beta.3"
 dependencies = [
@@ -3925,6 +3937,7 @@ dependencies = [
  "sha2",
  "smoltcp",
  "socket2",
+ "spike-anytls",
  "spike-control-client",
  "spike-control-types",
  "spike-profile",

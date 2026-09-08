@@ -1,0 +1,23 @@
+[package]
+name = "spike-anytls"
+publish = false
+version.workspace = true
+edition = "2024"
+description = "AnyTLS multiplexed session and UoT framing for Spike"
+license = "MIT"
+rust-version = "1.97.1"
+repository = "https://github.com/spike-network/spike"
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+rand = "0.10"
+sha2 = "0.11"
+spike-transport = { path = "../spike-transport" }
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

@@ -120,6 +120,12 @@ only workspace dependency is `spike-transport`; core retains physical dialing,
 TLS/WebSocket wrapping, and UDP orchestration. Run `cargo test -p spike-trojan`
 to test the protocol crate independently.
 
+`spike-anytls` owns AnyTLS authentication, multiplexed sessions, stream
+framing, backpressure, and UoT packet codec. Its only workspace dependency is
+`spike-transport`; core retains TLS/physical dialing, session pooling, and
+runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
+crate independently.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |
