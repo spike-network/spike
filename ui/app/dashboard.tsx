@@ -30,6 +30,7 @@ import {
   reconnectDelay,
 } from "@/lib/spike-api";
 import { LanguageSwitcher } from "./i18n";
+import { ThemeSwitcher } from "./theme-switcher";
 import { EventsView } from "./dashboard-events";
 import { LogsView } from "./dashboard-logs";
 import { ConnectionsView } from "./dashboard-connections";
@@ -663,6 +664,7 @@ export function Dashboard() {
     return (
       <main className="gate-shell">
         <section className="gate-card">
+          <ThemeSwitcher />
           <LanguageSwitcher compact />
           <Brand />
           <div className="gate-copy">
@@ -772,6 +774,7 @@ export function Dashboard() {
           />
         </nav>
         <div className="sidebar-foot">
+          <ThemeSwitcher />
           <LanguageSwitcher />
           <div className={`connection-state ${error ? "is-offline" : ""}`}>
             <span className="status-light" />
@@ -893,7 +896,6 @@ function Brand() {
       <span className="brand-mark">S</span>
       <div>
         <strong>SPIKE</strong>
-        <small>CONTROL SURFACE</small>
       </div>
     </div>
   );

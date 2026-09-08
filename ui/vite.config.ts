@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 // Pure client-side SPA: the browser talks to the spike Control API directly
-// (no BFF, no SSR). Geist fonts load from Google Fonts at runtime.
+// (no BFF, no SSR). System fonts keep the embedded console self-contained.
 export default defineConfig({
   plugins: [react()],
   resolve: {

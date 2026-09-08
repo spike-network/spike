@@ -14,6 +14,10 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  Appearance: "外观",
+  System: "跟随系统",
+  Light: "浅色",
+  Dark: "深色",
   "Opening the control console…": "正在打开控制台…",
   "LOCAL MANAGEMENT PLANE": "本地管理平面",
   "Connect to spike": "连接 Spike",

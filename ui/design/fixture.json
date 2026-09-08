@@ -1,0 +1,50 @@
+{
+  "status": {
+    "revision": 7,
+    "profile": "example.conf",
+    "loaded_at_unix": 1788800000,
+    "groups": 3,
+    "leaves": 4,
+    "rules": 128,
+    "geoip_loaded": true,
+    "dns_servers": [],
+    "listeners": [{ "kind": "mixed", "address": "127.0.0.1:6152" }]
+  },
+  "members": [
+    { "name": "Edge A", "type": "shadowsocks", "last_test_ok": true, "last_test_ms": 24 },
+    { "name": "Edge B", "type": "trojan", "last_test_ok": true, "last_test_ms": 620 },
+    {
+      "name": "Long-node-name-for-responsive-review.example.test",
+      "type": "snell",
+      "last_test_ok": false,
+      "last_test_ms": null
+    },
+    { "name": "Backup D", "type": "socks5", "last_test_ok": null, "last_test_ms": null }
+  ],
+  "groups": [
+    { "name": "Automatic", "kind": "smart", "selected": "Edge A", "selection_basis": "smart" },
+    {
+      "name": "Streaming",
+      "kind": "select",
+      "selected": "Long-node-name-for-responsive-review.example.test",
+      "override_member": "Long-node-name-for-responsive-review.example.test",
+      "selection_basis": "manual"
+    },
+    { "name": "Hidden fallback", "kind": "fallback", "selected": "Backup D", "hidden": true }
+  ],
+  "connections": {
+    "live": [
+      {
+        "id": 42,
+        "host": "long-service-name-for-responsive-review.example.test",
+        "port": 443,
+        "peer": "192.0.2.12:52000",
+        "kind": "socks5",
+        "policy": "Automatic",
+        "upload_bytes": 12345,
+        "download_bytes": 456789
+      }
+    ],
+    "recent": []
+  }
+}
