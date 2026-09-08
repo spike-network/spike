@@ -2942,7 +2942,7 @@ impl PolicyEngine {
                     })?;
                 let route_chain = transport
                     .outbound_route()
-                    .map(|route| route.policy_chain.clone())
+                    .map(|route| route.policy_chain().to_vec())
                     .unwrap_or_else(|| chain.clone());
                 (Some(transport), route_chain)
             } else {
@@ -3482,7 +3482,7 @@ impl PolicyEngine {
             let route_chain = match &result {
                 Ok(stream) => stream
                     .outbound_route()
-                    .map(|route| route.policy_chain.clone())
+                    .map(|route| route.policy_chain().to_vec())
                     .filter(|hops| !hops.is_empty())
                     .unwrap_or_else(|| chain.clone()),
                 Err(_) => chain.clone(),
@@ -3512,7 +3512,7 @@ impl PolicyEngine {
                 .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?;
             let route_chain = transport
                 .outbound_route()
-                .map(|route| route.policy_chain.clone())
+                .map(|route| route.policy_chain().to_vec())
                 .unwrap_or_else(|| chain.clone());
             (Some(transport), route_chain)
         } else {
@@ -4324,7 +4324,8 @@ impl PolicyEngine {
             telemetry: Some(telemetry),
         });
         if let Some(route) = route {
-            observed.set_outbound_route(route.policy_chain, route.node);
+            let (policy_chain, node) = route.into_parts();
+            observed.set_outbound_route(policy_chain, node);
         }
         observed
     }

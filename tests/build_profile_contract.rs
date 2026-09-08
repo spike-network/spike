@@ -41,6 +41,8 @@ fn revision_tracking_includes_extracted_control_crate_sources() {
         "crates/spike-control-types/src",
         "crates/spike-control-client/Cargo.toml",
         "crates/spike-control-client/src",
+        "crates/spike-transport/Cargo.toml",
+        "crates/spike-transport/src",
     ] {
         assert_eq!(
             BUILD_SCRIPT.matches(input).count(),

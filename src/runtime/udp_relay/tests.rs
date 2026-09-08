@@ -1098,13 +1098,7 @@ async fn clean_inner_datagram_close_waits_for_the_outer_idle_timeout() {
     let (done_tx, done) = oneshot::channel();
     done_tx.send(Ok(())).unwrap();
     let task = tokio::spawn(async {});
-    let mut datagram = PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: None,
-    };
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task);
 
     assert!(
         tokio::time::timeout(Duration::from_millis(20), datagram.recv())
@@ -1133,12 +1127,8 @@ Adaptive = smart, A, B
         reply_tx.send(packet).await.unwrap();
         let _ = done_tx.send(Ok(()));
     });
-    let mut datagram = PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: Some(Box::new(SmartDatagramObserver {
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task).with_observer(Box::new(
+        SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1146,8 +1136,8 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        })),
-    };
+        },
+    ));
 
     datagram
         .send("dns.example".into(), 53, b"query".to_vec())
@@ -1187,12 +1177,8 @@ Adaptive = smart, A, B
         let _packet = sent_rx.recv().await;
         std::future::pending::<()>().await;
     });
-    let mut datagram = PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: Some(Box::new(SmartDatagramObserver {
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task).with_observer(Box::new(
+        SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1200,8 +1186,8 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        })),
-    };
+        },
+    ));
 
     datagram
         .send("silent.example".into(), 53, b"query".to_vec())
@@ -1267,12 +1253,8 @@ Adaptive = smart, A, B
         let _done_tx = done_tx;
         std::future::pending::<()>().await;
     });
-    let mut datagram = PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task: datagram_task,
-        observer: Some(Box::new(SmartDatagramObserver {
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, datagram_task).with_observer(
+        Box::new(SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1280,9 +1262,8 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::clone(&suppress_smart_failure),
-        })
-            as Box<dyn crate::runtime::transport::datagram::DatagramObserver>),
-    };
+        }),
+    );
     datagram
         .send("dns.example".into(), 53, b"query".to_vec())
         .await
@@ -1338,12 +1319,8 @@ Adaptive = smart, A, B
     drop(reply_tx);
     let (_done_tx, done) = oneshot::channel();
     let task = tokio::spawn(std::future::pending::<()>());
-    let mut datagram = PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: Some(Box::new(SmartDatagramObserver {
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task).with_observer(Box::new(
+        SmartDatagramObserver {
             engine: Arc::downgrade(&engine),
             group: "Adaptive".into(),
             member: "A".into(),
@@ -1351,8 +1328,8 @@ Adaptive = smart, A, B
             first_sent_at: None,
             feedback_reported: false,
             suppress_failure: Arc::new(AtomicBool::new(false)),
-        })),
-    };
+        },
+    ));
 
     assert!(
         datagram
@@ -1685,13 +1662,7 @@ async fn quinn_socket_applies_bounded_policy_backpressure() {
         let _guards = (reply_tx, done_tx);
         pending::<()>().await;
     });
-    let datagram = PolicyDatagram {
-        tx: session_tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: None,
-    };
+    let datagram = PolicyDatagram::new(session_tx, reply_rx, done, task);
     let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
     let single = quinn::udp::Transmit {
@@ -1755,13 +1726,7 @@ async fn quinn_socket_keeps_sending_when_policy_receive_queue_is_full() {
         let _done_tx = done_tx;
         pending::<()>().await;
     });
-    let datagram = PolicyDatagram {
-        tx: session_tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: None,
-    };
+    let datagram = PolicyDatagram::new(session_tx, reply_rx, done, task);
     let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
 

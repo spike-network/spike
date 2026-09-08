@@ -15,6 +15,7 @@ members = [
   "crates/spike-profile",
   "crates/spike-control-types",
   "crates/spike-control-client",
+  "crates/spike-transport",
   "crates/spike-app",
 ]
 default-members = [
@@ -22,6 +23,7 @@ default-members = [
   "crates/spike-profile",
   "crates/spike-control-types",
   "crates/spike-control-client",
+  "crates/spike-transport",
   "crates/spike-app",
 ]
 resolver = "3"
@@ -59,6 +61,7 @@ interop-mtproto = ["interop-tests"]
 spike-profile = { path = "crates/spike-profile" }
 spike-control-types = { path = "crates/spike-control-types" }
 spike-control-client = { path = "crates/spike-control-client" }
+spike-transport = { path = "crates/spike-transport" }
 anyhow = "1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -186,6 +189,7 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43
 
 [dev-dependencies]
 criterion = "0.8"
+spike-transport = { path = "crates/spike-transport", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]

@@ -88,6 +88,11 @@ target/release/spike --version
 旧 status 保留运行时 `GatewayPlan`；独立客户端返回 JSON 字段相同、但没有运行时
 编译方法的 `ControlGatewayPlan`。
 
+`spike-transport` 承载共享 stream/datagram I/O、物理 socket 设置、TLS 和 TCP 重传采样，
+可通过 `cargo test -p spike-transport` 独立测试，不需要 Node/npm 或 core 的协议依赖。
+DNS 解析、路由、Smart 反馈和 Quinn 专用适配器继续留在 core，原有 core transport 路径
+保留兼容导出。`test-support` feature 只由 core 的开发依赖启用，普通应用构建不启用。
+
 ## 部署
 
 | 模式 | 推荐场景 | 指南 |

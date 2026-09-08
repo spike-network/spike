@@ -1,0 +1,27 @@
+//! Shared transport mechanics used by Spike's runtime.
+//!
+//! This crate deliberately contains no policy resolution, routing state, or
+//! concrete proxy protocol.  Those responsibilities stay in `spike-core`.
+
+mod datagram;
+mod socket;
+mod stream;
+mod tcp_retransmission;
+mod tls;
+
+pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
+pub use socket::{
+    DialOptions, EcnMode, InterfaceBinding, IpVersion, MAX_TCP_DIAL_CANDIDATES,
+    PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std, connect_candidates,
+    interleave_address_families, interleave_families_limited, order_dial_candidates,
+};
+pub use stream::{AnyStream, AsyncRw, OutboundRoute, finish_pending_write, format_route_chain};
+pub use tcp_retransmission::{
+    TcpRetransmissionObservation, TcpRetransmissionSample, TcpRetransmissionSource,
+    TcpRetransmissionTelemetry, collect,
+};
+pub use tls::{
+    TlsClientIdentity, cached_tls_config_alpn, cached_tls_config_alpn_with_identity, resolve_sni,
+    wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
+    wrap_tls_stream_proxy_configured_with_identity,
+};

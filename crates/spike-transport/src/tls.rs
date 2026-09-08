@@ -54,7 +54,7 @@ impl TlsClientIdentity {
         })
     }
 
-    pub(crate) fn cache_key(&self) -> [u8; 32] {
+    pub fn cache_key(&self) -> [u8; 32] {
         self.cache_key
     }
 
@@ -205,7 +205,7 @@ async fn wrap_tls_stream_alpn_inner(
 }
 
 /// Resolve the certificate-validation name and whether ClientHello SNI is off.
-pub(crate) fn resolve_sni<'a>(server: &'a str, sni: Option<&'a str>) -> (&'a str, bool) {
+pub fn resolve_sni<'a>(server: &'a str, sni: Option<&'a str>) -> (&'a str, bool) {
     match sni {
         Some(value) if value.eq_ignore_ascii_case("off") => (server, true),
         Some(value) => (value, false),
@@ -252,7 +252,7 @@ fn root_cert_store() -> rustls::RootCertStore {
         .clone()
 }
 
-pub(crate) fn cached_tls_config_alpn(
+pub fn cached_tls_config_alpn(
     skip_cert_verify: bool,
     fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],
@@ -269,7 +269,7 @@ pub(crate) fn cached_tls_config_alpn(
     )
 }
 
-pub(crate) fn cached_tls_config_alpn_with_identity(
+pub fn cached_tls_config_alpn_with_identity(
     skip_cert_verify: bool,
     fingerprint: Option<[u8; 32]>,
     alpn: &[Vec<u8>],

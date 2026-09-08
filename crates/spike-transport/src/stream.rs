@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(crate) fn finish_pending_write(
+pub fn finish_pending_write(
     pending: &mut Option<Vec<u8>>,
     buf: &[u8],
     protocol: &str,
@@ -35,9 +35,23 @@ pub struct AnyStream {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OutboundRoute {
-    pub policy_chain: Vec<String>,
-    pub node: String,
+pub struct OutboundRoute {
+    policy_chain: Vec<String>,
+    node: String,
+}
+
+impl OutboundRoute {
+    pub fn policy_chain(&self) -> &[String] {
+        &self.policy_chain
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn into_parts(self) -> (Vec<String>, String) {
+        (self.policy_chain, self.node)
+    }
 }
 
 /// Format a dial path as `A -> B -> Leaf (via U1::U2::U3)`.
@@ -49,7 +63,7 @@ pub(crate) struct OutboundRoute {
 ///
 /// Used by unit tests and as the shared formatter for dial-time chains.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn format_route_chain(policy_chain: &[String], node: &str) -> String {
+pub fn format_route_chain(policy_chain: &[String], node: &str) -> String {
     if policy_chain.is_empty() {
         return node.to_string();
     }
@@ -74,11 +88,11 @@ impl AnyStream {
         }
     }
 
-    pub(crate) fn set_outbound_route(&mut self, policy_chain: Vec<String>, node: String) {
+    pub fn set_outbound_route(&mut self, policy_chain: Vec<String>, node: String) {
         self.route = Some(OutboundRoute { policy_chain, node });
     }
 
-    pub(crate) fn outbound_route(&self) -> Option<&OutboundRoute> {
+    pub fn outbound_route(&self) -> Option<&OutboundRoute> {
         self.route.as_ref()
     }
 }
@@ -114,6 +128,21 @@ impl AsyncWrite for AnyStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consuming_route_parts_preserves_owned_allocations() {
+        let route = OutboundRoute {
+            policy_chain: vec!["Entry".into(), "DIRECT".into()],
+            node: "DIRECT".into(),
+        };
+        let chain_ptr = route.policy_chain().as_ptr();
+        let node_ptr = route.node().as_ptr();
+        let (chain, node) = route.into_parts();
+        assert_eq!(chain.as_ptr(), chain_ptr);
+        assert_eq!(node.as_ptr(), node_ptr);
+        assert_eq!(chain, ["Entry", "DIRECT"]);
+        assert_eq!(node, "DIRECT");
+    }
 
     #[tokio::test]
     async fn fragmented_stream_preserves_pending_io_and_half_close() {

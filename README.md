@@ -93,6 +93,13 @@ still depends on the client for compatibility. Its legacy status keeps the
 runtime `GatewayPlan`, while the standalone client returns `ControlGatewayPlan`
 with the same JSON fields and no runtime compilation methods.
 
+`spike-transport` owns shared stream/datagram I/O, physical socket settings,
+TLS, and TCP retransmission sampling. Run `cargo test -p spike-transport` without
+Node/npm or the core protocol stack. DNS resolution, routing, Smart feedback,
+and Quinn-specific adapters remain in core; existing core transport paths are
+compatibility exports. Its `test-support` feature is enabled by core's development
+dependency only, not ordinary application builds.
+
 ## Deploy
 
 | Mode | Recommended use | Guide |

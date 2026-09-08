@@ -210,11 +210,11 @@ pub(crate) fn outbound_route_snapshot(
     stream: &AnyStream,
 ) -> Option<(ResolvedRouteIdentity, String)> {
     stream.outbound_route().map(|route| {
-        let chain = format_route_chain(&route.policy_chain, &route.node);
+        let chain = format_route_chain(route.policy_chain(), route.node());
         (
             ResolvedRouteIdentity {
-                policy_chain: route.policy_chain.clone(),
-                node: route.node.clone(),
+                policy_chain: route.policy_chain().to_vec(),
+                node: route.node().to_string(),
             },
             chain,
         )

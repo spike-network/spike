@@ -1566,9 +1566,9 @@ Proxy = select, Neo
         .await
         .unwrap();
     let first_route = first.outbound_route().unwrap().clone();
-    assert_eq!(first_route.node, "Neo");
+    assert_eq!(first_route.node(), "Neo");
     assert_eq!(
-        format_route_chain(&first_route.policy_chain, &first_route.node),
+        format_route_chain(first_route.policy_chain(), first_route.node()),
         "Proxy -> Neo (via Relay::HopA)"
     );
     first.write_all(b"one").await.unwrap();
@@ -1582,7 +1582,7 @@ Proxy = select, Neo
     let mut second = engine.dial("Proxy", "beta.example.test", 80).await.unwrap();
     let second_route = second.outbound_route().unwrap().clone();
     assert_eq!(
-        format_route_chain(&second_route.policy_chain, &second_route.node),
+        format_route_chain(second_route.policy_chain(), second_route.node()),
         "Proxy -> Neo (via Relay::HopA)"
     );
     second.write_all(b"two").await.unwrap();
@@ -1606,7 +1606,7 @@ Proxy = select, Neo
         .unwrap();
     let third_route = third.outbound_route().unwrap().clone();
     assert_eq!(
-        format_route_chain(&third_route.policy_chain, &third_route.node),
+        format_route_chain(third_route.policy_chain(), third_route.node()),
         "Proxy -> Neo (via Relay::HopB)"
     );
     third.write_all(b"tri").await.unwrap();
@@ -1947,7 +1947,7 @@ Automatic = {kind}, REJECT, DIRECT
             .await
             .unwrap();
         let route = stream.outbound_route().unwrap();
-        assert_eq!(route.node, "DIRECT");
+        assert_eq!(route.node(), "DIRECT");
         let _ = timeout(Duration::from_secs(1), target.accept())
             .await
             .unwrap()
@@ -1978,7 +1978,7 @@ async fn proxy_target_override_changes_only_the_wire_destination() {
         "192.0.2.44:443",
         "the proxy protocol must receive the mapped IP"
     );
-    assert_eq!(stream.outbound_route().unwrap().node, "Tunnel");
+    assert_eq!(stream.outbound_route().unwrap().node(), "Tunnel");
     proxy_task.abort();
 }
 
@@ -2003,7 +2003,7 @@ async fn direct_ignores_proxy_target_override() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stream.outbound_route().unwrap().node, "DIRECT");
+    assert_eq!(stream.outbound_route().unwrap().node(), "DIRECT");
 }
 
 #[tokio::test]
@@ -2765,8 +2765,8 @@ Adaptive = smart, Bad, Good, timeout=1
         .await
         .unwrap();
     let route = stream.outbound_route().unwrap();
-    assert_eq!(route.node, "Good");
-    assert_eq!(route.policy_chain, ["Adaptive", "Good"]);
+    assert_eq!(route.node(), "Good");
+    assert_eq!(route.policy_chain(), ["Adaptive", "Good"]);
     stream.write_all(b"ping").await.unwrap();
     let mut response = [0u8; 4];
     stream.read_exact(&mut response).await.unwrap();
@@ -3510,7 +3510,7 @@ G = select, Leaf, underlying-proxy=Entry
     assert_eq!(
         stream
             .outbound_route()
-            .map(|route| route.policy_chain.clone()),
+            .map(|route| route.policy_chain().to_vec()),
         Some(vec!["G".into(), "Leaf".into(), "Entry".into()])
     );
 
@@ -3759,8 +3759,8 @@ async fn empty_groups_use_direct_substitute() {
         let stream = stream.unwrap();
         let _ = accepted.unwrap();
         let route = stream.outbound_route().unwrap();
-        assert_eq!(route.node, EMPTY_GROUP_SUBSTITUTE);
-        assert_eq!(route.policy_chain, ["G", EMPTY_GROUP_SUBSTITUTE]);
+        assert_eq!(route.node(), EMPTY_GROUP_SUBSTITUTE);
+        assert_eq!(route.policy_chain(), ["G", EMPTY_GROUP_SUBSTITUTE]);
 
         let explanation = engine.explain_policy("G", "example.test", "TCP").await;
         assert_eq!(explanation.policy_chain, ["G", EMPTY_GROUP_SUBSTITUTE]);

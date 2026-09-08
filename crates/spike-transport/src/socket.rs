@@ -9,12 +9,13 @@ use std::future::Future;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 /// Maximum number of physical TCP dial candidates retained per attempt.
-pub(crate) const MAX_TCP_DIAL_CANDIDATES: usize = 32;
+pub const MAX_TCP_DIAL_CANDIDATES: usize = 32;
 const MAX_INTERFACE_NAME_BYTES: usize = 63;
 const PREFERRED_FAMILY_FALLBACK_DELAY: Duration = Duration::from_secs(3);
 
@@ -48,14 +49,14 @@ impl EcnMode {
 
     /// ECN is enabled by default for QUIC transports. Quinn validates peer
     /// feedback and disables marking automatically when the path mangles it.
-    pub(crate) fn enables_quic(self) -> bool {
+    pub fn enables_quic(self) -> bool {
         self != Self::Off
     }
 
     /// Userspace layer-3 transports retain their conservative default: ECN
     /// must be requested explicitly because their embedded TCP stacks do not
     /// all negotiate or merge ECN markings yet.
-    pub(crate) fn enables_layer3(self) -> bool {
+    pub fn enables_layer3(self) -> bool {
         self == Self::On
     }
 }
@@ -82,7 +83,7 @@ impl IpVersion {
         }
     }
 
-    pub(crate) fn allows(self, address: IpAddr, global_ipv6: bool) -> bool {
+    pub fn allows(self, address: IpAddr, global_ipv6: bool) -> bool {
         let effective = self.effective(global_ipv6);
         match self {
             Self::Dual if effective == Self::V4Only => address.is_ipv4(),
@@ -187,7 +188,7 @@ pub struct DialOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PhysicalDialIdentity {
+pub struct PhysicalDialIdentity {
     ipv6: bool,
     read_etc_hosts: bool,
     interface: Option<InterfaceBinding>,
@@ -213,7 +214,7 @@ impl Default for DialOptions {
 }
 
 impl DialOptions {
-    pub(crate) fn physical_identity(self) -> PhysicalDialIdentity {
+    pub fn physical_identity(self) -> PhysicalDialIdentity {
         PhysicalDialIdentity {
             ipv6: self.ipv6,
             read_etc_hosts: self.read_etc_hosts,
@@ -257,7 +258,10 @@ impl DialOptions {
     }
 }
 
-pub(crate) async fn connect_candidates(
+/// Connect one of the already-resolved candidates using bounded address
+/// racing. The caller owns the overall timeout, including resolution and any
+/// protocol handshake that follows this physical connect.
+pub async fn connect_candidates(
     host: &str,
     port: u16,
     candidates: Vec<SocketAddr>,
@@ -453,7 +457,7 @@ fn enable_tcp_fast_open(_socket: &socket2::Socket) -> std::io::Result<()> {
 
 /// Create a nonblocking UDP socket for the requested address family and apply
 /// the leaf policy's physical interface binding before the wildcard bind.
-pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::UdpSocket> {
+pub fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::UdpSocket> {
     let domain = if ipv6 {
         socket2::Domain::IPV6
     } else {
@@ -484,85 +488,9 @@ pub(crate) fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::
     Ok(socket.into())
 }
 
-pub(crate) fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {
+pub fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {
     UdpSocket::from_std(bind_udp_socket_std(ipv6, opts)?)
         .context("register UDP socket with async runtime")
-}
-
-pub(crate) struct EcnUdpSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    mode: EcnMode,
-}
-
-impl EcnUdpSocket {
-    pub(crate) fn wrap(
-        inner: Arc<dyn quinn::AsyncUdpSocket>,
-        mode: EcnMode,
-    ) -> Arc<dyn quinn::AsyncUdpSocket> {
-        if !mode.enables_quic() {
-            Arc::new(Self { inner, mode })
-        } else {
-            inner
-        }
-    }
-}
-
-impl std::fmt::Debug for EcnUdpSocket {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EcnUdpSocket")
-            .field("mode", &self.mode)
-            .finish()
-    }
-}
-
-impl quinn::AsyncUdpSocket for EcnUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-        self.inner.try_send(&quinn::udp::Transmit {
-            destination: transmit.destination,
-            ecn: None,
-            contents: transmit.contents,
-            segment_size: transmit.segment_size,
-            src_ip: transmit.src_ip,
-        })
-    }
-
-    fn poll_recv(
-        &self,
-        context: &mut std::task::Context<'_>,
-        buffers: &mut [std::io::IoSliceMut<'_>],
-        metadata: &mut [quinn::udp::RecvMeta],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.inner.poll_recv(context, buffers, metadata) {
-            std::task::Poll::Ready(Ok(count)) => {
-                for item in &mut metadata[..count] {
-                    item.ecn = None;
-                }
-                std::task::Poll::Ready(Ok(count))
-            }
-            other => other,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
-    }
 }
 
 fn bind_socket_interface(
@@ -788,7 +716,7 @@ fn next_candidate_deadline(
         .unwrap_or_else(|| tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY)
 }
 
-pub(crate) fn interleave_address_families(
+pub fn interleave_address_families(
     candidates: impl IntoIterator<Item = SocketAddr>,
 ) -> Vec<SocketAddr> {
     interleave_families_limited(
@@ -799,7 +727,7 @@ pub(crate) fn interleave_address_families(
     )
 }
 
-pub(crate) fn order_dial_candidates(
+pub fn order_dial_candidates(
     candidates: impl IntoIterator<Item = SocketAddr>,
     ip_version: IpVersion,
 ) -> Vec<SocketAddr> {
@@ -829,7 +757,7 @@ pub(crate) fn order_dial_candidates(
         .collect()
 }
 
-pub(crate) fn interleave_families_limited<T, F>(
+pub fn interleave_families_limited<T, F>(
     values: impl IntoIterator<Item = T>,
     is_ipv6: F,
     family_limit: usize,

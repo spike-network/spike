@@ -1,5 +1,5 @@
 //! Compatibility path for the shared stream contract.
 #[allow(unused_imports)]
-pub use super::transport::stream::{AnyStream, AsyncRw};
+pub use spike_transport::{AnyStream, AsyncRw};
 #[allow(unused_imports)]
-pub(crate) use super::transport::stream::{OutboundRoute, format_route_chain};
+pub(crate) use spike_transport::{OutboundRoute, format_route_chain};

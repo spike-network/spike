@@ -3,6 +3,7 @@
 pub(crate) mod anytls;
 pub(crate) mod brutal;
 pub(crate) mod connect_udp;
+pub(crate) mod ecn_udp;
 pub(crate) mod external;
 mod gecko;
 pub(crate) mod h2_connect;
@@ -36,21 +37,22 @@ use crate::runtime::outbound::tuic::TuicConfig;
 use crate::runtime::outbound::vmess::VmessSecurity;
 use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::PolicyDatagram;
-pub use crate::runtime::transport::socket::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
 pub(crate) use crate::runtime::transport::socket::{
-    EcnUdpSocket, MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket,
-    bind_udp_socket_std,
+    MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std,
 };
 use crate::runtime::transport::socket::{
     connect_candidates, interleave_families_limited, order_dial_candidates,
 };
 use anyhow::{Context, Result, bail};
+pub use spike_transport::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
 use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
+
+pub(crate) use ecn_udp::EcnUdpSocket;
 
 // Resolution happens before the final DIRECT leaf sees `DialOptions`. Retain
 // one complete dial budget per address family so disabling IPv6 later does not

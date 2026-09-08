@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum TcpRetransmissionSource {
+pub enum TcpRetransmissionSource {
     #[default]
     NotObserved,
     LinuxTcpInfo,
@@ -23,7 +23,7 @@ pub(crate) enum TcpRetransmissionSource {
 }
 
 impl TcpRetransmissionSource {
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotObserved => "not-observed",
             Self::LinuxTcpInfo => "linux-tcp-info",
@@ -35,16 +35,16 @@ impl TcpRetransmissionSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct TcpRetransmissionSample {
-    pub(crate) retransmitted_segments: u64,
-    pub(crate) segments_out: u64,
-    pub(crate) ratio: f64,
+pub struct TcpRetransmissionSample {
+    pub retransmitted_segments: u64,
+    pub segments_out: u64,
+    pub ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct TcpRetransmissionObservation {
-    pub(crate) source: TcpRetransmissionSource,
-    pub(crate) sample: Option<TcpRetransmissionSample>,
+pub struct TcpRetransmissionObservation {
+    pub source: TcpRetransmissionSource,
+    pub sample: Option<TcpRetransmissionSample>,
 }
 
 #[derive(Debug, Default)]
@@ -60,7 +60,7 @@ tokio::task_local! {
 /// Collect physical TCP sockets opened while `operation` builds one smart
 /// outbound. Reused TCP sessions and non-TCP transports produce an explicit
 /// unavailable source instead of a fabricated zero-loss sample.
-pub(crate) async fn collect<F, T>(operation: F) -> (T, TcpRetransmissionTelemetry)
+pub async fn collect<F, T>(operation: F) -> (T, TcpRetransmissionTelemetry)
 where
     F: Future<Output = T>,
 {
@@ -98,7 +98,7 @@ pub(crate) fn record_stream(stream: &TcpStream) {
 }
 
 #[derive(Debug)]
-pub(crate) struct TcpRetransmissionTelemetry {
+pub struct TcpRetransmissionTelemetry {
     samplers: Vec<PlatformSampler>,
     source: TcpRetransmissionSource,
 }
@@ -121,12 +121,13 @@ impl TcpRetransmissionTelemetry {
         Self { samplers, source }
     }
 
-    #[cfg(test)]
-    pub(crate) fn unavailable_for_test() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn unavailable_for_test() -> Self {
         Self::new(Vec::new(), 0)
     }
 
-    pub(crate) fn observe(&mut self) -> TcpRetransmissionObservation {
+    pub fn observe(&mut self) -> TcpRetransmissionObservation {
         if self.source != TcpRetransmissionSource::LinuxTcpInfo {
             return TcpRetransmissionObservation {
                 source: self.source,

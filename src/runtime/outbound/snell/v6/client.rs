@@ -1792,7 +1792,7 @@ mod tests {
         assert_eq!(
             conn1
                 .outbound_route()
-                .map(|route| route.policy_chain.clone()),
+                .map(|route| route.policy_chain().to_vec()),
             Some(hops.clone())
         );
         complete_logical(&mut conn1, &payload).await.unwrap();
@@ -1814,7 +1814,7 @@ mod tests {
         assert_eq!(
             conn2
                 .outbound_route()
-                .map(|route| route.policy_chain.clone()),
+                .map(|route| route.policy_chain().to_vec()),
             Some(hops)
         );
         complete_logical(&mut conn2, &payload).await.unwrap();

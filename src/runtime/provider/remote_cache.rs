@@ -882,11 +882,11 @@ async fn fetch_once_native(
 
     let final_node = stream
         .outbound_route()
-        .map(|route| route.node.as_str())
+        .map(|route| route.node())
         .unwrap_or(selected_policy.as_str());
     let policy_chain = stream
         .outbound_route()
-        .map(|route| route.policy_chain.join(" -> "))
+        .map(|route| route.policy_chain().join(" -> "))
         .unwrap_or_else(|| selected_policy.clone());
     info!(
         url = safe_url,

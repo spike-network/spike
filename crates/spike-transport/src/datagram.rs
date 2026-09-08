@@ -4,17 +4,17 @@ use anyhow::{Result, bail};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-pub(crate) type UdpSessionPacket = (String, u16, Vec<u8>);
-pub(crate) type DatagramFeedback<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type UdpSessionPacket = (String, u16, Vec<u8>);
+pub type DatagramFeedback<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 /// Policy-owned observation only; transport does not select or mutate routes.
 /// Returning no feedback avoids allocating futures after the first observation.
-pub(crate) trait DatagramObserver: Send + Sync {
+pub trait DatagramObserver: Send + Sync {
     fn sent(&mut self);
     fn response_timeout(&self) -> Option<Duration>;
     fn success(&mut self) -> Option<DatagramFeedback<'_>>;
@@ -25,17 +25,41 @@ pub(crate) trait DatagramObserver: Send + Sync {
 ///
 /// Each packet retains its destination/source address and message boundary, so
 /// another UDP-capable outbound can use this session as its transport.
-pub(crate) struct PolicyDatagram {
-    pub(crate) tx: mpsc::Sender<UdpSessionPacket>,
-    pub(crate) rx: mpsc::Receiver<UdpSessionPacket>,
-    pub(crate) done: oneshot::Receiver<Result<()>>,
-    pub(crate) task: JoinHandle<()>,
-    pub(crate) observer: Option<Box<dyn DatagramObserver>>,
+pub struct PolicyDatagram {
+    tx: mpsc::Sender<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
+    done: oneshot::Receiver<Result<()>>,
+    task: JoinHandle<()>,
+    observer: Option<Box<dyn DatagramObserver>>,
 }
 
 impl PolicyDatagram {
-    #[cfg(test)]
-    pub(crate) async fn loopback_for_test() -> Result<Self> {
+    /// Take ownership of the bounded packet channels and their worker task.
+    /// Dropping this transport aborts the worker; completion errors surface on receive.
+    pub fn new(
+        tx: mpsc::Sender<UdpSessionPacket>,
+        rx: mpsc::Receiver<UdpSessionPacket>,
+        done: oneshot::Receiver<Result<()>>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            tx,
+            rx,
+            done,
+            task,
+            observer: None,
+        }
+    }
+
+    /// Attach policy-owned feedback without changing the transport's route.
+    pub fn with_observer(mut self, observer: Box<dyn DatagramObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn loopback_for_test() -> Result<Self> {
         let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let (tx, mut requests) = mpsc::channel::<UdpSessionPacket>(64);
         let (replies, rx) = mpsc::channel::<UdpSessionPacket>(64);
@@ -66,16 +90,10 @@ impl PolicyDatagram {
             .await;
             let _ = done_tx.send(result);
         });
-        Ok(Self {
-            tx,
-            rx,
-            done,
-            task,
-            observer: None,
-        })
+        Ok(Self::new(tx, rx, done, task))
     }
 
-    pub(crate) async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+    pub async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
         if let Some(observer) = self.observer.as_mut() {
             observer.sent();
         }
@@ -90,7 +108,7 @@ impl PolicyDatagram {
         result
     }
 
-    pub(crate) async fn recv(&mut self) -> Result<UdpSessionPacket> {
+    pub async fn recv(&mut self) -> Result<UdpSessionPacket> {
         loop {
             let silent_remaining = self
                 .observer
@@ -169,13 +187,7 @@ mod tests {
         let (replies, rx) = mpsc::channel(1);
         let (completion, done) = oneshot::channel();
         Fixture {
-            datagram: PolicyDatagram {
-                tx,
-                rx,
-                done,
-                task: tokio::spawn(std::future::pending()),
-                observer: None,
-            },
+            datagram: PolicyDatagram::new(tx, rx, done, tokio::spawn(std::future::pending())),
             requests,
             replies,
             completion,

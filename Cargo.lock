@@ -3936,6 +3936,7 @@ dependencies = [
  "spike-control-client",
  "spike-control-types",
  "spike-profile",
+ "spike-transport",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -3959,6 +3960,23 @@ dependencies = [
  "serde",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "spike-transport"
+version = "0.1.0-beta.3"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "sha2",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

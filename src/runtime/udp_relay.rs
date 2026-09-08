@@ -1467,23 +1467,19 @@ async fn open_leaf_datagram(
         let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
         let _ = done_tx.send(result);
     });
-    Ok(PolicyDatagram {
-        tx,
-        rx: reply_rx,
-        done,
-        task,
-        observer: smart.map(|context| {
-            Box::new(SmartDatagramObserver {
-                engine: Arc::downgrade(engine),
-                group: context.group,
-                member: leaf_name.to_string(),
-                target_host: context.target_host,
-                first_sent_at: None,
-                feedback_reported: false,
-                suppress_failure: Arc::clone(&suppress_smart_failure),
-            }) as Box<dyn crate::runtime::transport::datagram::DatagramObserver>
-        }),
-    })
+    let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task);
+    if let Some(context) = smart {
+        datagram = datagram.with_observer(Box::new(SmartDatagramObserver {
+            engine: Arc::downgrade(engine),
+            group: context.group,
+            member: leaf_name.to_string(),
+            target_host: context.target_host,
+            first_sent_at: None,
+            feedback_reported: false,
+            suppress_failure: Arc::clone(&suppress_smart_failure),
+        }));
+    }
+    Ok(datagram)
 }
 
 // --- framing helpers ---

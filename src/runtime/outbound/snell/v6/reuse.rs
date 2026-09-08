@@ -713,7 +713,7 @@ where
     let transport = connect().await.context("snell v6 reuse transport")?;
     let route_chain = transport
         .outbound_route()
-        .map(|route| route.policy_chain.clone())
+        .map(|route| route.policy_chain().to_vec())
         .unwrap_or_default();
     let scope = store_scope(&route_chain).unwrap_or_else(|| scope.to_string());
     open_on_transport(
