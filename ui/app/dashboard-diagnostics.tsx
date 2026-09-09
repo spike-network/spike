@@ -1,3 +1,4 @@
+import { Message, useTranslate } from "./i18n";
 import { type FormEvent, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
@@ -26,6 +27,7 @@ export function DiagnosticsView({
   policies: ControlPolicies | null;
   onRuntimeChanged: () => Promise<void>;
 }) {
+  const t = useTranslate();
   const [routeForm, setRouteForm] = useState({
     host: "",
     port: "443",
@@ -132,7 +134,9 @@ export function DiagnosticsView({
   const flushDns = async () => {
     if (
       !window.confirm(
-        "Flush every cached DNS answer and fake-IP mapping in the active runtime? Existing traffic stays open, but future lookups must resolve again.",
+        t(
+          "Flush every cached DNS answer and fake-IP mapping in the active runtime? Existing traffic stays open, but future lookups must resolve again.",
+        ),
       )
     ) {
       return;
@@ -597,7 +601,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
               : (result.resolution.builtin_action?.toUpperCase() ?? "No outbound type")}
           </small>
         </div>
-        <span>revision {result.revision}</span>
+        <Message text="revision {revision}" values={{ revision: result.revision }} />
       </div>
       {result.resolution.error && (
         <p className="diagnostic-feedback is-error">{result.resolution.error}</p>
@@ -630,7 +634,9 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
       <div className="route-group-steps">
         <div className="diagnostic-section-label">
           <span>Group selections</span>
-          <small>{result.resolution.groups.length} steps</small>
+          <small>
+            <Message text="{count} steps" values={{ count: result.resolution.groups.length }} />
+          </small>
         </div>
         {result.resolution.groups.length ? (
           result.resolution.groups.map((step, index) => (
@@ -679,7 +685,9 @@ function RouteChain({
     <div className="route-chain-block">
       <div className="diagnostic-section-label">
         <span>{label}</span>
-        <small>{values.length} hops</small>
+        <small>
+          <Message text="{count} hops" values={{ count: values.length }} />
+        </small>
       </div>
       {values.length ? (
         <div className="route-chain">
@@ -709,7 +717,7 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
             {result.name} <small>{result.qtype}</small>
           </strong>
         </div>
-        <span>revision {result.revision}</span>
+        <Message text="revision {revision}" values={{ revision: result.revision }} />
       </div>
       <div className="dns-facts">
         <span>{result.cached ? "CACHE HIT" : "LIVE LOOKUP"}</span>

@@ -1,3 +1,4 @@
+import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration, formatMemberType } from "./dashboard-model";
 
@@ -67,7 +68,7 @@ export function ConnectionTable({
           <p className="eyebrow">CONNECTION FLOW</p>
           <h3>{title}</h3>
         </div>
-        <span>{connections.length} records</span>
+        <Message text="{count} records" values={{ count: connections.length }} />
       </div>
       <div className="table-scroll">
         <table>
@@ -99,14 +100,16 @@ export function ConnectionTable({
                     <small>{item.peer}</small>
                   </td>
                   <td>
-                    <span className="policy-pill">{item.policy}</span>
+                    <span className="policy-pill" data-i18n-ignore>
+                      {item.policy}
+                    </span>
                     {item.decision_trace && (
                       <details>
                         <summary className="mono subtle">
                           {item.decision_trace.route.policy_chain.join(" → ")}
                         </summary>
                         <small className="mono">
-                          rule {item.decision_trace.rule}
+                          <Message text="rule {rule}" values={{ rule: item.decision_trace.rule }} />
                           {` · DNS ${item.decision_trace.dns.mode}`}
                           {item.decision_trace.dns.addresses.length
                             ? ` (${item.decision_trace.dns.addresses.join(", ")})`

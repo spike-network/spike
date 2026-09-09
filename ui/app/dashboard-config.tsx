@@ -106,7 +106,7 @@ export function ProfileBar({
           disabled={busy || names.length === 0}
         >
           {(names.length ? names : [currentStem]).map((name) => (
-            <option key={name} value={name}>
+            <option key={name} value={name} data-i18n-ignore>
               {name}
             </option>
           ))}

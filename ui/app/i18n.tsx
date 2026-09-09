@@ -14,6 +14,44 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  OPERATIONS: "运行事件",
+  "Bounded event timeline": "有界事件时间线",
+  "Filter category, kind, or summary": "筛选分类、类型或摘要",
+  "All severities": "全部严重性",
+  Info: "信息",
+  Warning: "警告",
+  "No operational events match this filter.": "没有匹配筛选条件的运行事件。",
+  "Session pool metrics": "会话池指标",
+  "Operational events": "运行事件",
+  Events: "运行事件",
+  "Rule mode": "规则模式",
+  "Direct mode": "直连模式",
+  "Global mode": "全局模式",
+  "Flush every cached DNS answer and fake-IP mapping in the active runtime? Existing traffic stays open, but future lookups must resolve again.":
+    "清除当前运行时的所有 DNS 缓存结果和 fake-IP 映射？现有连接保持打开，后续查询需要重新解析。",
+  "rule {rule}": "规则 {rule}",
+  "{count} records": "{count} 条记录",
+  "{count} members": "{count} 个成员",
+  "{count} shown": "显示 {count} 个",
+  "{count} pools": "{count} 个池",
+  "{count} steps": "{count} 步",
+  "{count} hops": "{count} 跳",
+  "{count} total": "共 {count} 个",
+  "revision {revision}": "版本 {revision}",
+  "Updated {time}": "更新于 {time}",
+  "Loaded {time} · revision {revision}": "加载于 {time} · 版本 {revision}",
+  "{down} down · {up} up lifetime": "累计下载 {down} · 上传 {up}",
+  " · sampled {time}": " · 采样于 {time}",
+  "{finished} finished / {started} started": "完成 {finished} / 开始 {started}",
+  "{count} / seq {sequence}": "{count} / 序号 {sequence}",
+  "{queued} queued / {running} running": "排队 {queued} / 运行 {running}",
+  "{done} done / {failed} failed": "完成 {done} / 失败 {failed}",
+  "{down} down / {up} up": "下载 {down} / 上传 {up}",
+  "{keys}/{maxKeys} keys · {sessions} sessions · {perKey}/key":
+    "{keys}/{maxKeys} 个键 · {sessions} 个会话 · 每键 {perKey} 个",
+  "{policies} policy · {rulesets} ruleset": "{policies} 个策略资源 · {rulesets} 个规则集",
+  " · last {result}": " · 上次结果 {result}",
+  "Refresh task #{id}: {status}": "刷新任务 #{id}：{status}",
   Appearance: "外观",
   System: "跟随系统",
   Light: "浅色",
@@ -356,7 +394,31 @@ function initialLanguage(): Language {
 }
 
 function translatePattern(value: string): string | null {
+  const labels: Record<string, string> = {
+    Status: "状态",
+    Availability: "可用性",
+    Freshness: "新鲜度",
+    Type: "类型",
+    Source: "来源",
+    Path: "路径",
+    Group: "策略组",
+    "Last updated": "最后更新",
+    "Update interval": "更新间隔",
+  };
+  const field = value.match(/^([^:]+): (.*)$/u);
+  if (field && labels[field[1]]) return `${labels[field[1]]}：${field[2]}`;
   const replacements: Array<[RegExp, string]> = [
+    [/^(\d+) fake-IP \/ (\d+) real-IP mappings$/u, "$1 个 fake-IP / $2 个真实 IP 映射"],
+    [/^Terminate live connection #(.+)\?$/u, "终止活跃连接 #$1？"],
+    [/^· (\d+) hidden by profile$/u, "· Profile 隐藏 $1 个"],
+    [/^sequence (.+)$/u, "序号 $1"],
+    [/^resolved (.+)$/u, "已解析 $1"],
+    [/^· underlying (.+)$/u, "· 底层链路 $1"],
+    [/^Last result: (.+) — click to retest$/u, "上次结果：$1 — 点击重新测速"],
+    [
+      /^Flushed (\d+) cached address entries, (\d+) fake-IP mappings, and (\d+) real-IP mappings at revision (.+)\.$/u,
+      "已在版本 $4 清除 $1 个地址缓存条目、$2 个 fake-IP 映射和 $3 个真实 IP 映射。",
+    ],
     [/^Revision (.+)$/u, "版本 $1"],
     [/^revision (.+)$/u, "版本 $1"],
     [/^Updated (.+)$/u, "更新于 $1"],
@@ -409,8 +471,19 @@ function translatePattern(value: string): string | null {
   return null;
 }
 
-function translate(source: string, language: Language): string {
+export function translate(source: string, language: Language): string {
   if (language === "en") return source;
+  if (
+    source.includes("\n") &&
+    /^(Status|Availability|Freshness|Type|Source|Path|Group|Last updated|Update interval):/mu.test(
+      source,
+    )
+  ) {
+    return source
+      .split("\n")
+      .map((line) => translate(line, language))
+      .join("\n");
+  }
   const leading = source.match(/^\s*/u)?.[0] ?? "";
   const trailing = source.match(/\s*$/u)?.[0] ?? "";
   const normalized = source.replace(/\s+/gu, " ").trim();
@@ -421,7 +494,34 @@ function translate(source: string, language: Language): string {
 
 function skipped(node: Node): boolean {
   const element = node instanceof Element ? node : (node.parentElement ?? undefined);
-  return Boolean(element?.closest("code, pre, script, style, textarea"));
+  return Boolean(element?.closest("code, pre, script, style, textarea, [data-i18n-ignore]"));
+}
+
+export function formatMessage(
+  source: string,
+  values: Record<string, string | number>,
+  language: Language,
+): string {
+  const template = zhCN[source] && language === "zh-CN" ? zhCN[source] : source;
+  return template.replace(/\{(\w+)\}/g, (placeholder, key: string) =>
+    Object.hasOwn(values, key) ? String(values[key]) : placeholder,
+  );
+}
+
+export function Message({
+  text,
+  values,
+}: {
+  text: string;
+  values: Record<string, string | number>;
+}) {
+  const context = useContext(I18nContext);
+  return <span data-i18n-ignore>{formatMessage(text, values, context?.language ?? "en")}</span>;
+}
+
+export function useTranslate() {
+  const context = useContext(I18nContext);
+  return (source: string) => translate(source, context?.language ?? "en");
 }
 
 function localizeText(node: Text, language: Language) {
@@ -444,6 +544,7 @@ function localizeAttribute(
   name: (typeof LOCALIZED_ATTRIBUTES)[number],
   language: Language,
 ) {
+  if (skipped(element)) return;
   const current = element.getAttribute(name);
   if (current == null) return;
   let attributes = attributeState.get(element);

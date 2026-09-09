@@ -1,3 +1,4 @@
+import { Message } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { type Group } from "@/lib/spike-api";
 import {
@@ -186,7 +187,7 @@ export function GroupsView({
           <div>
             <strong>Policy groups</strong>
             <span>
-              {visibleGroups.length} shown
+              <Message text="{count} shown" values={{ count: visibleGroups.length }} />
               {hiddenCount > 0 ? ` · ${hiddenCount} hidden by profile` : ""}
             </span>
           </div>
@@ -238,8 +239,14 @@ export function GroupsView({
                 title={group.selected ? `${group.name} · ${group.selected}` : group.name}
                 onClick={() => jumpToGroup(group.name)}
               >
-                <span className="group-jump-name">{group.name}</span>
-                {group.selected && <span className="group-jump-selected">{group.selected}</span>}
+                <span className="group-jump-name" data-i18n-ignore>
+                  {group.name}
+                </span>
+                {group.selected && (
+                  <span className="group-jump-selected" data-i18n-ignore>
+                    {group.selected}
+                  </span>
+                )}
               </button>
             ))}
           </nav>
@@ -514,7 +521,7 @@ function GroupGrid({
                 <span className="group-chevron" aria-hidden="true" />
                 <div className="group-heading">
                   <div className="group-title-line">
-                    <h2>{group.name}</h2>
+                    <h2 data-i18n-ignore>{group.name}</h2>
                     <div className="group-badges">
                       <span className="kind-badge">{formatMemberType(group.kind)}</span>
                       {group.override_member && <span className="override-badge">override</span>}
@@ -522,11 +529,14 @@ function GroupGrid({
                     </div>
                   </div>
                   <p className="group-current">
-                    <strong title={group.selected ?? undefined}>
+                    <strong
+                      title={group.selected ?? undefined}
+                      data-i18n-ignore={group.selected ? true : undefined}
+                    >
                       {group.selected ?? "No active member"}
                     </strong>
                     {selectionBasis && <span>{selectionBasis}</span>}
-                    <span>{group.members.length} members</span>
+                    <Message text="{count} members" values={{ count: group.members.length }} />
                   </p>
                 </div>
               </button>
@@ -642,7 +652,9 @@ function GroupGrid({
                       }}
                     >
                       <div className="member-name">
-                        <strong title={member}>{member}</strong>
+                        <strong title={member} data-i18n-ignore>
+                          {member}
+                        </strong>
                       </div>
                       <div className="member-meta">
                         {typeLabel ? (

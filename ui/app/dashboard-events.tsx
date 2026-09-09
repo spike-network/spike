@@ -57,7 +57,7 @@ export function EventsView({
               <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
               <span>{event.category}</span>
               <div>
-                <strong>{event.summary || event.kind}</strong>
+                <strong data-i18n-ignore>{event.summary || event.kind}</strong>
                 <small>{event.kind}</small>
               </div>
               {event.action && (

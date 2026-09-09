@@ -137,7 +137,7 @@ export function LogsView({
               <time>{dateTime(entry.occurred_at_unix_ms, true)}</time>
               <span className={`log-level ${entry.level}`}>{entry.level.toUpperCase()}</span>
               <code title={entry.target}>{entry.target}</code>
-              <p>
+              <p data-i18n-ignore>
                 {entry.message}
                 {Object.keys(entry.fields).length > 0 && (
                   <small className="log-fields">{displayFields(entry.fields)}</small>

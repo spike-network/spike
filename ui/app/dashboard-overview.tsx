@@ -1,3 +1,4 @@
+import { Message } from "./i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
@@ -77,7 +78,10 @@ export function OverviewView({
           </div>
           <h2>{shortProfile(status.profile)}</h2>
           <p>
-            Loaded {dateTime(status.loaded_at_unix)} · revision {status.revision ?? "—"}
+            <Message
+              text="Loaded {time} · revision {revision}"
+              values={{ time: dateTime(status.loaded_at_unix), revision: status.revision ?? "—" }}
+            />
           </p>
         </div>
         <div className="hero-revision">
@@ -98,11 +102,21 @@ export function OverviewView({
           <strong>{formatRate(metrics?.traffic?.upload_bytes_per_second)}</strong>
         </div>
         <small>
-          {formatByteCount(metrics?.traffic?.download_bytes_total)} down ·{" "}
-          {formatByteCount(metrics?.traffic?.upload_bytes_total)} up lifetime
-          {metrics?.traffic?.sampled_at_unix_ms
-            ? ` · sampled ${dateTime(metrics.traffic.sampled_at_unix_ms, true)}`
-            : ""}
+          <Message
+            text="{down} down · {up} up lifetime"
+            values={{
+              down: formatByteCount(metrics?.traffic?.download_bytes_total),
+              up: formatByteCount(metrics?.traffic?.upload_bytes_total),
+            }}
+          />
+          {metrics?.traffic?.sampled_at_unix_ms ? (
+            <Message
+              text=" · sampled {time}"
+              values={{ time: dateTime(metrics.traffic.sampled_at_unix_ms, true) }}
+            />
+          ) : (
+            ""
+          )}
         </small>
       </section>
 
@@ -166,14 +180,19 @@ export function OverviewView({
               <p className="eyebrow">PROCESS-LOCAL COUNTERS</p>
               <h3>Runtime activity</h3>
             </div>
-            <span>revision {metrics.revision}</span>
+            <Message text="revision {revision}" values={{ revision: metrics.revision }} />
           </div>
           <dl>
             <div>
               <dt>Connections</dt>
               <dd>
-                {metrics.connections.finished_total} finished / {metrics.connections.started_total}{" "}
-                started
+                <Message
+                  text="{finished} finished / {started} started"
+                  values={{
+                    finished: metrics.connections.finished_total,
+                    started: metrics.connections.started_total,
+                  }}
+                />
               </dd>
             </div>
             <div>
@@ -183,19 +202,34 @@ export function OverviewView({
             <div>
               <dt>Events retained</dt>
               <dd>
-                {metrics.events.retained} / seq {metrics.events.sequence}
+                <Message
+                  text="{count} / seq {sequence}"
+                  values={{ count: metrics.events.retained, sequence: metrics.events.sequence }}
+                />
               </dd>
             </div>
             <div>
               <dt>Probe queue</dt>
               <dd>
-                {metrics.group_tests.queued} queued / {metrics.group_tests.running} running
+                <Message
+                  text="{queued} queued / {running} running"
+                  values={{
+                    queued: metrics.group_tests.queued,
+                    running: metrics.group_tests.running,
+                  }}
+                />
               </dd>
             </div>
             <div>
               <dt>Probe outcomes</dt>
               <dd>
-                {metrics.group_tests.completed} done / {metrics.group_tests.failed} failed
+                <Message
+                  text="{done} done / {failed} failed"
+                  values={{
+                    done: metrics.group_tests.completed,
+                    failed: metrics.group_tests.failed,
+                  }}
+                />
               </dd>
             </div>
             <div>
@@ -205,8 +239,13 @@ export function OverviewView({
             <div>
               <dt>Lifetime traffic</dt>
               <dd>
-                {formatByteCount(metrics.traffic?.download_bytes_total)} down /{" "}
-                {formatByteCount(metrics.traffic?.upload_bytes_total)} up
+                <Message
+                  text="{down} down / {up} up"
+                  values={{
+                    down: formatByteCount(metrics.traffic?.download_bytes_total),
+                    up: formatByteCount(metrics.traffic?.upload_bytes_total),
+                  }}
+                />
               </dd>
             </div>
           </dl>
@@ -220,7 +259,7 @@ export function OverviewView({
               <p className="eyebrow">BOUNDED SESSION REUSE</p>
               <h3>Session pools</h3>
             </div>
-            <span>{metrics.session_pools.length} pools</span>
+            <Message text="{count} pools" values={{ count: metrics.session_pools.length }} />
           </div>
           <div className="session-pool-table" role="region" aria-label="Session pool metrics">
             <table>
@@ -239,8 +278,15 @@ export function OverviewView({
                   <tr key={pool.name}>
                     <td className="session-pool-name">{pool.name}</td>
                     <td>
-                      {pool.keys}/{pool.max_keys} keys · {pool.sessions} sessions ·{" "}
-                      {pool.max_sessions_per_key}/key
+                      <Message
+                        text="{keys}/{maxKeys} keys · {sessions} sessions · {perKey}/key"
+                        values={{
+                          keys: pool.keys,
+                          maxKeys: pool.max_keys,
+                          sessions: pool.sessions,
+                          perKey: pool.max_sessions_per_key,
+                        }}
+                      />
                     </td>
                     <td>{pool.active ?? "—"}</td>
                     <td>
@@ -277,14 +323,17 @@ export function OverviewView({
               <p className="eyebrow">TRAFFIC DISTRIBUTION</p>
               <h3>Connections by policy</h3>
             </div>
-            <span>{connections.live.length + connections.recent.length} total</span>
+            <Message
+              text="{count} total"
+              values={{ count: connections.live.length + connections.recent.length }}
+            />
           </div>
           <div className="policy-bars">
             {policyCounts.length ? (
               policyCounts.map(([policy, count]) => (
                 <div className="policy-bar" key={policy}>
                   <div>
-                    <strong>{policy}</strong>
+                    <strong data-i18n-ignore>{policy}</strong>
                     <span>{count}</span>
                   </div>
                   <div className="bar-track">
@@ -407,7 +456,7 @@ function OutboundModePanel({
           >
             {policies.length ? (
               policies.map((name) => (
-                <option value={name} key={name}>
+                <option value={name} key={name} data-i18n-ignore>
                   {name}
                 </option>
               ))
@@ -446,8 +495,15 @@ function ProviderRefreshPanel({
           <p className="eyebrow">REMOTE PROVIDERS</p>
           <h3>{refresh.refreshing ? "Refresh in progress" : "Provider sources"}</h3>
           <p>
-            {refresh.policy_providers} policy · {refresh.ruleset_providers} ruleset
-            {refresh.last_result ? ` · last ${refresh.last_result}` : ""}
+            <Message
+              text="{policies} policy · {rulesets} ruleset"
+              values={{ policies: refresh.policy_providers, rulesets: refresh.ruleset_providers }}
+            />
+            {refresh.last_result ? (
+              <Message text=" · last {result}" values={{ result: refresh.last_result }} />
+            ) : (
+              ""
+            )}
           </p>
         </div>
         <dl>
@@ -631,7 +687,10 @@ function ExternalResourcesDialog({
         <div className="external-resources-table-wrap">
           {task && (
             <p className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}>
-              Refresh task #{task.id}: {task.status}
+              <Message
+                text="Refresh task #{id}: {status}"
+                values={{ id: task.id, status: task.status }}
+              />
               {task.provider_id ? ` · ${task.provider_id}` : " · all providers"}
               {task.error ? ` · ${task.error}` : ""}
             </p>

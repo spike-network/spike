@@ -29,7 +29,7 @@ import {
   loadOverview as loadOverviewFromApi,
   reconnectDelay,
 } from "@/lib/spike-api";
-import { LanguageSwitcher } from "./i18n";
+import { LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
 import { EventsView } from "./dashboard-events";
 import { LogsView } from "./dashboard-logs";
@@ -55,6 +55,7 @@ import {
 
 // UI-facing aliases for the upstream types; shapes match the old BFF exactly.
 export function Dashboard() {
+  const t = useTranslate();
   const [phase, setPhase] = useState<ConnectionPhase>("boot");
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE_URL);
   const [secret, setSecret] = useState("");
@@ -608,7 +609,7 @@ export function Dashboard() {
 
   const killConnection = async (id: number) => {
     if (!connection) return;
-    if (!window.confirm(`Terminate live connection #${id}?`)) return;
+    if (!window.confirm(t(`Terminate live connection #${id}?`))) return;
     const result = await mutate(`kill:${id}`, () =>
       apiFetch(connection, `/spike/connections/${id}`, { method: "DELETE" }),
     );
@@ -810,7 +811,10 @@ export function Dashboard() {
           </div>
           <div className="top-actions">
             <span className="updated-at">
-              Updated {overview ? dateTime(overview.fetched_at) : "—"}
+              <Message
+                text="Updated {time}"
+                values={{ time: overview ? dateTime(overview.fetched_at) : "—" }}
+              />
             </span>
             <button
               className="button secondary"
