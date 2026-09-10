@@ -488,35 +488,40 @@ pub(super) fn resolve_member_probe_snapshot(
     visited: &mut HashSet<String>,
     depth: u8,
 ) -> Option<GroupProbeSnapshot> {
-    if let Some(snapshot) = state
+    let direct = state
         .health
         .get(&health_key(&group.name, member))
-        .and_then(|health| health.last_probe.clone())
-    {
-        return Some(snapshot);
-    }
+        .and_then(|health| health.last_probe.clone());
     if depth >= MAX_POLICY_CHAIN_HOPS {
-        return None;
+        return direct;
     }
 
-    let nested = table.find_group(member)?;
+    let Some(nested) = table.find_group(member) else {
+        return direct;
+    };
     let identity = policy_identity_key(&nested.name);
     if !visited.insert(identity.clone()) {
         return None;
     }
 
-    if let Some(selected) = current_probe_choice(nested, state)
-        && let Some(snapshot) = resolve_member_probe_snapshot(
+    // Parent entries for group-typed members are synthesized during the
+    // parent's last test. Follow the current child choice so a later override
+    // or child test cannot expose that stale parent snapshot.
+    if let Some(selected) = current_probe_choice(nested, state) {
+        let snapshot = resolve_member_probe_snapshot(
             table,
             state,
             nested,
             &selected,
             visited,
             depth.saturating_add(1),
-        )
-    {
+        );
         visited.remove(&identity);
-        return Some(snapshot);
+        return snapshot;
+    }
+    if direct.is_some() {
+        visited.remove(&identity);
+        return direct;
     }
 
     let mut best = None;
@@ -547,34 +552,37 @@ pub(super) fn resolve_member_udp_probe_snapshot(
     visited: &mut HashSet<String>,
     depth: u8,
 ) -> Option<GroupUdpProbeSnapshot> {
-    if let Some(snapshot) = state
+    let direct = state
         .health
         .get(&health_key(&group.name, member))
-        .and_then(|health| health.last_udp_probe.clone())
-    {
-        return Some(snapshot);
-    }
+        .and_then(|health| health.last_udp_probe.clone());
     if depth >= MAX_POLICY_CHAIN_HOPS {
-        return None;
+        return direct;
     }
 
-    let nested = table.find_group(member)?;
+    let Some(nested) = table.find_group(member) else {
+        return direct;
+    };
     let identity = policy_identity_key(&nested.name);
     if !visited.insert(identity.clone()) {
         return None;
     }
-    if let Some(selected) = current_probe_choice(nested, state)
-        && let Some(snapshot) = resolve_member_udp_probe_snapshot(
+    // Keep UDP reporting aligned with the effective TCP selection above.
+    if let Some(selected) = current_probe_choice(nested, state) {
+        let snapshot = resolve_member_udp_probe_snapshot(
             table,
             state,
             nested,
             &selected,
             visited,
             depth.saturating_add(1),
-        )
-    {
+        );
         visited.remove(&identity);
-        return Some(snapshot);
+        return snapshot;
+    }
+    if direct.is_some() {
+        visited.remove(&identity);
+        return direct;
     }
 
     let mut best = None;

@@ -312,6 +312,92 @@ async fn nested_group_probe_snapshot_resolves_through_multiple_groups() {
 }
 
 #[tokio::test]
+async fn nested_group_probe_snapshot_follows_current_override() {
+    let engine = engine_from_profile(
+        "[Proxy]\n\
+             Old = direct\n\
+             Current = direct\n\
+             [Proxy Group]\n\
+             Child = smart, Old, Current\n\
+             Parent = select, Child\n",
+    );
+    let child = engine.table().find_group("Child").unwrap().clone();
+    let parent = engine.table().find_group("Parent").unwrap().clone();
+    engine.select_member("Child", "Current").await.unwrap();
+
+    {
+        let mut state = engine.state.write().await;
+        let parent_health = state
+            .health
+            .entry(health_key("Parent", "Child"))
+            .or_default();
+        parent_health.last_probe = Some(GroupProbeSnapshot {
+            ok: true,
+            latency_ms: Some(196),
+            checked_at_unix_ms: 100,
+        });
+        parent_health.last_udp_probe = Some(GroupUdpProbeSnapshot {
+            ok: true,
+            latency_ms: Some(190),
+            checked_at_unix_ms: 100,
+        });
+    }
+
+    assert!(
+        !engine
+            .group_probe_snapshots(&parent)
+            .await
+            .contains_key("Child")
+    );
+    assert!(
+        !engine
+            .group_udp_probe_snapshots(&parent)
+            .await
+            .contains_key("Child")
+    );
+
+    engine
+        .record_probe_snapshot(
+            &child,
+            "Current",
+            GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(48),
+                checked_at_unix_ms: 200,
+            },
+        )
+        .await;
+    engine
+        .record_udp_probe_snapshot(
+            &child,
+            "Current",
+            GroupUdpProbeSnapshot {
+                ok: true,
+                latency_ms: Some(45),
+                checked_at_unix_ms: 200,
+            },
+        )
+        .await;
+
+    assert_eq!(
+        engine
+            .group_probe_snapshots(&parent)
+            .await
+            .get("Child")
+            .and_then(|snapshot| snapshot.latency_ms),
+        Some(48)
+    );
+    assert_eq!(
+        engine
+            .group_udp_probe_snapshots(&parent)
+            .await
+            .get("Child")
+            .and_then(|snapshot| snapshot.latency_ms),
+        Some(45)
+    );
+}
+
+#[tokio::test]
 async fn expand_probe_targets_uses_select_choice_and_all_automatic_members() {
     let engine = engine_from_profile(
         "[Proxy]\n\
