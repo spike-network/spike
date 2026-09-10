@@ -61,7 +61,7 @@ impl RuntimeEventLog {
         let data = serde_json::to_value(data).unwrap_or(Value::Null);
         let kind = kind.into();
         let metadata = classify_event(&kind, &data);
-        let event = {
+        {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.sequence = state.sequence.saturating_add(1);
             let event = ControlEvent {
@@ -92,10 +92,11 @@ impl RuntimeEventLog {
                     }
                 }
             }
+            // Publish in sequence order: concurrent producers must not let a
+            // newer broadcast overtake an older event after releasing the lock.
+            let _ = self.sender.send(event.clone());
             event
-        };
-        let _ = self.sender.send(event.clone());
-        event
+        }
     }
 
     pub(crate) fn publish_log(
@@ -118,6 +119,23 @@ impl RuntimeEventLog {
 
     pub(crate) fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
         self.snapshot_filtered(after, limit, kind, None, None)
+    }
+
+    pub(crate) fn stream_snapshot(
+        &self,
+        after: u64,
+        initial_limit: usize,
+        kind: Option<&str>,
+    ) -> ControlEvents {
+        // A resume must drain all retained entries through the captured high
+        // water mark. Both journals are bounded; one locked read avoids races
+        // with eviction between pages. Initial connections retain tail semantics.
+        let limit = if after == 0 {
+            initial_limit
+        } else {
+            self.max_recent.saturating_mul(2)
+        };
+        self.snapshot(after, limit, kind)
     }
 
     pub(crate) fn snapshot_filtered(
@@ -657,6 +675,25 @@ fn truncate(mut value: String, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_publishers_broadcast_in_journal_order() {
+        let journal = super::RuntimeEventLog::new(4096);
+        let mut receiver = journal.subscribe();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let journal = &journal;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        journal.publish("fixture", serde_json::json!({}));
+                    }
+                });
+            }
+        });
+        for sequence in 1..=2000 {
+            assert_eq!(receiver.try_recv().unwrap().sequence, sequence);
+        }
+    }
+
     use super::*;
     use tracing_subscriber::layer::SubscriberExt;
 

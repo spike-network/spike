@@ -1317,8 +1317,21 @@ fn control_stream(
     mode: ControlStreamMode,
 ) -> Response {
     let receiver = events.subscribe();
-    let snapshot = events.snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind.as_deref());
+    let snapshot = events.stream_snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind.as_deref());
     let floor = after.max(snapshot.sequence);
+    let gap = snapshot.truncated.then(|| {
+        Ok::<_, Infallible>(
+            SseEvent::default().event("gap").data(
+                serde_json::json!({
+                    "resume_after": after,
+                    "oldest_sequence": snapshot.oldest_sequence,
+                    "sequence": snapshot.sequence,
+                    "reason": "history_evicted",
+                })
+                .to_string(),
+            ),
+        )
+    });
     let backlog = snapshot
         .events
         .into_iter()
@@ -1361,7 +1374,7 @@ fn control_stream(
             }
         },
     );
-    Sse::new(stream::iter(backlog).chain(live))
+    Sse::new(stream::iter(gap).chain(stream::iter(backlog)).chain(live))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -2374,6 +2387,10 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
 async fn control_not_found() -> Response {
     control_error(StatusCode::NOT_FOUND, "not found")
 }
+
+#[cfg(test)]
+#[path = "api_stream_tests.rs"]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
