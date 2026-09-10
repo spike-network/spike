@@ -18,6 +18,7 @@ const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
 
 struct RunningSpike {
     child: Child,
+    command: Command,
     root: PathBuf,
     base_url: String,
 }
@@ -66,7 +67,8 @@ impl RunningSpike {
 
         let mixed_port = ports[0];
         let api_port = ports[1];
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command
             .args([
                 "run",
                 "--file",
@@ -81,12 +83,12 @@ impl RunningSpike {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             child,
+            command,
             root,
             base_url: format!("http://{address}"),
         };
@@ -109,6 +111,26 @@ impl RunningSpike {
             .build()
             .unwrap()
     }
+
+    fn restart(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = self.command.spawn().unwrap();
+        for _ in 0..200 {
+            if self
+                .client()
+                .get(format!("{}/spike/status", self.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .is_ok_and(|response| response.status().is_success())
+            {
+                return;
+            }
+            assert!(self.child.try_wait().unwrap().is_none(), "restart failed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("restarted daemon did not become ready");
+    }
 }
 
 impl Drop for RunningSpike {
@@ -121,6 +143,99 @@ impl Drop for RunningSpike {
 
 fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> {
     response.headers().get("access-control-allow-origin")
+}
+
+#[test]
+fn event_cursor_recovers_across_real_daemon_restart() {
+    use std::io::{BufRead, BufReader};
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    let snapshot = |path: &str| -> serde_json::Value {
+        let response = client
+            .get(format!("{}{path}", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap();
+        serde_json::from_str(&response.text().unwrap()).unwrap()
+    };
+    let old = snapshot("/spike/events?limit=1")["event_namespace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    runtime.restart();
+    let snapshot = |path: &str| -> serde_json::Value {
+        let response = client
+            .get(format!("{}{path}", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap();
+        serde_json::from_str(&response.text().unwrap()).unwrap()
+    };
+    let set_mode = |mode: &str| {
+        assert_eq!(
+            client
+                .post(format!("{}/v1/outbound", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .header("Content-Type", "application/json")
+                .body(format!(r#"{{"mode":"{mode}"}}"#))
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+    };
+    for _ in 0..4 {
+        set_mode("direct");
+        set_mode("rule");
+    }
+    let fresh = snapshot("/spike/events?limit=1");
+    let namespace = fresh["event_namespace"].as_str().unwrap();
+    assert_ne!(old, namespace);
+    assert!(fresh["sequence"].as_u64().unwrap() > 1);
+    assert_eq!(
+        snapshot("/spike/logs?limit=1")["event_namespace"],
+        namespace
+    );
+
+    for after in [100_000, 1] {
+        let response = client
+            .get(format!(
+                "{}/spike/events/stream?after={after}&namespace={old}",
+                runtime.base_url
+            ))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut lines = BufReader::new(response).lines();
+        let mut next_data = || -> serde_json::Value {
+            loop {
+                let line = lines.next().expect("SSE closed").unwrap();
+                if let Some(data) = line.strip_prefix("data: ") {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+        };
+        let hello = next_data();
+        assert_eq!(hello["event_namespace"], namespace);
+        assert_eq!(hello["reset"], true);
+        assert_eq!(hello["resume_after"], 0);
+        set_mode("direct");
+        let marker = snapshot("/spike/events?limit=1")["sequence"]
+            .as_u64()
+            .unwrap();
+        loop {
+            let event = next_data();
+            assert_eq!(event["event_namespace"], namespace);
+            if event["sequence"] == marker {
+                break;
+            }
+        }
+        set_mode("rule");
+    }
+    let response = snapshot(&format!("/spike/events?after=1&namespace={old}&limit=1000"));
+    assert_eq!(response["event_namespace"], namespace);
+    assert!(!response["events"].as_array().unwrap().is_empty());
 }
 
 #[test]

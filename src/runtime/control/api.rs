@@ -1204,7 +1204,11 @@ async fn control_events(
     control_json(
         StatusCode::OK,
         state.plane.events.snapshot_filtered(
-            query.after,
+            state
+                .plane
+                .events
+                .resolve_cursor(query.after, query.namespace.as_deref())
+                .0,
             query.limit,
             query.kind.as_deref(),
             query.category.as_deref(),
@@ -1217,7 +1221,14 @@ async fn control_logs(State(state): State<ControlApiState>, RawQuery(query): Raw
     let query = ControlEventQuery::parse(query.as_deref());
     control_json(
         StatusCode::OK,
-        state.plane.events.logs(query.after, query.limit),
+        state.plane.events.logs(
+            state
+                .plane
+                .events
+                .resolve_cursor(query.after, query.namespace.as_deref())
+                .0,
+            query.limit,
+        ),
     )
 }
 
@@ -1227,10 +1238,11 @@ async fn control_event_stream(
     headers: HeaderMap,
 ) -> Response {
     let mut query = ControlEventQuery::parse(query.as_deref());
-    query.after = query.after.max(last_event_id(&headers));
+    query.apply_last_event_id(&headers);
     control_stream(
         Arc::clone(&state.plane.events),
         query.after,
+        query.namespace.as_deref(),
         query.kind,
         ControlStreamMode::Events,
     )
@@ -1242,10 +1254,11 @@ async fn control_log_stream(
     headers: HeaderMap,
 ) -> Response {
     let mut query = ControlEventQuery::parse(query.as_deref());
-    query.after = query.after.max(last_event_id(&headers));
+    query.apply_last_event_id(&headers);
     control_stream(
         Arc::clone(&state.plane.events),
         query.after,
+        query.namespace.as_deref(),
         Some("log".to_string()),
         ControlStreamMode::Logs,
     )
@@ -1254,6 +1267,7 @@ async fn control_log_stream(
 #[derive(Debug)]
 struct ControlEventQuery {
     after: u64,
+    namespace: Option<String>,
     limit: usize,
     kind: Option<String>,
     category: Option<String>,
@@ -1281,20 +1295,35 @@ impl ControlEventQuery {
             .map(ToOwned::to_owned);
         Self {
             after,
+            namespace: query_param(query, "namespace")
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
             limit,
             kind,
             category,
             severity,
         }
     }
-}
 
-fn last_event_id(headers: &HeaderMap) -> u64 {
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+    fn apply_last_event_id(&mut self, headers: &HeaderMap) {
+        let Some(value) = headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return;
+        };
+        let (namespace, sequence) = value
+            .split_once(':')
+            .map_or((None, value), |(namespace, sequence)| {
+                (Some(namespace), sequence)
+            });
+        if let Ok(after) = sequence.parse() {
+            self.after = after;
+            if let Some(namespace) = namespace {
+                self.namespace = Some(namespace.to_owned());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1313,11 +1342,24 @@ struct ControlStreamState {
 fn control_stream(
     events: Arc<RuntimeEventLog>,
     after: u64,
+    namespace: Option<&str>,
     kind: Option<String>,
     mode: ControlStreamMode,
 ) -> Response {
     let receiver = events.subscribe();
+    let (after, reset) = events.resolve_cursor(after, namespace);
     let snapshot = events.stream_snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind.as_deref());
+    let hello = Ok::<_, Infallible>(
+        SseEvent::default().event("stream").data(
+            serde_json::json!({
+                "event_namespace": events.namespace(),
+                "resume_after": after,
+                "sequence": snapshot.sequence,
+                "reset": reset,
+            })
+            .to_string(),
+        ),
+    );
     let floor = after.max(snapshot.sequence);
     let gap = snapshot.truncated.then(|| {
         Ok::<_, Infallible>(
@@ -1374,13 +1416,18 @@ fn control_stream(
             }
         },
     );
-    Sse::new(stream::iter(gap).chain(stream::iter(backlog)).chain(live))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
-        )
-        .into_response()
+    Sse::new(
+        stream::iter([hello])
+            .chain(stream::iter(gap))
+            .chain(stream::iter(backlog))
+            .chain(live),
+    )
+    .keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    )
+    .into_response()
 }
 
 fn sse_event(event: crate::runtime::ControlEvent, mode: ControlStreamMode) -> Option<SseEvent> {
@@ -2394,6 +2441,20 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn event_cursor_header_keeps_namespace_and_sequence_together() {
+        let mut query = ControlEventQuery::parse(Some("after=99&namespace=old"));
+        let mut headers = HeaderMap::new();
+        headers.insert("last-event-id", HeaderValue::from_static("new:2"));
+        query.apply_last_event_id(&headers);
+        assert_eq!(query.after, 2);
+        assert_eq!(query.namespace.as_deref(), Some("new"));
+        headers.insert("last-event-id", HeaderValue::from_static("3"));
+        query.apply_last_event_id(&headers);
+        assert_eq!(query.after, 3);
+        assert_eq!(query.namespace.as_deref(), Some("new"));
+    }
+
     use super::*;
 
     #[test]

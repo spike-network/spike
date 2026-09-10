@@ -144,6 +144,7 @@ export interface ConnectionsResponse {
 }
 
 export interface ControlLogEntry {
+  event_namespace?: string;
   sequence: number;
   occurred_at_unix_ms: number;
   level: string;
@@ -153,6 +154,7 @@ export interface ControlLogEntry {
 }
 
 export interface ControlLogs {
+  event_namespace?: string;
   sequence: number;
   oldest_sequence?: number;
   next_sequence?: number;
@@ -161,6 +163,7 @@ export interface ControlLogs {
 }
 
 export interface ControlEvent {
+  event_namespace?: string;
   sequence: number;
   occurred_at_unix_ms: number;
   kind: string;
@@ -172,6 +175,7 @@ export interface ControlEvent {
 }
 
 export interface ControlEvents {
+  event_namespace?: string;
   sequence: number;
   oldest_sequence?: number;
   next_sequence?: number;
@@ -546,6 +550,7 @@ export interface Overview {
     runtime_event_stream: boolean;
   };
   observability: {
+    event_namespace?: string;
     log_sequence: number | null;
     event_sequence: number | null;
   };
@@ -820,6 +825,7 @@ export async function loadOverview(
       runtime_event_stream: events !== null,
     },
     observability: {
+      event_namespace: events?.event_namespace ?? logs?.event_namespace,
       log_sequence: logs?.sequence ?? null,
       event_sequence: events?.sequence ?? null,
     },

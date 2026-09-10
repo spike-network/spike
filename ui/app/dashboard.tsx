@@ -83,7 +83,19 @@ export function Dashboard() {
   const logSequence = useRef(0);
   const clearedLogSequence = useRef(0);
   const eventSequence = useRef(0);
+  const eventNamespace = useRef("");
   const refreshTimer = useRef<number | null>(null);
+
+  const adoptEventNamespace = useCallback((namespace: string | undefined, reset = false) => {
+    if (!namespace || (namespace === eventNamespace.current && !reset)) return false;
+    eventNamespace.current = namespace;
+    eventSequence.current = 0;
+    logSequence.current = 0;
+    clearedLogSequence.current = 0;
+    setEvents([]);
+    setLogs([]);
+    return true;
+  }, []);
 
   /** Handshake `GET /spike/status`; persists the connection only after success. */
   const connectWith = useCallback(
@@ -112,44 +124,23 @@ export function Dashboard() {
     [requests],
   );
 
-  const loadOverview = useCallback(
-    async (quiet = false) => {
-      if (!connection) return;
-      const ticket = requests.capture(connection, "overview");
-      if (!ticket) return;
-      if (!quiet) setRefreshing(true);
-      try {
-        const payload = await loadOverviewFromApi(connection, ticket.signal);
-        if (!ticket.current()) return;
-        if (payload.observability.event_sequence !== null) {
-          eventSequence.current = Math.max(
-            eventSequence.current,
-            payload.observability.event_sequence,
-          );
-        }
-        setOverview(payload);
-        setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
-        setError("");
-      } catch (loadError) {
-        if (!ticket.current()) return;
-        setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
-      } finally {
-        if (ticket.current()) setRefreshing(false);
-      }
-    },
-    [connection, requests],
-  );
-
   const loadLogs = useCallback(
     async (merge = false): Promise<ControlLogs | null> => {
       if (!connection) return null;
       const ticket = requests.capture(connection, "logs");
       if (!ticket) return null;
+      const namespace = eventNamespace.current;
       try {
         const payload = await apiFetch<ControlLogs>(connection, "/spike/logs?after=0&limit=500", {
           signal: ticket.signal,
         });
         if (!ticket.current()) return null;
+        if (
+          namespace !== eventNamespace.current &&
+          payload.event_namespace !== eventNamespace.current
+        )
+          return null;
+        adoptEventNamespace(payload.event_namespace);
         logSequence.current = Math.max(
           logSequence.current,
           payload.next_sequence ?? payload.sequence,
@@ -167,7 +158,7 @@ export function Dashboard() {
         });
         return payload;
       } catch (logError) {
-        if (!ticket.current()) return null;
+        if (!ticket.current() || namespace !== eventNamespace.current) return null;
         if (logError instanceof SpikeClientError && logError.status === 404) {
           // Legacy core without the runtime log API: the Logs view shows the
           // capability note and an empty list instead of an error banner.
@@ -182,18 +173,25 @@ export function Dashboard() {
         return null;
       }
     },
-    [connection, requests],
+    [connection, requests, adoptEventNamespace],
   );
 
   const loadEvents = useCallback(async (): Promise<ControlEvents | null> => {
     if (!connection) return null;
     const ticket = requests.capture(connection, "events");
     if (!ticket) return null;
+    const namespace = eventNamespace.current;
     try {
       const payload = await apiFetch<ControlEvents>(connection, "/spike/events?after=0&limit=500", {
         signal: ticket.signal,
       });
       if (!ticket.current()) return null;
+      if (
+        namespace !== eventNamespace.current &&
+        payload.event_namespace !== eventNamespace.current
+      )
+        return null;
+      adoptEventNamespace(payload.event_namespace);
       eventSequence.current = Math.max(
         eventSequence.current,
         payload.next_sequence ?? payload.sequence,
@@ -201,11 +199,49 @@ export function Dashboard() {
       setEvents(payload.events.filter((event) => event.kind !== "log").reverse());
       return payload;
     } catch (eventError) {
-      if (!ticket.current()) return null;
+      if (!ticket.current() || namespace !== eventNamespace.current) return null;
       setError(eventError instanceof Error ? eventError.message : "Unable to load events");
       return null;
     }
-  }, [connection, requests]);
+  }, [connection, requests, adoptEventNamespace]);
+
+  const loadOverview = useCallback(
+    async (quiet = false) => {
+      if (!connection) return;
+      const ticket = requests.capture(connection, "overview");
+      if (!ticket) return;
+      const namespace = eventNamespace.current;
+      if (!quiet) setRefreshing(true);
+      try {
+        const payload = await loadOverviewFromApi(connection, ticket.signal);
+        if (!ticket.current()) return;
+        if (
+          namespace !== eventNamespace.current &&
+          payload.observability.event_namespace !== eventNamespace.current
+        )
+          return;
+        if (adoptEventNamespace(payload.observability.event_namespace)) {
+          void loadEvents();
+          void loadLogs(true);
+        }
+        if (payload.observability.event_sequence !== null) {
+          eventSequence.current = Math.max(
+            eventSequence.current,
+            payload.observability.event_sequence,
+          );
+        }
+        setOverview(payload);
+        setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
+        setError("");
+      } catch (loadError) {
+        if (!ticket.current() || namespace !== eventNamespace.current) return;
+        setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
+      } finally {
+        if (ticket.current()) setRefreshing(false);
+      }
+    },
+    [connection, requests, adoptEventNamespace, loadEvents, loadLogs],
+  );
 
   const addOperationalEvent = useCallback((event: OperationalEvent) => {
     if (event.kind === "log") return;
@@ -393,14 +429,36 @@ export function Dashboard() {
         }
 
         while (!signal.aborted) {
+          const namespace = eventNamespace.current;
           try {
             setLogStreamState("live");
             await consumeSse(
               connection,
-              `/spike/logs/stream?after=${logSequence.current}`,
+              `/spike/logs/stream?after=${logSequence.current}&namespace=${encodeURIComponent(namespace)}`,
               signal,
               (message) => {
                 if (signal.aborted) return;
+                const data = message.data as { event_namespace?: string; reset?: boolean } | null;
+                const incomingNamespace =
+                  typeof data?.event_namespace === "string" ? data.event_namespace : undefined;
+                if (
+                  namespace !== eventNamespace.current &&
+                  incomingNamespace !== eventNamespace.current
+                )
+                  return;
+                if (message.event === "stream") {
+                  if (
+                    adoptEventNamespace(
+                      incomingNamespace,
+                      data?.reset === true && namespace === eventNamespace.current,
+                    )
+                  ) {
+                    void loadEvents();
+                    void loadLogs(true);
+                  }
+                  return;
+                }
+                if (incomingNamespace && incomingNamespace !== eventNamespace.current) return;
                 if (message.event === "log" && isLogEntry(message.data)) {
                   addRuntimeLog(message.data);
                 } else if (message.event === "gap") {
@@ -433,6 +491,8 @@ export function Dashboard() {
     addRuntimeLog,
     overview?.capabilities.runtime_log_stream,
     requests,
+    adoptEventNamespace,
+    loadEvents,
   ]);
 
   useEffect(() => {
@@ -445,13 +505,36 @@ export function Dashboard() {
     const initial = window.setTimeout(() => {
       void (async () => {
         while (!signal.aborted) {
+          const namespace = eventNamespace.current;
           try {
             await consumeSse(
               connection,
-              `/spike/events/stream?after=${eventSequence.current}`,
+              `/spike/events/stream?after=${eventSequence.current}&namespace=${encodeURIComponent(namespace)}`,
               signal,
               (message) => {
                 if (signal.aborted) return;
+                const data = message.data as { event_namespace?: string; reset?: boolean } | null;
+                const incomingNamespace =
+                  typeof data?.event_namespace === "string" ? data.event_namespace : undefined;
+                if (
+                  namespace !== eventNamespace.current &&
+                  incomingNamespace !== eventNamespace.current
+                )
+                  return;
+                if (message.event === "stream") {
+                  if (
+                    adoptEventNamespace(
+                      incomingNamespace,
+                      data?.reset === true && namespace === eventNamespace.current,
+                    )
+                  ) {
+                    void loadEvents();
+                    void loadLogs(true);
+                    scheduleRuntimeRefresh();
+                  }
+                  return;
+                }
+                if (incomingNamespace && incomingNamespace !== eventNamespace.current) return;
                 if (message.id !== undefined) {
                   eventSequence.current = Math.max(eventSequence.current, message.id);
                 }
@@ -481,6 +564,9 @@ export function Dashboard() {
     scheduleRuntimeRefresh,
     addOperationalEvent,
     requests,
+    adoptEventNamespace,
+    loadEvents,
+    loadLogs,
   ]);
 
   useEffect(() => {
@@ -587,6 +673,7 @@ export function Dashboard() {
     logSequence.current = 0;
     clearedLogSequence.current = 0;
     eventSequence.current = 0;
+    eventNamespace.current = "";
     setPhase("setup");
   };
 

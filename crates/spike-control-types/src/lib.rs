@@ -1259,6 +1259,8 @@ pub struct ControlRouteExplanation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlEvent {
+    #[serde(default)]
+    pub event_namespace: String,
     pub sequence: u64,
     pub occurred_at_unix_ms: u64,
     pub kind: String,
@@ -1281,6 +1283,8 @@ pub struct ControlEventAction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlEvents {
+    #[serde(default)]
+    pub event_namespace: String,
     pub schema_version: u32,
     pub ok: bool,
     /// Current journal high-water mark.
@@ -1299,6 +1303,8 @@ pub struct ControlEvents {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlLogEntry {
+    #[serde(default)]
+    pub event_namespace: String,
     pub sequence: u64,
     pub occurred_at_unix_ms: u64,
     pub level: String,
@@ -1309,6 +1315,8 @@ pub struct ControlLogEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ControlLogs {
+    #[serde(default)]
+    pub event_namespace: String,
     pub schema_version: u32,
     pub ok: bool,
     /// Current journal high-water mark.

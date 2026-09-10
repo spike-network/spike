@@ -32,6 +32,7 @@ struct EventState {
 
 #[derive(Debug)]
 pub(crate) struct RuntimeEventLog {
+    namespace: String,
     state: Mutex<EventState>,
     sender: broadcast::Sender<ControlEvent>,
     max_recent: usize,
@@ -42,6 +43,7 @@ impl RuntimeEventLog {
         let max_recent = max_recent.max(64);
         let (sender, _) = broadcast::channel(max_recent.min(4096));
         Arc::new(Self {
+            namespace: format!("{:032x}", rand::random::<u128>()),
             state: Mutex::new(EventState {
                 sequence: 0,
                 recent_events: VecDeque::with_capacity(max_recent.min(4096)),
@@ -65,6 +67,7 @@ impl RuntimeEventLog {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.sequence = state.sequence.saturating_add(1);
             let event = ControlEvent {
+                event_namespace: self.namespace.clone(),
                 sequence: state.sequence,
                 occurred_at_unix_ms: unix_time_ms(),
                 kind,
@@ -119,6 +122,16 @@ impl RuntimeEventLog {
 
     pub(crate) fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
         self.snapshot_filtered(after, limit, kind, None, None)
+    }
+
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(crate) fn resolve_cursor(&self, after: u64, namespace: Option<&str>) -> (u64, bool) {
+        let reset = namespace.is_some_and(|namespace| namespace != self.namespace)
+            || after > self.metrics().0;
+        (if reset { 0 } else { after }, reset)
     }
 
     pub(crate) fn stream_snapshot(
@@ -203,6 +216,7 @@ impl RuntimeEventLog {
             state.sequence
         };
         ControlEvents {
+            event_namespace: self.namespace.clone(),
             schema_version: CONTROL_EVENT_SCHEMA_VERSION,
             ok: true,
             sequence: state.sequence,
@@ -274,6 +288,7 @@ impl RuntimeEventLog {
             state.sequence
         };
         ControlEvents {
+            event_namespace: self.namespace.clone(),
             schema_version: CONTROL_EVENT_SCHEMA_VERSION,
             ok: true,
             sequence: state.sequence,
@@ -292,6 +307,7 @@ impl RuntimeEventLog {
             .filter_map(control_log_entry_from_event)
             .collect();
         ControlLogs {
+            event_namespace: self.namespace.clone(),
             schema_version: CONTROL_LOG_SCHEMA_VERSION,
             ok: true,
             sequence: events.sequence,
@@ -515,6 +531,7 @@ pub(crate) fn control_log_entry_from_event(event: ControlEvent) -> Option<Contro
     }
     let payload: LogPayload = serde_json::from_value(event.data).ok()?;
     Some(ControlLogEntry {
+        event_namespace: event.event_namespace,
         sequence: event.sequence,
         occurred_at_unix_ms: event.occurred_at_unix_ms,
         level: payload.level,
@@ -675,6 +692,20 @@ fn truncate(mut value: String, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn journal_identity_is_stable_but_not_reused_by_another_runtime() {
+        let old = super::RuntimeEventLog::new(64);
+        let new = super::RuntimeEventLog::new(64);
+        assert_ne!(old.namespace(), new.namespace());
+        let event = new.publish("fixture", serde_json::json!({}));
+        assert_eq!(event.event_namespace, new.namespace());
+        assert_eq!(new.snapshot(0, 1, None).event_namespace, new.namespace());
+        assert_eq!(new.logs(0, 1).event_namespace, new.namespace());
+        assert_eq!(new.resolve_cursor(100000, None), (0, true));
+        assert_eq!(new.resolve_cursor(1, Some(old.namespace())), (0, true));
+        assert_eq!(new.resolve_cursor(1, Some(new.namespace())), (1, false));
+    }
+
     #[test]
     fn concurrent_publishers_broadcast_in_journal_order() {
         let journal = super::RuntimeEventLog::new(4096);

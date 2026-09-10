@@ -61,7 +61,7 @@ async fn replay_case(count: u64, capacity: usize, filter: Option<&str>, logs: bo
             let barrier = Arc::clone(&handler_barrier);
             async move {
                 barrier.wait();
-                control_stream(source, 1, kind, mode)
+                control_stream(source, 1, None, kind, mode)
             }
         }),
     );
@@ -110,8 +110,8 @@ async fn replay_case(count: u64, capacity: usize, filter: Option<&str>, logs: bo
         assert_eq!(ids, expected, "retained backlog must be complete");
         assert!(!frames.iter().any(|frame| frame.contains("event: gap")));
     } else {
-        assert!(frames[0].contains("event: gap"));
-        assert!(frames[0].contains("history_evicted"));
+        assert!(frames[1].contains("event: gap"));
+        assert!(frames[1].contains("history_evicted"));
         assert_eq!(*ids.last().unwrap(), marker.sequence);
         assert!(ids.windows(2).all(|pair| pair[0] + 1 == pair[1]));
     }

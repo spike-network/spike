@@ -31,6 +31,19 @@ try {
   let taskRunning = false;
   let taskReads = 0;
   let taskResponses = [];
+  let bootNamespace;
+  let logSequence = 100000;
+  let logMessage = "old-process-log";
+  const streamRequests = [];
+  const logEntry = () => ({
+    event_namespace: bootNamespace,
+    sequence: logSequence,
+    occurred_at_unix_ms: 1,
+    level: "info",
+    target: "fixture",
+    message: logMessage,
+    fields: {},
+  });
   const payloads = (instance, path) => {
     switch (path) {
       case "/spike/status":
@@ -59,6 +72,8 @@ try {
       case "/spike/connections":
         return { sequence: 0, live: [], recent: [] };
       case "/spike/events":
+        if (bootNamespace)
+          return { event_namespace: bootNamespace, sequence: logSequence, events: [] };
         return eventsEnabled
           ? {
               sequence: 7,
@@ -75,6 +90,10 @@ try {
               ],
             }
           : null;
+      case "/spike/logs":
+        return bootNamespace
+          ? { event_namespace: bootNamespace, sequence: logSequence, entries: [logEntry()] }
+          : null;
       default:
         return null;
     }
@@ -89,6 +108,22 @@ try {
   await page.route("http://*.example.test/**", async (route) => {
     const url = new URL(route.request().url());
     const instance = url.hostname.startsWith("a.") ? "a" : "b";
+    if (bootNamespace && url.pathname.endsWith("/stream")) {
+      streamRequests.push(url);
+      const after = Number(url.searchParams.get("after"));
+      const namespace = url.searchParams.get("namespace");
+      const reset = (namespace && namespace !== bootNamespace) || after > logSequence;
+      let body = `event: stream\ndata: ${JSON.stringify({ event_namespace: bootNamespace, reset, resume_after: reset ? 0 : after })}\n\n`;
+      if (url.pathname === "/spike/logs/stream" && (reset || logSequence > after)) {
+        body += `event: log\nid: ${logSequence}\ndata: ${JSON.stringify(logEntry())}\n\n`;
+      }
+      await route.fulfill({
+        contentType: "text/event-stream",
+        headers: { "Access-Control-Allow-Origin": "*" },
+        body,
+      });
+      return;
+    }
     if (url.pathname === "/spike/providers") {
       await reply(route, {
         refreshing: taskRunning,
@@ -135,6 +170,7 @@ try {
     }
     if (
       instance === "b" &&
+      !bootNamespace &&
       url.pathname === "/spike/events" &&
       url.searchParams.get("limit") === "500"
     ) {
@@ -275,8 +311,28 @@ try {
     true,
   );
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  bootNamespace = "boot-a";
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("button", { name: /Runtime logs$/ }).click();
+  await page.getByText("old-process-log", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Clear view", exact: true }).click();
+  for (const [namespace, sequence, message] of [
+    ["boot-b", 1, "new-process-log"],
+    ["boot-c", 200000, "newer-high-sequence-log"],
+    ["boot-d", 200000, "same-sequence-new-process-log"],
+  ]) {
+    bootNamespace = namespace;
+    logSequence = sequence;
+    logMessage = message;
+    await page.clock.fastForward(1601);
+    await page.getByText(message, { exact: true }).waitFor();
+    assert.equal(await page.locator(".log-line").count(), 1);
+  }
+  assert.ok(streamRequests.some((url) => url.searchParams.get("namespace") === "boot-a"));
   assert.deepEqual(errors, []);
-  console.log("Dashboard request isolation and provider task recovery passed");
+  console.log(
+    "Dashboard request isolation, provider recovery, and process-scoped log cursors passed",
+  );
 } finally {
   await browser?.close();
   await server.close();
