@@ -201,6 +201,11 @@ Environment variables affect `run` only. They do not silently alter `check`, `ef
 
 The default Unix socket is local and mode `0600`. An unauthenticated TCP Control API is accepted only on loopback; non-loopback and wildcard binds require authentication. Public data listeners likewise require shared proxy authentication or the explicit LAN restriction.
 
+Browser requests to an unauthenticated TCP Control API must be same-origin
+(scheme, host, and port); cross-origin and opaque (`Origin: null`) requests are
+rejected. Native clients without an Origin header remain supported. Configure a
+control password for cross-origin dashboards or browser extensions.
+
 Native API version negotiation is documented in [Control API](docs/reference/control-api.md).
 
 ## Data path

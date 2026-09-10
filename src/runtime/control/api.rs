@@ -15,6 +15,7 @@ struct ControlApiState {
     password: Option<Arc<str>>,
     dashboard_assets: Option<DashboardAssets>,
     require_local_host: bool,
+    scheme: &'static str,
 }
 
 pub async fn serve_control_api(
@@ -35,6 +36,7 @@ pub async fn serve_control_api(
         password: password.map(Arc::from),
         dashboard_assets,
         require_local_host,
+        scheme: if tls.is_some() { "https" } else { "http" },
     };
     let app = control_router(state.clone());
     let max_connections = connection_permits.available_permits();
@@ -87,6 +89,7 @@ pub async fn serve_control_api_unix(
         password: password.map(Arc::from),
         dashboard_assets,
         require_local_host: false,
+        scheme: "http",
     };
     let app = control_router(state.clone());
     let max_connections = connection_permits.available_permits();
@@ -413,6 +416,12 @@ async fn control_guard(
                 "control API Host must be localhost or a loopback address",
             );
         }
+        if !is_same_origin_control_request(&request, state.scheme) {
+            return control_error(
+                StatusCode::FORBIDDEN,
+                "cross-origin control API requests require authentication",
+            );
+        }
     }
     if request
         .headers()
@@ -445,6 +454,39 @@ async fn control_guard(
     }
 
     control_response(next.run(request).await)
+}
+
+fn is_same_origin_control_request(request: &Request, scheme: &str) -> bool {
+    use axum::http::header::{HOST, ORIGIN};
+
+    let mut origins = request.headers().get_all(ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        // CLI and native clients do not send Origin.
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|v| reqwest::Url::parse(v).ok())
+    else {
+        return false;
+    };
+    let Some(host) = request.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(target) = reqwest::Url::parse(&format!("{scheme}://{host}")) else {
+        return false;
+    };
+    origin.scheme() == scheme
+        && origin.username().is_empty()
+        && origin.password().is_none()
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin.fragment().is_none()
+        && origin.origin() == target.origin()
 }
 
 fn is_local_control_host(value: &str) -> bool {
@@ -2429,6 +2471,50 @@ mod tests {
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
         }
+    }
+
+    #[test]
+    fn passwordless_origin_checks_scheme_host_port_and_opaque_origins() {
+        for (host, scheme, origin, expected) in [
+            ("localhost:80", "http", "http://localhost", true),
+            ("[::1]:443", "https", "https://[::1]", true),
+            ("127.0.0.1:6170", "http", "http://127.0.0.1:6170", true),
+            ("localhost:6170", "http", "http://localhost:6171", false),
+            ("localhost:6170", "http", "https://localhost:6170", false),
+            ("localhost:6170", "http", "http://127.0.0.1:6170", false),
+            ("localhost:6170", "http", "null", false),
+            ("localhost:6170", "http", "", false),
+            (
+                "localhost:6170",
+                "http",
+                "http://localhost:6170/path",
+                false,
+            ),
+            (
+                "localhost:6170",
+                "http",
+                "http://mock-user@localhost:6170",
+                false,
+            ),
+        ] {
+            let request = Request::builder()
+                .header("Host", host)
+                .header("Origin", origin)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                is_same_origin_control_request(&request, scheme),
+                expected,
+                "{origin}"
+            );
+        }
+        let request = Request::builder()
+            .header("Host", "localhost")
+            .header("Origin", "http://localhost")
+            .header("Origin", "http://localhost")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(!is_same_origin_control_request(&request, "http"));
     }
 
     #[test]

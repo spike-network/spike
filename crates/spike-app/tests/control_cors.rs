@@ -24,6 +24,10 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start() -> Self {
+        Self::start_with_password(Some(CONTROL_PASSWORD))
+    }
+
+    fn start_with_password(password: Option<&str>) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
@@ -47,10 +51,13 @@ impl RunningSpike {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let profile = root.join("profile.conf");
+        let authentication = password
+            .map(|value| format!("{value}@"))
+            .unwrap_or_default();
         std::fs::write(
             &profile,
             format!(
-                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                "[General]\nloglevel = error\nhttp-api = {authentication}127.0.0.1:1\n\
                  [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nFINAL,DIRECT\n"
             ),
@@ -114,6 +121,74 @@ impl Drop for RunningSpike {
 
 fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> {
     response.headers().get("access-control-allow-origin")
+}
+
+#[test]
+fn passwordless_tcp_rejects_cross_origin_reads_and_mutations() {
+    let runtime = RunningSpike::start_with_password(None);
+    let client = runtime.client();
+    let endpoint = format!("{}/v1/outbound", runtime.base_url);
+    let initial = client.get(&endpoint).send().unwrap().text().unwrap();
+    let wrong_scheme = runtime.base_url.replacen("http:", "https:", 1);
+    for origin in [
+        "https://untrusted.example.test",
+        "null",
+        TEST_ORIGIN,
+        &wrong_scheme,
+    ] {
+        let response = client
+            .get(&endpoint)
+            .header("Origin", origin)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 403, "origin={origin}");
+        let response = client
+            .post(&endpoint)
+            .header("Origin", origin)
+            .header("Content-Type", "application/json")
+            .body(r#"{"mode":"direct"}"#)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 403, "origin={origin}");
+        assert_eq!(
+            client.get(&endpoint).send().unwrap().text().unwrap(),
+            initial
+        );
+    }
+    let response = client
+        .post(&endpoint)
+        .header("Origin", &runtime.base_url)
+        .header("Content-Type", "application/json")
+        .body(r#"{"mode":"direct"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client
+        .get(&endpoint)
+        .header("Origin", &runtime.base_url)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+    assert_eq!(body["mode"], "direct");
+}
+
+#[test]
+fn authenticated_cross_origin_mutations_still_require_the_password() {
+    let runtime = RunningSpike::start();
+    let endpoint = format!("{}/v1/outbound", runtime.base_url);
+    for (password, expected) in [("wrong-secret", 401), (CONTROL_PASSWORD, 200)] {
+        let response = runtime
+            .client()
+            .post(&endpoint)
+            .header("Origin", TEST_ORIGIN)
+            .bearer_auth(password)
+            .header("Content-Type", "application/json")
+            .body(r#"{"mode":"direct"}"#)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
 }
 
 /// Layer-order regression: an OPTIONS preflight with no credentials must be
