@@ -101,6 +101,7 @@ impl ControlApiInfo {
                 ("connection_decision_trace".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 2),
+                ("module_update_tasks".into(), 1),
                 ("reload_preview".into(), 1),
                 ("operational_event_metadata".into(), 1),
                 ("runtime_event_stream".into(), 1),
@@ -420,6 +421,43 @@ pub struct ControlProviderRefreshTask {
     /// that refreshed successfully before another source stopped activation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_results: Vec<ControlProviderRefreshItem>,
+}
+
+/// A caller-chosen identity scoped to the current runtime; changes are never echoed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlModuleUpdateRequest {
+    pub id: String,
+    pub task_namespace: String,
+    pub changes: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlModuleUpdateStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlModuleUpdateTask {
+    pub schema_version: u32,
+    pub id: String,
+    pub task_namespace: String,
+    pub status: ControlModuleUpdateStatus,
+    pub started_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlModuleUpdateTasks {
+    pub schema_version: u32,
+    pub task_namespace: String,
+    pub tasks: Vec<ControlModuleUpdateTask>,
 }
 
 /// One external policy-path or remote ruleset source.

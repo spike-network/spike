@@ -7,6 +7,7 @@ mod dashboard;
 pub(crate) mod doctor;
 pub(crate) mod effective;
 pub(crate) mod events;
+mod module_tasks;
 pub(crate) mod readiness;
 mod reload;
 mod scheduler;
@@ -285,6 +286,7 @@ pub struct ControlPlane {
     provider_refresh_lock: tokio::sync::Mutex<()>,
     provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
     provider_refresh_task_ids: AtomicU64,
+    module_updates: module_tasks::ModuleUpdates,
     reload_lock: tokio::sync::Mutex<()>,
     outbound_lock: tokio::sync::Mutex<()>,
     selection_lock: tokio::sync::Mutex<()>,
@@ -354,6 +356,7 @@ impl ControlPlane {
             provider_refresh_lock: tokio::sync::Mutex::new(()),
             provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
             provider_refresh_task_ids: AtomicU64::new(0),
+            module_updates: module_tasks::ModuleUpdates::default(),
             reload_lock: tokio::sync::Mutex::new(()),
             outbound_lock: tokio::sync::Mutex::new(()),
             selection_lock: tokio::sync::Mutex::new(()),
@@ -2776,7 +2779,8 @@ impl ControlPlane {
     }
 
     pub(crate) async fn surge_modules_update(&self, body: &Value) -> Result<Value> {
-        match self.update_modules(body).await {
+        let _guard = self.module_updates.gate.lock().await;
+        match self.update_modules(body, None).await {
             Ok(value) => Ok(value),
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
@@ -2836,11 +2840,11 @@ impl ControlPlane {
         }))
     }
 
-    async fn update_modules(&self, body: &Value) -> Result<Value> {
+    async fn update_modules(&self, body: &Value, expected_profile: Option<&Path>) -> Result<Value> {
         if let Some(name) = body.get("uninstall").and_then(Value::as_str) {
             let name = name.to_owned();
             return self
-                .commit_module_update(move |catalog| catalog.uninstall(&name))
+                .commit_module_update(expected_profile, move |catalog| catalog.uninstall(&name))
                 .await;
         }
         if let Some(names) = body.get("uninstall").and_then(Value::as_array) {
@@ -2852,7 +2856,7 @@ impl ControlPlane {
                 uninstall.push(name.to_owned());
             }
             return self
-                .commit_module_update(move |catalog| {
+                .commit_module_update(expected_profile, move |catalog| {
                     for name in uninstall {
                         catalog.uninstall(&name)?;
                     }
@@ -2869,7 +2873,7 @@ impl ControlPlane {
             let url = url.to_owned();
             let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             return self
-                .commit_module_update(move |catalog| {
+                .commit_module_update(expected_profile, move |catalog| {
                     catalog.install(&name, &url, text.as_bytes())?;
                     catalog.set_enabled(&name, enabled)?;
                     Ok(())
@@ -2898,7 +2902,7 @@ impl ControlPlane {
                 "module update requires url+name, uninstall, or name toggles",
             ));
         }
-        self.commit_module_update(move |catalog| {
+        self.commit_module_update(expected_profile, move |catalog| {
             for (name, enabled) in toggles {
                 catalog.set_enabled(&name, enabled)?;
             }
@@ -2907,11 +2911,21 @@ impl ControlPlane {
         .await
     }
 
-    async fn commit_module_update<F>(&self, mutate: F) -> Result<Value>
+    async fn commit_module_update<F>(
+        &self,
+        expected_profile: Option<&Path>,
+        mutate: F,
+    ) -> Result<Value>
     where
         F: FnOnce(&crate::runtime::modules::ModuleCatalog) -> Result<()>,
     {
         let _reload_guard = self.reload_lock.lock().await;
+        if let Some(expected) = expected_profile {
+            ensure!(
+                self.active_profile_path() == expected,
+                "active profile changed during module update"
+            );
+        }
         let catalog = self.module_catalog()?;
         let stage = catalog.stage()?;
         mutate(stage.catalog())?;

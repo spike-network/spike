@@ -14,6 +14,45 @@ The version header expresses wire compatibility. Feature versions describe the
 minimum payload contract for optional capabilities and let thin clients fail
 visibly instead of guessing support from missing fields.
 
+## Module update tasks
+
+The `module_update_tasks: 1` feature adds asynchronous module mutations without
+changing the existing synchronous `/spike/modules` contract. All routes require
+the same Control API authentication as other mutations and task queries.
+
+- `GET /spike/module-updates` returns `schema_version`, `task_namespace`, and up
+  to 32 retained tasks, in acceptance order. The namespace changes on daemon
+  restart, not on Profile reload or switch.
+- `POST /spike/module-updates` accepts `{ "id": "caller-operation-id",
+  "task_namespace": "namespace-from-list", "changes": { "Example": false } }`.
+  `changes` uses the synchronous module install, uninstall, or toggle payload.
+  IDs are 1–64 ASCII letters, digits, or hyphens. A `202` response contains the
+  task snapshot, not the completed module inventory.
+- `GET /spike/module-updates/{id}` returns that retained task or `404`. Identify
+  a task by both its namespace and ID. A missing task or changed namespace is
+  an unknown outcome, not evidence of success or permission to replay a mutation.
+
+One module mutation runs at a time, including the synchronous compatibility
+endpoint. Another asynchronous operation gets `409` and is **not queued**. While
+a task is retained, submitting its ID with the same changes returns its existing
+snapshot without executing again; different changes under that ID return `409`.
+The client must retain the ID before submission and query it after a lost response.
+Deduplication is bounded by the 32 retained records, not a durable exactly-once
+guarantee; do not automatically replay absent or old-namespace operations.
+
+Tasks transition from `running` to `succeeded` or `failed`, with start/completion
+timestamps. Closing a client connection does not cancel an accepted task. Module
+fetch and the existing catalog staging, candidate validation, reload, and rollback
+run in Core. If the active Profile changes while a download is pending, the task
+fails before altering the catalog. Failure responses are bounded generic messages:
+the task journal does not retain request bodies, remote URLs, or configuration
+diagnostics that may contain secrets. Read the current module/runtime state after
+completion; a failed or interrupted operation is not reported as a successful apply.
+
+Tasks are process-local, not restart-persistent. Clients must reconcile on reconnect
+and show unknown outcomes explicitly after daemon restart. They must not infer the
+completion of an in-flight request solely from equality of module inventory.
+
 ## Fake-IP leases and DNS flush
 
 Concurrent DNS generations within one runtime share the Fake-IP allocator and

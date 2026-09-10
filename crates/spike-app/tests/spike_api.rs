@@ -12,6 +12,7 @@ const CONTROL_PASSWORD: &str = "control-secret";
 
 struct RunningSpike {
     child: Child,
+    command: Command,
     dir: PathBuf,
     base_url: String,
 }
@@ -102,7 +103,8 @@ impl RunningSpike {
             ),
         )
         .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command
             .args([
                 "run",
                 "--file",
@@ -122,12 +124,12 @@ impl RunningSpike {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             child,
+            command,
             dir,
             base_url: format!("http://{address}"),
         };
@@ -141,6 +143,28 @@ impl RunningSpike {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("Spike /spike API did not start on {address}");
+    }
+
+    fn restart(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = self.command.spawn().unwrap();
+        let address: SocketAddr = self
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap();
+        for _ in 0..200 {
+            if TcpStream::connect(address).is_ok() {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("Spike exited during restart: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("Spike did not restart");
     }
 }
 
@@ -182,6 +206,267 @@ fn serve_loopback_text(body: &str, name: &str) -> String {
         }
     });
     format!("http://127.0.0.1:{}/{name}", addr.port())
+}
+
+struct HeldModule {
+    address: SocketAddr,
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldModule {
+    fn new(body: &'static str) -> Self {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = started.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        Self {
+            address,
+            entered,
+            release,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/module.sgmodule?token=mock-token", self.address)
+    }
+}
+
+impl Drop for HeldModule {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        // Wake accept if a failed assertion prevented the expected request.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(100));
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+fn read_native(client: &Client, runtime: &RunningSpike, path: &str) -> Value {
+    let response = client
+        .get(format!("{}/spike/{path}", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{path}: {}",
+        response.status()
+    );
+    response_json(response)
+}
+
+fn wait_module_task(client: &Client, runtime: &RunningSpike, id: &str) -> Value {
+    for _ in 0..200 {
+        let task = read_native(client, runtime, &format!("module-updates/{id}"));
+        if task["status"] != "running" {
+            return task;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("module task did not settle");
+}
+
+#[test]
+fn module_update_tasks_survive_client_disconnect_and_reject_conflicts() {
+    let mut runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    assert!(!namespace.as_str().unwrap().is_empty());
+    assert_eq!(
+        client
+            .get(format!("{}/spike/module-updates", runtime.base_url))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let source = HeldModule::new("[Rule]\nDOMAIN,blocked.example.test,REJECT\n");
+    let request = serde_json::json!({
+        "id": "install-one", "task_namespace": namespace,
+        "changes": { "name": "Example", "url": source.url() }
+    });
+    let post = |body| {
+        post_json(
+            &client,
+            format!("{}/spike/module-updates", runtime.base_url),
+            body,
+        )
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+    };
+    let response = post(request.clone());
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let accepted = response_json(response);
+    source.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        read_native(&Client::new(), &runtime, "module-updates/install-one")["status"],
+        "running"
+    );
+    assert_eq!(response_json(post(request.clone())), accepted);
+    let mut conflict = request.clone();
+    conflict["id"] = "install-two".into();
+    assert_eq!(post(conflict).status(), reqwest::StatusCode::CONFLICT);
+    let mut conflict = request.clone();
+    conflict["changes"]["enabled"] = false.into();
+    assert_eq!(post(conflict).status(), reqwest::StatusCode::CONFLICT);
+    let mut conflict = request.clone();
+    conflict["task_namespace"] = "old-runtime".into();
+    assert_eq!(post(conflict).status(), reqwest::StatusCode::CONFLICT);
+    source.release.send(()).unwrap();
+    assert_eq!(
+        wait_module_task(&client, &runtime, "install-one")["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        read_native(&client, &runtime, "modules")["modules"][0]["name"],
+        "Example"
+    );
+    assert_eq!(response_json(post(request.clone()))["status"], "succeeded");
+
+    let invalid = HeldModule::new("[Rule]\nDOMAIN,invalid.example.test,MissingPolicy\n");
+    let failed = serde_json::json!({
+        "id": "install-invalid", "task_namespace": namespace,
+        "changes": { "name": "Example", "url": invalid.url() }
+    });
+    assert_eq!(post(failed).status(), reqwest::StatusCode::ACCEPTED);
+    invalid
+        .entered
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    invalid.release.send(()).unwrap();
+    let task = wait_module_task(&client, &runtime, "install-invalid");
+    assert_eq!(task["status"], "failed");
+    assert!(!task.to_string().contains("mock-token"));
+    assert!(task.get("changes").is_none());
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    )
+    .to_string();
+    assert!(rules.contains("blocked.example.test"), "{rules}");
+    assert!(!rules.contains("invalid.example.test"), "{rules}");
+
+    runtime.restart();
+    assert_ne!(
+        read_native(&client, &runtime, "module-updates")["task_namespace"],
+        namespace
+    );
+    assert_eq!(
+        post_json(
+            &client,
+            format!("{}/spike/module-updates", runtime.base_url),
+            request
+        )
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    assert!(
+        read_native(&client, &runtime, "module-updates")["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .get(format!(
+                "{}/spike/module-updates/install-one",
+                runtime.base_url
+            ))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read_native(&client, &runtime, "modules")["modules"][0]["name"],
+        "Example"
+    );
+}
+
+#[test]
+fn module_update_tasks_do_not_apply_to_a_replaced_profile() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    let source = HeldModule::new("[Rule]\nDOMAIN,blocked.example.test,REJECT\n");
+    let response = post_json(
+        &client,
+        format!("{}/spike/module-updates", runtime.base_url),
+        serde_json::json!({
+            "id": "old-profile", "task_namespace": namespace,
+            "changes": { "name": "Example", "url": source.url() }
+        }),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    source.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::fs::write(
+        runtime.dir.join("next.conf"),
+        "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let switched = post_json(
+        &client,
+        format!("{}/spike/profiles/switch", runtime.base_url),
+        serde_json::json!({ "name": "next" }),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert!(
+        switched.status().is_success(),
+        "{}",
+        response_json(switched)
+    );
+    source.release.send(()).unwrap();
+    assert_eq!(
+        wait_module_task(&client, &runtime, "old-profile")["status"],
+        "failed"
+    );
+    assert!(
+        read_native(&client, &runtime, "modules")["modules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

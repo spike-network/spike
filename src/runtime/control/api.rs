@@ -226,6 +226,11 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             "/modules",
             get(control_modules).post(control_modules_update),
         )
+        .route(
+            "/module-updates",
+            get(control_module_updates).post(control_module_update_start),
+        )
+        .route("/module-updates/{id}", get(control_module_update_task))
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
@@ -1609,6 +1614,64 @@ async fn control_modules_update(State(state): State<ControlApiState>, body: Byte
             }
         }
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_module_updates(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.module_update_tasks())
+}
+
+async fn control_module_update_start(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request =
+        match serde_json::from_slice::<spike_control_types::ControlModuleUpdateRequest>(&body) {
+            Ok(request) => request,
+            Err(_) => {
+                return control_error(StatusCode::BAD_REQUEST, "invalid module update request");
+            }
+        };
+    match state.plane.start_module_update(request) {
+        Ok(task) => control_json(StatusCode::ACCEPTED, task),
+        Err(error) => {
+            use super::module_tasks::StartError;
+            let (status, message) = match error {
+                StartError::Invalid => (
+                    StatusCode::BAD_REQUEST,
+                    "invalid module operation ID or changes",
+                ),
+                StartError::Namespace => (
+                    StatusCode::CONFLICT,
+                    "module task namespace changed; request not accepted",
+                ),
+                StartError::Identity => (
+                    StatusCode::CONFLICT,
+                    "module operation ID already belongs to different changes",
+                ),
+                StartError::Busy => (
+                    StatusCode::CONFLICT,
+                    "module update busy; request not accepted",
+                ),
+            };
+            control_error(status, message)
+        }
+    }
+}
+
+async fn control_module_update_task(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state
+        .plane
+        .module_update_tasks()
+        .tasks
+        .into_iter()
+        .find(|task| task.id == id)
+    {
+        Some(task) => control_json(StatusCode::OK, task),
+        None => control_error(StatusCode::NOT_FOUND, "module update task is not retained"),
     }
 }
 
