@@ -179,7 +179,7 @@ pub(crate) struct AddressAnswer {
     pub(crate) ttl: Option<Duration>,
 }
 
-/// Result of one upstream-ladder run, shared with concurrent same-name
+/// Result of one Host action and upstream-ladder run, shared with concurrent same-name
 /// queries through singleflight.
 struct UpstreamOutcome {
     ips: Vec<IpAddr>,

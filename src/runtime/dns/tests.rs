@@ -6,6 +6,10 @@ use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::Router;
 use std::path::PathBuf;
 
+#[cfg(feature = "scripting")]
+#[path = "script_tests.rs"]
+mod script_tests;
+
 fn empty_response(query: &[u8]) -> Vec<u8> {
     let mut response = query.to_vec();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
@@ -3186,7 +3190,7 @@ async fn closed_singleflight_joiner_retries_under_flight_limit() {
     let task_resolver = Arc::clone(&resolver);
     let task = tokio::spawn(async move {
         task_resolver
-            .resolve_upstream_singleflight("closed-flight.test")
+            .resolve_singleflight("closed-flight.test")
             .await
     });
     tokio::time::sleep(Duration::from_millis(20)).await;

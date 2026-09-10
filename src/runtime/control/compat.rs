@@ -973,7 +973,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "host" => classified(
             CapabilityStatus::Partial,
-            "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented",
+            "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented; with scripting enabled, DNS script actions share bounded singleflight dispatch for cold queries and cache refreshes",
         ),
         "device" => classified(
             CapabilityStatus::Partial,

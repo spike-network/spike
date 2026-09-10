@@ -13,7 +13,7 @@ pub struct DnsResolver {
     pub(super) fake: RwLock<FakeIpPool>,
     real: RwLock<RealIpDomainMap>,
     fake_store: Option<Arc<FakeIpStore>>,
-    /// In-flight upstream resolutions keyed by name, for singleflight.
+    /// In-flight Host actions and upstream resolutions keyed by name.
     pub(super) inflight: Arc<tokio::sync::Mutex<HashMap<String, InflightEntry>>>,
     /// Bounds distinct upstream leaders before they enter the inflight map or
     /// open transport resources. Same-name followers do not consume permits.
@@ -48,11 +48,7 @@ mod inflight_limit_tests {
             .expect("semaphore remains open");
         let task = tokio::spawn({
             let resolver = Arc::clone(&resolver);
-            async move {
-                resolver
-                    .resolve_upstream_singleflight("bounded.example")
-                    .await
-            }
+            async move { resolver.resolve_singleflight("bounded.example").await }
         });
 
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -66,6 +62,29 @@ mod inflight_limit_tests {
             resolver.inflight_permits.available_permits(),
             MAX_DISTINCT_UPSTREAM_FLIGHTS
         );
+    }
+
+    #[tokio::test]
+    async fn static_hosts_do_not_wait_for_upstream_admission() {
+        let address = "203.0.113.8".parse().unwrap();
+        let resolver = DnsResolver::new(DnsConfig {
+            static_hosts: [("static.example.test".to_string(), vec![address])].into(),
+            ..Default::default()
+        });
+        let _permits = Arc::clone(&resolver.inflight_permits)
+            .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                resolver.resolve("static.example.test")
+            )
+            .await
+            .unwrap(),
+            vec![address],
+        );
+        assert!(resolver.inflight.lock().await.is_empty());
     }
 }
 
@@ -568,11 +587,7 @@ impl DnsResolver {
             } else {
                 host.clone()
             };
-            ips = self
-                .run_upstream_chain_inner(&query_name, false)
-                .await
-                .ips
-                .clone();
+            ips = self.run_upstream_chain_inner(&query_name, false).await.ips;
         }
         if !self.cfg.ipv6 {
             ips.retain(IpAddr::is_ipv4);
@@ -1016,82 +1031,34 @@ impl DnsResolver {
         }
         record_dns_step(&mut steps, trace, "cache", "miss", started);
 
-        let mut ips = Vec::new();
-        let mut source = "none";
-        let mut expires_at = None;
-        let mut upstream_failed = false;
-
-        let started = Instant::now();
-        if let HostLookup::Addresses { addresses, .. } = &host_lookup {
-            ips.extend(addresses.iter().copied());
-            source = "static-host";
+        // Cold misses and optimistic refreshes dispatch the same ordered Host
+        // action under singleflight, including script execution and fallback.
+        let (outcome, joined) = self.resolve_singleflight(&original_host).await;
+        if trace {
+            steps.extend(outcome.steps.iter().cloned());
         }
-        record_dns_step(
-            &mut steps,
-            trace,
-            "static-host",
-            if ips.is_empty() { "miss" } else { "hit" },
-            started,
-        );
-
-        let started = Instant::now();
-        if ips.is_empty() {
-            if self.cfg.read_etc_hosts {
-                ips.extend(lookup_etc_hosts(&host).await);
-                if !ips.is_empty() {
-                    source = "etc-hosts";
-                }
-                record_dns_step(
-                    &mut steps,
-                    trace,
-                    "etc-hosts",
-                    if ips.is_empty() { "miss" } else { "hit" },
-                    started,
-                );
-            } else {
-                record_dns_step(&mut steps, trace, "etc-hosts", "disabled", started);
-            }
-        } else {
-            record_dns_step(&mut steps, trace, "etc-hosts", "skipped", started);
-        }
-
-        // The upstream ladder (domain servers, encrypted, plain, system) runs
-        // under singleflight so concurrent misses for the same name share one
-        // upstream round trip. The leader records the ladder steps; joined
-        // callers replay them for diagnostics.
-        let mut led_upstream = true;
-        if ips.is_empty() {
-            let upstream_host = if absolute_simple && host == normalized_host {
-                original_host.as_str()
-            } else {
-                host.as_str()
-            };
-            let (outcome, joined) = self.resolve_upstream_singleflight(upstream_host).await;
-            led_upstream = !joined;
-            if trace {
-                steps.extend(outcome.steps.iter().cloned());
-            }
-            ips = outcome.ips.clone();
-            source = outcome.source;
-            expires_at = outcome.expires_at;
-            upstream_failed = outcome.failed;
-        }
+        let mut ips = outcome.ips.clone();
+        let expires_at = outcome.expires_at;
 
         if !self.cfg.ipv6 {
             ips.retain(|ip| ip.is_ipv4());
         }
 
-        if !ips.is_empty() && led_upstream {
+        if !ips.is_empty() && !joined {
             let _ = self
                 .store_positive_cache(original_host, ips.clone(), expires_at, resolution_epoch)
                 .await;
         }
         RealResolution {
-            source: if ips.is_empty() { "none" } else { source },
+            source: if ips.is_empty() {
+                "none"
+            } else {
+                outcome.source
+            },
             ips,
             expires_at,
             cached: false,
-            upstream_failed,
+            upstream_failed: outcome.failed,
             steps,
         }
     }
@@ -1117,8 +1084,12 @@ impl DnsResolver {
                 refreshing: Arc::clone(&resolver.refreshing),
                 host: host.clone(),
             };
-            let outcome = resolver.resolve_uncached(&host).await;
-            if outcome.ips.is_empty() {
+            let outcome = resolver.resolve_singleflight(&host).await.0;
+            let mut ips = outcome.ips.clone();
+            if !resolver.cfg.ipv6 {
+                ips.retain(IpAddr::is_ipv4);
+            }
+            if ips.is_empty() {
                 resolver
                     .refresh_failures_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -1126,7 +1097,7 @@ impl DnsResolver {
                 return;
             }
             if resolver
-                .store_positive_cache(host, outcome.ips.clone(), outcome.expires_at, epoch)
+                .store_positive_cache(host, ips, outcome.expires_at, epoch)
                 .await
             {
                 resolver
@@ -1136,10 +1107,13 @@ impl DnsResolver {
         });
     }
 
-    async fn resolve_uncached(&self, host: &str) -> Arc<UpstreamOutcome> {
+    async fn run_host_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
         let normalized_host = normalize_name(host);
         let absolute_simple = is_absolute_simple_name(host);
         let lookup = self.host_lookup(host);
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let mut script_status = "skipped";
         if let HostLookup::Script { name, script } = &lookup
             && let Some(runtime) = self
                 .outbound
@@ -1149,12 +1123,13 @@ impl DnsResolver {
             match runtime.run_dns(script, name).await {
                 Ok(Some(result)) => {
                     if let Some(addresses) = result.addresses {
+                        record_dns_step(&mut steps, true, "script", "success", started);
                         return Arc::new(UpstreamOutcome {
                             ips: addresses,
                             expires_at: result.ttl.and_then(|ttl| Instant::now().checked_add(ttl)),
                             source: "script",
                             failed: false,
-                            steps: Vec::new(),
+                            steps,
                         });
                     }
                     if let Some(servers) = result.servers {
@@ -1168,6 +1143,7 @@ impl DnsResolver {
                         if !endpoints.is_empty() {
                             let (found, _) = self.query_host_resolvers(&endpoints, name).await;
                             if let Some(found) = found {
+                                record_dns_step(&mut steps, true, "script", "success", started);
                                 return Arc::new(UpstreamOutcome {
                                     ips: found.ips,
                                     expires_at: found
@@ -1176,19 +1152,25 @@ impl DnsResolver {
                                         .and_then(|ttl| Instant::now().checked_add(ttl)),
                                     source: "script-server",
                                     failed: false,
-                                    steps: Vec::new(),
+                                    steps,
                                 });
                             }
                         }
+                        script_status = "failed";
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => script_status = "fallback",
                 Err(error) => {
+                    script_status = "failed";
                     warn!(script = %script, error = %error, "DNS script failed");
                 }
             }
+        } else if matches!(lookup, HostLookup::Script { .. }) {
+            script_status = "unavailable";
         }
-        let mut ips = match lookup {
+        record_dns_step(&mut steps, true, "script", script_status, started);
+        let started = Instant::now();
+        let mut ips = match &lookup {
             HostLookup::Addresses { addresses, .. } => addresses.to_vec(),
             _ => Vec::new(),
         };
@@ -1203,23 +1185,36 @@ impl DnsResolver {
                     expires_at: None,
                     source: "none",
                     failed: false,
-                    steps: Vec::new(),
+                    steps,
                 });
             }
         };
-        if ips.is_empty() && self.cfg.read_etc_hosts {
+        let mut source = "static-host";
+        record_dns_step(
+            &mut steps,
+            true,
+            "static-host",
+            if ips.is_empty() { "miss" } else { "hit" },
+            started,
+        );
+        let started = Instant::now();
+        let etc_status = if !ips.is_empty() {
+            "skipped"
+        } else if self.cfg.read_etc_hosts {
             ips = lookup_etc_hosts(lookup_name).await;
-        }
-        if !self.cfg.ipv6 {
-            ips.retain(IpAddr::is_ipv4);
-        }
+            source = "etc-hosts";
+            if ips.is_empty() { "miss" } else { "hit" }
+        } else {
+            "disabled"
+        };
+        record_dns_step(&mut steps, true, "etc-hosts", etc_status, started);
         if !ips.is_empty() {
             return Arc::new(UpstreamOutcome {
                 ips,
                 expires_at: None,
-                source: "static-host",
+                source,
                 failed: false,
-                steps: Vec::new(),
+                steps,
             });
         }
         let query_name = if absolute_simple && lookup_name == normalized_host {
@@ -1227,7 +1222,10 @@ impl DnsResolver {
         } else {
             lookup_name
         };
-        self.resolve_upstream_singleflight(query_name).await.0
+        let mut outcome = self.run_upstream_chain_inner(query_name, true).await;
+        steps.append(&mut outcome.steps);
+        outcome.steps = steps;
+        Arc::new(outcome)
     }
 
     async fn store_positive_cache(
@@ -1263,12 +1261,14 @@ impl DnsResolver {
         true
     }
 
-    /// Join or lead an in-flight upstream resolution for `host`. Returns the
+    /// Join or lead an in-flight Host action and resolution for `host`. Returns the
     /// shared outcome and whether this caller joined an existing flight.
-    pub(super) async fn resolve_upstream_singleflight(
-        &self,
-        host: &str,
-    ) -> (Arc<UpstreamOutcome>, bool) {
+    pub(super) async fn resolve_singleflight(&self, host: &str) -> (Arc<UpstreamOutcome>, bool) {
+        // Static answers consume no network/script resources and must remain
+        // available even when every upstream admission permit is occupied.
+        if matches!(self.host_lookup(host), HostLookup::Addresses { .. }) {
+            return (self.run_host_chain(host).await, false);
+        }
         enum Role {
             Lead(
                 tokio::sync::watch::Sender<Option<Arc<UpstreamOutcome>>>,
@@ -1313,7 +1313,7 @@ impl DnsResolver {
                         host: host.to_string(),
                         id,
                     });
-                    let outcome = self.run_upstream_chain(host).await;
+                    let outcome = self.run_host_chain(host).await;
                     {
                         let mut inflight = self.inflight.lock().await;
                         if inflight.get(host).is_some_and(|entry| entry.id == id) {
@@ -1345,17 +1345,13 @@ impl DnsResolver {
         }
     }
 
-    async fn run_upstream_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
-        self.run_upstream_chain_inner(host, true).await
-    }
-
     /// Runs the upstream ladder once, racing the servers of each tier. Steps
     /// are always recorded so the outcome can be shared via singleflight.
     async fn run_upstream_chain_inner(
         &self,
         host: &str,
         apply_host_mapping: bool,
-    ) -> Arc<UpstreamOutcome> {
+    ) -> UpstreamOutcome {
         let mut steps = Vec::new();
         let mut ips = Vec::new();
         let mut expires_at = None;
@@ -1463,13 +1459,13 @@ impl DnsResolver {
                     true
                 }
             };
-            return Arc::new(UpstreamOutcome {
+            return UpstreamOutcome {
                 ips,
                 expires_at,
                 source,
                 failed: upstream_failed,
                 steps,
-            });
+            };
         }
         record_dns_step(&mut steps, true, "system-special", "skipped", started);
 
@@ -1634,13 +1630,13 @@ impl DnsResolver {
             );
         }
 
-        Arc::new(UpstreamOutcome {
+        UpstreamOutcome {
             ips,
             expires_at,
             source,
             failed: upstream_failed,
             steps,
-        })
+        }
     }
 
     async fn query_failed_server(
