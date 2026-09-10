@@ -12,9 +12,14 @@ import {
   memberTypeLabel,
   resolveMemberProbeResult,
 } from "./dashboard-model";
+import { groupMemberAction, isAutomaticGroupKind } from "./group-selection";
 
 function policyGroupDomId(name: string) {
   return `policy-group-${encodeURIComponent(name)}`;
+}
+
+function PinIcon() {
+  return <span className="pin-symbol" aria-hidden="true" />;
 }
 
 type HiddenGroupsMode = "hide" | "smart" | "show";
@@ -475,7 +480,7 @@ function GroupGrid({
   return (
     <div className="group-grid" ref={gridRef}>
       {groups.map((group) => {
-        const automatic = ["url-test", "fallback", "smart"].includes(group.kind);
+        const automatic = isAutomaticGroupKind(group.kind);
         const selectionBasis = groupSelectionBasisLabel(group.selection_basis);
         const canSelect = ["select", "other", "url-test", "fallback", "smart"].includes(group.kind);
         const selectionBusy =
@@ -524,7 +529,11 @@ function GroupGrid({
                     <h2 data-i18n-ignore>{group.name}</h2>
                     <div className="group-badges">
                       <span className="kind-badge">{formatMemberType(group.kind)}</span>
-                      {group.override_member && <span className="override-badge">override</span>}
+                      {group.override_member && (
+                        <span className="override-badge">
+                          <PinIcon /> Pinned
+                        </span>
+                      )}
                       {group.hidden && <span className="hidden-badge">hidden</span>}
                     </div>
                   </div>
@@ -541,6 +550,18 @@ function GroupGrid({
                 </div>
               </button>
               <div className="group-header-actions">
+                {automatic && group.override_member && (
+                  <button
+                    type="button"
+                    className="button secondary small resume-auto-button"
+                    onClick={() => void onAuto(group.name)}
+                    disabled={selectionBusy}
+                    title="Resume automatic selection"
+                  >
+                    {busy === `auto:${group.name}` ? "…" : "↺"}
+                    <span>Resume automatic</span>
+                  </button>
+                )}
                 {task && (
                   <div
                     className={`group-test-inline task-${task.status}`}
@@ -610,8 +631,8 @@ function GroupGrid({
                   const testedAt = testedAtUnixMs ? dateTime(testedAtUnixMs, true) : null;
                   const overridden = group.override_member === member;
                   const active = group.selected === member;
+                  const memberAction = groupMemberAction(group, member);
                   const testing = busy === `test:${group.name}:${member}`;
-                  const selecting = busy === `select:${group.name}:${member}`;
                   const latencyLabel =
                     result?.ok === false
                       ? "F"
@@ -632,26 +653,36 @@ function GroupGrid({
                       : "Test latency";
                   return (
                     <div
-                      className={`member-row ${active ? "selected" : ""} ${overridden ? "overridden" : ""} ${canSelect && !selectionBusy ? "clickable" : ""}`}
+                      className={`member-row ${active ? "selected" : ""} ${overridden ? "overridden" : ""} ${memberAction !== "none" && !selectionBusy ? "clickable" : ""}`}
                       key={member}
-                      role={canSelect ? "button" : undefined}
-                      tabIndex={canSelect && !selectionBusy ? 0 : undefined}
-                      aria-pressed={canSelect ? active || overridden : undefined}
-                      aria-label={canSelect ? `Use ${member} in ${group.name}` : member}
+                      role={memberAction !== "none" ? "button" : undefined}
+                      tabIndex={memberAction !== "none" && !selectionBusy ? 0 : undefined}
+                      aria-pressed={memberAction !== "none" ? active || overridden : undefined}
+                      aria-label={
+                        memberAction === "auto"
+                          ? "Resume automatic selection"
+                          : canSelect
+                            ? `Use ${member} in ${group.name}`
+                            : member
+                      }
+                      title={overridden ? "Click to resume automatic selection" : undefined}
                       onClick={() => {
                         if (!canSelect || selectionBusy) return;
-                        if (automatic ? overridden : active) return;
-                        void onSelect(group.name, member);
+                        if (memberAction === "auto") void onAuto(group.name);
+                        else if (memberAction === "select") void onSelect(group.name, member);
                       }}
                       onKeyDown={(event) => {
                         if (!canSelect || selectionBusy) return;
                         if (event.key !== "Enter" && event.key !== " ") return;
                         event.preventDefault();
-                        if (automatic ? overridden : active) return;
-                        void onSelect(group.name, member);
+                        if (memberAction === "auto") void onAuto(group.name);
+                        else if (memberAction === "select") void onSelect(group.name, member);
                       }}
                     >
                       <div className="member-name">
+                        <span className="member-selection-marker" aria-hidden="true">
+                          {overridden && <PinIcon />}
+                        </span>
                         <strong title={member} data-i18n-ignore>
                           {member}
                         </strong>
@@ -669,26 +700,6 @@ function GroupGrid({
                           onClick={(event) => event.stopPropagation()}
                           onKeyDown={(event) => event.stopPropagation()}
                         >
-                          {automatic && (
-                            <button
-                              type="button"
-                              className={`icon-button pin-button ${overridden ? "pinned" : ""}`}
-                              onClick={() => {
-                                if (selectionBusy) return;
-                                if (overridden) {
-                                  void onAuto(group.name);
-                                } else {
-                                  void onSelect(group.name, member);
-                                }
-                              }}
-                              disabled={selectionBusy || selecting}
-                              aria-label={overridden ? `Unpin ${member}` : `Pin ${member}`}
-                              aria-pressed={overridden}
-                              title={overridden ? "Unpin override" : "Pin override"}
-                            >
-                              {selecting ? "…" : "📌"}
-                            </button>
-                          )}
                           <button
                             type="button"
                             className={[

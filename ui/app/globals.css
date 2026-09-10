@@ -1325,6 +1325,9 @@ td small {
   text-transform: uppercase;
 }
 .override-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 6px;
   color: var(--sd-info);
   background: var(--sd-surface-alt);
@@ -1446,8 +1449,8 @@ td small {
 }
 .member-row.selected.overridden {
   box-shadow:
-    inset 3px 0 0 var(--sd-accent),
-    0 0 0 1px var(--sd-accent);
+    inset 3px 0 0 var(--sd-info),
+    0 0 0 1px var(--sd-info);
 }
 .member-row:focus-visible {
   outline: 2px solid var(--sd-accent);
@@ -1457,6 +1460,25 @@ td small {
   min-width: 0;
   display: flex;
   align-items: center;
+}
+.member-selection-marker {
+  flex: 0 0 auto;
+  width: 24px;
+  font-size: 18px;
+  line-height: 1;
+}
+.pin-symbol {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M12 17v5M5 17h14M17 8V5H7v3a5 5 0 0 0 10 0Z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M12 17v5M5 17h14M17 8V5H7v3a5 5 0 0 0 10 0Z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+.member-selection-marker .pin-symbol {
+  color: var(--sd-info);
 }
 .member-name strong {
   display: block;
@@ -1530,13 +1552,11 @@ td small {
 .icon-button:disabled {
   opacity: 0.35;
 }
-/* Pin stays highlighted when active even without hover. */
-.pin-button.pinned {
-  opacity: 1;
-  pointer-events: auto;
-  background: var(--sd-info-soft);
-  color: var(--sd-info);
-  filter: saturate(1.2);
+.resume-auto-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
 }
 /* Latency lives on the test control: always visible after first probe. */
 .test-button.has-result,

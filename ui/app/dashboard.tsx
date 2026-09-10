@@ -535,7 +535,7 @@ export function Dashboard() {
     const result = await mutate(`select:${group}:${member}`, () =>
       apiFetch(connection, groupSelectPath(group), {
         method: "PUT",
-        body: { member },
+        body: { member, retest_active: false },
       }),
     );
     if (result) await loadOverview(true);
@@ -544,7 +544,10 @@ export function Dashboard() {
   const resumeAutomaticSelection = async (group: string) => {
     if (!connection) return;
     const result = await mutate(`auto:${group}`, () =>
-      apiFetch(connection, groupSelectPath(group), { method: "DELETE" }),
+      apiFetch(connection, groupSelectPath(group), {
+        method: "DELETE",
+        body: { retest_active: false },
+      }),
     );
     if (result) await loadOverview(true);
   };
