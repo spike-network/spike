@@ -5,7 +5,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell, Semaphore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPoolSnapshot {
@@ -177,6 +177,20 @@ impl PoolTelemetry {
 
 pub type SessionCell<V> = Arc<OnceCell<Arc<V>>>;
 
+struct SessionUse<'a, V> {
+    cell: Option<SessionCell<V>>,
+    available: &'a Notify,
+}
+
+impl<V> Drop for SessionUse<'_, V> {
+    fn drop(&mut self) {
+        // Drop the reference before waking admission waiters, so abandoned
+        // (failed/cancelled) cells become eligible for eviction immediately.
+        drop(self.cell.take());
+        self.available.notify_waiters();
+    }
+}
+
 struct SessionEntry<V> {
     cell: SessionCell<V>,
     last_access: u64,
@@ -236,6 +250,8 @@ pub struct SessionCache<K, V> {
     capacity: usize,
     entries: Mutex<SessionEntries<K, V>>,
     telemetry: &'static PoolTelemetry,
+    available: Notify,
+    initializations: Semaphore,
 }
 
 impl<K, V> SessionCache<K, V>
@@ -248,6 +264,8 @@ where
             capacity,
             entries: Mutex::new(SessionEntries::new()),
             telemetry,
+            available: Notify::new(),
+            initializations: Semaphore::new(capacity),
         }
     }
 
@@ -271,45 +289,29 @@ where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Arc<V>, E>>,
     {
-        let cell = {
-            let mut entries = self.entries.lock().unwrap();
-            let access = entries.access_sequence();
-            if let Some(entry) = entries.values.get_mut(&key) {
-                entry.last_access = access;
-                if entry.cell.get().is_some() {
-                    self.telemetry.record_reuse();
-                } else {
-                    self.telemetry.record_miss();
-                }
-                Arc::clone(&entry.cell)
-            } else {
-                self.telemetry.record_miss();
-                if entries.values.len() >= self.capacity
-                    && let Some(evicted) = entries
-                        .values
-                        .iter()
-                        .min_by_key(|(_, entry)| {
-                            (Arc::strong_count(&entry.cell) > 1, entry.last_access)
-                        })
-                        .map(|(candidate, _)| candidate.clone())
-                {
-                    entries.values.remove(&evicted);
-                    self.telemetry.record_eviction();
-                }
-                let cell = Arc::new(OnceCell::new());
-                entries.values.insert(
-                    key,
-                    SessionEntry {
-                        cell: Arc::clone(&cell),
-                        last_access: access,
-                    },
-                );
-                self.sync_current(&entries);
-                cell
+        let usage = loop {
+            let available = self.available.notified();
+            tokio::pin!(available);
+            available.as_mut().enable();
+            let cell = self.admit(&key);
+            if let Some(cell) = cell {
+                break SessionUse {
+                    cell: Some(cell),
+                    available: &self.available,
+                };
             }
+            available.await;
         };
+        let cell = usage.cell.as_ref().expect("session use owns its cell");
         let initialized = cell
             .get_or_try_init(|| async {
+                // Explicit invalidation may detach an old generation's cell.
+                // Its initialization still counts until completion/cancellation.
+                let _permit = self
+                    .initializations
+                    .acquire()
+                    .await
+                    .expect("session admission stays open");
                 match init().await {
                     Ok(value) => {
                         self.telemetry.record_created();
@@ -325,7 +327,51 @@ where
         let value = Arc::clone(initialized);
         let entries = self.entries.lock().unwrap();
         self.sync_current(&entries);
-        Ok((cell, value))
+        Ok((Arc::clone(cell), value))
+    }
+
+    fn admit(&self, key: &K) -> Option<SessionCell<V>> {
+        let mut entries = self.entries.lock().unwrap();
+        let access = entries.access_sequence();
+        if let Some(entry) = entries.values.get_mut(key) {
+            entry.last_access = access;
+            if entry.cell.get().is_some() {
+                self.telemetry.record_reuse();
+            } else {
+                self.telemetry.record_miss();
+            }
+            Some(Arc::clone(&entry.cell))
+        } else {
+            if entries.values.len() >= self.capacity
+                && let Some(evicted) = entries
+                    .values
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.cell.get().is_some() || Arc::strong_count(&entry.cell) == 1
+                    })
+                    .min_by_key(|(_, entry)| {
+                        (Arc::strong_count(&entry.cell) > 1, entry.last_access)
+                    })
+                    .map(|(candidate, _)| candidate.clone())
+            {
+                entries.values.remove(&evicted);
+                self.telemetry.record_eviction();
+            }
+            if entries.values.len() >= self.capacity {
+                return None;
+            }
+            self.telemetry.record_miss();
+            let cell = Arc::new(OnceCell::new());
+            entries.values.insert(
+                key.clone(),
+                SessionEntry {
+                    cell: Arc::clone(&cell),
+                    last_access: access,
+                },
+            );
+            self.sync_current(&entries);
+            Some(cell)
+        }
     }
 
     pub fn get(&self, key: &K) -> Option<(SessionCell<V>, Arc<V>)> {
@@ -352,6 +398,7 @@ where
             entries.values.remove(key);
             self.telemetry.record_rebuild();
             self.sync_current(&entries);
+            self.available.notify_waiters();
         }
     }
 
@@ -372,6 +419,7 @@ where
         let mut entries = self.entries.lock().unwrap();
         entries.values.retain(|key, _| keep(key));
         self.sync_current(&entries);
+        self.available.notify_waiters();
     }
 
     #[cfg(test)]
@@ -387,6 +435,124 @@ mod tests {
 
     fn telemetry(name: &'static str, capacity: usize) -> &'static PoolTelemetry {
         Box::leak(Box::new(PoolTelemetry::new(name, capacity, 1, false)))
+    }
+
+    async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_contention_keeps_pending_key_discoverable() {
+        let cache = SessionCache::<u8, usize>::new(1, telemetry("pending-contention", 1));
+        let release = Notify::new();
+        let calls = AtomicUsize::new(0);
+        let mut first = Box::pin(cache.get_or_try_init(1, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            release.notified().await;
+            Ok::<_, ()>(Arc::new(10))
+        }));
+        assert_pending(first.as_mut()).await;
+        let mut other = Box::pin(cache.get_or_try_init(2, || async { Ok::<_, ()>(Arc::new(20)) }));
+        assert_pending(other.as_mut()).await;
+        let mut same = Box::pin(cache.get_or_try_init(1, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(Arc::new(99))
+        }));
+        assert_pending(same.as_mut()).await;
+        assert_eq!(cache.len(), 1);
+        release.notify_one();
+        let (_, first_value) = first.await.unwrap();
+        let (_, same_value) = same.await.unwrap();
+        assert!(Arc::ptr_eq(&first_value, &same_value));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*other.await.unwrap().1, 20);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_failure_release_admission() {
+        let cache = SessionCache::<u8, usize>::new(1, telemetry("pending-cancellation", 1));
+        let mut first =
+            Box::pin(cache.get_or_try_init(1, std::future::pending::<Result<Arc<usize>, ()>>));
+        assert_pending(first.as_mut()).await;
+        let mut other = Box::pin(cache.get_or_try_init(2, || async { Ok::<_, ()>(Arc::new(20)) }));
+        assert_pending(other.as_mut()).await;
+        drop(first);
+        assert_eq!(
+            *tokio::time::timeout(std::time::Duration::from_secs(1), other)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            20
+        );
+
+        let release = Notify::new();
+        let mut failing = Box::pin(cache.get_or_try_init(3, || async {
+            release.notified().await;
+            Err::<Arc<usize>, _>("failed")
+        }));
+        assert_pending(failing.as_mut()).await;
+        let mut retry =
+            Box::pin(cache.get_or_try_init(3, || async { Ok::<_, &str>(Arc::new(30)) }));
+        assert_pending(retry.as_mut()).await;
+        release.notify_one();
+        assert_eq!(failing.await.unwrap_err(), "failed");
+        assert_eq!(*retry.await.unwrap().1, 30);
+    }
+
+    #[tokio::test]
+    async fn invalidated_initialization_still_counts_toward_capacity() {
+        let cache = SessionCache::<u8, usize>::new(1, telemetry("pending-invalidation", 1));
+        let release = Notify::new();
+        let mut old = Box::pin(cache.get_or_try_init(1, || async {
+            release.notified().await;
+            Ok::<_, ()>(Arc::new(10))
+        }));
+        assert_pending(old.as_mut()).await;
+        let old_cell = Arc::clone(&cache.entries.lock().unwrap().values[&1].cell);
+        cache.retain(|_| false);
+        let started = AtomicUsize::new(0);
+        let mut replacement = Box::pin(cache.get_or_try_init(1, || async {
+            started.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(Arc::new(11))
+        }));
+        assert_pending(replacement.as_mut()).await;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        cache.remove_if(&1, &old_cell);
+        assert_eq!(
+            cache.len(),
+            1,
+            "old completion must not remove its replacement"
+        );
+        release.notify_one();
+        assert_eq!(*old.await.unwrap().1, 10);
+        assert_eq!(*replacement.await.unwrap().1, 11);
+        assert_eq!(*cache.get(&1).unwrap().1, 11);
+    }
+
+    #[tokio::test]
+    async fn cancelled_initializer_hands_same_cell_to_waiter() {
+        let cache = SessionCache::<u8, usize>::new(1, telemetry("pending-handoff", 1));
+        let mut first =
+            Box::pin(cache.get_or_try_init(1, std::future::pending::<Result<Arc<usize>, ()>>));
+        assert_pending(first.as_mut()).await;
+        let mut same = Box::pin(cache.get_or_try_init(1, || async { Ok::<_, ()>(Arc::new(10)) }));
+        assert_pending(same.as_mut()).await;
+        drop(first);
+        assert_eq!(
+            *tokio::time::timeout(std::time::Duration::from_secs(1), same)
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            10
+        );
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]
