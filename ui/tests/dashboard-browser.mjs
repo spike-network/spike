@@ -214,10 +214,17 @@ try {
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await until(() => heldGroups);
   profile = "A-newer";
+  const pendingGroupReads = groupReads;
   await page.clock.fastForward(5001);
-  await page.getByRole("heading", { name: "A-newer.conf", exact: true }).waitFor();
+  await page.waitForTimeout(50);
+  assert.equal(
+    groupReads,
+    pendingGroupReads,
+    "same-instance refreshes must wait for the pending read",
+  );
   await heldGroups();
   heldGroups = undefined;
+  await page.getByRole("heading", { name: "A-newer.conf", exact: true }).waitFor();
   await page.waitForTimeout(50);
   assert.equal(await page.locator(".runtime-hero h2").textContent(), "A-newer.conf");
 
@@ -399,6 +406,11 @@ try {
     .getByRole("navigation", { name: "Jump to policy group" })
     .getByRole("button", { name: "Group 12 Member 1", exact: true });
   await summary.waitFor();
+  assert.deepEqual(
+    await page.locator(".group-card h2").allTextContents(),
+    fixtureGroups.map((group) => group.name),
+    "group order must remain the Core order",
+  );
   await page.evaluate(() => {
     window.fixtureScrolls = 0;
     const scroll = window.scrollTo.bind(window);

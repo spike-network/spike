@@ -805,19 +805,29 @@ async function optionalProbe<T>(
 export async function loadOverview(
   config: ConnectionConfig,
   signal?: AbortSignal,
+  includeMetrics = true,
 ): Promise<Overview> {
+  const batch = new AbortController();
+  signal = signal ? AbortSignal.any([signal, batch.signal]) : batch.signal;
+  const pending = [
+    apiFetch<StatusResponse>(config, "/spike/status", { signal }),
+    apiFetch<GroupsResponse>(config, "/spike/groups", { signal }),
+    apiFetch<ConnectionsResponse>(config, "/spike/connections", { signal }),
+    optionalProbe<ControlLogs>(config, "/spike/logs?limit=1", signal),
+    optionalProbe<ControlEvents>(config, "/spike/events?limit=1", signal),
+    optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1", signal),
+    includeMetrics ? optionalProbe<ControlMetrics>(config, "/spike/metrics.json", signal) : null,
+    optionalProbe<ControlOutbound>(config, "/spike/outbound", signal),
+    optionalProbe<ControlPolicies>(config, "/spike/policies", signal),
+  ] as const;
   const [status, groups, connections, logs, events, groupTests, metrics, outbound, policies] =
-    await Promise.all([
-      apiFetch<StatusResponse>(config, "/spike/status", { signal }),
-      apiFetch<GroupsResponse>(config, "/spike/groups", { signal }),
-      apiFetch<ConnectionsResponse>(config, "/spike/connections", { signal }),
-      optionalProbe<ControlLogs>(config, "/spike/logs?limit=1", signal),
-      optionalProbe<ControlEvents>(config, "/spike/events?limit=1", signal),
-      optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1", signal),
-      optionalProbe<ControlMetrics>(config, "/spike/metrics.json", signal),
-      optionalProbe<ControlOutbound>(config, "/spike/outbound", signal),
-      optionalProbe<ControlPolicies>(config, "/spike/policies", signal),
-    ]);
+    await Promise.all(pending).catch(async (error) => {
+      // A mandatory failure must not leave sibling reads behind while the
+      // refresh queue admits another batch. Wait even for abort-ignoring transports.
+      batch.abort();
+      await Promise.allSettled(pending);
+      throw error;
+    });
   return {
     fetched_at: new Date().toISOString(),
     status,

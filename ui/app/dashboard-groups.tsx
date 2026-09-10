@@ -1,5 +1,5 @@
 import { Message } from "./i18n";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { type Group } from "@/lib/spike-api";
 import {
   type GroupTestTask,
@@ -98,17 +98,18 @@ function groupsForSearch(groups: Group[], search: string): Group[] {
     if (group.name.toLocaleLowerCase().includes(needle)) return [group];
     const members = group.members.filter((member) => member.toLocaleLowerCase().includes(needle));
     if (members.length === 0) return [];
+    const matchingMembers = new Set(members);
     return [
       {
         ...group,
         members,
-        member_info: group.member_info?.filter((info) => members.includes(info.name)),
+        member_info: group.member_info?.filter((info) => matchingMembers.has(info.name)),
       },
     ];
   });
 }
 
-export function GroupsView({
+export const GroupsView = memo(function GroupsView({
   groups,
   probeResults,
   tasks,
@@ -145,8 +146,14 @@ export function GroupsView({
   const [activeJump, setActiveJump] = useState<string | null>(null);
   const toolbarRef = useRef<HTMLElement>(null);
   const hiddenCount = groups.filter((group) => group.hidden === true).length;
-  const hiddenFilteredGroups = groupsForHiddenMode(groups, hiddenMode);
-  const visibleGroups = groupsForSearch(hiddenFilteredGroups, search);
+  const hiddenFilteredGroups = useMemo(
+    () => groupsForHiddenMode(groups, hiddenMode),
+    [groups, hiddenMode],
+  );
+  const visibleGroups = useMemo(
+    () => groupsForSearch(hiddenFilteredGroups, search),
+    [hiddenFilteredGroups, search],
+  );
 
   const updateHiddenMode = (mode: HiddenGroupsMode) => {
     setHiddenMode(mode);
@@ -281,7 +288,7 @@ export function GroupsView({
       />
     </div>
   );
-}
+});
 
 function GroupGrid({
   groups,
@@ -497,6 +504,7 @@ function GroupGrid({
         const resultMap = new Map(
           (probeResults[group.name] ?? []).map((result) => [result.member, result]),
         );
+        const memberInfo = new Map(group.member_info?.map((info) => [info.name, info]));
         const task = tasks[group.name];
         const taskActive = task && !isTerminalGroupTest(task.status);
         const progress = task?.total
@@ -615,119 +623,118 @@ function GroupGrid({
             </header>
             <div className="group-body" id={`group-members-${group.name}`} hidden={!expanded}>
               <div className="member-list">
-                {group.members.map((member, memberIndex) => {
-                  const result = resolveMemberProbeResult(
-                    member,
-                    resultMap,
-                    allGroups,
-                    probeResults,
-                  );
-                  const info =
-                    group.member_info?.find((entry) => entry.name === member) ??
-                    group.member_info?.[memberIndex];
-                  const typeLabel = memberTypeLabel(info);
-                  const testedAtUnixMs =
-                    result?.tested_at_unix_ms ?? info?.last_test_at_unix_ms ?? null;
-                  const testedAt = testedAtUnixMs ? dateTime(testedAtUnixMs, true) : null;
-                  const overridden = group.override_member === member;
-                  const active = group.selected === member;
-                  const memberAction = groupMemberAction(group, member);
-                  const testing = busy === `test:${group.name}:${member}`;
-                  const latencyLabel =
-                    result?.ok === false
-                      ? "F"
-                      : result?.latency_ms != null
-                        ? `${result.latency_ms}`
-                        : null;
-                  const udpOk = result?.udp_ok ?? info?.last_udp_test_ok;
-                  const udpLatency = result?.udp_latency_ms ?? info?.last_udp_test_ms;
-                  const udpLabel =
-                    udpOk === true
-                      ? ` · UDP ${udpLatency != null ? `${udpLatency} ms` : "ok"}`
-                      : udpOk === false
-                        ? " · UDP failed"
-                        : "";
-                  const lastResultTitle =
-                    latencyLabel != null
-                      ? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"}${udpLabel}${testedAt ? ` · ${testedAt}` : ""} — click to retest`
-                      : "Test latency";
-                  return (
-                    <div
-                      className={`member-row ${active ? "selected" : ""} ${overridden ? "overridden" : ""} ${memberAction !== "none" && !selectionBusy ? "clickable" : ""}`}
-                      key={member}
-                      role={memberAction !== "none" ? "button" : undefined}
-                      tabIndex={memberAction !== "none" && !selectionBusy ? 0 : undefined}
-                      aria-pressed={memberAction !== "none" ? active || overridden : undefined}
-                      aria-label={
-                        memberAction === "auto"
-                          ? "Resume automatic selection"
-                          : canSelect
-                            ? `Use ${member} in ${group.name}`
-                            : member
-                      }
-                      title={overridden ? "Click to resume automatic selection" : undefined}
-                      onClick={() => {
-                        if (!canSelect || selectionBusy) return;
-                        if (memberAction === "auto") void onAuto(group.name);
-                        else if (memberAction === "select") void onSelect(group.name, member);
-                      }}
-                      onKeyDown={(event) => {
-                        if (!canSelect || selectionBusy) return;
-                        if (event.key !== "Enter" && event.key !== " ") return;
-                        event.preventDefault();
-                        if (memberAction === "auto") void onAuto(group.name);
-                        else if (memberAction === "select") void onSelect(group.name, member);
-                      }}
-                    >
-                      <div className="member-name">
-                        <span className="member-selection-marker" aria-hidden="true">
-                          {overridden && <PinIcon />}
-                        </span>
-                        <strong title={member} data-i18n-ignore>
-                          {member}
-                        </strong>
-                      </div>
-                      <div className="member-meta">
-                        {typeLabel ? (
-                          <span className="member-type" title={typeLabel}>
-                            {typeLabel}
+                {expanded &&
+                  group.members.map((member, memberIndex) => {
+                    const result = resolveMemberProbeResult(
+                      member,
+                      resultMap,
+                      allGroups,
+                      probeResults,
+                    );
+                    const info = memberInfo.get(member) ?? group.member_info?.[memberIndex];
+                    const typeLabel = memberTypeLabel(info);
+                    const testedAtUnixMs =
+                      result?.tested_at_unix_ms ?? info?.last_test_at_unix_ms ?? null;
+                    const testedAt = testedAtUnixMs ? dateTime(testedAtUnixMs, true) : null;
+                    const overridden = group.override_member === member;
+                    const active = group.selected === member;
+                    const memberAction = groupMemberAction(group, member);
+                    const testing = busy === `test:${group.name}:${member}`;
+                    const latencyLabel =
+                      result?.ok === false
+                        ? "F"
+                        : result?.latency_ms != null
+                          ? `${result.latency_ms}`
+                          : null;
+                    const udpOk = result?.udp_ok ?? info?.last_udp_test_ok;
+                    const udpLatency = result?.udp_latency_ms ?? info?.last_udp_test_ms;
+                    const udpLabel =
+                      udpOk === true
+                        ? ` · UDP ${udpLatency != null ? `${udpLatency} ms` : "ok"}`
+                        : udpOk === false
+                          ? " · UDP failed"
+                          : "";
+                    const lastResultTitle =
+                      latencyLabel != null
+                        ? `Last result: ${latencyLabel}${result?.ok === false ? "" : " ms"}${udpLabel}${testedAt ? ` · ${testedAt}` : ""} — click to retest`
+                        : "Test latency";
+                    return (
+                      <div
+                        className={`member-row ${active ? "selected" : ""} ${overridden ? "overridden" : ""} ${memberAction !== "none" && !selectionBusy ? "clickable" : ""}`}
+                        key={member}
+                        role={memberAction !== "none" ? "button" : undefined}
+                        tabIndex={memberAction !== "none" && !selectionBusy ? 0 : undefined}
+                        aria-pressed={memberAction !== "none" ? active || overridden : undefined}
+                        aria-label={
+                          memberAction === "auto"
+                            ? "Resume automatic selection"
+                            : canSelect
+                              ? `Use ${member} in ${group.name}`
+                              : member
+                        }
+                        title={overridden ? "Click to resume automatic selection" : undefined}
+                        onClick={() => {
+                          if (!canSelect || selectionBusy) return;
+                          if (memberAction === "auto") void onAuto(group.name);
+                          else if (memberAction === "select") void onSelect(group.name, member);
+                        }}
+                        onKeyDown={(event) => {
+                          if (!canSelect || selectionBusy) return;
+                          if (event.key !== "Enter" && event.key !== " ") return;
+                          event.preventDefault();
+                          if (memberAction === "auto") void onAuto(group.name);
+                          else if (memberAction === "select") void onSelect(group.name, member);
+                        }}
+                      >
+                        <div className="member-name">
+                          <span className="member-selection-marker" aria-hidden="true">
+                            {overridden && <PinIcon />}
                           </span>
-                        ) : (
-                          <span className="member-type member-type-empty" />
-                        )}
-                        <div
-                          className="member-meta-right"
-                          onClick={(event) => event.stopPropagation()}
-                          onKeyDown={(event) => event.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className={[
-                              "icon-button",
-                              "test-button",
-                              testing ? "testing" : "",
-                              latencyLabel != null
-                                ? `has-result ${result?.ok === false ? "latency-failed" : latencyClass(result?.latency_ms)}`
-                                : "",
-                            ]
-                              .filter(Boolean)
-                              .join(" ")}
-                            onClick={() => void onTest(group.name, member)}
-                            disabled={Boolean(taskActive) || testing}
-                            aria-label={
-                              latencyLabel != null
-                                ? `Retest ${member} (last ${latencyLabel}${result?.ok === false ? "" : " ms"})`
-                                : `Test ${member}`
-                            }
-                            title={result?.error ?? lastResultTitle}
+                          <strong title={member} data-i18n-ignore>
+                            {member}
+                          </strong>
+                        </div>
+                        <div className="member-meta">
+                          {typeLabel ? (
+                            <span className="member-type" title={typeLabel}>
+                              {typeLabel}
+                            </span>
+                          ) : (
+                            <span className="member-type member-type-empty" />
+                          )}
+                          <div
+                            className="member-meta-right"
+                            onClick={(event) => event.stopPropagation()}
+                            onKeyDown={(event) => event.stopPropagation()}
                           >
-                            {testing ? "…" : latencyLabel != null ? latencyLabel : "⚡"}
-                          </button>
+                            <button
+                              type="button"
+                              className={[
+                                "icon-button",
+                                "test-button",
+                                testing ? "testing" : "",
+                                latencyLabel != null
+                                  ? `has-result ${result?.ok === false ? "latency-failed" : latencyClass(result?.latency_ms)}`
+                                  : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" ")}
+                              onClick={() => void onTest(group.name, member)}
+                              disabled={Boolean(taskActive) || testing}
+                              aria-label={
+                                latencyLabel != null
+                                  ? `Retest ${member} (last ${latencyLabel}${result?.ok === false ? "" : " ms"})`
+                                  : `Test ${member}`
+                              }
+                              title={result?.error ?? lastResultTitle}
+                            >
+                              {testing ? "…" : latencyLabel != null ? latencyLabel : "⚡"}
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
               </div>
             </div>
           </article>

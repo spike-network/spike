@@ -17,6 +17,7 @@ import {
   type ControlOutboundRequest,
   type ControlProviderRefreshTask,
   type Group,
+  type GroupsResponse,
   LEGACY_GROUP_TEST_TIMEOUT_MS,
   type Overview,
   SpikeClientError,
@@ -33,6 +34,7 @@ import {
 import { LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
 import { RequestScope } from "@/lib/request-scope";
+import { RefreshQueue } from "@/lib/refresh-queue";
 import { EventsView } from "./dashboard-events";
 import { type EventDestination } from "./event-navigation";
 import { LogsView } from "./dashboard-logs";
@@ -71,6 +73,8 @@ export function Dashboard() {
     setProvidersOpen(panel === "providers");
   };
   const [overview, setOverview] = useState<Overview | null>(null);
+  const [metrics, setMetrics] = useState<ControlMetrics | null>(null);
+  const [runtimeRefresh] = useState(() => new RefreshQueue());
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
@@ -218,43 +222,57 @@ export function Dashboard() {
     }
   }, [connection, requests, adoptEventNamespace]);
 
-  const loadOverview = useCallback(
-    async (quiet = false) => {
+  const loadRuntime = useCallback(
+    async (quiet = false, slice: "overview" | "groups" = "overview") => {
       if (!connection) return;
-      const ticket = requests.capture(connection, "overview");
+      const ticket = requests.capture(connection);
       if (!ticket) return;
-      const namespace = eventNamespace.current;
       if (!quiet) setRefreshing(true);
-      try {
-        const payload = await loadOverviewFromApi(connection, ticket.signal);
-        if (!ticket.current()) return;
-        if (
-          namespace !== eventNamespace.current &&
-          payload.observability.event_namespace !== eventNamespace.current
-        )
-          return;
-        if (adoptEventNamespace(payload.observability.event_namespace)) {
-          void loadEvents();
-          void loadLogs(true);
+      await runtimeRefresh.request(ticket, slice, async (slice) => {
+        const namespace = eventNamespace.current;
+        try {
+          if (slice === "groups") {
+            const groups = await apiFetch<GroupsResponse>(connection, "/spike/groups", {
+              signal: ticket.signal,
+            });
+            if (!ticket.current() || namespace !== eventNamespace.current) return;
+            setOverview((current) => (current ? { ...current, groups } : current));
+            setProbeResults((current) => mergePersistedProbeResults(current, groups.groups));
+            setError("");
+            return;
+          }
+          const payload = await loadOverviewFromApi(connection, ticket.signal, false);
+          if (!ticket.current()) return;
+          if (
+            namespace !== eventNamespace.current &&
+            payload.observability.event_namespace !== eventNamespace.current
+          )
+            return;
+          if (adoptEventNamespace(payload.observability.event_namespace)) {
+            void loadEvents();
+            void loadLogs(true);
+          }
+          if (payload.observability.event_sequence !== null) {
+            eventSequence.current = Math.max(
+              eventSequence.current,
+              payload.observability.event_sequence,
+            );
+          }
+          setOverview(payload);
+          setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
+          setError("");
+        } catch (loadError) {
+          if (!ticket.current() || namespace !== eventNamespace.current) return;
+          setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
         }
-        if (payload.observability.event_sequence !== null) {
-          eventSequence.current = Math.max(
-            eventSequence.current,
-            payload.observability.event_sequence,
-          );
-        }
-        setOverview(payload);
-        setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
-        setError("");
-      } catch (loadError) {
-        if (!ticket.current() || namespace !== eventNamespace.current) return;
-        setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
-      } finally {
-        if (ticket.current()) setRefreshing(false);
-      }
+      });
+      if (ticket.current()) setRefreshing(false);
     },
-    [connection, requests, adoptEventNamespace, loadEvents, loadLogs],
+    [connection, requests, runtimeRefresh, adoptEventNamespace, loadEvents, loadLogs],
   );
+
+  const loadOverview = useCallback((quiet = false) => loadRuntime(quiet), [loadRuntime]);
+  const loadGroups = useCallback(() => loadRuntime(true, "groups"), [loadRuntime]);
 
   const addOperationalEvent = useCallback((event: OperationalEvent) => {
     if (event.kind === "log") return;
@@ -263,13 +281,24 @@ export function Dashboard() {
     );
   }, []);
 
-  const scheduleRuntimeRefresh = useCallback(() => {
-    if (refreshTimer.current !== null) return;
-    refreshTimer.current = window.setTimeout(() => {
-      refreshTimer.current = null;
-      void loadOverview(true);
-    }, 180);
-  }, [loadOverview]);
+  const refreshSlice = useRef<"overview" | "groups">("groups");
+  const scheduleRuntimeRefresh = useCallback(
+    (slice: "overview" | "groups" = "overview") => {
+      if (refreshTimer.current !== null) {
+        if (slice === "overview") refreshSlice.current = slice;
+        return;
+      }
+      refreshSlice.current = slice;
+      refreshTimer.current = window.setTimeout(
+        () => {
+          refreshTimer.current = null;
+          void loadRuntime(true, refreshSlice.current);
+        },
+        document.hidden ? 10000 : 180,
+      );
+    },
+    [loadRuntime],
+  );
 
   const addRuntimeLog = useCallback((entry: LogEntry) => {
     logSequence.current = Math.max(logSequence.current, entry.sequence);
@@ -375,7 +404,7 @@ export function Dashboard() {
             )
               finished = true;
           }
-          if (finished) void loadOverview(true);
+          if (finished) void loadGroups();
           // Active tasks are not truncated by the history limit. Only remove entries
           // absent from that authoritative set and untouched since this read began.
           if (response.active_tasks) {
@@ -408,7 +437,7 @@ export function Dashboard() {
         });
       return load.promise;
     },
-    [connection, recordGroupTask, adoptGroupTaskNamespace, requests, loadOverview],
+    [connection, recordGroupTask, adoptGroupTaskNamespace, requests, loadGroups],
   );
 
   const scheduleGroupTaskSync = useCallback(() => {
@@ -451,13 +480,23 @@ export function Dashboard() {
   useEffect(() => {
     if (phase !== "connected" || !connection) return;
     const initial = window.setTimeout(() => void loadOverview(), 0);
+    const onVisible = () => {
+      if (document.hidden) return;
+      if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = null;
+      void loadOverview(true);
+    };
+    document.addEventListener("visibilitychange", onVisible);
     const timer = window.setInterval(
-      () => void loadOverview(true),
+      () => {
+        if (!document.hidden) void loadOverview(true);
+      },
       overview?.capabilities.runtime_event_stream ? 30000 : 5000,
     );
     return () => {
       window.clearTimeout(initial);
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [phase, connection, loadOverview, overview?.capabilities.runtime_event_stream]);
 
@@ -468,24 +507,37 @@ export function Dashboard() {
   useEffect(() => {
     if (phase !== "connected" || !connection) return;
     let cancelled = false;
+    let inFlight = false;
+    let timer: number | undefined;
     const tick = async () => {
+      if (cancelled || inFlight) return;
       const ticket = requests.capture(connection, "metrics");
       if (!ticket) return;
+      inFlight = true;
       try {
         const metrics = await apiFetch<ControlMetrics>(connection, "/spike/metrics.json", {
           signal: ticket.signal,
         });
         if (cancelled || !ticket.current()) return;
-        setOverview((current) => (current ? { ...current, metrics } : current));
+        setMetrics(metrics);
       } catch {
         // Keep the last snapshot; the next tick retries.
+      } finally {
+        inFlight = false;
+        if (!cancelled && ticket.current())
+          timer = window.setTimeout(() => void tick(), document.hidden ? 10000 : 1000);
       }
     };
+    const onVisible = () => {
+      window.clearTimeout(timer);
+      if (!inFlight) timer = window.setTimeout(() => void tick(), document.hidden ? 10000 : 0);
+    };
+    document.addEventListener("visibilitychange", onVisible);
     void tick();
-    const timer = window.setInterval(() => void tick(), 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [phase, connection, requests]);
 
@@ -633,7 +685,16 @@ export function Dashboard() {
                     } else recordGroupTask(task);
                   }
                 }
-                if (message.event !== "log") scheduleRuntimeRefresh();
+                if (message.event.startsWith("group-test.")) {
+                  if (
+                    ["group-test.completed", "group-test.cancelled", "group-test.failed"].includes(
+                      message.event,
+                    )
+                  )
+                    scheduleRuntimeRefresh("groups");
+                } else if (message.event.startsWith("group.")) {
+                  scheduleRuntimeRefresh("groups");
+                } else if (message.event !== "log") scheduleRuntimeRefresh();
               },
             );
           } catch (streamError) {
@@ -688,7 +749,7 @@ export function Dashboard() {
               recordGroupTask(task) &&
               isTerminalGroupTest(task.status)
             ) {
-              await loadOverview(true);
+              await loadGroups();
             }
           } catch (pollError) {
             if (!stopped && ticket.current() && namespace === groupTaskNamespace.current) {
@@ -724,7 +785,7 @@ export function Dashboard() {
     activeGroupTaskKey,
     activeGroupTaskIds,
     recordGroupTask,
-    loadOverview,
+    loadGroups,
     requests,
   ]);
 
@@ -758,6 +819,7 @@ export function Dashboard() {
     clearConnection();
     setConnection(null);
     setOverview(null);
+    setMetrics(null);
     setProvidersOpen(false);
     setGroupTasks({});
     acceptedGroupTasks.current = {};
@@ -800,90 +862,102 @@ export function Dashboard() {
     [connection, requests],
   );
 
-  const selectMember = async (group: string, member: string) => {
-    if (!connection) return;
-    const result = await mutate(`select:${group}:${member}`, (signal) =>
-      apiFetch(connection, groupSelectPath(group), {
-        signal,
-        method: "PUT",
-        body: { member, retest_active: false },
-      }),
-    );
-    if (result) await loadOverview(true);
-  };
+  const selectMember = useCallback(
+    async (group: string, member: string) => {
+      if (!connection) return;
+      const result = await mutate(`select:${group}:${member}`, (signal) =>
+        apiFetch(connection, groupSelectPath(group), {
+          signal,
+          method: "PUT",
+          body: { member, retest_active: false },
+        }),
+      );
+      if (result) await loadGroups();
+    },
+    [connection, mutate, loadGroups],
+  );
 
-  const resumeAutomaticSelection = async (group: string) => {
-    if (!connection) return;
-    const result = await mutate(`auto:${group}`, (signal) =>
-      apiFetch(connection, groupSelectPath(group), {
-        signal,
-        method: "DELETE",
-        body: { retest_active: false },
-      }),
-    );
-    if (result) await loadOverview(true);
-  };
+  const resumeAutomaticSelection = useCallback(
+    async (group: string) => {
+      if (!connection) return;
+      const result = await mutate(`auto:${group}`, (signal) =>
+        apiFetch(connection, groupSelectPath(group), {
+          signal,
+          method: "DELETE",
+          body: { retest_active: false },
+        }),
+      );
+      if (result) await loadGroups();
+    },
+    [connection, mutate, loadGroups],
+  );
 
-  const testGroup = async (group: string, member?: string) => {
-    if (!connection) return;
-    const epoch = connectionEpoch.current;
-    const taskBody = { group, ...(member ? { member } : {}) };
-    const result = await mutate<GroupTestActionResponse>(
-      `test:${group}:${member ?? "*"}`,
-      async (signal) => {
-        try {
-          const task = await apiFetch<GroupTestTask>(connection, "/spike/group-tests", {
-            signal,
-            method: "POST",
-            body: taskBody,
-          });
-          return { mode: "async", task } satisfies GroupTestActionResponse;
-        } catch (startError) {
-          if (startError instanceof SpikeClientError && startError.status === 404) {
-            // Legacy cores expose only the synchronous probe endpoint.
-            const result = await apiFetch<{
-              ok: boolean;
-              results?: ProbeResult[];
-            }>(connection, "/spike/groups/test", {
+  const testGroup = useCallback(
+    async (group: string, member?: string) => {
+      if (!connection) return;
+      const epoch = connectionEpoch.current;
+      const taskBody = { group, ...(member ? { member } : {}) };
+      const result = await mutate<GroupTestActionResponse>(
+        `test:${group}:${member ?? "*"}`,
+        async (signal) => {
+          try {
+            const task = await apiFetch<GroupTestTask>(connection, "/spike/group-tests", {
               signal,
               method: "POST",
               body: taskBody,
-              timeoutMs: LEGACY_GROUP_TEST_TIMEOUT_MS,
             });
-            return {
-              mode: "legacy",
-              results: result.results ?? [],
-            } satisfies GroupTestActionResponse;
+            return { mode: "async", task } satisfies GroupTestActionResponse;
+          } catch (startError) {
+            if (startError instanceof SpikeClientError && startError.status === 404) {
+              // Legacy cores expose only the synchronous probe endpoint.
+              const result = await apiFetch<{
+                ok: boolean;
+                results?: ProbeResult[];
+              }>(connection, "/spike/groups/test", {
+                signal,
+                method: "POST",
+                body: taskBody,
+                timeoutMs: LEGACY_GROUP_TEST_TIMEOUT_MS,
+              });
+              return {
+                mode: "legacy",
+                results: result.results ?? [],
+              } satisfies GroupTestActionResponse;
+            }
+            throw startError;
           }
-          throw startError;
-        }
-      },
-    );
-    if (connectionEpoch.current !== epoch) return;
-    if (result?.mode === "async" && result.task) {
-      adoptGroupTaskNamespace(result.task.task_namespace);
-      recordGroupTask(result.task);
-      return;
-    }
-    if (result?.mode === "legacy" && result.results) {
-      setProbeResults((current) =>
-        fanOutProbeResults(current, group, result.results ?? [], member, groupsRef.current),
+        },
       );
-      await loadOverview(true);
-    }
-  };
+      if (connectionEpoch.current !== epoch) return;
+      if (result?.mode === "async" && result.task) {
+        adoptGroupTaskNamespace(result.task.task_namespace);
+        recordGroupTask(result.task);
+        return;
+      }
+      if (result?.mode === "legacy" && result.results) {
+        setProbeResults((current) =>
+          fanOutProbeResults(current, group, result.results ?? [], member, groupsRef.current),
+        );
+        await loadGroups();
+      }
+    },
+    [connection, mutate, adoptGroupTaskNamespace, recordGroupTask, loadGroups],
+  );
 
-  const cancelGroupTest = async (task: GroupTestTask) => {
-    if (!connection) return;
-    const epoch = connectionEpoch.current;
-    const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, (signal) =>
-      apiFetch<GroupTestTask>(connection, `/spike/group-tests/${task.id}`, {
-        signal,
-        method: "DELETE",
-      }),
-    );
-    if (result && connectionEpoch.current === epoch) recordGroupTask(result);
-  };
+  const cancelGroupTest = useCallback(
+    async (task: GroupTestTask) => {
+      if (!connection) return;
+      const epoch = connectionEpoch.current;
+      const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, (signal) =>
+        apiFetch<GroupTestTask>(connection, `/spike/group-tests/${task.id}`, {
+          signal,
+          method: "DELETE",
+        }),
+      );
+      if (result && connectionEpoch.current === epoch) recordGroupTask(result);
+    },
+    [connection, mutate, recordGroupTask],
+  );
 
   const killConnection = async (id: number) => {
     if (!connection) return;
@@ -1129,7 +1203,11 @@ export function Dashboard() {
           <OverviewView
             providersOpen={providersOpen}
             onProvidersOpenChange={setProvidersOpen}
-            overview={overview}
+            overview={{
+              ...overview,
+              metrics,
+              capabilities: { ...overview.capabilities, runtime_metrics: metrics !== null },
+            }}
             busy={busy}
             connection={connection}
             onSetOutboundMode={setOutboundMode}
