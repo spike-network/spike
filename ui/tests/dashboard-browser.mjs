@@ -12,6 +12,7 @@ try {
     viewport: { width: 1440, height: 1100 },
   });
   const page = await context.newPage();
+  page.setDefaultTimeout(10000);
   await page.clock.install();
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -33,6 +34,8 @@ try {
   let taskResponses = [];
   let bootNamespace;
   let operationalEvents = [];
+  let fixtureGroups = [];
+  let groupReads = 0;
   let logSequence = 100000;
   let logMessage = "old-process-log";
   const streamRequests = [];
@@ -69,7 +72,7 @@ try {
           },
         };
       case "/spike/groups":
-        return { revision: 1, groups: [] };
+        return { revision: 1, groups: fixtureGroups };
       case "/spike/connections":
         return { sequence: 0, live: [], recent: [] };
       case "/spike/events":
@@ -113,6 +116,7 @@ try {
   await page.route("http://*.example.test/**", async (route) => {
     const url = new URL(route.request().url());
     const instance = url.hostname.startsWith("a.") ? "a" : "b";
+    if (url.pathname === "/spike/groups") groupReads += 1;
     if (bootNamespace && url.pathname.endsWith("/stream")) {
       streamRequests.push(url);
       const after = Number(url.searchParams.get("after"));
@@ -377,9 +381,70 @@ try {
     "This action is not supported by this UI.",
   );
   assert.equal(await page.locator(".topbar h1").textContent(), "Operational events");
+  fixtureGroups = Array.from({ length: 12 }, (_, index) => ({
+    name: `Group ${String(index + 1).padStart(2, "0")}`,
+    kind: "select",
+    selected: "Member 1",
+    members: Array.from({ length: 12 }, (_, member) => `Member ${member + 1}`),
+    member_info: [],
+  }));
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await page.getByRole("button", { name: /Policy groups$/ }).click();
+  const group = page
+    .locator(".group-card")
+    .filter({ has: page.getByRole("heading", { name: "Group 12", exact: true }) });
+  const summary = group.locator(".group-summary");
+  const expandSelect = page.locator(".group-toolbar-controls select").nth(1);
+  const jump = page
+    .getByRole("navigation", { name: "Jump to policy group" })
+    .getByRole("button", { name: "Group 12 Member 1", exact: true });
+  await summary.waitFor();
+  await page.evaluate(() => {
+    window.fixtureScrolls = 0;
+    const scroll = window.scrollTo.bind(window);
+    window.scrollTo = (options, y) => {
+      window.fixtureScrolls += 1;
+      if (typeof options === "object") scroll({ ...options, behavior: "instant" });
+      else scroll(options, y);
+    };
+  });
+  for (const mode of ["smart", "collapse-all", "expand-all", "remember"]) {
+    await expandSelect.selectOption(mode);
+    await jump.click();
+    await page.clock.runFor(200);
+    assert.equal(await summary.getAttribute("aria-expanded"), "true", mode);
+    assert.equal(await expandSelect.inputValue(), "remember");
+    assert.equal(await group.locator(".group-body").isVisible(), true);
+    const top = (await group.boundingBox()).y;
+    const toolbar = await page.locator(".group-toolbar").boundingBox();
+    assert.ok(top >= toolbar.y + toolbar.height - 2, `jump target hidden by toolbar: ${mode}`);
+    assert.ok(top < 1100, `jump target not in viewport: ${mode}`);
+    await summary.click();
+    assert.equal(await summary.getAttribute("aria-expanded"), "false");
+    const reads = groupReads;
+    const scrolls = await page.evaluate(() => window.fixtureScrolls);
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await until(() => groupReads > reads);
+    await page.clock.runFor(200);
+    assert.equal(await summary.getAttribute("aria-expanded"), "false");
+    assert.equal(
+      await page.evaluate(() => window.fixtureScrolls),
+      scrolls,
+      "snapshot refresh must not repeat navigation",
+    );
+    await jump.click();
+    await page.clock.runFor(200);
+    assert.equal(await summary.getAttribute("aria-expanded"), "true");
+    await expandSelect.selectOption("collapse-all");
+    assert.equal(
+      await summary.getAttribute("aria-expanded"),
+      "false",
+      "explicit collapse-all wins after navigation",
+    );
+  }
   assert.deepEqual(errors, []);
   console.log(
-    "Dashboard request isolation, provider recovery, process-scoped log cursors, and event navigation passed",
+    "Dashboard request isolation, provider recovery, process-scoped log cursors, event navigation, and group navigation passed",
   );
 } finally {
   await browser?.close();

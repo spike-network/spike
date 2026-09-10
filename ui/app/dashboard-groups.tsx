@@ -179,10 +179,10 @@ export function GroupsView({
 
   const jumpToGroup = (name: string) => {
     setActiveJump(name);
-    // Fresh token: scroll/expand runs exactly once per click, never on poll.
-    // Event-handler timestamp; the purity rule flags Date.now() anywhere.
-    // eslint-disable-next-line react-hooks/purity
-    setFocusRequest({ name, token: Date.now() });
+    // Like a manual card toggle, an explicit jump overrides the default mode.
+    updateExpandMode("remember");
+    // A counter also distinguishes repeated clicks within the same clock tick.
+    setFocusRequest((current) => ({ name, token: (current?.token ?? 0) + 1 }));
   };
 
   return (
