@@ -21,6 +21,7 @@ const zhCN: Record<string, string> = {
   Info: "信息",
   Warning: "警告",
   "No operational events match this filter.": "没有匹配筛选条件的运行事件。",
+  "This action is not supported by this UI.": "此界面不支持该操作。",
   "Session pool metrics": "会话池指标",
   "Operational events": "运行事件",
   Events: "运行事件",

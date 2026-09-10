@@ -26,6 +26,8 @@ import {
 } from "./dashboard-model";
 
 export function OverviewView({
+  providersOpen,
+  onProvidersOpenChange,
   overview,
   busy,
   connection,
@@ -33,6 +35,8 @@ export function OverviewView({
   onRefreshProviders,
   onRuntimeChanged,
 }: {
+  providersOpen: boolean;
+  onProvidersOpenChange: (open: boolean) => void;
   overview: Overview;
   busy: string;
   connection: ConnectionConfig;
@@ -311,9 +315,7 @@ export function OverviewView({
       {overview.capabilities.provider_refresh && status.provider_refresh?.enabled && (
         <ProviderRefreshPanel
           refresh={status.provider_refresh}
-          busy={busy}
-          connection={connection}
-          onRefresh={onRefreshProviders}
+          onOpen={() => onProvidersOpenChange(true)}
         />
       )}
 
@@ -384,6 +386,14 @@ export function OverviewView({
         liveIds={new Set(connections.live.map((item) => item.id))}
         compact
       />
+      {providersOpen && (
+        <ExternalResourcesDialog
+          busy={busy}
+          connection={connection}
+          onClose={() => onProvidersOpenChange(false)}
+          onRefresh={onRefreshProviders}
+        />
+      )}
     </div>
   );
 }
@@ -478,16 +488,11 @@ function OutboundModePanel({
 
 function ProviderRefreshPanel({
   refresh,
-  busy,
-  connection,
-  onRefresh,
+  onOpen,
 }: {
   refresh: ProviderRefreshStatus;
-  busy: string;
-  connection: ConnectionConfig;
-  onRefresh: (id?: string) => Promise<ControlProviderRefreshTask | null>;
+  onOpen: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const total = refresh.policy_providers + refresh.ruleset_providers;
   return (
     <>
@@ -527,20 +532,12 @@ function ProviderRefreshPanel({
         </dl>
         <button
           className="button secondary"
-          onClick={() => setOpen(true)}
+          onClick={onOpen}
           disabled={total < 1 && !refresh.enabled}
         >
           External resources
         </button>
       </section>
-      {open && (
-        <ExternalResourcesDialog
-          busy={busy}
-          connection={connection}
-          onClose={() => setOpen(false)}
-          onRefresh={onRefresh}
-        />
-      )}
     </>
   );
 }

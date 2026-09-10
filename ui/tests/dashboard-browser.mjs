@@ -32,6 +32,7 @@ try {
   let taskReads = 0;
   let taskResponses = [];
   let bootNamespace;
+  let operationalEvents = [];
   let logSequence = 100000;
   let logMessage = "old-process-log";
   const streamRequests = [];
@@ -73,7 +74,11 @@ try {
         return { sequence: 0, live: [], recent: [] };
       case "/spike/events":
         if (bootNamespace)
-          return { event_namespace: bootNamespace, sequence: logSequence, events: [] };
+          return {
+            event_namespace: bootNamespace,
+            sequence: logSequence,
+            events: operationalEvents,
+          };
         return eventsEnabled
           ? {
               sequence: 7,
@@ -329,9 +334,52 @@ try {
     assert.equal(await page.locator(".log-line").count(), 1);
   }
   assert.ok(streamRequests.some((url) => url.searchParams.get("namespace") === "boot-a"));
+  const destinations = [
+    ["config", "Profile and modules"],
+    ["connections", "Connections"],
+    ["diagnostics", "Diagnostics"],
+    ["groups", "Policy groups"],
+    ["logs", "Runtime logs"],
+    ["overview", "Overview"],
+    ["providers", "Overview"],
+  ];
+  operationalEvents = [...destinations.map(([target]) => target), "unknown"].map(
+    (target, index) => ({
+      event_namespace: bootNamespace,
+      sequence: logSequence + index + 1,
+      occurred_at_unix_ms: 1,
+      kind: "fixture.action",
+      category: "runtime",
+      severity: "info",
+      summary: `Navigate to ${target}`,
+      action: { target, label: `Open ${target}` },
+      data: {},
+    }),
+  );
+  logSequence += operationalEvents.length;
+  for (const [target, heading] of destinations) {
+    await page.getByRole("button", { name: /Events$/ }).click();
+    await page.getByRole("button", { name: `Open ${target}`, exact: true }).click();
+    assert.equal(await page.locator(".topbar h1").textContent(), heading);
+    if (target === "providers") {
+      dialog = page.getByRole("dialog", { name: "External resources" });
+      await dialog.getByText("https://provider.example.test/list", { exact: true }).waitFor();
+      await dialog.getByRole("button", { name: "Done", exact: true }).click();
+      await page.getByRole("button", { name: "Refresh", exact: true }).click();
+      assert.equal(await page.getByRole("dialog").count(), 0);
+    }
+  }
+  await page.getByRole("button", { name: /Events$/ }).click();
+  const unknownAction = page.getByRole("button", { name: "Open unknown", exact: true });
+  assert.equal(await unknownAction.isDisabled(), true);
+  assert.equal(
+    await unknownAction.getAttribute("title"),
+    "This action is not supported by this UI.",
+  );
+  assert.equal(await page.locator(".topbar h1").textContent(), "Operational events");
   assert.deepEqual(errors, []);
   console.log(
-    "Dashboard request isolation, provider recovery, and process-scoped log cursors passed",
+    "Dashboard request isolation, provider recovery, process-scoped log cursors, and event navigation passed",
   );
 } finally {
   await browser?.close();

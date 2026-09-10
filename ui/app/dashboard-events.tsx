@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { type OperationalEvent, dateTime } from "./dashboard-model";
+import { eventDestination, type EventDestination } from "./event-navigation";
 
 export function EventsView({
   events,
   onNavigate,
 }: {
   events: OperationalEvent[];
-  onNavigate: (target: string) => void;
+  onNavigate: (destination: EventDestination) => void;
 }) {
   const [keyword, setKeyword] = useState("");
   const [severity, setSeverity] = useState("all");
@@ -52,24 +53,29 @@ export function EventsView({
           </select>
         </div>
         <div className="event-list">
-          {filtered.map((event) => (
-            <article className={`event-row ${event.severity}`} key={event.sequence}>
-              <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
-              <span>{event.category}</span>
-              <div>
-                <strong data-i18n-ignore>{event.summary || event.kind}</strong>
-                <small>{event.kind}</small>
-              </div>
-              {event.action && (
-                <button
-                  className="button secondary small"
-                  onClick={() => onNavigate(event.action!.target)}
-                >
-                  {event.action.label}
-                </button>
-              )}
-            </article>
-          ))}
+          {filtered.map((event) => {
+            const destination = eventDestination(event.action?.target);
+            return (
+              <article className={`event-row ${event.severity}`} key={event.sequence}>
+                <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
+                <span>{event.category}</span>
+                <div>
+                  <strong data-i18n-ignore>{event.summary || event.kind}</strong>
+                  <small>{event.kind}</small>
+                </div>
+                {event.action && (
+                  <button
+                    className="button secondary small"
+                    disabled={!destination}
+                    title={destination ? undefined : "This action is not supported by this UI."}
+                    onClick={() => destination && onNavigate(destination)}
+                  >
+                    {event.action.label}
+                  </button>
+                )}
+              </article>
+            );
+          })}
           {!filtered.length && (
             <div className="empty-log">No operational events match this filter.</div>
           )}

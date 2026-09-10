@@ -33,6 +33,7 @@ import { LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
 import { RequestScope } from "@/lib/request-scope";
 import { EventsView } from "./dashboard-events";
+import { type EventDestination } from "./event-navigation";
 import { LogsView } from "./dashboard-logs";
 import { ConnectionsView } from "./dashboard-connections";
 import { ConfigView } from "./dashboard-config";
@@ -63,6 +64,11 @@ export function Dashboard() {
   const [authError, setAuthError] = useState("");
   const [connection, setConnection] = useState<ConnectionConfig | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
+  const [providersOpen, setProvidersOpen] = useState(false);
+  const navigate = ({ tab: nextTab, panel }: EventDestination) => {
+    setTab(nextTab);
+    setProvidersOpen(panel === "providers");
+  };
   const [overview, setOverview] = useState<Overview | null>(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -660,6 +666,7 @@ export function Dashboard() {
     clearConnection();
     setConnection(null);
     setOverview(null);
+    setProvidersOpen(false);
     setGroupTasks({});
     acceptedGroupTasks.current = {};
     groupTaskNamespace.current = "";
@@ -916,43 +923,43 @@ export function Dashboard() {
             index="01"
             label="Overview"
             active={tab === "overview"}
-            onClick={() => setTab("overview")}
+            onClick={() => navigate({ tab: "overview" })}
           />
           <NavButton
             index="02"
             label="Policy groups"
             active={tab === "groups"}
-            onClick={() => setTab("groups")}
+            onClick={() => navigate({ tab: "groups" })}
           />
           <NavButton
             index="03"
             label="Connections"
             active={tab === "connections"}
-            onClick={() => setTab("connections")}
+            onClick={() => navigate({ tab: "connections" })}
           />
           <NavButton
             index="04"
             label="Diagnostics"
             active={tab === "diagnostics"}
-            onClick={() => setTab("diagnostics")}
+            onClick={() => navigate({ tab: "diagnostics" })}
           />
           <NavButton
             index="05"
             label="Config"
             active={tab === "config"}
-            onClick={() => setTab("config")}
+            onClick={() => navigate({ tab: "config" })}
           />
           <NavButton
             index="06"
             label="Events"
             active={tab === "events"}
-            onClick={() => setTab("events")}
+            onClick={() => navigate({ tab: "events" })}
           />
           <NavButton
             index="07"
             label="Runtime logs"
             active={tab === "logs"}
-            onClick={() => setTab("logs")}
+            onClick={() => navigate({ tab: "logs" })}
           />
         </nav>
         <div className="sidebar-foot">
@@ -1028,6 +1035,8 @@ export function Dashboard() {
           <EmptyState refreshing={refreshing} onRetry={() => void loadOverview()} />
         ) : tab === "overview" ? (
           <OverviewView
+            providersOpen={providersOpen}
+            onProvidersOpenChange={setProvidersOpen}
             overview={overview}
             busy={busy}
             connection={connection}
@@ -1061,7 +1070,7 @@ export function Dashboard() {
             onRuntimeChanged={() => loadOverview(true)}
           />
         ) : tab === "events" ? (
-          <EventsView events={events} onNavigate={(target) => setTab(target as Tab)} />
+          <EventsView events={events} onNavigate={navigate} />
         ) : (
           <LogsView
             logs={logs}
