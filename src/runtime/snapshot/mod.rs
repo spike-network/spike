@@ -59,6 +59,7 @@ pub(crate) struct SelectionWarning {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeStores {
+    /// Capture the identity at open time; a profile alias may later be retargeted.
     pub(super) profile: PathBuf,
     pub(super) selection: Arc<SelectionStore>,
     pub(super) group_runtime: Arc<GroupRuntimeStore>,
@@ -68,14 +69,9 @@ pub(crate) struct RuntimeStores {
 
 impl RuntimeStores {
     pub(crate) async fn is_profile(&self, profile: &Path) -> bool {
-        if self.profile == profile {
-            return true;
-        }
-        let (current, candidate) = tokio::join!(
-            tokio::fs::canonicalize(&self.profile),
-            tokio::fs::canonicalize(profile),
-        );
-        matches!((current, candidate), (Ok(current), Ok(candidate)) if current == candidate)
+        tokio::fs::canonicalize(profile)
+            .await
+            .is_ok_and(|candidate| self.profile == candidate)
     }
 
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
@@ -87,20 +83,23 @@ impl RuntimeStores {
     }
 
     async fn open_with_activity(profile: &Path, state_root: &Path, active: bool) -> Self {
+        let identity = tokio::fs::canonicalize(profile)
+            .await
+            .unwrap_or_else(|_| profile.to_path_buf());
         let (selection, group_runtime, fake_ip, device) = tokio::join!(
-            SelectionStore::open(profile, state_root),
-            GroupRuntimeStore::open(profile, state_root),
+            SelectionStore::open(&identity, state_root),
+            GroupRuntimeStore::open(&identity, state_root),
             async {
                 if active {
-                    FakeIpStore::open(profile, state_root).await
+                    FakeIpStore::open(&identity, state_root).await
                 } else {
-                    FakeIpStore::open_inactive(profile, state_root).await
+                    FakeIpStore::open_inactive(&identity, state_root).await
                 }
             },
-            DeviceStore::open(profile, state_root)
+            DeviceStore::open(&identity, state_root)
         );
         Self {
-            profile: profile.to_path_buf(),
+            profile: identity,
             selection,
             group_runtime,
             fake_ip,
@@ -144,9 +143,17 @@ async fn runtime_stores_match_canonical_profile_aliases() {
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     std::fs::write(&other, "[Rule]\nFINAL,DIRECT\n").unwrap();
     std::os::unix::fs::symlink(&profile, &alias).unwrap();
-    let stores = RuntimeStores::open(&profile, &root.join("state")).await;
+    let stores = RuntimeStores::open(&alias, &root.join("state")).await;
+    assert!(stores.is_profile(&profile).await);
     assert!(stores.is_profile(&alias).await);
     assert!(!stores.is_profile(&other).await);
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    assert!(!stores.is_profile(&alias).await);
+    assert!(stores.is_profile(&profile).await);
+    std::fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink(&other, &profile).unwrap();
+    assert!(!stores.is_profile(&profile).await);
     stores.fake_ip.prepare_retirement().await.commit();
     std::fs::remove_dir_all(root).unwrap();
 }

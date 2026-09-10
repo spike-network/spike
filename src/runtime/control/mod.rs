@@ -1862,7 +1862,8 @@ impl ControlPlane {
         let profile_path = self.active_profile_path();
         let current_stores = self.current_stores();
         let gateway_config = self.transparent.gateway_config();
-        let candidate_stores = if current_stores.is_profile(&profile_path).await {
+        let same_profile = current_stores.is_profile(&profile_path).await;
+        let candidate_stores = if same_profile {
             current_stores
         } else {
             Arc::new(
@@ -2020,9 +2021,11 @@ impl ControlPlane {
                 return Err(reload_activation_failure(error, rollback));
             }
         }
-        snap.engine
-            .inherit_compatible_group_state(&current.engine)
-            .await;
+        if same_profile {
+            snap.engine
+                .inherit_compatible_group_state(&current.engine)
+                .await;
+        }
         // Provider downloads are intentionally complete before taking this
         // short lock. Re-apply the latest persisted choices under the same
         // lock as the snapshot swap so a selection made while the candidate

@@ -199,6 +199,131 @@ fn response_json(response: reqwest::blocking::Response) -> Value {
     serde_json::from_reader(response).unwrap()
 }
 
+#[test]
+fn automatic_group_history_is_isolated_when_switching_profiles() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let profile = "[General]\nloglevel=error\n\
+                   [Proxy Group]\nAuto=url-test,REJECT,interval=3600\n\
+                   Chosen=select,DIRECT,REJECT\n[Rule]\nFINAL,DIRECT\n";
+    for name in ["history-a", "history-b"] {
+        std::fs::write(runtime.dir.join(format!("{name}.conf")), profile).unwrap();
+    }
+    let post = |path: &str, body: Value| {
+        response_json(
+            post_json(&client, format!("{}{path}", runtime.base_url), body)
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap(),
+        )
+    };
+    let groups = || {
+        response_json(
+            client
+                .get(format!("{}/spike/groups", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap(),
+        )
+    };
+    let group = |groups: Value, name: &str| {
+        groups["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        post(
+            "/spike/profiles/switch",
+            serde_json::json!({"name":"history-a"})
+        )["ok"],
+        true
+    );
+    let tested = post("/spike/groups/test", serde_json::json!({"group":"Auto"}));
+    assert_eq!(tested["results"][0]["ok"], false);
+    let observed = group(groups(), "Auto")["member_info"][0].clone();
+    assert_eq!(observed["last_test_ok"], false);
+    assert!(observed["last_test_at_unix_ms"].is_number());
+    assert_eq!(
+        post(
+            "/spike/select",
+            serde_json::json!({"group":"Chosen", "member":"REJECT"})
+        )["ok"],
+        true
+    );
+    assert_eq!(post("/spike/reload", serde_json::json!({}))["ok"], true);
+    assert_eq!(group(groups(), "Auto")["member_info"][0], observed);
+    assert_eq!(group(groups(), "Chosen")["selected"], "REJECT");
+
+    assert_eq!(
+        post(
+            "/spike/profiles/switch",
+            serde_json::json!({"name":"history-b"})
+        )["ok"],
+        true
+    );
+    assert!(group(groups(), "Auto")["member_info"][0]["last_test_ok"].is_null());
+    assert_eq!(group(groups(), "Chosen")["selected"], "DIRECT");
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            post(
+                "/spike/profiles/switch",
+                serde_json::json!({"name":"history-a"})
+            )["ok"],
+            true
+        );
+        assert_eq!(group(groups(), "Chosen")["selected"], "REJECT");
+        post("/spike/groups/test", serde_json::json!({"group":"Auto"}));
+        let observed = group(groups(), "Auto")["member_info"][0].clone();
+        std::os::unix::fs::symlink(
+            runtime.dir.join("history-a.conf"),
+            runtime.dir.join("history-alias.conf"),
+        )
+        .unwrap();
+        assert_eq!(
+            post(
+                "/spike/profiles/switch",
+                serde_json::json!({"name":"history-alias"})
+            )["ok"],
+            true
+        );
+        assert_eq!(group(groups(), "Auto")["member_info"][0], observed);
+        assert_eq!(group(groups(), "Chosen")["selected"], "REJECT");
+        std::fs::remove_file(runtime.dir.join("history-alias.conf")).unwrap();
+        std::os::unix::fs::symlink(
+            runtime.dir.join("history-b.conf"),
+            runtime.dir.join("history-alias.conf"),
+        )
+        .unwrap();
+        assert_eq!(post("/spike/reload", serde_json::json!({}))["ok"], true);
+        assert!(group(groups(), "Auto")["member_info"][0]["last_test_ok"].is_null());
+        assert_eq!(group(groups(), "Chosen")["selected"], "DIRECT");
+    }
+
+    assert_eq!(
+        post(
+            "/spike/profiles/switch",
+            serde_json::json!({"name":"history-b"})
+        )["ok"],
+        true
+    );
+    assert!(group(groups(), "Auto")["member_info"][0]["last_test_ok"].is_null());
+    assert_eq!(group(groups(), "Chosen")["selected"], "DIRECT");
+}
+
 fn post_json(client: &Client, url: String, body: Value) -> reqwest::blocking::RequestBuilder {
     client
         .post(url)
