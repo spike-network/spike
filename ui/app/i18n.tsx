@@ -52,6 +52,12 @@ const zhCN: Record<string, string> = {
   "{policies} policy · {rulesets} ruleset": "{policies} 个策略资源 · {rulesets} 个规则集",
   " · last {result}": " · 上次结果 {result}",
   "Refresh task #{id}: {status}": "刷新任务 #{id}：{status}",
+  "Refresh task is no longer available. Check provider status.":
+    "刷新任务已不存在，请检查资源状态。",
+  "Unable to query refresh task. Retrying; the task may still be running.":
+    "暂时无法查询刷新任务，正在重试；任务可能仍在运行。",
+  "Check status": "检查状态",
+  "Provider refresh failed": "资源刷新失败",
   Appearance: "外观",
   System: "跟随系统",
   Light: "浅色",

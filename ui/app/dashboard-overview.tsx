@@ -8,6 +8,7 @@ import {
   type ControlProviders,
   type Overview,
   type ProviderRefreshStatus,
+  SpikeClientError,
   apiFetch,
 } from "@/lib/spike-api";
 import { ConnectionTable } from "./dashboard-connections";
@@ -571,6 +572,8 @@ function ExternalResourcesDialog({
     }
   });
   const [task, setTask] = useState<ControlProviderRefreshTask | null>(null);
+  const [taskError, setTaskError] = useState("");
+  const [retry, setRetry] = useState(0);
   // Force relative-time labels to recompute after a successful update.
   const [clock, setClock] = useState(0);
 
@@ -599,37 +602,72 @@ function ExternalResourcesDialog({
     if (taskId == null) return;
     let cancelled = false;
     let timer = 0;
+    let failures = 0;
+    const controller = new AbortController();
+    const forgetTask = () => {
+      try {
+        window.localStorage.removeItem(taskStorageKey);
+      } catch {
+        // Storage can be unavailable; in-page task tracking still works.
+      }
+      setTaskId(null);
+    };
     const pollTask = async () => {
       try {
         const next = await apiFetch<ControlProviderRefreshTask>(
           connection,
           `/spike/provider-refreshes/${taskId}`,
+          { signal: controller.signal },
         );
         if (cancelled) return;
+        failures = 0;
+        setTaskError("");
         setTask(next);
         setRefreshing(next.status === "running");
         if (next.status === "running") {
           timer = window.setTimeout(pollTask, 800);
           return;
         }
-        window.localStorage.removeItem(taskStorageKey);
-        setTaskId(null);
-        if (next.status === "failed") setError(next.error ?? "Provider refresh failed");
+        forgetTask();
+        if (next.status === "failed") setTaskError(next.error ?? "Provider refresh failed");
         await loadProviders();
       } catch (err) {
         if (cancelled) return;
-        window.localStorage.removeItem(taskStorageKey);
-        setTaskId(null);
-        setRefreshing(false);
-        setError(err instanceof Error ? err.message : "Provider task failed");
+        if (err instanceof SpikeClientError && err.status === 404) {
+          forgetTask();
+          setTask(null);
+          setRefreshing(false);
+          setTaskError("Refresh task is no longer available. Check provider status.");
+          await loadProviders();
+          return;
+        }
+        setTaskError("Unable to query refresh task. Retrying; the task may still be running.");
+        failures += 1;
+        timer = window.setTimeout(pollTask, Math.min(800 * 2 ** Math.min(failures, 4), 10000));
       }
     };
     void pollTask();
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [connection, loadProviders, taskId, taskStorageKey]);
+  }, [connection, loadProviders, taskId, taskStorageKey, retry]);
+
+  useEffect(() => {
+    if (taskId != null || !refreshing) return;
+    let cancelled = false;
+    let timer = 0;
+    const synchronize = async () => {
+      await loadProviders();
+      if (!cancelled) timer = window.setTimeout(synchronize, 1500);
+    };
+    timer = window.setTimeout(synchronize, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [loadProviders, refreshing, taskId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -649,17 +687,26 @@ function ExternalResourcesDialog({
     try {
       const started = await onRefresh(id);
       if (!started) return;
+      setTaskError("");
       setTask(started);
       setTaskId(started.id);
       setRefreshing(true);
-      window.localStorage.setItem(taskStorageKey, String(started.id));
+      try {
+        window.localStorage.setItem(taskStorageKey, String(started.id));
+      } catch {
+        // The accepted task remains tracked until this dialog is closed.
+      }
     } finally {
       setRowBusy("");
     }
   };
 
   const refreshingAll =
-    busy === "refresh-providers" || refreshing || task?.status === "running" || rowBusy === "*";
+    busy === "refresh-providers" ||
+    taskId != null ||
+    refreshing ||
+    task?.status === "running" ||
+    rowBusy === "*";
   // Touch so relative "Last updated" strings recompute after Update.
   void clock;
 
@@ -685,6 +732,21 @@ function ExternalResourcesDialog({
         </header>
 
         <div className="external-resources-table-wrap">
+          {taskError && (
+            <p className="form-error" role="status">
+              <Message text={taskError} values={{}} />{" "}
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => {
+                  if (taskId != null) setRetry((value) => value + 1);
+                  else void loadProviders();
+                }}
+              >
+                Check status
+              </button>
+            </p>
+          )}
           {task && (
             <p className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}>
               <Message

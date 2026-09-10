@@ -27,6 +27,10 @@ try {
   let heldMutation;
   let eventsEnabled = false;
   let heldEvents;
+  let taskId = 0;
+  let taskRunning = false;
+  let taskReads = 0;
+  let taskResponses = [];
   const payloads = (instance, path) => {
     switch (path) {
       case "/spike/status":
@@ -39,6 +43,16 @@ try {
           rules: 1,
           geoip_loaded: false,
           dns_servers: [],
+          provider_refresh: {
+            enabled: true,
+            policy_providers: 1,
+            ruleset_providers: 0,
+            refreshing: taskRunning,
+            attempts_total: 0,
+            successes_total: 0,
+            failures_total: 0,
+            consecutive_failures: 0,
+          },
         };
       case "/spike/groups":
         return { revision: 1, groups: [] };
@@ -75,6 +89,50 @@ try {
   await page.route("http://*.example.test/**", async (route) => {
     const url = new URL(route.request().url());
     const instance = url.hostname.startsWith("a.") ? "a" : "b";
+    if (url.pathname === "/spike/providers") {
+      await reply(route, {
+        refreshing: taskRunning,
+        providers: [
+          {
+            id: "mock-provider",
+            type: "policy-group",
+            source: "https://provider.example.test/list",
+            source_kind: "remote",
+            status: taskRunning ? "refreshing" : "ready",
+            last_updated_unix: 1,
+          },
+        ],
+      });
+      return;
+    }
+    if (url.pathname === "/spike/provider-refreshes") {
+      taskId += 1;
+      taskRunning = true;
+      await reply(route, {
+        schema_version: 1,
+        id: taskId,
+        status: "running",
+        started_at_unix_ms: 1,
+      });
+      return;
+    }
+    if (url.pathname.startsWith("/spike/provider-refreshes/")) {
+      taskReads += 1;
+      const result = taskResponses.shift() ?? "succeeded";
+      if (result === "network") await route.abort("connectionreset");
+      else if (typeof result === "number")
+        await reply(route, { error: "fixture query failure" }, result);
+      else {
+        taskRunning = result === "running";
+        await reply(route, {
+          schema_version: 1,
+          id: taskId,
+          status: result,
+          started_at_unix_ms: 1,
+        });
+      }
+      return;
+    }
     if (
       instance === "b" &&
       url.pathname === "/spike/events" &&
@@ -148,8 +206,77 @@ try {
   await until(() => heldEvents);
   assert.equal(await page.getByText("A retained event", { exact: true }).count(), 0);
   await heldEvents();
+  await page.getByRole("button", { name: /Overview$/ }).click();
+  await page.getByRole("button", { name: "External resources", exact: true }).click();
+  let dialog = page.getByRole("dialog", { name: "External resources" });
+  taskResponses = ["running", 503, "succeeded"];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await until(() => taskReads === 1);
+  await page.clock.fastForward(801);
+  await dialog
+    .getByText("Unable to query refresh task. Retrying; the task may still be running.", {
+      exact: true,
+    })
+    .waitFor();
+  const storedTask = () =>
+    page.evaluate(() =>
+      localStorage.getItem("spike.eui.provider-refresh-task:http://b.example.test"),
+    );
+  assert.equal(await storedTask(), "1");
+  assert.equal(
+    await dialog.getByRole("button", { name: "Updating…", exact: true }).isEnabled(),
+    false,
+  );
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("button", { name: "External resources", exact: true }).click();
+  dialog = page.getByRole("dialog", { name: "External resources" });
+  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
+  assert.equal(await storedTask(), null);
+
+  taskResponses = ["network", 503, 503, "succeeded"];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await until(() => taskReads === 4);
+  for (const [expectedReads, delay] of [
+    [5, 1601],
+    [6, 3201],
+    [7, 6401],
+  ]) {
+    await dialog.getByRole("button", { name: "Check status", exact: true }).waitFor();
+    assert.equal(await storedTask(), "2");
+    await page.waitForTimeout(30);
+    await page.clock.fastForward(delay);
+    await until(() => taskReads === expectedReads);
+  }
+  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
+  assert.equal(await storedTask(), null);
+
+  taskResponses = [404];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await dialog
+    .getByText("Refresh task is no longer available. Check provider status.", { exact: true })
+    .waitFor();
+  assert.equal(await storedTask(), null);
+  // A missing task can coexist with other provider work: watchdog state must
+  // converge when that work finishes, without retaining the old running task.
+  taskRunning = false;
+  await page.clock.fastForward(1501);
+  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
+  assert.equal(
+    await dialog.getByRole("button", { name: "Update all", exact: true }).isEnabled(),
+    true,
+  );
+  await dialog.getByRole("button", { name: "Check status", exact: true }).click();
+  taskResponses = ["failed"];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await dialog.getByText("Provider refresh failed", { exact: true }).waitFor();
+  assert.equal(await storedTask(), null);
+  assert.equal(
+    await dialog.getByRole("button", { name: "Update all", exact: true }).isEnabled(),
+    true,
+  );
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
   assert.deepEqual(errors, []);
-  console.log("Dashboard delayed response, instance switch, and mutation isolation passed");
+  console.log("Dashboard request isolation and provider task recovery passed");
 } finally {
   await browser?.close();
   await server.close();
