@@ -11,7 +11,9 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "typecheck": "tsc --noEmit",
-    "contract:check": "node --test tests/*.test.mjs"
+    "contract:check": "node --test tests/*.test.mjs",
+    "browser:check": "node tests/dashboard-browser.mjs",
+    "browser:setup": "playwright install chromium"
   },
   "dependencies": {
     "react": "19.2.8",
@@ -25,6 +27,7 @@
     "@vitejs/plugin-react": "6.0.5",
     "oxfmt": "0.65.0",
     "oxlint": "1.80.0",
+    "playwright": "1.63.0",
     "tailwindcss": "4.3.3",
     "typescript": "7.0.2",
     "vite": "8.2.1"

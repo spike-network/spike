@@ -770,26 +770,33 @@ export function isLogEntry(value: unknown): value is ControlLogEntry {
 // Overview aggregation + capability probing
 // ---------------------------------------------------------------------------
 
-async function optionalProbe<T>(config: ConnectionConfig, path: string): Promise<T | null> {
+async function optionalProbe<T>(
+  config: ConnectionConfig,
+  path: string,
+  signal?: AbortSignal,
+): Promise<T | null> {
   try {
-    return await apiFetch<T>(config, path);
+    return await apiFetch<T>(config, path, { signal });
   } catch {
     return null;
   }
 }
 
-export async function loadOverview(config: ConnectionConfig): Promise<Overview> {
+export async function loadOverview(
+  config: ConnectionConfig,
+  signal?: AbortSignal,
+): Promise<Overview> {
   const [status, groups, connections, logs, events, groupTests, metrics, outbound, policies] =
     await Promise.all([
-      apiFetch<StatusResponse>(config, "/spike/status"),
-      apiFetch<GroupsResponse>(config, "/spike/groups"),
-      apiFetch<ConnectionsResponse>(config, "/spike/connections"),
-      optionalProbe<ControlLogs>(config, "/spike/logs?limit=1"),
-      optionalProbe<ControlEvents>(config, "/spike/events?limit=1"),
-      optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1"),
-      optionalProbe<ControlMetrics>(config, "/spike/metrics.json"),
-      optionalProbe<ControlOutbound>(config, "/spike/outbound"),
-      optionalProbe<ControlPolicies>(config, "/spike/policies"),
+      apiFetch<StatusResponse>(config, "/spike/status", { signal }),
+      apiFetch<GroupsResponse>(config, "/spike/groups", { signal }),
+      apiFetch<ConnectionsResponse>(config, "/spike/connections", { signal }),
+      optionalProbe<ControlLogs>(config, "/spike/logs?limit=1", signal),
+      optionalProbe<ControlEvents>(config, "/spike/events?limit=1", signal),
+      optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1", signal),
+      optionalProbe<ControlMetrics>(config, "/spike/metrics.json", signal),
+      optionalProbe<ControlOutbound>(config, "/spike/outbound", signal),
+      optionalProbe<ControlPolicies>(config, "/spike/policies", signal),
     ]);
   return {
     fetched_at: new Date().toISOString(),

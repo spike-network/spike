@@ -31,6 +31,7 @@ import {
 } from "@/lib/spike-api";
 import { LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
+import { RequestScope } from "@/lib/request-scope";
 import { EventsView } from "./dashboard-events";
 import { LogsView } from "./dashboard-logs";
 import { ConnectionsView } from "./dashboard-connections";
@@ -71,6 +72,7 @@ export function Dashboard() {
   const acceptedGroupTasks = useRef<Record<string, GroupTestTask>>({});
   const groupTaskNamespace = useRef("");
   const connectionEpoch = useRef(0);
+  const [requests] = useState(() => new RequestScope<ConnectionConfig>());
   /** Latest group membership passed to the legacy result adapter. */
   const groupsRef = useRef<Group[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -84,33 +86,41 @@ export function Dashboard() {
   const refreshTimer = useRef<number | null>(null);
 
   /** Handshake `GET /spike/status`; persists the connection only after success. */
-  const connectWith = useCallback(async (candidate: ConnectionConfig) => {
-    const epoch = ++connectionEpoch.current;
-    try {
-      await apiFetch<StatusResponse>(candidate, "/spike/status");
-      if (connectionEpoch.current !== epoch) return;
-      saveConnection(candidate);
-      setConnection(candidate);
-      setPhase("connected");
-    } catch (connectError) {
-      if (connectionEpoch.current !== epoch) return;
-      setAuthError(
-        connectError instanceof SpikeClientError && connectError.kind === "unauthorized"
-          ? "spike rejected the connection secret (HTTP 401)"
-          : connectError instanceof Error
-            ? connectError.message
-            : "Unable to connect to spike",
-      );
-      setPhase("setup");
-    }
-  }, []);
+  const connectWith = useCallback(
+    async (candidate: ConnectionConfig) => {
+      const epoch = ++connectionEpoch.current;
+      requests.replace(candidate);
+      const ticket = requests.capture(candidate)!;
+      try {
+        await apiFetch<StatusResponse>(candidate, "/spike/status", { signal: ticket.signal });
+        if (connectionEpoch.current !== epoch) return;
+        saveConnection(candidate);
+        setConnection(candidate);
+        setPhase("connected");
+      } catch (connectError) {
+        if (connectionEpoch.current !== epoch) return;
+        setAuthError(
+          connectError instanceof SpikeClientError && connectError.kind === "unauthorized"
+            ? "spike rejected the connection secret (HTTP 401)"
+            : connectError instanceof Error
+              ? connectError.message
+              : "Unable to connect to spike",
+        );
+        setPhase("setup");
+      }
+    },
+    [requests],
+  );
 
   const loadOverview = useCallback(
     async (quiet = false) => {
       if (!connection) return;
+      const ticket = requests.capture(connection, "overview");
+      if (!ticket) return;
       if (!quiet) setRefreshing(true);
       try {
-        const payload = await loadOverviewFromApi(connection);
+        const payload = await loadOverviewFromApi(connection, ticket.signal);
+        if (!ticket.current()) return;
         if (payload.observability.event_sequence !== null) {
           eventSequence.current = Math.max(
             eventSequence.current,
@@ -121,19 +131,25 @@ export function Dashboard() {
         setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
         setError("");
       } catch (loadError) {
+        if (!ticket.current()) return;
         setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
       } finally {
-        setRefreshing(false);
+        if (ticket.current()) setRefreshing(false);
       }
     },
-    [connection],
+    [connection, requests],
   );
 
   const loadLogs = useCallback(
     async (merge = false): Promise<ControlLogs | null> => {
       if (!connection) return null;
+      const ticket = requests.capture(connection, "logs");
+      if (!ticket) return null;
       try {
-        const payload = await apiFetch<ControlLogs>(connection, "/spike/logs?after=0&limit=500");
+        const payload = await apiFetch<ControlLogs>(connection, "/spike/logs?after=0&limit=500", {
+          signal: ticket.signal,
+        });
+        if (!ticket.current()) return null;
         logSequence.current = Math.max(
           logSequence.current,
           payload.next_sequence ?? payload.sequence,
@@ -151,6 +167,7 @@ export function Dashboard() {
         });
         return payload;
       } catch (logError) {
+        if (!ticket.current()) return null;
         if (logError instanceof SpikeClientError && logError.status === 404) {
           // Legacy core without the runtime log API: the Logs view shows the
           // capability note and an empty list instead of an error banner.
@@ -165,13 +182,18 @@ export function Dashboard() {
         return null;
       }
     },
-    [connection],
+    [connection, requests],
   );
 
   const loadEvents = useCallback(async (): Promise<ControlEvents | null> => {
     if (!connection) return null;
+    const ticket = requests.capture(connection, "events");
+    if (!ticket) return null;
     try {
-      const payload = await apiFetch<ControlEvents>(connection, "/spike/events?after=0&limit=500");
+      const payload = await apiFetch<ControlEvents>(connection, "/spike/events?after=0&limit=500", {
+        signal: ticket.signal,
+      });
+      if (!ticket.current()) return null;
       eventSequence.current = Math.max(
         eventSequence.current,
         payload.next_sequence ?? payload.sequence,
@@ -179,10 +201,11 @@ export function Dashboard() {
       setEvents(payload.events.filter((event) => event.kind !== "log").reverse());
       return payload;
     } catch (eventError) {
+      if (!ticket.current()) return null;
       setError(eventError instanceof Error ? eventError.message : "Unable to load events");
       return null;
     }
-  }, [connection]);
+  }, [connection, requests]);
 
   const addOperationalEvent = useCallback((event: OperationalEvent) => {
     if (event.kind === "log") return;
@@ -270,10 +293,14 @@ export function Dashboard() {
   // before a runtime reload swapped the policy engine.
   useEffect(() => {
     if (phase !== "connected" || !connection) return;
+    const ticket = requests.capture(connection);
+    if (!ticket) return;
     let cancelled = false;
-    void apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100")
+    void apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100", {
+      signal: ticket.signal,
+    })
       .then((response) => {
-        if (cancelled) return;
+        if (cancelled || !ticket.current()) return;
         adoptGroupTaskNamespace(response.task_namespace);
         const tasks = [...(response.tasks ?? []), ...(response.active_tasks ?? [])];
         const unique = Array.from(new Map(tasks.map((task) => [task.id, task])).values());
@@ -288,7 +315,7 @@ export function Dashboard() {
     return () => {
       cancelled = true;
     };
-  }, [phase, connection, recordGroupTask, adoptGroupTaskNamespace]);
+  }, [phase, connection, recordGroupTask, adoptGroupTaskNamespace, requests]);
 
   // Boot: read the stored connection (client-only, after SSR for
   // deterministic HTML) and handshake when one exists.
@@ -328,9 +355,13 @@ export function Dashboard() {
     if (phase !== "connected" || !connection) return;
     let cancelled = false;
     const tick = async () => {
+      const ticket = requests.capture(connection, "metrics");
+      if (!ticket) return;
       try {
-        const metrics = await apiFetch<ControlMetrics>(connection, "/spike/metrics.json");
-        if (cancelled) return;
+        const metrics = await apiFetch<ControlMetrics>(connection, "/spike/metrics.json", {
+          signal: ticket.signal,
+        });
+        if (cancelled || !ticket.current()) return;
         setOverview((current) => (current ? { ...current, metrics } : current));
       } catch {
         // Keep the last snapshot; the next tick retries.
@@ -342,30 +373,34 @@ export function Dashboard() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [phase, connection]);
+  }, [phase, connection, requests]);
 
   useEffect(() => {
     if (phase !== "connected" || !connection || tab !== "logs") return;
+    const ticket = requests.capture(connection);
+    if (!ticket) return;
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, ticket.signal]);
     let fallbackTimer: number | undefined;
     const initial = window.setTimeout(() => {
       void (async () => {
         const snapshot = await loadLogs();
-        if (!snapshot || controller.signal.aborted) return;
+        if (!snapshot || signal.aborted) return;
         if (!overview?.capabilities.runtime_log_stream) {
           setLogStreamState("fallback");
           fallbackTimer = window.setInterval(() => void loadLogs(), 3000);
           return;
         }
 
-        while (!controller.signal.aborted) {
+        while (!signal.aborted) {
           try {
             setLogStreamState("live");
             await consumeSse(
               connection,
               `/spike/logs/stream?after=${logSequence.current}`,
-              controller.signal,
+              signal,
               (message) => {
+                if (signal.aborted) return;
                 if (message.event === "log" && isLogEntry(message.data)) {
                   addRuntimeLog(message.data);
                 } else if (message.event === "gap") {
@@ -374,14 +409,14 @@ export function Dashboard() {
               },
             );
           } catch (streamError) {
-            if (!controller.signal.aborted) {
+            if (!signal.aborted) {
               if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
                 setError(streamError.message);
               }
               setLogStreamState("reconnecting");
             }
           }
-          if (!controller.signal.aborted) await reconnectDelay(controller.signal);
+          if (!signal.aborted) await reconnectDelay(signal);
         }
       })();
     }, 0);
@@ -390,21 +425,33 @@ export function Dashboard() {
       if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer);
       controller.abort();
     };
-  }, [phase, connection, tab, loadLogs, addRuntimeLog, overview?.capabilities.runtime_log_stream]);
+  }, [
+    phase,
+    connection,
+    tab,
+    loadLogs,
+    addRuntimeLog,
+    overview?.capabilities.runtime_log_stream,
+    requests,
+  ]);
 
   useEffect(() => {
     if (phase !== "connected" || !connection || !overview?.capabilities.runtime_event_stream)
       return;
+    const ticket = requests.capture(connection);
+    if (!ticket) return;
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, ticket.signal]);
     const initial = window.setTimeout(() => {
       void (async () => {
-        while (!controller.signal.aborted) {
+        while (!signal.aborted) {
           try {
             await consumeSse(
               connection,
               `/spike/events/stream?after=${eventSequence.current}`,
-              controller.signal,
+              signal,
               (message) => {
+                if (signal.aborted) return;
                 if (message.id !== undefined) {
                   eventSequence.current = Math.max(eventSequence.current, message.id);
                 }
@@ -413,12 +460,13 @@ export function Dashboard() {
               },
             );
           } catch (streamError) {
+            if (signal.aborted) return;
             if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
               setError(streamError.message);
             }
             // Periodic snapshots remain the watchdog while the stream reconnects.
           }
-          if (!controller.signal.aborted) await reconnectDelay(controller.signal);
+          if (!signal.aborted) await reconnectDelay(signal);
         }
       })();
     }, 0);
@@ -432,10 +480,13 @@ export function Dashboard() {
     overview?.capabilities.runtime_event_stream,
     scheduleRuntimeRefresh,
     addOperationalEvent,
+    requests,
   ]);
 
   useEffect(() => {
     if (phase !== "connected" || !connection || !activeGroupTaskKey) return;
+    const ticket = requests.capture(connection);
+    if (!ticket) return;
     const ids = activeGroupTaskIds;
     let stopped = false;
     let timer: number | undefined;
@@ -444,12 +495,19 @@ export function Dashboard() {
       await Promise.all(
         ids.map(async (id) => {
           try {
-            const task = await apiFetch<GroupTestTask>(connection, `/spike/group-tests/${id}`);
-            if (!stopped && recordGroupTask(task) && isTerminalGroupTest(task.status)) {
+            const task = await apiFetch<GroupTestTask>(connection, `/spike/group-tests/${id}`, {
+              signal: ticket.signal,
+            });
+            if (
+              !stopped &&
+              ticket.current() &&
+              recordGroupTask(task) &&
+              isTerminalGroupTest(task.status)
+            ) {
               await loadOverview(true);
             }
           } catch (pollError) {
-            if (!stopped) {
+            if (!stopped && ticket.current()) {
               if (pollError instanceof SpikeClientError && pollError.status === 404) {
                 // Task evicted from the core; drop it silently.
                 setGroupTasks((current) => {
@@ -468,7 +526,7 @@ export function Dashboard() {
           }
         }),
       );
-      if (!stopped) timer = window.setTimeout(() => void poll(), 700);
+      if (!stopped && ticket.current()) timer = window.setTimeout(() => void poll(), 700);
     };
 
     timer = window.setTimeout(() => void poll(), 350);
@@ -476,13 +534,22 @@ export function Dashboard() {
       stopped = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [phase, connection, activeGroupTaskKey, activeGroupTaskIds, recordGroupTask, loadOverview]);
+  }, [
+    phase,
+    connection,
+    activeGroupTaskKey,
+    activeGroupTaskIds,
+    recordGroupTask,
+    loadOverview,
+    requests,
+  ]);
 
   useEffect(
     () => () => {
       if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+      requests.replace(null);
     },
-    [],
+    [requests],
   );
 
   const connect = async (event: FormEvent) => {
@@ -501,6 +568,9 @@ export function Dashboard() {
 
   const disconnect = () => {
     connectionEpoch.current += 1;
+    requests.replace(null);
+    if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = null;
     clearConnection();
     setConnection(null);
     setOverview(null);
@@ -509,6 +579,10 @@ export function Dashboard() {
     groupTaskNamespace.current = "";
     setProbeResults({});
     setLogs([]);
+    setEvents([]);
+    setError("");
+    setBusy("");
+    setRefreshing(false);
     setLogStreamState("idle");
     logSequence.current = 0;
     clearedLogSequence.current = 0;
@@ -517,23 +591,34 @@ export function Dashboard() {
   };
 
   /** Keep the setBusy/setError feel of the old BFF `action` helper. */
-  const mutate = useCallback(async <T,>(key: string, run: () => Promise<T>): Promise<T | null> => {
-    setBusy(key);
-    setError("");
-    try {
-      return await run();
-    } catch (mutateError) {
-      setError(mutateError instanceof Error ? mutateError.message : "Operation failed");
-      return null;
-    } finally {
-      setBusy("");
-    }
-  }, []);
+  const mutate = useCallback(
+    async <T,>(key: string, run: (signal: AbortSignal) => Promise<T>): Promise<T | null> => {
+      if (!connection) return null;
+      const ticket = requests.capture(connection);
+      if (!ticket) return null;
+      const busyTicket = requests.capture(connection, "busy")!;
+      setBusy(key);
+      setError("");
+      try {
+        const result = await run(ticket.signal);
+        return ticket.current() ? result : null;
+      } catch (mutateError) {
+        if (!ticket.current()) return null;
+        if (busyTicket.current())
+          setError(mutateError instanceof Error ? mutateError.message : "Operation failed");
+        return null;
+      } finally {
+        if (busyTicket.current()) setBusy("");
+      }
+    },
+    [connection, requests],
+  );
 
   const selectMember = async (group: string, member: string) => {
     if (!connection) return;
-    const result = await mutate(`select:${group}:${member}`, () =>
+    const result = await mutate(`select:${group}:${member}`, (signal) =>
       apiFetch(connection, groupSelectPath(group), {
+        signal,
         method: "PUT",
         body: { member, retest_active: false },
       }),
@@ -543,8 +628,9 @@ export function Dashboard() {
 
   const resumeAutomaticSelection = async (group: string) => {
     if (!connection) return;
-    const result = await mutate(`auto:${group}`, () =>
+    const result = await mutate(`auto:${group}`, (signal) =>
       apiFetch(connection, groupSelectPath(group), {
+        signal,
         method: "DELETE",
         body: { retest_active: false },
       }),
@@ -558,9 +644,10 @@ export function Dashboard() {
     const taskBody = { group, ...(member ? { member } : {}) };
     const result = await mutate<GroupTestActionResponse>(
       `test:${group}:${member ?? "*"}`,
-      async () => {
+      async (signal) => {
         try {
           const task = await apiFetch<GroupTestTask>(connection, "/spike/group-tests", {
+            signal,
             method: "POST",
             body: taskBody,
           });
@@ -572,6 +659,7 @@ export function Dashboard() {
               ok: boolean;
               results?: ProbeResult[];
             }>(connection, "/spike/groups/test", {
+              signal,
               method: "POST",
               body: taskBody,
               timeoutMs: LEGACY_GROUP_TEST_TIMEOUT_MS,
@@ -602,8 +690,9 @@ export function Dashboard() {
   const cancelGroupTest = async (task: GroupTestTask) => {
     if (!connection) return;
     const epoch = connectionEpoch.current;
-    const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, () =>
+    const result = await mutate<GroupTestTask>(`cancel-test:${task.id}`, (signal) =>
       apiFetch<GroupTestTask>(connection, `/spike/group-tests/${task.id}`, {
+        signal,
         method: "DELETE",
       }),
     );
@@ -613,16 +702,16 @@ export function Dashboard() {
   const killConnection = async (id: number) => {
     if (!connection) return;
     if (!window.confirm(t(`Terminate live connection #${id}?`))) return;
-    const result = await mutate(`kill:${id}`, () =>
-      apiFetch(connection, `/spike/connections/${id}`, { method: "DELETE" }),
+    const result = await mutate(`kill:${id}`, (signal) =>
+      apiFetch(connection, `/spike/connections/${id}`, { method: "DELETE", signal }),
     );
     if (result) await loadOverview(true);
   };
 
   const reloadRuntime = async () => {
     if (!connection) return;
-    const result = await mutate("reload", () =>
-      apiFetch(connection, "/spike/reload", { method: "POST" }),
+    const result = await mutate("reload", (signal) =>
+      apiFetch(connection, "/spike/reload", { method: "POST", signal }),
     );
     if (result) await loadOverview();
   };
@@ -630,8 +719,9 @@ export function Dashboard() {
   const setOutboundMode = async (mode: ControlOutboundMode, policy?: string) => {
     if (!connection) return;
     const body: ControlOutboundRequest = mode === "global" ? { mode, policy } : { mode };
-    const result = await mutate<ControlOutbound>(`outbound:${mode}`, () =>
+    const result = await mutate<ControlOutbound>(`outbound:${mode}`, (signal) =>
       apiFetch<ControlOutbound>(connection, "/spike/outbound", {
+        signal,
         method: "PUT",
         body,
       }),
@@ -643,8 +733,9 @@ export function Dashboard() {
     if (!connection) return null;
     return mutate<ControlProviderRefreshTask>(
       id ? `refresh-providers:${id}` : "refresh-providers",
-      () =>
+      (signal) =>
         apiFetch<ControlProviderRefreshTask>(connection, "/spike/provider-refreshes", {
+          signal,
           method: "POST",
           body: id ? { id } : undefined,
         }),
