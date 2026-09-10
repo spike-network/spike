@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "contract:check": "node --test tests/*.test.mjs",
     "browser:check": "node tests/dashboard-browser.mjs",
+    "browser:group-tasks": "node tests/group-task-browser.mjs",
     "browser:setup": "playwright install chromium"
   },
   "dependencies": {

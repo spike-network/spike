@@ -234,6 +234,21 @@ export interface ControlGroupTestTasks {
   tasks: ControlGroupTestTask[];
 }
 
+export function isControlGroupTestTask(value: unknown): value is ControlGroupTestTask {
+  if (!value || typeof value !== "object") return false;
+  const task = value as Partial<ControlGroupTestTask>;
+  return (
+    Number.isSafeInteger(task.id) &&
+    Number.isSafeInteger(task.revision) &&
+    typeof task.group === "string" &&
+    ["queued", "running", "completed", "cancelled", "failed"].includes(task.status ?? "") &&
+    typeof task.cancel_requested === "boolean" &&
+    Number.isSafeInteger(task.total) &&
+    Number.isSafeInteger(task.completed) &&
+    Array.isArray(task.results)
+  );
+}
+
 export interface ControlProvider {
   id: string;
   type: string;

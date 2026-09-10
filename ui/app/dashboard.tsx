@@ -25,6 +25,7 @@ import {
   consumeSse,
   groupSelectPath,
   isControlEvent,
+  isControlGroupTestTask,
   isLogEntry,
   loadOverview as loadOverviewFromApi,
   reconnectDelay,
@@ -77,6 +78,12 @@ export function Dashboard() {
   const [groupTasks, setGroupTasks] = useState<Record<string, GroupTestTask>>({});
   const acceptedGroupTasks = useRef<Record<string, GroupTestTask>>({});
   const groupTaskNamespace = useRef("");
+  const groupTaskSync = useRef<{
+    current: () => boolean;
+    promise: Promise<void>;
+    again: boolean;
+  } | null>(null);
+  const groupTaskRefreshTimer = useRef<number | null>(null);
   const connectionEpoch = useRef(0);
   const [requests] = useState(() => new RequestScope<ConnectionConfig>());
   /** Latest group membership passed to the legacy result adapter. */
@@ -330,34 +337,99 @@ export function Dashboard() {
   );
   const activeGroupTaskKey = activeGroupTaskIds.join(",");
 
-  // The core retains recent task results for its process lifetime. Rehydrate
-  // them once on connect so refresh/reconnect also covers tasks completed just
-  // before a runtime reload swapped the policy engine.
+  const syncGroupTasks = useCallback(
+    (invalidate = false): Promise<void> => {
+      if (!connection) return Promise.resolve();
+      const pending = groupTaskSync.current;
+      if (pending?.current()) {
+        pending.again ||= invalidate;
+        return pending.promise;
+      }
+      const ticket = requests.capture(connection);
+      if (!ticket) return Promise.resolve();
+      const namespace = groupTaskNamespace.current;
+      const journal = eventNamespace.current;
+      const before = { ...acceptedGroupTasks.current };
+      const load = { current: ticket.current, promise: Promise.resolve(), again: false };
+      groupTaskSync.current = load;
+      load.promise = apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100", {
+        signal: ticket.signal,
+      })
+        .then((response) => {
+          if (!ticket.current() || journal !== eventNamespace.current) return;
+          if (
+            namespace !== groupTaskNamespace.current &&
+            response.task_namespace !== groupTaskNamespace.current
+          )
+            return;
+          adoptGroupTaskNamespace(response.task_namespace);
+          const tasks = [...(response.tasks ?? []), ...(response.active_tasks ?? [])];
+          const unique = Array.from(new Map(tasks.map((task) => [task.id, task])).values());
+          let finished = false;
+          for (const task of unique.sort((a, b) => a.id - b.id)) {
+            const previous = acceptedGroupTasks.current[task.group];
+            if (
+              recordGroupTask(task) &&
+              isTerminalGroupTest(task.status) &&
+              (!previous || previous.id !== task.id || !isTerminalGroupTest(previous.status))
+            )
+              finished = true;
+          }
+          if (finished) void loadOverview(true);
+          // Active tasks are not truncated by the history limit. Only remove entries
+          // absent from that authoritative set and untouched since this read began.
+          if (response.active_tasks) {
+            const active = new Set(response.active_tasks.map((task) => task.id));
+            for (const [group, task] of Object.entries(before)) {
+              if (
+                !isTerminalGroupTest(task.status) &&
+                !active.has(task.id) &&
+                acceptedGroupTasks.current[group] === task
+              ) {
+                delete acceptedGroupTasks.current[group];
+                setGroupTasks((current) => {
+                  if (current[group] !== task) return current;
+                  const next = { ...current };
+                  delete next[group];
+                  return next;
+                });
+              }
+            }
+          }
+        })
+        .catch(() => {
+          // A failed query is not a terminal task; the watchdog retries it.
+          // Legacy cores continue to hydrate probe results from /groups.
+        })
+        .finally(() => {
+          if (groupTaskSync.current !== load) return;
+          groupTaskSync.current = null;
+          if (load.again && ticket.current()) void syncGroupTasks();
+        });
+      return load.promise;
+    },
+    [connection, recordGroupTask, adoptGroupTaskNamespace, requests, loadOverview],
+  );
+
+  const scheduleGroupTaskSync = useCallback(() => {
+    if (groupTaskRefreshTimer.current !== null) return;
+    groupTaskRefreshTimer.current = window.setTimeout(() => {
+      groupTaskRefreshTimer.current = null;
+      void syncGroupTasks(true);
+    }, 180);
+  }, [syncGroupTasks]);
+
   useEffect(() => {
     if (phase !== "connected" || !connection) return;
-    const ticket = requests.capture(connection);
-    if (!ticket) return;
-    let cancelled = false;
-    void apiFetch<ControlGroupTestTasks>(connection, "/spike/group-tests?limit=100", {
-      signal: ticket.signal,
-    })
-      .then((response) => {
-        if (cancelled || !ticket.current()) return;
-        adoptGroupTaskNamespace(response.task_namespace);
-        const tasks = [...(response.tasks ?? []), ...(response.active_tasks ?? [])];
-        const unique = Array.from(new Map(tasks.map((task) => [task.id, task])).values());
-        for (const task of unique.sort((a, b) => a.id - b.id)) {
-          recordGroupTask(task);
-        }
-      })
-      .catch(() => {
-        // Legacy cores have no asynchronous task history; /groups remains
-        // the authoritative hydration source when probe snapshots exist.
-      });
+    void syncGroupTasks();
+    const timer = window.setInterval(() => void syncGroupTasks(), 5000);
     return () => {
-      cancelled = true;
+      window.clearInterval(timer);
+      if (groupTaskRefreshTimer.current !== null)
+        window.clearTimeout(groupTaskRefreshTimer.current);
+      groupTaskRefreshTimer.current = null;
     };
-  }, [phase, connection, recordGroupTask, adoptGroupTaskNamespace, requests]);
+  }, [phase, connection, syncGroupTasks]);
 
   // Boot: read the stored connection (client-only, after SSR for
   // deterministic HTML) and handshake when one exists.
@@ -538,13 +610,29 @@ export function Dashboard() {
                     void loadLogs(true);
                     scheduleRuntimeRefresh();
                   }
+                  void syncGroupTasks(true);
                   return;
                 }
                 if (incomingNamespace && incomingNamespace !== eventNamespace.current) return;
                 if (message.id !== undefined) {
                   eventSequence.current = Math.max(eventSequence.current, message.id);
                 }
-                if (isControlEvent(message.data)) addOperationalEvent(message.data);
+                if (message.event === "gap") void syncGroupTasks(true);
+                if (isControlEvent(message.data)) {
+                  addOperationalEvent(message.data);
+                  if (message.data.kind.startsWith("group-test.")) {
+                    const task = message.data.data;
+                    if (!isControlGroupTestTask(task)) {
+                      // Progress events carry one result, not a full task snapshot.
+                      scheduleGroupTaskSync();
+                    } else if (
+                      task.task_namespace &&
+                      task.task_namespace !== groupTaskNamespace.current
+                    ) {
+                      void syncGroupTasks(true);
+                    } else recordGroupTask(task);
+                  }
+                }
                 if (message.event !== "log") scheduleRuntimeRefresh();
               },
             );
@@ -573,6 +661,9 @@ export function Dashboard() {
     adoptEventNamespace,
     loadEvents,
     loadLogs,
+    syncGroupTasks,
+    scheduleGroupTaskSync,
+    recordGroupTask,
   ]);
 
   useEffect(() => {
@@ -580,6 +671,7 @@ export function Dashboard() {
     const ticket = requests.capture(connection);
     if (!ticket) return;
     const ids = activeGroupTaskIds;
+    const namespace = groupTaskNamespace.current;
     let stopped = false;
     let timer: number | undefined;
 
@@ -599,7 +691,7 @@ export function Dashboard() {
               await loadOverview(true);
             }
           } catch (pollError) {
-            if (!stopped && ticket.current()) {
+            if (!stopped && ticket.current() && namespace === groupTaskNamespace.current) {
               if (pollError instanceof SpikeClientError && pollError.status === 404) {
                 // Task evicted from the core; drop it silently.
                 setGroupTasks((current) => {
