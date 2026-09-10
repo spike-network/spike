@@ -86,12 +86,13 @@ async fn explicit_flush_and_clear_preserve_lease_file_contract() {
         name: "lease.example.test".into(),
         address: "198.18.0.2".parse().unwrap(),
         expires_at_unix: u64::MAX,
+        retired: false,
     };
     store.upsert_deferred(lease.clone()).await.unwrap();
     store.flush().await.unwrap();
     let encoded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
-    assert_eq!(encoded["schema_version"], 2);
+    assert_eq!(encoded["schema_version"], 3);
     assert_eq!(encoded["leases"][0]["name"], lease.name);
     store.clear().await.unwrap();
     store.flush().await.unwrap();

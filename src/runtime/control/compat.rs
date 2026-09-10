@@ -1166,7 +1166,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "hijack-dns" => classified(
             CapabilityStatus::Active,
-            "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations",
+            "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations; Fake-IP leases share one allocator across live generations, and flushed addresses remain reserved until lease expiry",
         ),
         "http-api-tls" => classified(
             CapabilityStatus::Active,

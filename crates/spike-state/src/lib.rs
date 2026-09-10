@@ -21,7 +21,7 @@ const MAX_GROUP_RUNTIME_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GROUP_RUNTIME_GROUPS: usize = 4_096;
 const MAX_GROUP_RUNTIME_MEMBERS: usize = 65_536;
 const MAX_GROUP_RUNTIME_SITES: usize = 10_000;
-const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 2;
+const FAKE_IP_STATE_SCHEMA_VERSION: u32 = 3;
 const LEGACY_FAKE_IP_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_FAKE_IP_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FAKE_IP_STATE_ENTRIES: usize = 65_536;
@@ -105,6 +105,9 @@ pub struct PersistedFakeIpLease {
     pub name: String,
     pub address: IpAddr,
     pub expires_at_unix: u64,
+    /// An anonymous reservation left by an explicit cache flush.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -178,9 +181,24 @@ pub struct FakeIpStore {
     notify: Arc<Notify>,
     stopping: Arc<AtomicBool>,
     write_lock: Arc<Mutex<()>>,
+    active: Arc<AtomicBool>,
+    retired: AtomicBool,
     writer: StdMutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     deferred_writes: Arc<AtomicU64>,
+}
+
+/// Quiesces a previous projection without retiring it until activation commits.
+pub struct FakeIpStoreRetirement {
+    store: Arc<FakeIpStore>,
+    _write: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl FakeIpStoreRetirement {
+    pub fn commit(self) {
+        self.store.retired.store(true, Ordering::Release);
+        self.store.active.store(false, Ordering::Release);
+    }
 }
 
 const FAKE_IP_REVISION_RETRY_MIN: Duration = Duration::from_millis(5);
@@ -193,6 +211,15 @@ impl FakeIpStore {
     }
 
     pub async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_with_activity(profile, state_root, true).await
+    }
+
+    /// A reload candidate must not flush stale loaded state when it is dropped.
+    pub async fn open_inactive(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_with_activity(profile, state_root, false).await
+    }
+
+    async fn open_with_activity(profile: &Path, state_root: &Path, active: bool) -> Arc<Self> {
         let path = fake_ip_state_path(profile, state_root);
         let (leases, load_warning) = match read_fake_ip_state(&path).await {
             Ok(leases) => (leases, None),
@@ -208,6 +235,7 @@ impl FakeIpStore {
         let notify = Arc::new(Notify::new());
         let stopping = Arc::new(AtomicBool::new(false));
         let write_lock = Arc::new(Mutex::new(()));
+        let active = Arc::new(AtomicBool::new(active));
         let deferred_writes = Arc::new(AtomicU64::new(0));
         let store = Arc::new(Self {
             path,
@@ -217,6 +245,8 @@ impl FakeIpStore {
             notify: Arc::clone(&notify),
             stopping: Arc::clone(&stopping),
             write_lock: Arc::clone(&write_lock),
+            active: Arc::clone(&active),
+            retired: AtomicBool::new(false),
             writer: StdMutex::new(None),
             #[cfg(test)]
             deferred_writes: Arc::clone(&deferred_writes),
@@ -233,6 +263,9 @@ impl FakeIpStore {
                     let target_revision = revision.load(Ordering::Acquire);
                     let snapshot: Vec<_> = leases.lock().await.values().cloned().collect();
                     let _write = write_lock.lock().await;
+                    if !active.load(Ordering::Acquire) {
+                        break;
+                    }
                     if revision.load(Ordering::Acquire) != target_revision {
                         drop(_write);
                         tokio::time::sleep(retry_delay).await;
@@ -280,11 +313,26 @@ impl FakeIpStore {
         self.leases.lock().await.values().cloned().collect()
     }
 
-    #[cfg(test)]
+    pub async fn prepare_retirement(self: &Arc<Self>) -> FakeIpStoreRetirement {
+        FakeIpStoreRetirement {
+            store: Arc::clone(self),
+            _write: Arc::clone(&self.write_lock).lock_owned().await,
+        }
+    }
+
+    pub fn activate(&self) {
+        if !self.retired.load(Ordering::Acquire) {
+            self.active.store(true, Ordering::Release);
+        }
+    }
+
     pub async fn replace(&self, leases: &[PersistedFakeIpLease]) -> Result<()> {
         let mut state = self.leases.lock().await;
         let _write = self.write_lock.lock().await;
-        write_fake_ip_state(&self.path, leases).await?;
+        if self.retired.load(Ordering::Acquire) {
+            bail!("fake-IP projection is retired");
+        }
+        persist_fake_ip_snapshot(&self.path, leases).await?;
         *state = leases
             .iter()
             .cloned()
@@ -296,6 +344,19 @@ impl FakeIpStore {
 
     pub async fn upsert_deferred(&self, lease: PersistedFakeIpLease) -> Result<()> {
         let mut state = self.leases.lock().await;
+        if !self.active.load(Ordering::Acquire) {
+            bail!("fake-IP projection is retired");
+        }
+        if state.get(&lease.address) == Some(&lease) {
+            return Ok(());
+        }
+        if !state.contains_key(&lease.address) && state.len() >= MAX_FAKE_IP_STATE_ENTRIES {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            state.retain(|_, lease| lease.expires_at_unix > now);
+        }
         if !state.contains_key(&lease.address) && state.len() >= MAX_FAKE_IP_STATE_ENTRIES {
             bail!("fake-IP state exceeds {MAX_FAKE_IP_STATE_ENTRIES} leases");
         }
@@ -309,6 +370,9 @@ impl FakeIpStore {
     pub async fn clear(&self) -> Result<()> {
         let mut state = self.leases.lock().await;
         let _write = self.write_lock.lock().await;
+        if !self.active.load(Ordering::Acquire) {
+            bail!("fake-IP projection is retired");
+        }
         let result = match tokio::fs::remove_file(&self.path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -327,6 +391,9 @@ impl FakeIpStore {
             let target_revision = self.revision.load(Ordering::Acquire);
             let snapshot: Vec<_> = self.leases.lock().await.values().cloned().collect();
             let _write = self.write_lock.lock().await;
+            if !self.active.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if self.revision.load(Ordering::Acquire) != target_revision {
                 drop(_write);
                 tokio::time::sleep(retry_delay).await;
@@ -741,7 +808,7 @@ async fn read_fake_ip_state(path: &Path) -> Result<Vec<PersistedFakeIpLease>> {
         .with_context(|| format!("parse fake-IP state {}", path.display()))?;
     if !matches!(
         state.schema_version,
-        LEGACY_FAKE_IP_STATE_SCHEMA_VERSION | FAKE_IP_STATE_SCHEMA_VERSION
+        LEGACY_FAKE_IP_STATE_SCHEMA_VERSION | 2 | FAKE_IP_STATE_SCHEMA_VERSION
     ) {
         bail!(
             "fake-IP state {} has unsupported schema version {}",

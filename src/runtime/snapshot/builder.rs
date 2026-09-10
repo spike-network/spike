@@ -295,6 +295,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             Arc::clone(&engine),
             Arc::clone(&geoip),
             Arc::clone(fake_ip_store),
+            options.remote_policy.map(|previous| previous.dns.as_ref()),
         )
         .await
     } else {

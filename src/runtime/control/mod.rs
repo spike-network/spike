@@ -1827,10 +1827,12 @@ impl ControlPlane {
         let profile_path = self.active_profile_path();
         let current_stores = self.current_stores();
         let gateway_config = self.transparent.gateway_config();
-        let candidate_stores = if current_stores.profile == profile_path {
+        let candidate_stores = if current_stores.is_profile(&profile_path).await {
             current_stores
         } else {
-            Arc::new(RuntimeStores::open(&profile_path, &self.directories.state_dir).await)
+            Arc::new(
+                RuntimeStores::open_for_reload(&profile_path, &self.directories.state_dir).await,
+            )
         };
         let snap = load_snapshot_at_revision(
             &profile_path,
@@ -1979,16 +1981,6 @@ impl ControlPlane {
                 return Err(reload_activation_failure(error, rollback));
             }
         }
-        if self.profile_log_reload
-            && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
-                snap.general.loglevel.env_filter(),
-            ))
-        {
-            warn!(%error, "log filter reload failed; keeping the previous filter");
-        }
-        self.transparent
-            .reload_config
-            .apply_hot_listeners(&candidate_startup);
         snap.engine
             .inherit_compatible_group_state(&current.engine)
             .await;
@@ -1999,24 +1991,62 @@ impl ControlPlane {
         let (prev, selection_warnings) = {
             let _selection_guard = self.selection_lock.lock().await;
             let _outbound_guard = self.outbound_lock.lock().await;
-            if let Some(policy) = snap
+            let fallback_policy = snap
                 .router
-                .inherit_outbound_mode(&current.router, snap.engine.table())
-            {
-                self.events.publish(
-                    "outbound.fallback",
-                    serde_json::json!({
-                        "revision": snap.revision,
-                        "policy": policy,
-                        "mode": "rule",
-                    }),
-                );
-            }
+                .inherit_outbound_mode(&current.router, snap.engine.table());
             let selection_warnings =
                 apply_group_selections(&snap.engine, &candidate_stores.selection, Vec::new()).await;
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
+            let dns = Arc::clone(&snap.dns);
+            let fake_activation = match dns.prepare_fake_ip_activation().await {
+                Ok(activation) => activation,
+                Err(error) => {
+                    drop(_outbound_guard);
+                    drop(_selection_guard);
+                    let mut rollback = Vec::new();
+                    if let Err(error) = self
+                        .listeners
+                        .lock()
+                        .await
+                        .reconcile(
+                            current_plan.data_addrs(),
+                            current_mtproto_listen,
+                            current.port_forwarding.iter().cloned().collect(),
+                        )
+                        .await
+                        .context("restore previous listeners")
+                    {
+                        rollback.push(error);
+                    }
+                    rollback.extend(
+                        self.rollback_reload_network(&current, tproxy_applied, routes_applied)
+                            .await,
+                    );
+                    return Err(reload_activation_failure(
+                        error.context("activate fake-IP state"),
+                        rollback,
+                    ));
+                }
+            };
+            if self.profile_log_reload
+                && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
+                    snap.general.loglevel.env_filter(),
+                ))
+            {
+                warn!(%error, "log filter reload failed; keeping the previous filter");
+            }
+            self.transparent
+                .reload_config
+                .apply_hot_listeners(&candidate_startup);
+            if let Some(policy) = fallback_policy {
+                self.events.publish(
+                    "outbound.fallback",
+                    serde_json::json!({ "revision": snap.revision, "policy": policy, "mode": "rule" }),
+                );
+            }
+            fake_activation.commit();
             let previous = self.state.swap(snap);
             self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));

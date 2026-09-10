@@ -14,6 +14,36 @@ The version header expresses wire compatibility. Feature versions describe the
 minimum payload contract for optional capabilities and let thin clients fail
 visibly instead of guessing support from missing fields.
 
+## Fake-IP leases and DNS flush
+
+Concurrent DNS generations within one runtime share the Fake-IP allocator and
+reverse lookup authority, including during profile reload and hot profile switches.
+Successful reuse renews the lease for one hour; DNS answers retain their 30-second
+TTL. Old in-flight requests continue to allocate through the same authority.
+
+A hot profile switch retains live leases rather than restoring an inactive
+profile's older address assignments. Before activation, the current bounded lease
+snapshot is durably projected into the target profile's state file. A failed
+handoff keeps the old runtime active and rolls back listener/network activation.
+The old projection is retired at commit so delayed writes cannot overwrite a later
+activation of that profile. Ordinary allocations still use deferred persistence;
+an abrupt process kill can lose unflushed updates. Independent runtime instances
+do not share their address space or lease state.
+
+`POST /spike/dns/flush` removes real DNS cache entries and Fake-IP domain mappings.
+It does **not** immediately make flushed Fake-IP addresses available for reuse:
+anonymous reservations retain them until their previous lease expiration. These
+reservations are written synchronously before the mappings are removed, survive
+an immediate restart, and count toward the same 65,536-entry pool limit. Pool
+exhaustion retains the existing real-resolution fallback and is visible in DNS
+query diagnostic steps. No connection is deliberately terminated by a flush.
+
+Persisted Fake-IP state uses schema version 3, with readers for versions 1 and 2.
+Restarts restore the chosen startup profile's unexpired state. The flush response
+counts removed domain mappings, not the retained anonymous reservations. A failed
+reservation write returns an error and leaves Fake-IP mappings intact; other DNS
+cache entries may already have been cleared.
+
 ## Event and log cursors
 
 Event/log snapshots and entries expose `event_namespace`, which identifies one

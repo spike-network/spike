@@ -66,11 +66,36 @@ pub(crate) struct RuntimeStores {
 }
 
 impl RuntimeStores {
+    pub(crate) async fn is_profile(&self, profile: &Path) -> bool {
+        if self.profile == profile {
+            return true;
+        }
+        let (current, candidate) = tokio::join!(
+            tokio::fs::canonicalize(&self.profile),
+            tokio::fs::canonicalize(profile),
+        );
+        matches!((current, candidate), (Ok(current), Ok(candidate)) if current == candidate)
+    }
+
     pub(crate) async fn open(profile: &Path, state_root: &Path) -> Self {
+        Self::open_with_activity(profile, state_root, true).await
+    }
+
+    pub(crate) async fn open_for_reload(profile: &Path, state_root: &Path) -> Self {
+        Self::open_with_activity(profile, state_root, false).await
+    }
+
+    async fn open_with_activity(profile: &Path, state_root: &Path, active: bool) -> Self {
         let (selection, group_runtime, fake_ip, device) = tokio::join!(
             SelectionStore::open(profile, state_root),
             GroupRuntimeStore::open(profile, state_root),
-            FakeIpStore::open(profile, state_root),
+            async {
+                if active {
+                    FakeIpStore::open(profile, state_root).await
+                } else {
+                    FakeIpStore::open_inactive(profile, state_root).await
+                }
+            },
             DeviceStore::open(profile, state_root)
         );
         Self {
@@ -90,4 +115,22 @@ impl RuntimeSnapshot {
     ) -> anyhow::Result<&facts::ReloadFacts> {
         facts::reload_facts(self, options)
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn runtime_stores_match_canonical_profile_aliases() {
+    let root = std::env::temp_dir().join(format!("spike-store-alias-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("a.conf");
+    let alias = root.join("alias.conf");
+    let other = root.join("other.conf");
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    std::fs::write(&other, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    std::os::unix::fs::symlink(&profile, &alias).unwrap();
+    let stores = RuntimeStores::open(&profile, &root.join("state")).await;
+    assert!(stores.is_profile(&alias).await);
+    assert!(!stores.is_profile(&other).await);
+    stores.fake_ip.prepare_retirement().await.commit();
+    std::fs::remove_dir_all(root).unwrap();
 }

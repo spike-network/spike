@@ -160,6 +160,8 @@ pub mod bench {
 
 /// Fake-IP pool state (198.18.0.0/15 style).
 pub(super) struct FakeIpPool {
+    /// All generations project mutations into the currently active store.
+    pub(super) store: Option<Arc<FakeIpStore>>,
     next_ipv4: u32,
     next_ipv6: u128,
     capacity: usize,
@@ -170,6 +172,7 @@ pub(super) struct FakeIpPool {
     pub(super) by_name: HashMap<(String, FakeIpFamily), IpAddr>,
     /// (domain, family) → lease expiry
     pub(super) expires: HashMap<(String, FakeIpFamily), Instant>,
+    retired: HashMap<IpAddr, Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -200,6 +203,7 @@ impl FakeIpPool {
 
     pub(super) fn with_limits(capacity: usize, lease: Duration) -> Self {
         Self {
+            store: None,
             next_ipv4: FAKE_IP_RANGE_START,
             next_ipv6: FAKE_IPV6_RANGE_START,
             capacity,
@@ -207,6 +211,7 @@ impl FakeIpPool {
             by_ip: HashMap::new(),
             by_name: HashMap::new(),
             expires: HashMap::new(),
+            retired: HashMap::new(),
         }
     }
 
@@ -214,8 +219,14 @@ impl FakeIpPool {
         self.by_name.contains_key(&(name.to_string(), family))
     }
 
-    pub(super) fn clear(&mut self) -> usize {
+    pub(super) fn retire_all(&mut self, now: Instant) -> usize {
+        self.expire_all(now);
         let removed = self.by_name.len();
+        for (key, ip) in &self.by_name {
+            if let Some(expires) = self.expires.get(key) {
+                self.retired.insert(*ip, *expires);
+            }
+        }
         self.next_ipv4 = FAKE_IP_RANGE_START;
         self.next_ipv6 = FAKE_IPV6_RANGE_START;
         self.by_ip.clear();
@@ -233,15 +244,16 @@ impl FakeIpPool {
         let key = (name.to_string(), family);
         if let Some(ip) = self.by_name.get(&key).copied() {
             if self.expires.get(&key).is_some_and(|expires| *expires > now) {
+                self.expires.insert(key, now + self.lease);
                 return Some(FakeIpAllocation::Existing(ip));
             }
             self.by_name.remove(&key);
             self.by_ip.remove(&ip);
             self.expires.remove(&key);
         }
-        if self.by_name.len() >= self.capacity {
+        if self.by_name.len() + self.retired.len() >= self.capacity {
             self.expire_all(now);
-            if self.by_name.len() >= self.capacity {
+            if self.by_name.len() + self.retired.len() >= self.capacity {
                 return None;
             }
         }
@@ -271,7 +283,7 @@ impl FakeIpPool {
                     IpAddr::V6(Ipv6Addr::from(candidate))
                 }
             };
-            if self.by_ip.contains_key(&addr) {
+            if self.by_ip.contains_key(&addr) || self.retired.contains_key(&addr) {
                 continue;
             }
             self.by_ip.insert(addr, name.to_string());
@@ -290,7 +302,7 @@ impl FakeIpPool {
     ) {
         for lease in leases.into_iter().take(self.capacity) {
             if lease.expires_at_unix <= now_unix
-                || lease.name.is_empty()
+                || (!lease.retired && lease.name.is_empty())
                 || lease.name.chars().any(char::is_control)
             {
                 continue;
@@ -309,14 +321,26 @@ impl FakeIpPool {
                 }
             };
             let key = (lease.name.clone(), family);
-            if !valid_range || self.by_name.contains_key(&key) || self.by_ip.contains_key(&address)
+            if !valid_range
+                || self.by_ip.contains_key(&address)
+                || self.retired.contains_key(&address)
             {
                 continue;
             }
             let remaining = Duration::from_secs(lease.expires_at_unix - now_unix);
+            let Some(expires) = now.checked_add(remaining) else {
+                continue;
+            };
+            if lease.retired {
+                self.retired.insert(address, expires);
+                continue;
+            }
+            if self.by_name.contains_key(&key) {
+                continue;
+            }
             self.by_ip.insert(address, lease.name.clone());
             self.by_name.insert(key.clone(), address);
-            self.expires.insert(key, now + remaining);
+            self.expires.insert(key, expires);
         }
     }
 
@@ -335,11 +359,39 @@ impl FakeIpPool {
         Some(PersistedFakeIpLease {
             name: name.to_string(),
             address,
-            expires_at_unix: now_unix.saturating_add(remaining.as_secs()),
+            expires_at_unix: persisted_expiration(now_unix, remaining),
+            retired: false,
         })
     }
 
+    pub(super) fn persisted_snapshot(
+        &self,
+        now: Instant,
+        now_unix: u64,
+        retire: bool,
+    ) -> Vec<PersistedFakeIpLease> {
+        let active = self.by_name.iter().filter_map(|((name, family), address)| {
+            let mut lease = self.persisted_lease(name, *family, *address, now, now_unix)?;
+            if retire {
+                lease.name.clear();
+                lease.retired = true;
+            }
+            Some(lease)
+        });
+        let retired = self.retired.iter().filter_map(|(address, expires)| {
+            let remaining = expires.checked_duration_since(now)?;
+            Some(PersistedFakeIpLease {
+                name: String::new(),
+                address: *address,
+                expires_at_unix: persisted_expiration(now_unix, remaining),
+                retired: true,
+            })
+        });
+        active.chain(retired).collect()
+    }
+
     pub(super) fn expire_all(&mut self, now: Instant) {
+        self.retired.retain(|_, expires| *expires > now);
         let expired: Vec<(String, FakeIpFamily)> = self
             .expires
             .iter()
@@ -366,6 +418,14 @@ impl FakeIpPool {
         }
         self.by_ip.get(&ip).map(|s| s.as_str())
     }
+}
+
+fn persisted_expiration(now_unix: u64, remaining: Duration) -> u64 {
+    // Unix seconds lose the current subsecond fraction. Round conservatively
+    // so a restart never makes an outstanding lease expire earlier.
+    now_unix
+        .saturating_add(remaining.as_secs())
+        .saturating_add(2)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

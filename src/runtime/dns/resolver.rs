@@ -10,7 +10,7 @@ pub struct DnsResolver {
     refreshing: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     refresh_successes_total: AtomicU64,
     refresh_failures_total: AtomicU64,
-    pub(super) fake: RwLock<FakeIpPool>,
+    pub(super) fake: Arc<RwLock<FakeIpPool>>,
     real: RwLock<RealIpDomainMap>,
     fake_store: Option<Arc<FakeIpStore>>,
     /// In-flight Host actions and upstream resolutions keyed by name.
@@ -32,6 +32,24 @@ pub struct DnsResolver {
     /// candidate.
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
+}
+
+pub(crate) struct FakeIpActivation<'a> {
+    pool: tokio::sync::RwLockWriteGuard<'a, FakeIpPool>,
+    store: Option<Arc<FakeIpStore>>,
+    retirement: Option<spike_state::FakeIpStoreRetirement>,
+}
+
+impl FakeIpActivation<'_> {
+    pub(crate) fn commit(mut self) {
+        if let Some(retirement) = self.retirement.take() {
+            retirement.commit();
+        }
+        if let Some(store) = &self.store {
+            store.activate();
+        }
+        self.pool.store = self.store.take();
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +147,7 @@ impl DnsResolver {
         engine: Arc<PolicyEngine>,
         geoip: Arc<GeoDb>,
         fake_store: Arc<FakeIpStore>,
+        previous: Option<&Self>,
     ) -> Arc<Self> {
         Self::new_inner_persistent(
             cfg,
@@ -138,36 +157,74 @@ impl DnsResolver {
                 geoip,
             }),
             fake_store,
+            previous,
         )
         .await
     }
 
     fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
-        Self::new_inner_with_fake_store(cfg, outbound, None)
+        Self::new_inner_with_fake_store(
+            cfg,
+            outbound,
+            None,
+            Arc::new(RwLock::new(FakeIpPool::new())),
+        )
     }
 
     pub(super) async fn new_inner_persistent(
         cfg: DnsConfig,
         outbound: Option<EncryptedDnsOutbound>,
         fake_store: Arc<FakeIpStore>,
+        previous: Option<&Self>,
     ) -> Arc<Self> {
         if let Some(error) = fake_store.take_load_warning() {
-            warn!(error = %error, "fake-IP state ignored; starting with an empty pool");
+            warn!(error = %error, "persisted fake-IP state ignored");
         }
-        let leases = fake_store.snapshot().await;
-        let resolver = Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store));
-        resolver
-            .fake
-            .write()
-            .await
-            .restore(leases, Instant::now(), unix_time_seconds());
-        resolver
+        let fake = if let Some(previous) = previous {
+            Arc::clone(&previous.fake)
+        } else {
+            let mut pool = FakeIpPool::new();
+            pool.restore(
+                fake_store.snapshot().await,
+                Instant::now(),
+                unix_time_seconds(),
+            );
+            pool.store = Some(Arc::clone(&fake_store));
+            Arc::new(RwLock::new(pool))
+        };
+        Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store), fake)
+    }
+
+    /// Keep allocation locked between preparing the durable projection and
+    /// the infallible snapshot commit. Dropping the guard leaves the old owner.
+    pub(crate) async fn prepare_fake_ip_activation(&self) -> Result<FakeIpActivation<'_>> {
+        let pool = self.fake.write().await;
+        let mut retirement = None;
+        if let Some(store) = &self.fake_store
+            && pool
+                .store
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, store))
+        {
+            if let Some(current) = &pool.store {
+                retirement = Some(current.prepare_retirement().await);
+            }
+            store
+                .replace(&pool.persisted_snapshot(Instant::now(), unix_time_seconds(), false))
+                .await?;
+        }
+        Ok(FakeIpActivation {
+            pool,
+            store: self.fake_store.clone(),
+            retirement,
+        })
     }
 
     fn new_inner_with_fake_store(
         cfg: DnsConfig,
         outbound: Option<EncryptedDnsOutbound>,
         fake_store: Option<Arc<FakeIpStore>>,
+        fake: Arc<RwLock<FakeIpPool>>,
     ) -> Arc<Self> {
         crate::runtime::ensure_rustls_provider();
         if cfg.follow_outbound {
@@ -195,7 +252,7 @@ impl DnsResolver {
             refreshing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             refresh_successes_total: AtomicU64::new(0),
             refresh_failures_total: AtomicU64::new(0),
-            fake: RwLock::new(FakeIpPool::new()),
+            fake,
             real: RwLock::new(RealIpDomainMap::default()),
             fake_store,
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -795,24 +852,14 @@ impl DnsResolver {
         name: &str,
         family: FakeIpFamily,
     ) -> Option<IpAddr> {
+        let mut pool = self.fake.write().await;
         let now = Instant::now();
         let now_unix = unix_time_seconds();
-        let (address, lease) = {
-            let mut pool = self.fake.write().await;
-            let allocation = pool.alloc_at(name, family, now)?;
-            let (address, lease) = match allocation {
-                FakeIpAllocation::Existing(address) => (address, None),
-                FakeIpAllocation::New(address) => {
-                    let lease = self
-                        .fake_store
-                        .as_ref()
-                        .and_then(|_| pool.persisted_lease(name, family, address, now, now_unix));
-                    (address, lease)
-                }
-            };
-            (address, lease)
+        let address = match pool.alloc_at(name, family, now)? {
+            FakeIpAllocation::Existing(address) | FakeIpAllocation::New(address) => address,
         };
-        if let (Some(store), Some(lease)) = (&self.fake_store, lease)
+        let lease = pool.persisted_lease(name, family, address, now, now_unix);
+        if let (Some(store), Some(lease)) = (&pool.store, lease)
             && let Err(error) = store.upsert_deferred(lease).await
         {
             warn!(error = %error, "persist fake-IP state failed; keeping in-memory mapping");
@@ -828,14 +875,18 @@ impl DnsResolver {
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
-        let fake_ip_entries_removed = self.fake.write().await.clear();
+        let fake_ip_entries_removed = {
+            let mut pool = self.fake.write().await;
+            let now = Instant::now();
+            if let Some(store) = &pool.store {
+                store
+                    .replace(&pool.persisted_snapshot(now, unix_time_seconds(), true))
+                    .await
+                    .context("clear persisted fake-IP state")?;
+            }
+            pool.retire_all(now)
+        };
         let real_ip_mappings_removed = self.real.write().await.clear();
-        if let Some(store) = &self.fake_store {
-            store
-                .clear()
-                .await
-                .context("clear persisted fake-IP state")?;
-        }
         Ok(DnsFlushResult {
             cache_entries_removed,
             fake_ip_entries_removed,

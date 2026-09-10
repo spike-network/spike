@@ -10,6 +10,9 @@ use std::path::PathBuf;
 #[path = "script_tests.rs"]
 mod script_tests;
 
+#[path = "fake_ip_tests.rs"]
+mod fake_ip_tests;
+
 fn empty_response(query: &[u8]) -> Vec<u8> {
     let mut response = query.to_vec();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
@@ -2664,6 +2667,7 @@ fn fake_ip_pool_restores_legacy_lease_without_reusing_reserved_range() {
             name: "legacy.example.test".into(),
             address: legacy,
             expires_at_unix: 160,
+            retired: false,
         }],
         now,
         100,
@@ -2942,7 +2946,7 @@ async fn fake_ip_answer_defers_upstream_until_real_resolution_is_needed() {
 }
 
 #[tokio::test]
-async fn fake_ip_mapping_survives_resolver_restart_and_flush_removes_state() {
+async fn fake_ip_mapping_survives_resolver_restart_and_flush_retires_addresses() {
     let root = std::env::temp_dir().join(format!(
         "spike-fake-ip-resolver-{}-{}",
         std::process::id(),
@@ -2959,14 +2963,15 @@ async fn fake_ip_mapping_survives_resolver_restart_and_flush_removes_state() {
         fake_ip_enabled: true,
         ..Default::default()
     };
-    let first = DnsResolver::new_inner_persistent(config.clone(), None, Arc::clone(&store)).await;
+    let first =
+        DnsResolver::new_inner_persistent(config.clone(), None, Arc::clone(&store), None).await;
     let allocated = first.resolve_for_client("persisted.example", 1).await;
     let allocated_ipv6 = first.resolve_for_client("persisted.example", 28).await;
     assert_eq!(allocated.len(), 1);
     assert_eq!(allocated_ipv6.len(), 1);
     drop(first);
 
-    let restored = DnsResolver::new_inner_persistent(config, None, Arc::clone(&store)).await;
+    let restored = DnsResolver::new_inner_persistent(config, None, Arc::clone(&store), None).await;
     assert_eq!(
         restored.resolve_for_client("persisted.example", 1).await,
         allocated
@@ -2987,7 +2992,14 @@ async fn fake_ip_mapping_survives_resolver_restart_and_flush_removes_state() {
             .fake_ip_entries_removed,
         2
     );
-    assert!(store.snapshot().await.is_empty());
+    let reservations = store.snapshot().await;
+    assert_eq!(reservations.len(), 2);
+    assert!(
+        reservations
+            .iter()
+            .all(|lease| lease.retired && lease.name.is_empty())
+    );
+    assert_eq!(restored.fake_ip_domain(allocated[0]).await, None);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3013,6 +3025,7 @@ async fn fake_ip_flush_reports_persistent_state_removal_failure() {
         },
         None,
         Arc::clone(&store),
+        None,
     )
     .await;
 
@@ -3051,6 +3064,7 @@ async fn corrupt_fake_ip_state_is_discarded_safely() {
         },
         None,
         store,
+        None,
     )
     .await;
     assert_eq!(resolver.metrics().await.fake_ip_entries, 0);

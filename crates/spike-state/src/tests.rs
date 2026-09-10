@@ -220,11 +220,13 @@ async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
             name: "persisted.example".into(),
             address: "198.18.0.2".parse().unwrap(),
             expires_at_unix: expiry,
+            retired: false,
         },
         PersistedFakeIpLease {
             name: "persisted.example".into(),
             address: "fd00:6152::2".parse().unwrap(),
             expires_at_unix: expiry,
+            retired: false,
         },
     ];
     store.replace(&leases).await.unwrap();
@@ -275,6 +277,7 @@ async fn fake_ip_deferred_updates_are_coalesced() {
                 name: format!("host-{index}.example"),
                 address: std::net::Ipv4Addr::new(198, 18, 1, index + 1).into(),
                 expires_at_unix: expiry,
+                retired: false,
             })
             .await
             .unwrap();
@@ -307,6 +310,7 @@ async fn fake_ip_drop_flushes_pending_deferred_update() {
             name: "pending.example".into(),
             address: "198.18.1.2".parse().unwrap(),
             expires_at_unix: u64::MAX,
+            retired: false,
         })
         .await
         .unwrap();
@@ -326,7 +330,7 @@ async fn fake_ip_drop_flushes_pending_deferred_update() {
 }
 
 #[tokio::test]
-async fn fake_ip_state_migrates_legacy_ipv4_schema() {
+async fn fake_ip_state_migrates_legacy_schemas() {
     let root = temp_root("fake-ip-v1");
     let profile = root.join("profile.conf");
     std::fs::create_dir_all(&root).unwrap();
@@ -338,21 +342,26 @@ async fn fake_ip_state_migrates_legacy_ipv4_schema() {
         .unwrap()
         .as_secs()
         + 60;
-    std::fs::write(
+    for version in [1, 2] {
+        std::fs::write(
         &path,
         format!(
-            "{{\"schema_version\":1,\"leases\":[{{\"name\":\"legacy.example\",\"address\":\"198.18.0.2\",\"expires_at_unix\":{expiry}}}]}}"
+            "{{\"schema_version\":{version},\"leases\":[{{\"name\":\"legacy.example\",\"address\":\"198.18.0.2\",\"expires_at_unix\":{expiry}}}]}}"
         ),
     )
     .unwrap();
-    let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
-    assert_eq!(
-        store.snapshot().await[0].address,
-        "198.18.0.2".parse::<IpAddr>().unwrap()
-    );
-    store.replace(&store.snapshot().await).await.unwrap();
-    let decoded: FakeIpStateFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(decoded.schema_version, FAKE_IP_STATE_SCHEMA_VERSION);
+        let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
+        assert_eq!(
+            store.snapshot().await[0].address,
+            "198.18.0.2".parse::<IpAddr>().unwrap()
+        );
+        store.replace(&store.snapshot().await).await.unwrap();
+        let decoded: FakeIpStateFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(decoded.schema_version, FAKE_IP_STATE_SCHEMA_VERSION);
+        assert!(!decoded.leases[0].retired);
+        store.prepare_retirement().await.commit();
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -381,9 +390,102 @@ async fn fake_ip_state_rejects_corruption_version_and_excess_entries() {
             name: "entry.example".into(),
             address: "198.18.0.2".parse().unwrap(),
             expires_at_unix: u64::MAX,
+            retired: false,
         };
         MAX_FAKE_IP_STATE_ENTRIES + 1
     ];
     assert!(store.replace(&oversized).await.is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn inactive_fake_ip_candidate_drop_cannot_overwrite_a_newer_projection() {
+    let root = temp_root("fake-ip-inactive");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let current = FakeIpStore::open(&profile, &root.join("state")).await;
+    let lease = PersistedFakeIpLease {
+        name: "old.example.test".into(),
+        address: "198.18.1.1".parse().unwrap(),
+        expires_at_unix: u64::MAX,
+        retired: false,
+    };
+    current.replace(std::slice::from_ref(&lease)).await.unwrap();
+    let candidate = FakeIpStore::open_inactive(&profile, &root.join("state")).await;
+    candidate
+        .replace(std::slice::from_ref(&lease))
+        .await
+        .unwrap();
+    current
+        .replace(&[PersistedFakeIpLease {
+            name: "new.example.test".into(),
+            ..lease
+        }])
+        .await
+        .unwrap();
+    let bytes = std::fs::read(current.path()).unwrap();
+    let worker = candidate.writer.lock().unwrap().take().unwrap();
+    drop(candidate);
+    worker.await.unwrap();
+    assert_eq!(std::fs::read(current.path()).unwrap(), bytes);
+    current.prepare_retirement().await.commit();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_identical_renewal_does_not_dirty_the_projection_again() {
+    let root = temp_root("fake-ip-renewal");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let store = FakeIpStore::open(&profile, &root.join("state")).await;
+    let lease = PersistedFakeIpLease {
+        name: "renew.example.test".into(),
+        address: "198.18.1.1".parse().unwrap(),
+        expires_at_unix: u64::MAX,
+        retired: false,
+    };
+    store.upsert_deferred(lease.clone()).await.unwrap();
+    let revision = store.revision.load(Ordering::Acquire);
+    store.upsert_deferred(lease).await.unwrap();
+    assert_eq!(store.revision.load(Ordering::Acquire), revision);
+    store.prepare_retirement().await.commit();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn fake_ip_expired_reservations_do_not_block_new_persisted_leases() {
+    let root = temp_root("fake-ip-expired-reservations");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let store = FakeIpStore::open(&profile, &root.join("state")).await;
+    {
+        let mut state = store.leases.lock().await;
+        for offset in 0..MAX_FAKE_IP_STATE_ENTRIES as u32 {
+            let address = IpAddr::V4(std::net::Ipv4Addr::from(0xc6120000 + offset));
+            state.insert(
+                address,
+                PersistedFakeIpLease {
+                    name: String::new(),
+                    address,
+                    expires_at_unix: 1,
+                    retired: true,
+                },
+            );
+        }
+    }
+    let next = PersistedFakeIpLease {
+        name: "next.example.test".into(),
+        address: "198.19.1.1".parse().unwrap(),
+        expires_at_unix: u64::MAX,
+        retired: false,
+    };
+    store.upsert_deferred(next.clone()).await.unwrap();
+    assert_eq!(store.snapshot().await, vec![next]);
+    store.flush().await.unwrap();
+    assert_eq!(read_fake_ip_state(store.path()).await.unwrap().len(), 1);
+    store.prepare_retirement().await.commit();
     std::fs::remove_dir_all(root).unwrap();
 }
