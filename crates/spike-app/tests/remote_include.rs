@@ -229,6 +229,18 @@ fn expire_include_cache(root: &Path) {
     }
 }
 
+fn active_remote_cache(root: &Path) -> PathBuf {
+    match std::fs::read(root.join("remote-cache.json")) {
+        Ok(bytes) => {
+            let pointer: Value = serde_json::from_slice(&bytes).unwrap();
+            root.join("remote-generations")
+                .join(pointer["generation"].as_str().unwrap())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => root.to_path_buf(),
+        Err(error) => panic!("read active remote cache: {error}"),
+    }
+}
+
 #[test]
 fn nested_remote_includes_merge_same_section_and_fall_back_to_stale_cache() {
     const ROOT_SECRET: &str = "root-query-secret";
@@ -429,8 +441,8 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
         let mut spike = ChildGuard(child);
         wait_for_listener(&mut spike, mixed_port);
 
-        let policy_cache = cache.join("policy-path");
         for _ in 0..200 {
+            let policy_cache = active_remote_cache(&cache).join("policy-path");
             if policy_cache.is_dir()
                 && std::fs::read_dir(&policy_cache).is_ok_and(|entries| entries.count() == 1)
             {
@@ -439,9 +451,11 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
             assert!(spike.0.try_wait().unwrap().is_none(), "Spike exited early");
             std::thread::sleep(Duration::from_millis(25));
         }
+        let resources = active_remote_cache(&cache);
+        let policy_cache = resources.join("policy-path");
         assert!(policy_cache.is_dir(), "policy-path refresh did not run");
 
-        assert!(cache.join("include").is_dir());
+        assert!(resources.join("include").is_dir());
         assert!(state.join("selections").is_dir());
         assert!(runtime_dir.is_dir());
         for path in [&cache, &state, &runtime_dir] {
@@ -451,9 +465,9 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
             );
         }
         for directory in [
-            cache.join("include"),
-            cache.join("policy-path"),
-            cache.join("ruleset"),
+            resources.join("include"),
+            resources.join("policy-path"),
+            resources.join("ruleset"),
             state.join("selections"),
         ] {
             let files: Vec<_> = std::fs::read_dir(&directory)

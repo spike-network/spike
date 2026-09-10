@@ -1,5 +1,6 @@
 //! Shared HTTP(S) fetch + disk cache for policy-path / RULE-SET / DOMAIN-SET.
 
+use super::cache_generation::CacheGeneration;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
@@ -31,6 +32,7 @@ struct RemoteFetchFlightKey {
     user_agent: String,
     max_bytes: usize,
     cache_writes: bool,
+    require_cache_writes: bool,
     policy_engine: Option<usize>,
 }
 
@@ -91,6 +93,9 @@ fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
 #[derive(Clone, Default)]
 pub(crate) struct RemoteFetchPolicy {
     routing: Option<RemotePolicyRouting>,
+    pub(crate) require_cache_writes: bool,
+    pub(crate) pinned_cache: bool,
+    pub(crate) cache_generation: Option<Arc<CacheGeneration>>,
 }
 
 #[derive(Clone)]
@@ -116,6 +121,9 @@ impl RemoteFetchPolicy {
         geoip: Arc<crate::runtime::geoip::GeoDb>,
     ) -> Self {
         Self {
+            require_cache_writes: false,
+            pinned_cache: false,
+            cache_generation: None,
             routing: Some(RemotePolicyRouting {
                 router,
                 engine,
@@ -305,7 +313,12 @@ async fn fetch_url_cached(
 ) -> Result<(Vec<u8>, PathBuf)> {
     let parsed_url = validate_remote_url(url)?;
     let safe_url = redact_remote_url(url);
-    let cache_path = cache_file(&opts.cache_dir, namespace, url);
+    let resolved_dir = if fetch_policy.pinned_cache {
+        opts.cache_dir.clone()
+    } else {
+        super::cache_generation::resolve_cache_dir(&opts.cache_dir)?
+    };
+    let cache_path = cache_file(&resolved_dir, namespace, url);
     if opts.cache_only {
         let bytes = read_bounded_bytes_async(&cache_path, opts.max_bytes, true)
             .await
@@ -318,11 +331,20 @@ async fn fetch_url_cached(
         debug!(url = %safe_url, resource = resource_kind, "remote cache-only hit");
         return Ok((bytes, cache_path));
     }
-    let mut cache_writable = opts.cache_writes;
+    // Only snapshot-owned staging (or the legacy layout before migration) is
+    // writable. Standalone parsers must never mutate a published generation.
+    let mut cache_writable = opts.cache_writes && resolved_dir == opts.cache_dir;
+    if fetch_policy.require_cache_writes && opts.cache_writes && !cache_writable {
+        bail!("remote resource write requires a staged cache generation");
+    }
     if cache_writable
         && let Some(parent) = cache_path.parent()
-        && let Err(error) = ensure_cache_directory(parent).await
+        && let Err(error) =
+            ensure_cache_directory(parent, fetch_policy.cache_generation.clone()).await
     {
+        if fetch_policy.require_cache_writes {
+            return Err(error).context("create staged remote cache directory");
+        }
         cache_writable = false;
         warn!(error = %error, path = %parent.display(), "failed to create remote cache directory");
     }
@@ -354,6 +376,7 @@ async fn fetch_url_cached(
         user_agent: opts.user_agent.clone(),
         max_bytes: opts.max_bytes,
         cache_writes: cache_writable,
+        require_cache_writes: fetch_policy.require_cache_writes,
         policy_engine: fetch_policy
             .routing
             .as_ref()
@@ -366,8 +389,13 @@ async fn fetch_url_cached(
             match fetch_remote_bytes(parsed_url, resource_kind, opts, fetch_policy).await {
                 Ok(bytes) => {
                     if cache_writable
-                        && let Err(error) = write_cache_atomic_async(&cache_path, &bytes).await
+                        && let Err(error) = write_cache_atomic_async(&cache_path, &bytes, fetch_policy.cache_generation.clone()).await
                     {
+                        if fetch_policy.require_cache_writes {
+                            return SharedRemoteFetch::Failure(Arc::from(format!(
+                                "write staged remote cache: {error:#}"
+                            )));
+                        }
                         warn!(error = %error, path = %cache_path.display(), "failed to replace remote cache");
                     }
                     SharedRemoteFetch::Success(Arc::new(bytes))
@@ -408,14 +436,17 @@ pub(crate) fn next_refresh_after(
     url: &str,
     update_interval: Duration,
 ) -> Duration {
-    regular_file_age(&cache_file(cache_dir, namespace, url))
+    super::cache_generation::resolve_cache_dir(cache_dir)
+        .ok()
+        .and_then(|directory| regular_file_age(&cache_file(&directory, namespace, url)))
         .map(|age| update_interval.saturating_sub(age))
         .unwrap_or(Duration::ZERO)
 }
 
 /// Unix mtime of a remote cache entry, if a regular file exists.
 pub(crate) fn cache_mtime_unix(cache_dir: &Path, namespace: &str, url: &str) -> Option<u64> {
-    file_mtime_unix(&cache_file(cache_dir, namespace, url))
+    let directory = super::cache_generation::resolve_cache_dir(cache_dir).ok()?;
+    file_mtime_unix(&cache_file(&directory, namespace, url))
 }
 
 /// Unix mtime of a local path, if a regular file exists.
@@ -435,7 +466,10 @@ pub(crate) fn file_mtime_unix(path: &Path) -> Option<u64> {
 /// Bump a remote cache entry's mtime to now so inventory "last updated"
 /// reflects an operator refresh even when the body is unchanged.
 pub(crate) fn touch_cache_mtime(cache_dir: &Path, namespace: &str, url: &str) -> bool {
-    let path = cache_file(cache_dir, namespace, url);
+    let Ok(directory) = super::cache_generation::resolve_cache_dir(cache_dir) else {
+        return false;
+    };
+    let path = cache_file(&directory, namespace, url);
     let file = match fs::OpenOptions::new().write(true).open(&path) {
         Ok(file) => file,
         Err(_) => return false,
@@ -1447,9 +1481,14 @@ async fn read_bounded_bytes_async(
         .context("remote resource reader task failed")?
 }
 
-async fn ensure_cache_directory(path: &Path) -> Result<()> {
+async fn ensure_cache_directory(
+    path: &Path,
+    generation: Option<Arc<CacheGeneration>>,
+) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        // Blocking filesystem work outlives cancellation of the async caller.
+        let _generation = generation;
         crate::runtime::directories::ensure_private_directory(&path)
     })
     .await
@@ -1462,7 +1501,7 @@ fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Res
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(super) fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path.parent().context("cache path has no parent")?;
     let name = path
         .file_name()
@@ -1499,18 +1538,92 @@ fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
-async fn write_cache_atomic_async(path: &Path, contents: &[u8]) -> Result<()> {
+async fn write_cache_atomic_async(
+    path: &Path,
+    contents: &[u8],
+    generation: Option<Arc<CacheGeneration>>,
+) -> Result<()> {
     let path = path.to_path_buf();
     let contents = contents.to_vec();
-    tokio::task::spawn_blocking(move || write_cache_atomic(&path, &contents))
-        .await
-        .context("remote cache writer task failed")?
+    tokio::task::spawn_blocking(move || {
+        let _generation = generation;
+        write_cache_atomic(&path, &contents)
+    })
+    .await
+    .context("remote cache writer task failed")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn cancelled_cache_writes_keep_staging_owned_until_blocking_io_finishes() {
+        struct Root(PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(temp_dir("cancelled-generation"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for create_directory in [true, false] {
+                let generation = Arc::new(CacheGeneration::begin(&root.0).await.unwrap());
+                let weak = Arc::downgrade(&generation);
+                let directory = generation.directory().to_path_buf();
+                let target = if create_directory {
+                    directory.join("include")
+                } else {
+                    directory.join("body.txt")
+                };
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                entered_rx.await.unwrap();
+                let mut operation: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<()>>>,
+                > = if create_directory {
+                    Box::pin(ensure_cache_directory(
+                        &target,
+                        Some(Arc::clone(&generation)),
+                    ))
+                } else {
+                    Box::pin(write_cache_atomic_async(
+                        &target,
+                        b"candidate",
+                        Some(Arc::clone(&generation)),
+                    ))
+                };
+                // Poll through spawn_blocking, then cancel while the only
+                // blocking worker is occupied. Its queued write must own staging.
+                assert!(futures_util::poll!(operation.as_mut()).is_pending());
+                drop(operation);
+                drop(generation);
+                assert!(weak.upgrade().is_some());
+                assert!(directory.exists());
+                release_tx.send(()).unwrap();
+                blocker.await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while weak.upgrade().is_some() || directory.exists() {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    !directory.exists(),
+                    "cancelled I/O recreated discarded staging"
+                );
+            }
+        });
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -2056,6 +2169,7 @@ mod tests {
             user_agent: "spike-test".into(),
             max_bytes: 1024,
             cache_writes: true,
+            require_cache_writes: false,
             policy_engine: None,
         };
         let first = remote_fetch_flight(&key);

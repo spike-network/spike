@@ -9,6 +9,7 @@ use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::listen::ListenerSecurityConfig;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
+use crate::runtime::provider::cache_generation::{CacheGeneration, CacheRead};
 use crate::runtime::provider::refresh::{ProviderRefreshPlan, RULESET_REFRESH_INTERVAL};
 use crate::runtime::router::Router;
 use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
@@ -31,7 +32,7 @@ pub(crate) async fn load_snapshot(
     transparent_hijack_port: Option<u16>,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    load_snapshot_at_revision(
+    let snapshot = load_snapshot_at_revision(
         profile_path,
         selects,
         1,
@@ -52,6 +53,7 @@ pub(crate) async fn load_snapshot(
             policy_path_cache_only: true,
             remote_cache_only: false,
             remote_cache_writes: true,
+            cache_generation: None,
             require_complete_policy_paths: false,
             activate_runtime_state: true,
             activate_selection_state: true,
@@ -61,7 +63,10 @@ pub(crate) async fn load_snapshot(
             runtime_metrics,
         },
     )
-    .await
+    .await?;
+    snapshot.prepare_remote_cache().await?;
+    snapshot.commit_remote_cache()?;
+    Ok(snapshot)
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +82,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) policy_path_cache_only: bool,
     pub(in crate::runtime) remote_cache_only: bool,
     pub(in crate::runtime) remote_cache_writes: bool,
+    pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
     pub(in crate::runtime) require_complete_policy_paths: bool,
     pub(in crate::runtime) activate_runtime_state: bool,
     pub(in crate::runtime) activate_selection_state: bool,
@@ -98,7 +104,26 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    let fetch_policy = options.remote_policy.map_or_else(
+    let cache_generation = if let Some(generation) = options.cache_generation {
+        Some(Arc::clone(generation))
+    } else if options.remote_cache_writes {
+        Some(Arc::new(
+            CacheGeneration::begin(&directories.cache_dir).await?,
+        ))
+    } else {
+        None
+    };
+    let cache_read = if cache_generation.is_none() {
+        Some(CacheRead::open(&directories.cache_dir).await?)
+    } else {
+        None
+    };
+    let cache_root = cache_generation
+        .as_ref()
+        .map(|generation| generation.directory())
+        .or_else(|| cache_read.as_ref().map(|read| read.root.as_path()))
+        .context("missing snapshot cache view")?;
+    let mut fetch_policy = options.remote_policy.map_or_else(
         crate::runtime::provider::remote_cache::RemoteFetchPolicy::default,
         |snapshot| {
             crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
@@ -108,6 +133,9 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             )
         },
     );
+    fetch_policy.require_cache_writes = options.remote_cache_writes;
+    fetch_policy.pinned_cache = true;
+    fetch_policy.cache_generation = cache_generation.clone();
     let installed_dir = options
         .installed_modules_dir
         .map(Path::to_path_buf)
@@ -118,7 +146,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             expand_includes: true,
             ..Default::default()
         },
-        &directories.cache_dir,
+        cache_root,
         options.remote_cache_only,
         options.remote_cache_writes,
         &fetch_policy,
@@ -194,7 +222,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     let mut table = PolicyTable::from_profile(&profile)?;
     let load_opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
         base_dir: base_dir.clone(),
-        cache_dir: directories.cache_dir.join("policy-path"),
+        cache_dir: cache_root.join("policy-path"),
         allow_stale_on_error: options.allow_stale_on_error,
         force_refresh: options.force_provider_refresh,
         cache_only: options.policy_path_cache_only,
@@ -239,7 +267,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     }
 
     let remote_opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
-        cache_dir: directories.cache_dir.clone(),
+        cache_dir: cache_root.to_path_buf(),
         allow_stale_on_error: options.allow_stale_on_error,
         force_refresh: options.force_provider_refresh,
         cache_only: options.remote_cache_only,
@@ -266,8 +294,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     .context("load rulesets")?;
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
-    let provider_refresh =
-        ProviderRefreshPlan::from_profile(&profile, engine.table(), &directories.cache_dir);
+    let provider_refresh = ProviderRefreshPlan::from_profile(&profile, engine.table(), cache_root);
     let testing = crate::profile::TestingConfig::from_profile(&profile)
         .context("load [Testing] throughput settings")?;
 
@@ -393,6 +420,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     };
 
     Ok(Arc::new(RuntimeSnapshot {
+        cache_generation,
         revision,
         profile: Arc::new(profile),
         general: Arc::new(general),

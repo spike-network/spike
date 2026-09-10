@@ -82,7 +82,7 @@ fn partial_parameter_policy_controls_parameter_diagnostics() {
     // promoted to a hard error under --compat-partial=error.
     assert!(
         stderr(&output).contains(
-            "compat error: group parameter `policy-path` (Auto): remote provider loading is cache-first and refreshes asynchronously"
+            "compat error: group parameter `policy-path` (Auto): remote provider loading is cache-first; asynchronous refresh publishes validated cache generations and preserves last-good data on failure"
         ),
         "{}",
         stderr(&output)

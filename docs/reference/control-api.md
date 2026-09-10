@@ -53,6 +53,31 @@ Tasks are process-local, not restart-persistent. Clients must reconcile on recon
 and show unknown outcomes explicitly after daemon restart. They must not infer the
 completion of an in-flight request solely from equality of module inventory.
 
+## Provider refresh transactions
+
+Both full and single-provider refreshes stage remote resources before rebuilding
+the candidate runtime. A failed download, UTF-8 decode, provider parse, dependent
+snapshot validation, or listener activation keeps the previous runtime and its
+published disk cache. Ordinary reload and offline restart therefore retain the
+last successfully published provider data. A valid empty policy list still
+activates an empty group with the existing `SUBSTITUTE` behavior.
+
+Policy lists, rule sets, includes, Map Local bodies, and scripts share a cache
+generation. Successful activation publishes one generation pointer, rather than
+replacing each provider independently. Read-only builds pin the generation they
+started with; retired generations are reclaimed when no reader holds them. At
+most 32 generations are retained: if readers pin all slots, a new build fails
+without replacing the active cache and can retry after those readers finish. An
+uncommitted generation is discarded, including after an interrupted preparation.
+Legacy per-file caches are imported on the first runtime build; standalone
+parsers cannot overwrite a published generation. The cache layout is internal,
+not an interface for editing resources or sharing writes with older binaries.
+
+This transaction does not include local source files, the installed module
+catalog, GeoIP downloads, or MTProto's separate DC cache. Their existing loading
+and failure contracts are unchanged. A post-publication directory sync failure
+is logged as unconfirmed durability; it is not reported as a rollback.
+
 ## Fake-IP leases and DNS flush
 
 Concurrent DNS generations within one runtime share the Fake-IP allocator and

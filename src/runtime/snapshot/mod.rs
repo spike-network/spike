@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
+    cache_generation: Option<Arc<crate::runtime::provider::cache_generation::CacheGeneration>>,
     pub revision: u64,
     pub profile: Arc<crate::profile::Profile>,
     pub general: Arc<GeneralSettings>,
@@ -109,6 +110,21 @@ impl RuntimeStores {
 }
 
 impl RuntimeSnapshot {
+    pub(crate) async fn prepare_remote_cache(&self) -> anyhow::Result<()> {
+        if let Some(generation) = &self.cache_generation {
+            let generation = Arc::clone(generation);
+            tokio::task::spawn_blocking(move || generation.prepare_commit()).await??;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_remote_cache(&self) -> anyhow::Result<()> {
+        if let Some(generation) = &self.cache_generation {
+            generation.commit()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn reload_facts(
         &self,
         options: &crate::runtime::EffectiveConfigOptions,

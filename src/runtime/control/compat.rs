@@ -2148,7 +2148,7 @@ fn group_parameter_classification(
         ),
         "policy-path" if looks_like_url(value) => classified(
             CapabilityStatus::Partial,
-            "remote provider loading is cache-first and refreshes asynchronously",
+            "remote provider loading is cache-first; asynchronous refresh publishes validated cache generations and preserves last-good data on failure",
         ),
         "policy-path" => classified(
             CapabilityStatus::Active,

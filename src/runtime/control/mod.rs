@@ -1413,6 +1413,7 @@ impl ControlPlane {
                 policy_path_cache_only: true,
                 remote_cache_only: false,
                 remote_cache_writes: false,
+                cache_generation: None,
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,
@@ -1636,13 +1637,9 @@ impl ControlPlane {
 
         let result = async {
             if let Some(provider) = selected.as_ref() {
-                self.prefetch_external_provider(provider)
-                    .await
-                    .map_err(ProviderRefreshRequestError::Failed)?;
-                // Prefetch already force-fetched the target. Rebuild strictly
-                // from caches so an unrelated stale provider is not pulled as
-                // a side effect of this single-source operation.
-                self.activate_provider_caches()
+                // Stage only the target, then rebuild from the same cache view
+                // without pulling unrelated stale providers.
+                self.activate_provider_caches(provider)
                     .await
                     .map_err(ProviderRefreshRequestError::Failed)
             } else {
@@ -1733,7 +1730,11 @@ impl ControlPlane {
         );
     }
 
-    async fn prefetch_external_provider(&self, provider: &ExternalProvider) -> Result<()> {
+    async fn prefetch_external_provider(
+        &self,
+        provider: &ExternalProvider,
+        cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
+    ) -> Result<()> {
         if provider.source_kind != "remote" {
             // Local files are re-read during the subsequent reload.
             return Ok(());
@@ -1744,20 +1745,20 @@ impl ControlPlane {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+        let mut fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
         );
+        fetch_policy.require_cache_writes = true;
+        fetch_policy.pinned_cache = true;
+        fetch_policy.cache_generation = Some(Arc::clone(cache_generation));
+        let cache_root = cache_generation.directory();
         let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
         let (cache_dir, namespace, resource_kind) = if provider.type_name == "policy-group" {
-            (
-                self.directories.cache_dir.join("policy-path"),
-                "",
-                "policy-path",
-            )
+            (cache_root.join("policy-path"), "", "policy-path")
         } else {
-            (self.directories.cache_dir.clone(), "ruleset", "ruleset")
+            (cache_root.to_path_buf(), "ruleset", "ruleset")
         };
         let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
             cache_dir: cache_dir.clone(),
@@ -1795,8 +1796,13 @@ impl ControlPlane {
         self.reload_snapshot(true, force_refresh, false).await
     }
 
-    async fn activate_provider_caches(&self) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot(true, false, true).await
+    async fn activate_provider_caches(
+        &self,
+        provider: &ExternalProvider,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.reload_snapshot_with_provider_locked(true, false, true, Some(provider))
+            .await
     }
 
     async fn reload_snapshot(
@@ -1820,6 +1826,32 @@ impl ControlPlane {
         force_provider_refresh: bool,
         provider_cache_only: bool,
     ) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot_with_provider_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+            None,
+        )
+        .await
+    }
+
+    async fn reload_snapshot_with_provider_locked(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+        provider: Option<&ExternalProvider>,
+    ) -> Result<crate::runtime::ControlReload> {
+        let cache_generation = Arc::new(
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                &self.directories.cache_dir,
+            )
+            .await?,
+        );
+        if let Some(provider) = provider {
+            self.prefetch_external_provider(provider, &cache_generation)
+                .await?;
+        }
         let _device_guard = self.device_lock.lock().await;
         let current = self.state.load_full();
         let revision = current
@@ -1860,6 +1892,7 @@ impl ControlPlane {
                 policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
                 remote_cache_only: provider_cache_only,
                 remote_cache_writes: true,
+                cache_generation: Some(&cache_generation),
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
                 activate_selection_state: false,
@@ -1870,6 +1903,9 @@ impl ControlPlane {
             },
         )
         .await?;
+        snap.prepare_remote_cache()
+            .await
+            .context("prepare remote resource caches")?;
         let changes = reload_changes(&current, &snap, &self.transparent.reload_config)?;
         let reload = crate::runtime::ControlReload {
             schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
@@ -2003,7 +2039,17 @@ impl ControlPlane {
                 .attach_connection_log(Arc::clone(&self.conn_log));
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
             let dns = Arc::clone(&snap.dns);
-            let fake_activation = match dns.prepare_fake_ip_activation().await {
+            let fake_activation = match async {
+                let activation = dns
+                    .prepare_fake_ip_activation()
+                    .await
+                    .context("activate fake-IP state")?;
+                snap.commit_remote_cache()
+                    .context("publish remote resource caches")?;
+                Ok::<_, anyhow::Error>(activation)
+            }
+            .await
+            {
                 Ok(activation) => activation,
                 Err(error) => {
                     drop(_outbound_guard);
@@ -2028,7 +2074,7 @@ impl ControlPlane {
                             .await,
                     );
                     return Err(reload_activation_failure(
-                        error.context("activate fake-IP state"),
+                        error.context("prepare snapshot activation"),
                         rollback,
                     ));
                 }
@@ -2159,6 +2205,7 @@ impl ControlPlane {
                 policy_path_cache_only: true,
                 remote_cache_only: false,
                 remote_cache_writes: false,
+                cache_generation: None,
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,

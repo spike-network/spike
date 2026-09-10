@@ -110,6 +110,21 @@ pub(crate) async fn load_profile_with_cache_mode(
         return apply_loaded_modules(discovered, path, options, installed_dir);
     }
 
+    let cache_read = if fetch_policy.pinned_cache {
+        None
+    } else {
+        Some(super::cache_generation::CacheRead::open(cache_root).await?)
+    };
+    let cache_writes = cache_writes
+        && cache_read
+            .as_ref()
+            .is_none_or(|read| read.root == cache_root);
+    let cache_root = cache_read
+        .as_ref()
+        .map_or(cache_root, |read| read.root.as_path());
+    let mut fetch_policy = fetch_policy.clone();
+    fetch_policy.pinned_cache = true;
+
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let remote_options = RemoteCacheOptions {
         cache_dir: cache_root.to_path_buf(),
@@ -163,7 +178,7 @@ pub(crate) async fn load_profile_with_cache_mode(
                 "include",
                 REMOTE_INCLUDE_UPDATE_INTERVAL,
                 &remote_options,
-                fetch_policy,
+                &fetch_policy,
             )
             .await
             .with_context(|| format!("load remote include {}", display_url(&url)));
@@ -193,7 +208,7 @@ pub(crate) async fn load_profile_with_cache_mode(
                 },
             )
             .map_err(|error| {
-                if cache_writes {
+                if cache_writes && cache_path.starts_with(cache_root.join("include")) {
                     remote_cache::discard_cache_file(&cache_path);
                 }
                 anyhow::anyhow!(
@@ -333,6 +348,21 @@ mod tests {
             .unwrap(),
             "https://example.test/shared/proxies.conf"
         );
+    }
+
+    #[tokio::test]
+    async fn local_profiles_do_not_depend_on_unrelated_remote_cache_metadata() {
+        let root =
+            std::env::temp_dir().join(format!("spike-local-include-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.conf");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("remote-cache.json"), b"invalid").unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let result = load_profile_with_cache(&profile, &ParseOptions::default(), &cache).await;
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]

@@ -87,6 +87,12 @@ impl RunningSpike {
         args.extend(["--api-socket".to_string(), socket.display().to_string()]);
         let child = Command::new(env!("CARGO_BIN_EXE_spike"))
             .args(args)
+            .arg("--cache-dir")
+            .arg(root.join("cache"))
+            .arg("--state-dir")
+            .arg(root.join("state"))
+            .arg("--runtime-dir")
+            .arg(root.join("run"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
