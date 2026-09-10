@@ -154,7 +154,11 @@ impl RunningSpike {
             .into_iter()
             .flatten()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.is_file())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+                    && path.is_file()
+            })
             .collect()
     }
 }
@@ -196,6 +200,14 @@ fn fake_ip_http_reload_switch_and_flush_restart_preserve_address_identity() {
 #[test]
 fn fake_ip_failed_persistence_handoff_keeps_the_previous_runtime_usable() {
     let runtime = RunningSpike::start();
+    let staged = runtime.root.join("state/fake-ip/.pending.json.tmp-test");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, b"{}").unwrap();
+    assert!(
+        !runtime.state_files().contains(&staged),
+        "staged writes are not committed state"
+    );
+    std::fs::remove_file(staged).unwrap();
     let first = runtime.addresses("first.example.test");
     let deadline = Instant::now() + Duration::from_secs(5);
     while runtime.state_files().is_empty() {

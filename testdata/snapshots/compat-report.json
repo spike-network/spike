@@ -65,7 +65,7 @@
       "category": "general-key",
       "name": "hijack-dns",
       "status": "active",
-      "reason": "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations",
+      "reason": "serves bounded UDP/TCP DNS and intercepts matching IPv4/IPv6 TUN and TPROXY destinations; Fake-IP leases share one allocator across live generations, and flushed addresses remain reserved until lease expiry",
       "source": "<string>",
       "line": 5
     },
