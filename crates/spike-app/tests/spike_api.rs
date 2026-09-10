@@ -2,15 +2,18 @@
 
 use reqwest::blocking::Client;
 use serde_json::Value;
+use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
+static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
 struct RunningSpike {
+    _runtime_lock: MutexGuard<'static, ()>,
     child: Child,
     command: Command,
     dir: PathBuf,
@@ -19,6 +22,11 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start() -> Self {
+        // Reserved ports must be released before spawning the daemon. Keep
+        // other fixtures from claiming them during that handoff or a restart.
+        let runtime_lock = RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         spike_core::runtime::ensure_rustls_provider();
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
@@ -38,7 +46,7 @@ impl RunningSpike {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         let script = dir.join("httpapi.js");
         std::fs::write(
             &script,
@@ -124,47 +132,58 @@ impl RunningSpike {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let child = command.spawn().unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
+            _runtime_lock: runtime_lock,
             child,
             command,
             dir,
             base_url: format!("http://{address}"),
         };
-        for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before /spike API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("Spike /spike API did not start on {address}");
+        runtime.wait_ready();
+        runtime
     }
 
     fn restart(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         self.child = self.command.spawn().unwrap();
-        let address: SocketAddr = self
-            .base_url
-            .strip_prefix("http://")
-            .unwrap()
-            .parse()
+        self.wait_ready();
+    }
+
+    fn wait_ready(&mut self) {
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
             .unwrap();
+        let profile = std::fs::canonicalize(self.dir.join("profile.conf")).unwrap();
         for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return;
-            }
             if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited during restart: {status}");
+                let mut detail = String::new();
+                if let Some(mut stderr) = self.child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut detail);
+                }
+                panic!("Spike exited before its API was ready: {status}\n{detail}");
+            }
+            if let Ok(response) = client
+                .get(format!("{}/spike/status", self.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .and_then(|response| response.error_for_status())
+                && let Ok(bytes) = response.bytes()
+                && let Ok(status) = serde_json::from_slice::<Value>(&bytes)
+                && status["profile"].as_str().is_some_and(|path| {
+                    std::fs::canonicalize(path).is_ok_and(|actual| actual == profile)
+                })
+            {
+                return;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Spike did not restart");
+        panic!("Spike's own API did not become ready");
     }
 }
 
