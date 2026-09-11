@@ -98,6 +98,7 @@ impl ControlApiInfo {
             api_version: CONTROL_API_VERSION,
             minimum_supported_api_version: CONTROL_API_MIN_VERSION,
             features: BTreeMap::from([
+                ("client_policy_read_lease".into(), 1),
                 ("connection_decision_trace".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 2),

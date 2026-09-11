@@ -7,6 +7,10 @@ impl FileLease {
     pub(super) fn acquired(file: File) -> Self {
         Self(file)
     }
+
+    pub(super) fn file(&self) -> &File {
+        &self.0
+    }
 }
 
 impl Drop for FileLease {

@@ -23,3 +23,28 @@ fn version_reports_package_and_git_revision() {
         "unexpected Git revision `{revision}`"
     );
 }
+
+#[test]
+fn api_info_reports_local_capabilities_without_runtime_side_effects() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-api-info-{}-{:032x}",
+        std::process::id(),
+        rand::random::<u128>()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["--cache-dir", root.join("cache").to_str().unwrap()])
+        .args(["--state-dir", root.join("state").to_str().unwrap()])
+        .args(["--runtime-dir", root.join("runtime").to_str().unwrap()])
+        .arg("api-info")
+        .output()
+        .expect("run spike api-info");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let info: spike_control_types::ControlApiInfo = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(info, spike_control_types::ControlApiInfo::current());
+    assert_eq!(info.features["client_policy_read_lease"], 1);
+    assert!(
+        !root.exists(),
+        "offline discovery must not create runtime files"
+    );
+}

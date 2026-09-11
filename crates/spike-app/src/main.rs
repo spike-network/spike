@@ -108,6 +108,8 @@ impl DirectoryArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Print this binary's native API capabilities as JSON without contacting a daemon
+    ApiInfo,
     /// Parse a profile and print the AST as JSON
     Parse {
         #[arg(short = 'f', long = "file")]
@@ -1153,6 +1155,13 @@ fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let directories = cli.directories.resolve()?;
     match cli.command {
+        Commands::ApiInfo => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&spike_control_types::ControlApiInfo::current())?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Parse {
             file,
             no_includes,

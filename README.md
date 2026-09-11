@@ -207,6 +207,9 @@ rejected. Native clients without an Origin header remain supported. Configure a
 control password for cross-origin dashboards or browser extensions.
 
 Native API version negotiation is documented in [Control API](docs/reference/control-api.md).
+`spike api-info` prints the local binary's API and feature inventory as JSON,
+without starting or contacting a daemon. Query `GET /spike/api` separately when
+checking the capabilities of an already-running process after a binary upgrade.
 
 ## Data path
 

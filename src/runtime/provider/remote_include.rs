@@ -86,8 +86,20 @@ pub(crate) async fn load_profile_with_cache_mode(
     fetch_policy: &remote_cache::RemoteFetchPolicy,
     installed_dir: Option<&Path>,
 ) -> Result<Profile> {
+    let module_base = options
+        .base_dir
+        .as_deref()
+        .unwrap_or_else(|| path.parent().unwrap_or_else(|| Path::new(".")));
+    let module_lease = if options.expand_includes {
+        Some(super::client_policy_lease::ClientPolicyRead::open(module_base).await?)
+    } else {
+        None
+    };
     let discovered =
         parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
+    if let Some(lease) = &module_lease {
+        lease.validate()?;
+    }
     if !options.expand_includes {
         return Ok(discovered);
     }
@@ -262,6 +274,9 @@ pub(crate) async fn load_profile_with_cache_mode(
         .collect();
     let expanded = parse_file_with_remote_includes(path, options, documents)
         .with_context(|| format!("parse expanded profile {}", path.display()))?;
+    if let Some(lease) = &module_lease {
+        lease.validate()?;
+    }
     apply_loaded_modules(expanded, path, options, installed_dir)
 }
 
@@ -311,6 +326,10 @@ fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {
         crate::profile::ParseError::Io(_) => "input/output error",
     }
 }
+
+#[cfg(test)]
+#[path = "remote_include_lease_tests.rs"]
+mod lease_tests;
 
 #[cfg(test)]
 mod tests {

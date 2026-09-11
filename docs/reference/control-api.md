@@ -14,6 +14,29 @@ The version header expresses wire compatibility. Feature versions describe the
 minimum payload contract for optional capabilities and let thin clients fail
 visibly instead of guessing support from missing fields.
 
+`spike api-info` prints the same discovery schema for the local binary, without
+loading a Profile, creating runtime directories or contacting a daemon. It does
+not describe an already-running process: query that process's `GET /spike/api`
+separately, particularly while replacing its executable during an upgrade.
+
+`features.client_policy_read_lease = 1` advertises the reader side of the managed
+client-policy store protocol. Before loading a Profile's includes and modules,
+Core takes a shared lock on `.spike-client-policies-v1/readers.lock` beneath the
+module base directory if that store exists. The publisher owns initialization
+of the stable directory and lock before publishing any reference to this store;
+they must never be replaced while the store is in use. A collector must hold
+an exclusive lock and separately serialize publishers and protect current and
+pending configuration dependencies. This capability alone does not perform GC
+or authorize deleting legacy `.spike-client-policies` files.
+
+The lease lasts through remote include loading and module expansion. Lock
+contention times out after two seconds with a visible load error; cancellation,
+failed loading and process exit release the lease. A malformed store or lease
+fails visibly. A store first appearing while the loader rereads the main file
+requires retrying the load, rather than expanding an unleased dependency.
+Older binaries/processes do not advertise this capability. Ordinary Profiles
+without the versioned store do not create lock files or opt into reclamation.
+
 ## Module update tasks
 
 The `module_update_tasks: 1` feature adds asynchronous module mutations without
