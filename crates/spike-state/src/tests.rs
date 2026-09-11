@@ -81,6 +81,25 @@ async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
     let state = PersistedGroupRuntimeState {
+        probe_routes: vec![PersistedProbeRouteState {
+            member: "Leaf".into(),
+            underlying: Some("Relay".into()),
+            history_fingerprint: Some([3; 32]),
+            rtt_ms: Some(42),
+            checked_at_unix_ms: Some(123),
+            alive: true,
+            fail_streak: 0,
+            tcp: Some(PersistedProbeSnapshot {
+                ok: true,
+                latency_ms: Some(42),
+                checked_at_unix_ms: 123,
+            }),
+            udp: Some(PersistedProbeSnapshot {
+                ok: false,
+                latency_ms: None,
+                checked_at_unix_ms: 124,
+            }),
+        }],
         groups: vec![PersistedGroupState {
             name: "Automatic".into(),
             history_fingerprint: Some([1; 32]),
@@ -136,9 +155,55 @@ async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
         encoded["groups"][0]["members"][0]["history_fingerprint"],
         "02".repeat(32)
     );
+    assert_eq!(
+        encoded["probe_routes"][0]["history_fingerprint"],
+        "03".repeat(32)
+    );
+    let mut invalid_route_fingerprint = encoded.clone();
+    invalid_route_fingerprint["probe_routes"][0]["history_fingerprint"] =
+        serde_json::json!("invalid");
+    assert!(
+        serde_json::from_value::<PersistedGroupRuntimeState>(invalid_route_fingerprint).is_err()
+    );
     encoded["groups"][0]["history_fingerprint"] = serde_json::json!("not-a-fingerprint");
     assert!(serde_json::from_value::<PersistedGroupRuntimeState>(encoded).is_err());
 
+    // Every rejected candidate must leave both the memory and disk baseline intact.
+    let original_bytes = std::fs::read(&store.path).unwrap();
+    let mut candidates = Vec::new();
+    let mut duplicate = state.clone();
+    let mut route = duplicate.probe_routes[0].clone();
+    route.member = "leaf".into();
+    route.underlying = Some("relay".into());
+    duplicate.probe_routes.push(route);
+    candidates.push((duplicate, "duplicate probe route"));
+    for missing_member in [false, true] {
+        let mut invalid = state.clone();
+        if missing_member {
+            invalid.probe_routes[0].member = " ".into();
+        } else {
+            invalid.probe_routes[0].underlying = Some(" ".into());
+        }
+        candidates.push((invalid, "empty probe route"));
+    }
+    let mut too_many = state.clone();
+    too_many.probe_routes = (0..MAX_GROUP_RUNTIME_MEMBERS)
+        .map(|index| PersistedProbeRouteState {
+            member: format!("Leaf{index}"),
+            ..state.probe_routes[0].clone()
+        })
+        .collect();
+    // The one group member and the route records share the existing entry limit.
+    candidates.push((too_many, "exceeds 65536 members"));
+    let mut too_large = state.clone();
+    too_large.probe_routes[0].member = "x".repeat(MAX_GROUP_RUNTIME_STATE_BYTES);
+    candidates.push((too_large, "exceeds 8388608 bytes"));
+    for (candidate, expected) in candidates {
+        let error = store.replace(candidate).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(store.snapshot().await, state);
+        assert_eq!(std::fs::read(&store.path).unwrap(), original_bytes);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

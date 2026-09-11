@@ -17,7 +17,7 @@ use crate::runtime::outbound::{self, Outbound, ResolvedAddresses};
 use crate::runtime::policy::{GroupDef, GroupKind, LeafPolicy, PolicyTable};
 use crate::runtime::state::{
     PersistedGroupMemberState, PersistedGroupRuntimeState, PersistedGroupState,
-    PersistedSmartSiteState,
+    PersistedProbeRouteState, PersistedProbeSnapshot, PersistedSmartSiteState,
 };
 use crate::runtime::stats::{
     ConnectionLog, RecordedResolvedRoute, ResolvedRouteIdentity, RuntimeMetrics,
@@ -27,16 +27,16 @@ use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwapOption;
 use dial::*;
+pub(crate) use probe::ProbeTarget;
 pub(crate) use probe::probe_leaves_pooled;
 use probe::{
-    build_probe_owner_index, choose_random_load_balance_member, collect_nested_groups,
-    configured_group_member, duration_millis, effective_group_probe_health, expand_probe_target,
-    fnv_hash, group_has_probe_samples, health_key, instant_from_unix_ms, is_auto_group_kind,
-    migrate_group_choice, parse_http_url_ex, probe_based_winner, probe_error_detail, probe_policy,
-    probe_policy_url, probe_test_url, probe_timeout, probe_udp_policy,
-    resolve_member_probe_snapshot, resolve_member_udp_probe_snapshot, restore_group_choice,
-    retransmission_source_from_str, unix_ms_for_instant, unix_time_ms, uses_native_tailscale_probe,
-    uses_native_wireguard_probe,
+    ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,
+    collect_nested_groups, configured_group_member, contextual_member_probe_health,
+    duration_millis, fnv_hash, group_has_probe_samples, health_key, instant_from_unix_ms,
+    is_auto_group_kind, migrate_group_choice, parse_http_url_ex, probe_based_winner,
+    probe_error_detail, probe_policy, probe_policy_url, probe_test_url, probe_timeout,
+    probe_udp_policy, restore_group_choice, retransmission_source_from_str, unix_ms_for_instant,
+    unix_time_ms, uses_native_tailscale_probe, uses_native_wireguard_probe, waiting_for_probe,
 };
 #[cfg(test)]
 use probe::{
@@ -143,6 +143,8 @@ pub(crate) struct UdpGroupChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupProbeResult {
     pub member: String,
+    pub paths: Vec<Vec<String>>,
+    pub underlying: Option<String>,
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
@@ -253,7 +255,7 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeFlightOutcome {
     Running,
-    Completed,
+    Completed((u64, u64, u64)),
     Interrupted,
 }
 
@@ -270,6 +272,30 @@ struct ProbeFlight {
 struct ProbeRouteIdentity {
     leaf: String,
     underlying_entry: Option<String>,
+}
+
+pub(crate) struct ProbeBatchCoverage {
+    routes: HashMap<ProbeRouteIdentity, u64>,
+    valid: bool,
+    network_epoch: Option<u64>,
+}
+
+impl ProbeBatchCoverage {
+    pub(crate) fn from_targets(targets: &[ProbeTarget]) -> Self {
+        let network_epoch = targets.first().map(|target| target.network_epoch);
+        Self {
+            network_epoch,
+            routes: targets
+                .iter()
+                .filter(|target| target.validation_error.is_none())
+                .map(|target| (target.route.clone(), target.transport_revision))
+                .collect(),
+            valid: !targets.is_empty()
+                && targets.iter().all(|target| {
+                    target.validation_error.is_none() && Some(target.network_epoch) == network_epoch
+                }),
+        }
+    }
 }
 
 impl ProbeFlight {
@@ -323,8 +349,8 @@ struct ProbeFlightGuard {
 }
 
 impl ProbeFlightGuard {
-    fn complete(&mut self) {
-        self.outcome = ProbeFlightOutcome::Completed;
+    fn complete(&mut self, stamp: (u64, u64, u64)) {
+        self.outcome = ProbeFlightOutcome::Completed(stamp);
     }
 }
 
@@ -446,8 +472,11 @@ pub struct PolicyEngine {
     table: PolicyTable,
     history: history::HistoryIdentities,
     state: RwLock<GroupRuntimeState>,
+    /// Serialize multi-step finalization with health writes and invalidation.
+    /// Never held while performing a probe.
+    probe_finalization_gate: RwLock<()>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
-    probe_permits: tokio::sync::Semaphore,
+    probe_permits: Arc<tokio::sync::Semaphore>,
     probe_owners: HashMap<(String, ProbeRouteIdentity), Vec<String>>,
     smart_feedback_tx: tokio::sync::mpsc::Sender<SmartStreamFeedback>,
     smart_feedback_rx: StdMutex<Option<tokio::sync::mpsc::Receiver<SmartStreamFeedback>>>,
@@ -525,7 +554,11 @@ impl PolicyEngine {
             underlying_dependents,
         } = policy_generation_index(&table);
         let probe_owners = build_probe_owner_index(&table);
-        let history = history::HistoryIdentities::new(&table, history_options);
+        let history = history::HistoryIdentities::new(
+            &table,
+            history_options,
+            probe_owners.keys().map(|(_, route)| route),
+        );
         let mut initial_state = GroupRuntimeState::default();
         for group in table
             .groups
@@ -542,8 +575,9 @@ impl PolicyEngine {
             table,
             history,
             state: RwLock::new(initial_state),
+            probe_finalization_gate: RwLock::new(()),
             probe_flights: StdMutex::new(HashMap::new()),
-            probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
+            probe_permits: Arc::new(tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY)),
             probe_owners,
             smart_feedback_tx,
             smart_feedback_rx: StdMutex::new(Some(smart_feedback_rx)),
@@ -580,6 +614,14 @@ impl PolicyEngine {
         let mut state = self.state.write().await;
         let history = self.history.bind(&state);
         let previous_history = previous.history.bind(&previous_state);
+        for (route, sample) in &previous_state.probe_health {
+            if history
+                .route(route)
+                .is_some_and(|fingerprint| Some(fingerprint) == previous_history.route(route))
+            {
+                state.probe_health.insert(route.clone(), sample.clone());
+            }
+        }
         let mut sticky_affinities = Vec::new();
 
         for group in self.table.groups.values() {
@@ -723,6 +765,7 @@ impl PolicyEngine {
                 MAX_STICKY_AFFINITIES,
             );
         }
+        history::invalidate_missing_probe_history(self, &mut state);
         drop(state);
         self.mark_group_runtime_dirty();
     }
@@ -732,6 +775,21 @@ impl PolicyEngine {
         let now_unix_ms = unix_time_ms();
         let mut state = self.state.write().await;
         let history = self.history.bind(&state);
+        for saved in &persisted.probe_routes {
+            let route = ProbeRouteIdentity {
+                leaf: policy_identity_key(&saved.member),
+                underlying_entry: saved.underlying.as_deref().map(policy_identity_key),
+            };
+            if saved
+                .history_fingerprint
+                .is_some_and(|fingerprint| Some(fingerprint) == history.route(&route))
+            {
+                state.probe_health.insert(
+                    route,
+                    MemberHealth::restore_probe_route(saved, now, now_unix_ms),
+                );
+            }
+        }
         for saved_group in &persisted.groups {
             let Some(group) = self.table.find_group(&saved_group.name) else {
                 continue;
@@ -803,6 +861,9 @@ impl PolicyEngine {
                                     .unwrap_or(0),
                             }
                         }),
+                        last_udp_probe_observed_at: saved_member
+                            .last_udp_probe_checked_at_unix_ms
+                            .and_then(|at| instant_from_unix_ms(at, now, now_unix_ms)),
                         alive: saved_member.alive,
                         fail_streak: saved_member.fail_streak,
                         first_data_delay_ms: saved_member.first_data_delay_ms,
@@ -857,6 +918,7 @@ impl PolicyEngine {
                 );
             }
         }
+        history::invalidate_missing_probe_history(self, &mut state);
         drop(state);
         self.mark_group_runtime_dirty();
     }
@@ -965,7 +1027,17 @@ impl PolicyEngine {
                 smart_sites,
             });
         }
-        PersistedGroupRuntimeState { groups }
+        let probe_routes = state
+            .probe_health
+            .iter()
+            .filter_map(|(route, sample)| {
+                Some(sample.persist_probe_route(route, history.route(route)?, now, now_unix_ms))
+            })
+            .collect();
+        PersistedGroupRuntimeState {
+            groups,
+            probe_routes,
+        }
     }
 
     pub(crate) fn group_runtime_revision(&self) -> u64 {
@@ -1001,10 +1073,11 @@ impl PolicyEngine {
             let group = Arc::new(group);
             let resolver = resolver.clone();
             tokio::spawn(async move {
+                let mut stamp = engine.probe_flight_stamp(&group.name).await;
                 if engine.group_probe_due(group.as_ref()).await {
-                    engine.run_probe_batch(group, resolver).await;
+                    stamp = engine.run_probe_batch(group, resolver).await;
                 }
-                flight_guard.complete();
+                flight_guard.complete(stamp);
             });
         }
     }
@@ -1018,15 +1091,9 @@ impl PolicyEngine {
             .members
             .iter()
             .filter_map(|member| {
-                resolve_member_probe_snapshot(
-                    &self.table,
-                    &state,
-                    group,
-                    member,
-                    &mut HashSet::new(),
-                    0,
-                )
-                .map(|snapshot| (member.clone(), snapshot))
+                contextual_member_probe_health(&self.table, &state, group, member)
+                    .and_then(|health| health.last_probe)
+                    .map(|snapshot| (member.clone(), snapshot))
             })
             .collect()
     }
@@ -1040,15 +1107,9 @@ impl PolicyEngine {
             .members
             .iter()
             .filter_map(|member| {
-                resolve_member_udp_probe_snapshot(
-                    &self.table,
-                    &state,
-                    group,
-                    member,
-                    &mut HashSet::new(),
-                    0,
-                )
-                .map(|snapshot| (member.clone(), snapshot))
+                contextual_member_probe_health(&self.table, &state, group, member)
+                    .and_then(|health| health.last_udp_probe)
+                    .map(|snapshot| (member.clone(), snapshot))
             })
             .collect()
     }
@@ -1361,6 +1422,7 @@ impl PolicyEngine {
     /// network path while preserving explicit operator selections.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) async fn invalidate_network_state(&self) {
+        let _finalization = self.probe_finalization_gate.write().await;
         let automatic_groups = self
             .table
             .groups
@@ -1382,15 +1444,10 @@ impl PolicyEngine {
             .map(|group| policy_identity_key(group))
             .collect::<HashSet<_>>();
         let mut state = self.state.write().await;
-        state.health.retain(|key, _| {
-            let Some(separator) = key.find("\\0") else {
-                return true;
-            };
-            !automatic_keys.contains(&policy_identity_key(&key[..separator]))
-        });
-        state
-            .last_eval
-            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        state.network_epoch = state.network_epoch.wrapping_add(1);
+        state.probe_health.clear();
+        state.health.clear();
+        state.last_eval.clear();
         state
             .url_test_winner
             .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
@@ -1421,18 +1478,23 @@ impl PolicyEngine {
     }
 
     fn bump_policy_generation(&self, group: &str) {
+        for policy in self.dependent_policy_keys(group) {
+            if let Some(generation) = self.policy_generations.get(&policy) {
+                generation.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn dependent_policy_keys(&self, group: &str) -> HashSet<String> {
         let root = policy_identity_key(group);
         if !self.policy_generations.contains_key(&root) {
-            return;
+            return HashSet::new();
         }
         let mut pending = VecDeque::from([root]);
         let mut visited = HashSet::new();
         while let Some(policy) = pending.pop_front() {
             if !visited.insert(policy.clone()) {
                 continue;
-            }
-            if let Some(generation) = self.policy_generations.get(&policy) {
-                generation.fetch_add(1, Ordering::Release);
             }
             if let Some(dependents) = self.group_dependents.get(&policy) {
                 pending.extend(dependents.iter().cloned());
@@ -1441,6 +1503,125 @@ impl PolicyEngine {
                 pending.extend(dependents.iter().cloned());
             }
         }
+        visited
+    }
+
+    fn invalidate_manual_underlying_history(&self, group: &str, state: &mut GroupRuntimeState) {
+        self.invalidate_underlying_history(group, state, true);
+    }
+
+    fn stable_automatic_probe_choice(
+        &self,
+        group: &str,
+        state: &GroupRuntimeState,
+    ) -> Option<String> {
+        let group = self.table.find_group(group)?;
+        if !self.history.is_probe_transport_group(&group.name)
+            || state.selected.contains_key(&group.name)
+        {
+            return None;
+        }
+        let valid = |member: &&String| {
+            self.table
+                .validate_group_member_underlying(&group.name, member)
+                .is_ok()
+        };
+        match group.kind {
+            GroupKind::UrlTest => {
+                let first = url_test_first(group, state)?;
+                if valid(&first) {
+                    Some(first.clone())
+                } else {
+                    url_test_order(group, state)
+                        .iter()
+                        .skip(1)
+                        .find(valid)
+                        .cloned()
+                }
+            }
+            GroupKind::Fallback => group
+                .members
+                .iter()
+                .filter(valid)
+                .find(|member| group_member_is_available(group, state, member))
+                .or_else(|| group.members.iter().find(valid))
+                .or(group.default_member.as_ref())
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    fn invalidate_changed_automatic_underlying(
+        &self,
+        group: &str,
+        previous: Option<String>,
+        state: &mut GroupRuntimeState,
+    ) {
+        if previous != self.stable_automatic_probe_choice(group, state) {
+            self.invalidate_underlying_history(group, state, false);
+            self.bump_policy_generation(group);
+        }
+    }
+
+    fn invalidate_underlying_history(
+        &self,
+        group: &str,
+        state: &mut GroupRuntimeState,
+        manual: bool,
+    ) {
+        let changed = self.dependent_policy_keys(group);
+        for policy in &changed {
+            let revisions = if manual {
+                &mut state.probe_transport_revisions
+            } else {
+                &mut state.automatic_probe_transport_revisions
+            };
+            let revision = revisions.entry(policy.clone()).or_default();
+            *revision = revision.wrapping_add(1);
+        }
+        let mut affected = HashSet::new();
+        for ((member, route), owners) in &self.probe_owners {
+            if !route
+                .underlying_entry
+                .as_ref()
+                .is_some_and(|entry| changed.contains(entry))
+            {
+                continue;
+            }
+            state.probe_health.remove(route);
+            let member = canonical_policy_name(self.table(), member).unwrap_or(member);
+            for owner in self.probe_direct_owner_names(member, route) {
+                state.health.remove(&health_key(&owner, member));
+            }
+            affected.extend(owners.iter().cloned());
+        }
+        for owner in &affected {
+            state.last_eval.remove(owner);
+            state.url_test_winner.remove(owner);
+            state.smart_last_selected.remove(owner);
+        }
+        let affected = affected
+            .iter()
+            .map(|name| policy_identity_key(name))
+            .collect::<HashSet<_>>();
+        state.smart_sites.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !affected.contains(group))
+        });
+        state
+            .smart_sites_by_age
+            .retain(|(_, key)| state.smart_sites.contains_key(key));
+        state.sticky.retain(|key, _| {
+            key.split_once("\\0")
+                .is_none_or(|(group, _)| !affected.contains(&policy_identity_key(group)))
+        });
+        self.sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oldest
+            .retain(|entry| state.sticky.contains_key(&entry.0.1));
+        history::invalidate_missing_probe_history(self, state);
+        self.mark_group_runtime_dirty();
     }
 
     /// Generation of one policy and all policies it transitively depends on.
@@ -1529,15 +1710,15 @@ impl PolicyEngine {
     /// Manually select a configured member for a group.
     pub async fn select_member(&self, group: &str, member: &str) -> Result<(String, String)> {
         let (group, member) = self.canonical_selection(group, member)?;
+        let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
         let changed = st.selected.get(&group) != Some(&member);
         if changed {
             st.selected.insert(group.clone(), member.clone());
-        }
-        drop(st);
-        if changed {
+            self.invalidate_manual_underlying_history(&group, &mut st);
             self.bump_policy_generation(&group);
         }
+        drop(st);
         Ok((group, member))
     }
 
@@ -1555,10 +1736,14 @@ impl PolicyEngine {
             );
         }
         let group = group.name.clone();
-        let changed = self.state.write().await.selected.remove(&group).is_some();
+        let _finalization = self.probe_finalization_gate.write().await;
+        let mut state = self.state.write().await;
+        let changed = state.selected.remove(&group).is_some();
         if changed {
+            self.invalidate_manual_underlying_history(&group, &mut state);
             self.bump_policy_generation(&group);
         }
+        drop(state);
         Ok(group)
     }
 
@@ -2185,15 +2370,16 @@ impl PolicyEngine {
             }
             members
         };
-        let leaves = self.expand_probe_targets(configured).await;
+        let leaves = self.expand_group_probe_targets(&group, configured).await?;
         if leaves.is_empty() {
             bail!("group `{}` has no members", group.name);
         }
 
+        let coverage = ProbeBatchCoverage::from_targets(&leaves);
         let results = probe_leaves_pooled(self, &group, leaves, resolver, None).await?;
 
         if testing_all {
-            self.finalize_group_test(group.as_ref()).await;
+            self.finalize_probe_batch(group.as_ref(), &coverage).await;
         }
 
         Ok(results)
@@ -2236,17 +2422,16 @@ impl PolicyEngine {
                 let resolver = resolver.clone();
                 async move {
                     let probed = timeout(self.table.test_timeout, async {
-                        let _permit = self
-                            .probe_permits
-                            .acquire()
+                        ProbeAdmission::new(&self.probe_permits)
+                            .run(probe_policy_url(self, &name, url, resolver))
                             .await
-                            .expect("group probe semaphore closed");
-                        probe_policy_url(self, &name, url, resolver).await
                     })
                     .await;
                     let result = match probed {
                         Ok(Ok(latency_ms)) => GroupProbeResult {
                             member: name.clone(),
+                            paths: Vec::new(),
+                            underlying: None,
                             ok: true,
                             latency_ms: Some(latency_ms),
                             error: None,
@@ -2254,6 +2439,8 @@ impl PolicyEngine {
                         },
                         Ok(Err(error)) => GroupProbeResult {
                             member: name.clone(),
+                            paths: Vec::new(),
+                            underlying: None,
                             ok: false,
                             latency_ms: None,
                             error: Some(error.to_string()),
@@ -2261,6 +2448,8 @@ impl PolicyEngine {
                         },
                         Err(_) => GroupProbeResult {
                             member: name,
+                            paths: Vec::new(),
+                            underlying: None,
                             ok: false,
                             latency_ms: None,
                             error: Some("probe timeout".into()),
@@ -2281,22 +2470,13 @@ impl PolicyEngine {
     ///
     /// Selection groups contribute only their current member. Automatic groups
     /// contribute their whole member set and are aggregated after the probe.
-    pub(crate) async fn expand_probe_targets(&self, names: Vec<String>) -> Vec<String> {
+    pub(crate) async fn expand_group_probe_targets(
+        &self,
+        group: &GroupDef,
+        names: Vec<String>,
+    ) -> Result<Vec<ProbeTarget>> {
         let state = self.state.read().await;
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for name in names {
-            expand_probe_target(
-                self.table(),
-                &state,
-                &name,
-                &mut out,
-                &mut seen,
-                &mut HashSet::new(),
-                0,
-            );
-        }
-        out
+        probe::collect_group_probe_targets(self.table(), &state, group, &names)
     }
 
     /// After a full group test, reselect automatic groups from probe health.
@@ -2304,9 +2484,74 @@ impl PolicyEngine {
     /// Nested `url-test` / `fallback` / `smart` members expanded during the
     /// parent test also reselect: leaf health is fanned out during probing, and
     /// intermediate group-typed members get an aggregated health sample here.
+    #[cfg(test)]
     pub(crate) async fn finalize_group_test(&self, group: &GroupDef) {
+        let targets = self
+            .expand_group_probe_targets(
+                group,
+                group
+                    .members
+                    .iter()
+                    .chain(group.default_member.iter())
+                    .cloned()
+                    .collect(),
+            )
+            .await
+            .expect("valid synthetic probe batch");
+        self.finalize_probe_batch(group, &ProbeBatchCoverage::from_targets(&targets))
+            .await;
+    }
+
+    async fn group_probe_coverage(
+        &self,
+        group: &GroupDef,
+        coverage: &ProbeBatchCoverage,
+    ) -> (bool, bool) {
+        let targets = self
+            .expand_group_probe_targets(
+                group,
+                group
+                    .members
+                    .iter()
+                    .chain(group.default_member.iter())
+                    .cloned()
+                    .collect(),
+            )
+            .await;
+        let Ok(targets) = targets else {
+            return (false, false);
+        };
+        let state = self.state.read().await;
+        let covered = |target: &ProbeTarget| {
+            target.validation_error.is_none()
+                && coverage.routes.get(&target.route) == Some(&target.transport_revision)
+                && state
+                    .probe_health
+                    .get(&target.route)
+                    .is_some_and(|health| health.last_probe.is_some())
+        };
+        (
+            targets.iter().any(covered),
+            !targets.is_empty() && targets.iter().all(covered),
+        )
+    }
+
+    pub(crate) async fn finalize_probe_batch(
+        &self,
+        group: &GroupDef,
+        coverage: &ProbeBatchCoverage,
+    ) {
+        let _finalization = self.probe_finalization_gate.write().await;
         let mut state = self.state.write().await;
-        state.last_eval.insert(group.name.clone(), Instant::now());
+        if coverage.network_epoch != Some(state.network_epoch)
+            || coverage
+                .routes
+                .iter()
+                .any(|(route, revision)| state.probe_route_revision(route) != *revision)
+        {
+            return;
+        }
+        state.last_eval.remove(&group.name);
         drop(state);
 
         // Children first so every group-typed member has an effective health
@@ -2316,11 +2561,15 @@ impl PolicyEngine {
             collect_nested_groups(self.table(), &state, group)
         };
         for nested_group in nested {
+            let (affected, complete) = self.group_probe_coverage(&nested_group, coverage).await;
+            if !affected {
+                continue;
+            }
             self.sync_group_member_health(&nested_group).await;
             if is_auto_group_kind(nested_group.kind) {
                 self.finalize_auto_group_selection(&nested_group).await;
             }
-            if is_auto_group_kind(nested_group.kind) {
+            if complete && is_auto_group_kind(nested_group.kind) {
                 self.state
                     .write()
                     .await
@@ -2330,17 +2579,33 @@ impl PolicyEngine {
         }
         self.sync_group_member_health(group).await;
         self.finalize_auto_group_selection(group).await;
+        let sampled_scope_complete = {
+            let state = self.state.read().await;
+            coverage.valid
+                && coverage.routes.keys().all(|route| {
+                    state
+                        .probe_health
+                        .get(route)
+                        .is_some_and(|health| health.last_probe.is_some())
+                })
+        };
+        if (group.kind == GroupKind::Smart && sampled_scope_complete)
+            || self.group_probe_coverage(group, coverage).await.1
+        {
+            self.state
+                .write()
+                .await
+                .last_eval
+                .insert(group.name.clone(), Instant::now());
+        }
 
         // A child group test can update probe snapshots for other automatic
         // groups that share the same leaf and route (for example through
         // include-other-group). Refresh their cached winner without marking
         // their own full probe interval as completed.
         let mut shared_groups = HashSet::new();
-        for member in group.members.iter().chain(group.default_member.iter()) {
-            let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
-                continue;
-            };
-            for owner in self.probe_owner_names(member, &route) {
+        for route in coverage.routes.keys() {
+            for owner in self.probe_owner_names(&route.leaf, route) {
                 if !owner.eq_ignore_ascii_case(&group.name) {
                     shared_groups.insert(owner);
                 }
@@ -2358,6 +2623,9 @@ impl PolicyEngine {
                 .then_with(|| left.name.cmp(&right.name))
         });
         for shared in shared_groups {
+            if !self.group_probe_coverage(&shared, coverage).await.0 {
+                continue;
+            }
             self.sync_group_member_health(&shared).await;
             self.finalize_auto_group_selection(&shared).await;
         }
@@ -2379,11 +2647,13 @@ impl PolicyEngine {
                 }
 
                 let mut state = self.state.write().await;
+                let previous = self.stable_automatic_probe_choice(&group.name, &state);
                 Self::reapply_completed_probe_batch(group, &mut state);
+                self.invalidate_changed_automatic_underlying(&group.name, previous, &mut state);
                 drop(state);
 
                 if let Some(winner) = self.url_test_dial_order(group).await.first().cloned() {
-                    self.set_url_test_winner(&group.name, &winner).await
+                    self.set_url_test_winner_locked(&group.name, &winner).await
                 } else {
                     false
                 }
@@ -2441,6 +2711,7 @@ impl PolicyEngine {
     /// completion point; later dials may still recover a member normally.
     async fn finalize_fallback_probe_health(&self, group: &GroupDef) -> bool {
         let mut state = self.state.write().await;
+        let previous_probe_choice = self.stable_automatic_probe_choice(&group.name, &state);
         let selected = |state: &GroupRuntimeState| {
             group
                 .members
@@ -2456,6 +2727,11 @@ impl PolicyEngine {
 
         let current = selected(&state);
         let active_changed = !override_active && previous != current;
+        self.invalidate_changed_automatic_underlying(
+            &group.name,
+            previous_probe_choice,
+            &mut state,
+        );
         drop(state);
         if active_changed {
             self.bump_policy_generation(&group.name);
@@ -2466,39 +2742,67 @@ impl PolicyEngine {
     /// Synthesize health for group-typed members from each nested group's
     /// effective test result after its leaves have been probed.
     async fn sync_group_member_health(&self, group: &GroupDef) {
-        let state = self.state.read().await;
+        let mut state = self.state.write().await;
+        let previous_probe_choice = self.stable_automatic_probe_choice(&group.name, &state);
         let updates = group
             .members
             .iter()
             .chain(group.default_member.iter())
             .filter_map(|member| {
-                let nested = self.table.find_group(member)?;
-                effective_group_probe_health(nested, &state).map(|health| (member.clone(), health))
+                self.table.find_group(member)?;
+                Some((
+                    member.clone(),
+                    contextual_member_probe_health(self.table(), &state, group, member),
+                ))
             })
             .collect::<Vec<_>>();
-        drop(state);
-
+        let mut changed = false;
+        let has_updates = !updates.is_empty();
         for (member, health) in updates {
-            if health.alive {
-                self.mark_alive(&group.name, &member, health.rtt_ms).await;
-            } else {
-                self.mark_dead(&group.name, &member).await;
-            }
-            let mut state = self.state.write().await;
+            let Some(health) = health else {
+                if let Some(previous) = state.health.get_mut(&health_key(&group.name, &member)) {
+                    previous.last_probe = None;
+                    previous.last_udp_probe = None;
+                    previous.rtt_ms = None;
+                    previous.checked_at = None;
+                }
+                continue;
+            };
             let member_health = state
                 .health
                 .entry(health_key(&group.name, &member))
                 .or_default();
+            changed |= member_health.record_reachability(
+                health.alive,
+                health.rtt_ms,
+                health.checked_at.unwrap_or_else(Instant::now),
+                group.kind == GroupKind::Smart,
+            );
             member_health.last_probe = health.last_probe;
             member_health.last_udp_probe = health.last_udp_probe;
-            if let Some(checked_at) = health.checked_at {
-                member_health.checked_at = Some(checked_at);
-            }
+        }
+        self.invalidate_changed_automatic_underlying(
+            &group.name,
+            previous_probe_choice,
+            &mut state,
+        );
+        drop(state);
+        if changed {
+            self.bump_policy_generation(&group.name);
+        }
+        if has_updates {
+            self.mark_group_runtime_dirty();
         }
     }
 
     async fn set_url_test_winner(&self, group: &str, winner: &str) -> bool {
+        let _finalization = self.probe_finalization_gate.write().await;
+        self.set_url_test_winner_locked(group, winner).await
+    }
+
+    async fn set_url_test_winner_locked(&self, group: &str, winner: &str) -> bool {
         let mut state = self.state.write().await;
+        let previous = self.stable_automatic_probe_choice(group, &state);
         let changed = state
             .url_test_winner
             .get(group)
@@ -2508,6 +2812,7 @@ impl PolicyEngine {
                 .url_test_winner
                 .insert(group.to_string(), winner.to_string());
         }
+        self.invalidate_changed_automatic_underlying(group, previous, &mut state);
         drop(state);
         if changed {
             self.bump_policy_generation(group);
@@ -2897,8 +3202,14 @@ impl PolicyEngine {
             GroupKind::Smart => {
                 self.prepare_group_probes(group, dial_context.probe_resolver.clone())
                     .await;
-                self.dial_http_smart(group, target_host, target_port, chain, dial_context)
-                    .await
+                waiting_for_probe(self.dial_http_smart(
+                    group,
+                    target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                ))
+                .await
             }
             GroupKind::UrlTest | GroupKind::Fallback | GroupKind::LoadBalance => {
                 let resolved = self
@@ -2961,6 +3272,7 @@ impl PolicyEngine {
         mut chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
+        probe::resume_probe().await;
         let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
         if !chain
             .last()
@@ -3080,6 +3392,7 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
+        probe::resume_probe().await;
         let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
         let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
             .then(|| dial_context.proxy_target.map(|address| address.to_string()))
@@ -3886,8 +4199,14 @@ impl PolicyEngine {
             GroupKind::Smart => {
                 self.prepare_group_probes(group, dial_context.probe_resolver.clone())
                     .await;
-                self.dial_smart(group, target_host, target_port, chain, dial_context)
-                    .await
+                waiting_for_probe(self.dial_smart(
+                    group,
+                    target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                ))
+                .await
             }
         }
     }
@@ -4688,7 +5007,7 @@ impl PolicyEngine {
         resolver: Option<Arc<DnsResolver>>,
     ) {
         if group.evaluate_before_use {
-            self.run_probes_parallel(group, resolver).await;
+            waiting_for_probe(self.run_probes_parallel(group, resolver)).await;
         } else {
             self.kick_background_probes(group, resolver);
         }
@@ -4724,10 +5043,11 @@ impl PolicyEngine {
         let engine = Arc::clone(self);
         let group = Arc::new(group.clone());
         tokio::spawn(async move {
+            let mut stamp = engine.probe_flight_stamp(&group.name).await;
             if engine.group_probe_due(group.as_ref()).await {
-                engine.run_probe_batch(group, resolver).await;
+                stamp = engine.run_probe_batch(group, resolver).await;
             }
-            flight_guard.complete();
+            flight_guard.complete(stamp);
         });
     }
 
@@ -4764,6 +5084,23 @@ impl PolicyEngine {
             .unwrap_or(true)
     }
 
+    async fn probe_flight_stamp(&self, group: &str) -> (u64, u64, u64) {
+        let state = self.state.read().await;
+        (
+            state.network_epoch,
+            state
+                .probe_transport_revisions
+                .get(&policy_identity_key(group))
+                .copied()
+                .unwrap_or(0),
+            state
+                .automatic_probe_transport_revisions
+                .get(&policy_identity_key(group))
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
     async fn run_probes_parallel(
         self: &Arc<Self>,
         group: &GroupDef,
@@ -4776,15 +5113,21 @@ impl PolicyEngine {
             }
             match self.begin_probe_flight(&group.name) {
                 ProbeFlightRole::Leader(mut flight_guard) => {
+                    let mut stamp = self.probe_flight_stamp(&group.name).await;
                     if self.group_probe_due(group).await {
-                        self.run_probe_batch(Arc::new(group.clone()), resolver)
+                        stamp = self
+                            .run_probe_batch(Arc::new(group.clone()), resolver.clone())
                             .await;
                     }
-                    flight_guard.complete();
-                    return;
+                    flight_guard.complete(stamp);
+                    if stamp == self.probe_flight_stamp(&group.name).await {
+                        return;
+                    }
                 }
                 ProbeFlightRole::Follower(flight) => {
-                    if flight.wait().await == ProbeFlightOutcome::Completed {
+                    if let ProbeFlightOutcome::Completed(stamp) = flight.wait().await
+                        && stamp == self.probe_flight_stamp(&group.name).await
+                    {
                         return;
                     }
                 }
@@ -4796,7 +5139,7 @@ impl PolicyEngine {
         self: &Arc<Self>,
         group: Arc<GroupDef>,
         resolver: Option<Arc<DnsResolver>>,
-    ) {
+    ) -> (u64, u64, u64) {
         #[cfg(test)]
         {
             let hook = self
@@ -4810,12 +5153,26 @@ impl PolicyEngine {
         }
 
         use tokio::task::JoinSet;
+        let stamp = self.probe_flight_stamp(&group.name).await;
         let mut set = JoinSet::new();
-        let members = if group.kind == GroupKind::Smart {
+        let configured = if group.kind == GroupKind::Smart {
             self.smart_probe_members(group.as_ref()).await
         } else {
-            self.expand_probe_targets(group.members.clone()).await
+            group
+                .members
+                .iter()
+                .chain(group.default_member.iter())
+                .cloned()
+                .collect()
         };
+        let members = match self.expand_group_probe_targets(&group, configured).await {
+            Ok(members) => members,
+            Err(error) => {
+                warn!(group = %group.name, %error, "group probe expansion failed");
+                return stamp;
+            }
+        };
+        let coverage = ProbeBatchCoverage::from_targets(&members);
         let mut iter = members.into_iter();
         // Background health probes share the global leaf concurrency pool.
         for _ in 0..GROUP_PROBE_CONCURRENCY {
@@ -4826,7 +5183,7 @@ impl PolicyEngine {
                 set.spawn(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_member_health(group.as_ref(), &m, resolver).await;
+                    let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
                 });
             }
         }
@@ -4838,11 +5195,12 @@ impl PolicyEngine {
                 set.spawn(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_member_health(group.as_ref(), &m, resolver).await;
+                    let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
                 });
             }
         }
-        self.finalize_group_test(group.as_ref()).await;
+        self.finalize_probe_batch(group.as_ref(), &coverage).await;
+        (coverage.network_epoch.unwrap_or(stamp.0), stamp.1, stamp.2)
     }
 
     #[cfg(test)]
@@ -4866,23 +5224,44 @@ impl PolicyEngine {
         member: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
-        let _permit = self
-            .probe_permits
-            .acquire()
+        let target = self.direct_probe_target(group, member).await?;
+        ProbeAdmission::new(&self.probe_permits)
+            .run(self.probe_member_unlimited(group, &target, resolver))
             .await
-            .expect("group probe semaphore closed");
-        self.probe_member_unlimited(group, member, resolver).await
+    }
+
+    #[cfg(test)]
+    async fn direct_probe_target(&self, group: &GroupDef, member: &str) -> Result<ProbeTarget> {
+        let (route, leaf) = self.resolve_probe_leaf(group, member)?;
+        let path = vec![group.name.clone(), member.to_string()];
+        let validation_error = self
+            .table
+            .validate_probe_leaf_underlying(member, leaf.underlying.as_deref(), &path)
+            .err()
+            .map(|error| probe_error_detail(&error));
+        let state = self.state.read().await;
+        Ok(ProbeTarget {
+            member: member.to_string(),
+            leaf,
+            transport_revision: state.probe_route_revision(&route),
+            automatic_transport_revision: state.automatic_probe_route_revision(&route),
+            route,
+            network_epoch: state.network_epoch,
+            paths: vec![path],
+            validation_error,
+        })
     }
 
     async fn probe_member_unlimited(
         self: &Arc<Self>,
         group: &GroupDef,
-        member: &str,
+        target: &ProbeTarget,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
         let started = Instant::now();
-        let result = self.probe_member_inner(group, member, resolver).await;
-        let elapsed = started.elapsed();
+        let result = self.probe_member_inner(group, target, resolver).await;
+        let observed_at = Instant::now();
+        let elapsed = observed_at.duration_since(started);
         self.metrics.observe_group_probe(elapsed);
         let snapshot = match &result {
             Ok(latency_ms) => GroupProbeSnapshot {
@@ -4896,45 +5275,130 @@ impl PolicyEngine {
                 checked_at_unix_ms: unix_time_ms(),
             },
         };
-        self.record_probe_snapshot(group, member, snapshot).await;
+        if target.validation_error.is_none()
+            && !self
+                .record_target_probe_result(target, snapshot, observed_at)
+                .await
+        {
+            let state = self.state.read().await;
+            let reason = target
+                .invalidation_reason(&state)
+                .unwrap_or("probe target changed");
+            bail!("{reason} during group probe");
+        }
         result
     }
 
     /// Run the normal TCP latency probe and, when configured, a UDP DNS
     /// round-trip in parallel. The UDP outcome is deliberately observational:
     /// it never changes TCP health or group selection.
-    pub(crate) async fn probe_member_health(
+    pub(crate) async fn probe_target_health(
         self: &Arc<Self>,
         group: &GroupDef,
-        member: &str,
+        target: &ProbeTarget,
         resolver: Option<Arc<DnsResolver>>,
     ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
-        let _permit = self
-            .probe_permits
-            .acquire()
-            .await
-            .expect("group probe semaphore closed");
-        let udp_config = self.table.find_leaf(member).cloned().and_then(|leaf| {
-            if uses_native_tailscale_probe(&leaf) || uses_native_wireguard_probe(&leaf) {
+        // Resolving an automatic underlying can itself evaluate and change its
+        // winner. Retry that transition within the original probe time budget;
+        // manual changes and network changes remain explicit invalidations.
+        let deadline = Instant::now() + probe_timeout(&target.leaf, self.table.test_timeout);
+        let mut current = target.clone();
+        let mut result = (
+            Err(anyhow::anyhow!(
+                "automatic underlying selection did not stabilize"
+            )),
+            None,
+        );
+        for _ in 0..3 {
+            let state = self.state.read().await;
+            if current.network_epoch != state.network_epoch
+                || current.transport_revision != state.probe_route_revision(&current.route)
+            {
+                drop(state);
+                return self
+                    .probe_target_health_once(group, &current, resolver)
+                    .await;
+            }
+            current.automatic_transport_revision =
+                state.automatic_probe_route_revision(&current.route);
+            drop(state);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            current.leaf.test_timeout = Some(remaining);
+            result = self
+                .probe_target_health_once(group, &current, resolver.clone())
+                .await;
+            let state = self.state.read().await;
+            let Some(reason) = current.invalidation_reason(&state) else {
+                return result;
+            };
+            result = (
+                Err(anyhow::anyhow!("{reason} during group probe")),
+                result.1.map(|_| GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(format!("{reason} during group probe")),
+                }),
+            );
+            if current.network_epoch != state.network_epoch
+                || current.transport_revision != state.probe_route_revision(&current.route)
+            {
+                return result;
+            }
+        }
+        result
+    }
+
+    async fn probe_target_health_once(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        target: &ProbeTarget,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
+        let state = self.state.read().await;
+        if let Some(reason) = target.invalidation_reason(&state) {
+            return (Err(anyhow::anyhow!("{reason} before group probe")), None);
+        }
+        drop(state);
+        let udp_config = Some(&target.leaf).and_then(|leaf| {
+            if target.validation_error.is_some() {
+                return None;
+            }
+            if uses_native_tailscale_probe(leaf) || uses_native_wireguard_probe(leaf) {
                 return None;
             }
             leaf.test_udp
                 .clone()
                 .or_else(|| self.table.proxy_test_udp.clone())
-                .map(|target| (target, probe_timeout(&leaf, self.table.test_timeout)))
+                .map(|target| (target, probe_timeout(leaf, self.table.test_timeout)))
         });
         let tcp_resolver = resolver.clone();
-        let tcp = self.probe_member_unlimited(group, member, tcp_resolver);
+        let tcp = self.probe_member_unlimited(group, target, tcp_resolver);
         let udp = async {
-            let (target, udp_timeout) = udp_config?;
+            let (udp_target, udp_timeout) = udp_config?;
+            let state = self.state.read().await;
+            if let Some(reason) = target.invalidation_reason(&state) {
+                return Some(GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(format!("{reason} before group probe")),
+                });
+            }
+            drop(state);
             let started = Instant::now();
             let outcome = timeout(
                 udp_timeout,
-                probe_udp_policy(self, group, member, &target, udp_timeout, resolver),
+                probe_udp_policy(self, target, &udp_target, udp_timeout, resolver),
             )
             .await;
-            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let result = match outcome {
+            let observed_at = Instant::now();
+            let elapsed_ms = observed_at
+                .duration_since(started)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let mut result = match outcome {
                 Ok(Ok(latency_ms)) => GroupUdpProbeResult {
                     ok: true,
                     latency_ms: Some(latency_ms),
@@ -4951,43 +5415,89 @@ impl PolicyEngine {
                     error: Some("UDP probe timeout".into()),
                 },
             };
-            self.record_udp_probe_snapshot(
-                group,
-                member,
-                GroupUdpProbeSnapshot {
-                    ok: result.ok,
-                    latency_ms: result.latency_ms,
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-            )
-            .await;
+            let current = self
+                .record_target_udp_probe_result(
+                    target,
+                    GroupUdpProbeSnapshot {
+                        ok: result.ok,
+                        latency_ms: result.latency_ms,
+                        checked_at_unix_ms: unix_time_ms(),
+                    },
+                    observed_at,
+                )
+                .await;
+            if !current {
+                let state = self.state.read().await;
+                let reason = target
+                    .invalidation_reason(&state)
+                    .unwrap_or("probe target changed");
+                result = GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(format!("{reason} during group probe")),
+                };
+            }
             Some(result)
         };
-        let (tcp, udp) = tokio::join!(tcp, udp);
+        let admission = ProbeAdmission::new(&self.probe_permits);
+        let (tcp, udp) = tokio::join!(admission.run(tcp), admission.run(udp));
+        let state = self.state.read().await;
+        if let Some(reason) = target.invalidation_reason(&state) {
+            return (
+                Err(anyhow::anyhow!("{reason} during group probe")),
+                udp.map(|_| GroupUdpProbeResult {
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(format!("{reason} during group probe")),
+                }),
+            );
+        }
         (tcp, udp)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn probe_member_health(
+        self: &Arc<Self>,
+        group: &GroupDef,
+        member: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> (Result<u64>, Option<GroupUdpProbeResult>) {
+        match self.direct_probe_target(group, member).await {
+            Ok(target) => self.probe_target_health(group, &target, resolver).await,
+            Err(error) => (Err(error), None),
+        }
+    }
+
+    #[cfg(test)]
     async fn record_probe_snapshot(
         &self,
         group: &GroupDef,
         member: &str,
         snapshot: GroupProbeSnapshot,
     ) {
-        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+        let Ok(target) = self.direct_probe_target(group, member).await else {
             return;
         };
-        let mut owners = self.probe_owner_names(member, &route);
-        if !owners
-            .iter()
-            .any(|owner| owner.eq_ignore_ascii_case(&group.name))
-        {
-            owners.push(group.name.clone());
-        }
+        self.record_target_probe_snapshot(&target, snapshot).await;
+    }
+
+    #[cfg(test)]
+    async fn record_target_probe_snapshot(
+        &self,
+        target: &ProbeTarget,
+        snapshot: GroupProbeSnapshot,
+    ) {
+        let owners = self.probe_direct_owner_names(&target.member, &target.route);
         let mut state = self.state.write().await;
+        state
+            .probe_health
+            .entry(target.route.clone())
+            .or_default()
+            .last_probe = Some(snapshot.clone());
         for owner in owners {
             state
                 .health
-                .entry(health_key(&owner, member))
+                .entry(health_key(&owner, &target.member))
                 .or_default()
                 .last_probe = Some(snapshot.clone());
         }
@@ -4995,98 +5505,109 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
     }
 
+    #[cfg(test)]
     async fn record_udp_probe_snapshot(
         &self,
         group: &GroupDef,
         member: &str,
         snapshot: GroupUdpProbeSnapshot,
     ) {
-        let Ok((route, _)) = self.resolve_probe_leaf(group, member) else {
+        let Ok(target) = self.direct_probe_target(group, member).await else {
             return;
         };
-        let mut owners = self.probe_owner_names(member, &route);
-        if !owners
-            .iter()
-            .any(|owner| owner.eq_ignore_ascii_case(&group.name))
-        {
-            owners.push(group.name.clone());
-        }
+        self.record_target_udp_probe_snapshot(&target, snapshot)
+            .await;
+    }
+
+    #[cfg(test)]
+    async fn record_target_udp_probe_snapshot(
+        &self,
+        target: &ProbeTarget,
+        snapshot: GroupUdpProbeSnapshot,
+    ) -> bool {
+        self.record_target_udp_probe_result(target, snapshot, Instant::now())
+            .await
+    }
+
+    async fn record_target_udp_probe_result(
+        &self,
+        target: &ProbeTarget,
+        snapshot: GroupUdpProbeSnapshot,
+        observed_at: Instant,
+    ) -> bool {
+        let owners = self.probe_direct_owner_names(&target.member, &target.route);
         let mut state = self.state.write().await;
+        if target.validation_error.is_some() || target.invalidation_reason(&state).is_some() {
+            return false;
+        }
+        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        if sample
+            .last_udp_probe_observed_at
+            .is_some_and(|at| at > observed_at)
+        {
+            return true;
+        }
+        sample.last_udp_probe = Some(snapshot.clone());
+        sample.last_udp_probe_observed_at = Some(observed_at);
         for owner in owners {
-            state
+            let health = state
                 .health
-                .entry(health_key(&owner, member))
-                .or_default()
-                .last_udp_probe = Some(snapshot.clone());
+                .entry(health_key(&owner, &target.member))
+                .or_default();
+            health.last_udp_probe = Some(snapshot.clone());
+            health.last_udp_probe_observed_at = Some(observed_at);
         }
         drop(state);
         self.mark_group_runtime_dirty();
+        true
     }
 
     async fn probe_member_inner(
         self: &Arc<Self>,
         group: &GroupDef,
-        member: &str,
+        target: &ProbeTarget,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
-        if let Err(error) = self
-            .table
-            .validate_group_member_underlying(&group.name, member)
-        {
-            self.mark_dead(&group.name, member).await;
-            self.fanout_probe_health(&group.name, member, false, None)
-                .await;
-            warn!(group = %group.name, %member, error = %error, "probe rejected invalid underlying chain");
-            return Err(error);
+        let member = &target.member;
+        let leaf = &target.leaf;
+        let state = self.state.read().await;
+        if let Some(reason) = target.invalidation_reason(&state) {
+            bail!("{reason} before group probe");
         }
-        let leaf = match self.resolve_probe_leaf(group, member) {
-            Ok((_, leaf)) => leaf,
-            Err(e) => {
-                self.mark_dead(&group.name, member).await;
-                self.fanout_probe_health(&group.name, member, false, None)
-                    .await;
-                return Err(e);
-            }
-        };
+        drop(state);
+        if let Some(error) = &target.validation_error {
+            bail!("{error}");
+        }
         if leaf.outbound.is_reject() {
-            self.mark_dead(&group.name, member).await;
-            self.fanout_probe_health(&group.name, member, false, None)
-                .await;
             bail!("reject");
         }
 
-        let test_url = probe_test_url(&leaf, &self.table.proxy_test_url);
-        let to = probe_timeout(&leaf, self.table.test_timeout);
+        let test_url = probe_test_url(leaf, &self.table.proxy_test_url);
+        let to = probe_timeout(leaf, self.table.test_timeout);
         let result = if let Outbound::WireGuard(config) = &leaf.outbound
-            && uses_native_wireguard_probe(&leaf)
+            && uses_native_wireguard_probe(leaf)
         {
-            self.probe_wireguard_native(group, member, &leaf, config, to, resolver)
+            self.probe_wireguard_native(target, config, to, resolver)
                 .await
         } else if let Outbound::Tailscale(config) = &leaf.outbound
-            && uses_native_tailscale_probe(&leaf)
+            && uses_native_tailscale_probe(leaf)
         {
-            self.probe_tailscale_native(group, member, &leaf, config, to, resolver)
+            self.probe_tailscale_native(target, config, to, resolver)
                 .await
         } else {
             // Wall-clock budget covers dial + two HEAD rounds. Reported RTT is
             // the second keep-alive HEAD when reuse works.
-            timeout(to, probe_policy(self, group, member, test_url, resolver))
+            timeout(to, probe_policy(self, target, test_url, resolver))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("probe timeout")))
         };
         match result {
             Ok(rtt) => {
-                self.mark_alive(&group.name, member, Some(rtt)).await;
-                self.fanout_probe_health(&group.name, member, true, Some(rtt))
-                    .await;
                 debug!(group = %group.name, %member, %rtt, "probe ok");
                 Ok(rtt)
             }
             Err(e) => {
                 warn!(group = %group.name, %member, error = %e, "probe failed");
-                self.mark_dead(&group.name, member).await;
-                self.fanout_probe_health(&group.name, member, false, None)
-                    .await;
                 Err(e)
             }
         }
@@ -5094,13 +5615,13 @@ impl PolicyEngine {
 
     async fn probe_wireguard_native(
         self: &Arc<Self>,
-        group: &GroupDef,
-        policy: &str,
-        leaf: &LeafPolicy,
+        target: &ProbeTarget,
         config: &Arc<crate::runtime::outbound::wireguard::WireGuardConfig>,
         probe_timeout: Duration,
         probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
+        let policy = &target.member;
+        let leaf = &target.leaf;
         let underlying = leaf
             .underlying
             .as_deref()
@@ -5108,7 +5629,11 @@ impl PolicyEngine {
             .map(str::to_string);
         let scope = self.reusable_transport_scope(policy, underlying.as_deref());
         let config = Arc::clone(config);
-        let chain = vec![group.name.clone(), policy.to_string()];
+        let chain = target
+            .paths
+            .first()
+            .cloned()
+            .context("probe target has no membership path")?;
         crate::runtime::outbound::wireguard::native_probe_reused(
             scope,
             Arc::clone(&config),
@@ -5156,13 +5681,13 @@ impl PolicyEngine {
 
     async fn probe_tailscale_native(
         self: &Arc<Self>,
-        group: &GroupDef,
-        policy: &str,
-        leaf: &LeafPolicy,
+        target: &ProbeTarget,
         config: &Arc<crate::runtime::outbound::tailscale::TailscaleConfig>,
         probe_timeout: Duration,
         probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
+        let policy = &target.member;
+        let leaf = &target.leaf;
         let underlying = leaf
             .underlying
             .as_deref()
@@ -5173,7 +5698,11 @@ impl PolicyEngine {
             Arc::as_ptr(self),
             underlying.as_deref().unwrap_or("DIRECT")
         );
-        let chain = vec![group.name.clone(), policy.to_string()];
+        let chain = target
+            .paths
+            .first()
+            .cloned()
+            .context("probe target has no membership path")?;
         let underlying_dial = underlying.map(|underlying| {
             let engine = Arc::downgrade(self);
             let chain = chain.clone();
@@ -5209,9 +5738,101 @@ impl PolicyEngine {
         .await
     }
 
+    async fn record_target_probe_result(
+        &self,
+        target: &ProbeTarget,
+        snapshot: GroupProbeSnapshot,
+        observed_at: Instant,
+    ) -> bool {
+        if target.validation_error.is_some() {
+            return false;
+        }
+        let owners = self.probe_direct_owner_names(&target.member, &target.route);
+        let _finalization = self.probe_finalization_gate.write().await;
+        let mut state = self.state.write().await;
+        if target.invalidation_reason(&state).is_some() {
+            return false;
+        }
+        let mut changed = Vec::new();
+        let previous_choices = owners
+            .iter()
+            .map(|owner| {
+                (
+                    owner.clone(),
+                    self.stable_automatic_probe_choice(owner, &state),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        // A completed probe can be delayed before publication by another worker.
+        // Keep its health and UI snapshot together, without replacing newer evidence.
+        if sample.checked_at.is_some_and(|at| at > observed_at) {
+            return true;
+        }
+        let alive = snapshot.ok;
+        let rtt = snapshot.latency_ms.filter(|_| alive);
+        sample.record_reachability(alive, rtt, observed_at, false);
+        sample.rtt_ms = rtt;
+        sample.last_probe = Some(snapshot.clone());
+        for owner in owners {
+            let health = state
+                .health
+                .entry(health_key(&owner, &target.member))
+                .or_default();
+            let smart = self
+                .table
+                .find_group(&owner)
+                .is_some_and(|group| group.kind == GroupKind::Smart);
+            if health.record_reachability(alive, rtt, observed_at, smart) {
+                changed.push(owner.clone());
+            }
+            health.last_probe = Some(snapshot.clone());
+        }
+        for (owner, previous) in previous_choices {
+            self.invalidate_changed_automatic_underlying(&owner, previous, &mut state);
+        }
+        drop(state);
+        for owner in changed {
+            self.bump_policy_generation(&owner);
+        }
+        self.mark_group_runtime_dirty();
+        true
+    }
+
+    fn probe_direct_owner_names(&self, member: &str, route: &ProbeRouteIdentity) -> Vec<String> {
+        self.probe_owner_names(member, route)
+            .into_iter()
+            .filter(|owner| {
+                self.table.find_group(owner).is_some_and(|group| {
+                    group
+                        .members
+                        .iter()
+                        .chain(group.default_member.iter())
+                        .any(|configured| configured.eq_ignore_ascii_case(member))
+                        && probe::probe_route_identity(
+                            self.table(),
+                            member,
+                            group.underlying.as_deref(),
+                        )
+                        .as_ref()
+                            == Some(route)
+                        && self
+                            .table
+                            .validate_probe_leaf_underlying(
+                                member,
+                                route.underlying_entry.as_deref(),
+                                &[group.name.clone(), member.to_string()],
+                            )
+                            .is_ok()
+                })
+            })
+            .collect()
+    }
+
     /// Mirror leaf probe health into every group that lists `member` directly.
     /// Parent "Test all" stores health under the parent key; nested auto groups
     /// need the same sample under their own keys to reselect.
+    #[cfg(test)]
     async fn fanout_probe_health(
         &self,
         probe_group: &str,
@@ -5275,6 +5896,7 @@ impl PolicyEngine {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn resolve_probe_leaf(
         &self,
         group: &GroupDef,
@@ -5303,22 +5925,16 @@ impl PolicyEngine {
     }
 
     async fn mark_alive(&self, group: &str, member: &str, rtt: Option<u64>) {
+        let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
+        let previous = self.stable_automatic_probe_choice(group, &st);
         let h = st.health.entry(health_key(group, member)).or_default();
-        let route_changed = !h.alive;
-        h.alive = true;
-        h.fail_streak = 0;
-        h.checked_at = Some(Instant::now());
-        if let Some(rtt) = rtt {
-            h.rtt_ms = Some(rtt);
-            if self
-                .table
-                .find_group(group)
-                .is_some_and(|group| group.kind == GroupKind::Smart)
-            {
-                h.first_data_delay_ms = Some(ewma(h.first_data_delay_ms, rtt.max(1) as f64, 0.2));
-            }
-        }
+        let smart = self
+            .table
+            .find_group(group)
+            .is_some_and(|group| group.kind == GroupKind::Smart);
+        let route_changed = h.record_reachability(true, rtt, Instant::now(), smart);
+        self.invalidate_changed_automatic_underlying(group, previous, &mut st);
         drop(st);
         self.mark_group_runtime_dirty();
         if route_changed {
@@ -5327,12 +5943,12 @@ impl PolicyEngine {
     }
 
     async fn mark_dead(&self, group: &str, member: &str) {
+        let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
+        let previous = self.stable_automatic_probe_choice(group, &st);
         let h = st.health.entry(health_key(group, member)).or_default();
-        let route_changed = h.alive;
-        h.alive = false;
-        h.fail_streak = h.fail_streak.saturating_add(1);
-        h.checked_at = Some(Instant::now());
+        let route_changed = h.record_reachability(false, None, Instant::now(), false);
+        self.invalidate_changed_automatic_underlying(group, previous, &mut st);
         drop(st);
         self.mark_group_runtime_dirty();
         if route_changed {

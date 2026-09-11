@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use tokio::net::TcpListener;
 
 mod history;
+mod probe_paths;
 
 fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
     let profile = parse_str(
@@ -412,16 +413,39 @@ async fn expand_probe_targets_uses_select_choice_and_all_automatic_members() {
              [Proxy Group]\n\
              Chosen = select, LeafA, LeafB\n\
              Automatic = load-balance, LeafB, LeafC\n\
-             Parent = select, Chosen, Automatic\n",
+             Parent = select, Chosen, Automatic\n\
+             Root = select, Parent, Chosen, LeafA\n",
     );
     engine.select_member("Chosen", "LeafB").await.unwrap();
     engine.select_member("Parent", "Automatic").await.unwrap();
 
-    let expanded = engine.expand_probe_targets(vec!["Parent".into()]).await;
+    let root = engine.table().find_group("Root").unwrap();
+    let names = |targets: Vec<ProbeTarget>| {
+        targets
+            .into_iter()
+            .map(|target| target.member)
+            .collect::<Vec<_>>()
+    };
+    let expanded = names(
+        engine
+            .expand_group_probe_targets(root, vec!["Parent".into()])
+            .await
+            .unwrap(),
+    );
     assert_eq!(expanded, vec!["LeafB", "LeafC"]);
-    let selected = engine.expand_probe_targets(vec!["Chosen".into()]).await;
+    let selected = names(
+        engine
+            .expand_group_probe_targets(root, vec!["Chosen".into()])
+            .await
+            .unwrap(),
+    );
     assert_eq!(selected, vec!["LeafB"]);
-    let leaf = engine.expand_probe_targets(vec!["LeafA".into()]).await;
+    let leaf = names(
+        engine
+            .expand_group_probe_targets(root, vec!["LeafA".into()])
+            .await
+            .unwrap(),
+    );
     assert_eq!(leaf, vec!["LeafA"]);
 }
 
@@ -3290,6 +3314,25 @@ async fn network_change_invalidates_automatic_state_but_keeps_manual_selection()
     engine.select_member("Chosen", "REJECT").await.unwrap();
     engine.select_member("Auto", "REJECT").await.unwrap();
     engine.mark_alive("Auto", "DIRECT", Some(20)).await;
+    let chosen = engine.table().find_group("Chosen").unwrap();
+    engine.mark_alive("Chosen", "DIRECT", Some(23)).await;
+    engine
+        .record_probe_snapshot(
+            chosen,
+            "DIRECT",
+            GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(23),
+                checked_at_unix_ms: unix_time_ms(),
+            },
+        )
+        .await;
+    assert!(
+        engine
+            .group_probe_snapshots(chosen)
+            .await
+            .contains_key("DIRECT")
+    );
     engine
         .state
         .write()
@@ -3300,7 +3343,9 @@ async fn network_change_invalidates_automatic_state_but_keeps_manual_selection()
 
     engine.invalidate_network_state().await;
 
+    assert!(engine.group_probe_snapshots(chosen).await.is_empty());
     let state = engine.state.read().await;
+    assert!(!state.health.contains_key(&health_key("Chosen", "DIRECT")));
     assert!(!state.health.contains_key(&health_key("Auto", "DIRECT")));
     assert!(!state.last_eval.contains_key("Auto"));
     assert_eq!(

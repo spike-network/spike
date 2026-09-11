@@ -108,6 +108,82 @@ counts removed domain mappings, not the retained anonymous reservations. A faile
 reservation write returns an error and leaves Fake-IP mappings intact; other DNS
 cache entries may already have been cleared.
 
+## Group probe results
+
+Synchronous group tests and `/spike/group-tests` task snapshots report one result
+per effective probe transport, not necessarily one result per distinct `member`
+name. A leaf reached through two different underlying policies produces separate
+results even when both are named `Leaf`.
+
+Each result can include these additive fields:
+
+| Field | Meaning |
+| --- | --- |
+| `paths` | Membership paths from the tested group to the concrete leaf; the last name equals `member`. Multiple valid paths sharing a transport can share one result. |
+| `underlying` | Effective underlying policy entry, when present; includes inherited group overrides. |
+
+For example, `paths: [["Outer", "Inner", "Leaf"]]` with `underlying: "Relay"`
+describes the leaf measured in Outer's context. It is not necessarily a sample
+for Inner's own `Leaf` row, or for a separate direct `Outer -> Leaf` member.
+Clients must not merge such results solely by leaf name. A direct member row may
+consume a result whose paths include exactly `[tested_group, member]`. Read
+`GET /spike/groups` and its group-scoped `member_info` for nested member summaries;
+Core owns selection, aggregation and compatible result propagation. Older servers
+omit these fields and cannot distinguish these contexts in task results.
+
+A matching `member_info` entry is the authority for a member's current health.
+An omitted or null `last_test_*` / `last_udp_test_*` observation means no current
+sample, not permission to restore an older task result. Completed tasks remain
+available as historical evidence even after their route's health is invalidated;
+their timestamps must not override the current snapshot. Clients refresh current
+group facts as task progress arrives and retain the last successful snapshot when
+a query fails. Task samples are a legacy fallback only when the server supplies
+no matching member metadata, and must still respect the path constraints above.
+
+The outermost group underlying override takes precedence over nested group and
+leaf settings; DIRECT and REJECT ignore proxy underlying overrides. HTTP, HTTPS
+and UDP probes use the same resolved target. UDP outcomes remain observational
+and do not alter TCP health or group selection. A failed or invalidated UDP probe
+can omit `udp_latency_ms` but includes `udp_error`; a successful UDP probe includes
+its latency and no error. A full parent test advances a
+nested automatic group's evaluation interval only when that child's own complete
+candidate scope was measured. Probing a different parent override does not mark
+the child's unmeasured route fresh.
+
+Probe admission is shared engine-wide. A target's TCP/UDP branches and Smart
+connector attempts share a slot; a target waiting for synchronous underlying
+evaluation releases its inactive slot so nested probes can make progress.
+Cancelled waits retain their admission context: a subsequent TCP/HTTP dial or
+UDP probe reacquires a slot before I/O. Ordinary non-probe connections are not
+subject to this pool.
+
+When Core invalidates network state, it clears probe history but retains manual
+member selections. A queued or in-flight probe from the previous network reports
+an explicit network-change error rather than publishing its result as current health. Its batch
+does not advance evaluation intervals; `evaluate-before-use` waiters evaluate the
+new network instead of treating the old batch's completion as a fresh sample.
+Within one network, TCP and UDP samples independently retain their latest
+completed observation, even if another worker delays publication of an older
+result. UDP observations still do not alter TCP health or automatic selection.
+
+Manually selecting or clearing an underlying group's member invalidates dependent
+TCP/UDP probe samples, evaluation intervals and cached decisions. Unrelated routes
+retain their samples. Queued and late probes from the old selection report an
+explicit change error; they cannot republish health or complete the new selection's
+evaluation interval. `evaluate-before-use` waiters retry against the new selection.
+
+Changes to the deterministic first choice of an underlying `url-test` or
+`fallback` group also invalidate dependent samples. A probe retries an automatic
+transition at most three times using its remaining probe budget; a path that keeps
+changing reports an explicit change error instead of becoming fresh history.
+Smart and load-balance choices are per connection: updating only their displayed
+last-selected member does not invalidate transport history.
+
+Expansion has a 64-policy hop limit and a 65,536-step traversal budget. Exceeding
+either fails explicitly rather than silently truncating targets. Invalid
+underlying ancestry is reported as a failed path; it does not invalidate another
+legal membership path sharing the same concrete transport.
+
 ## Automatic group history
 
 Automatic history is reused only within the same canonical Profile and with a
@@ -116,6 +192,10 @@ authentication, TLS identity, underlying dependencies or probe settings discards
 its old health. Changes to the complete group scope invalidate its evaluation
 interval and cached decision; compatible member samples and member-bound
 affinities can still be retained. Group visibility does not affect this identity.
+Route-scoped TCP and UDP samples are persisted separately for each effective
+leaf/underlying context. Reload and restart restore only fingerprint-matched
+routes; missing contextual samples invalidate dependent evaluation intervals
+and cached decisions rather than leaving a parent marked freshly tested.
 Fingerprints also bind the manual selections of referenced groups, so a newer
 selection file cannot restore automatic health from an older transport choice.
 Unchanged manual transport choices retain compatible history across reload/restart.

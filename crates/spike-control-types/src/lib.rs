@@ -840,6 +840,11 @@ pub struct ControlGroupSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlGroupTestResult {
     pub member: String,
+    /// Membership paths for this effective transport, each ending in `member`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying: Option<String>,
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,

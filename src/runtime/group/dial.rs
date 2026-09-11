@@ -47,7 +47,7 @@ pub(super) fn spawn_smart_dial(
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
-    attempts.spawn(async move {
+    attempts.spawn(ProbeAdmission::inherit(async move {
         let started = Instant::now();
         let (result, telemetry) = outbound::tcp_retransmission::collect(async {
             timeout(
@@ -67,7 +67,7 @@ pub(super) fn spawn_smart_dial(
         })
         .await;
         (member, started.elapsed(), result, telemetry)
-    });
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,7 +84,7 @@ pub(super) fn spawn_smart_http_dial(
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
-    attempts.spawn(async move {
+    attempts.spawn(ProbeAdmission::inherit(async move {
         let started = Instant::now();
         let (result, telemetry) = outbound::tcp_retransmission::collect(async {
             match engine.table.find_leaf(&member) {
@@ -111,7 +111,7 @@ pub(super) fn spawn_smart_http_dial(
         })
         .await;
         (member, started.elapsed(), result, telemetry)
-    });
+    }));
 }
 
 pub(super) fn push_unique_member(

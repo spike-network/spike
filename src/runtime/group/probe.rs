@@ -1,123 +1,63 @@
 use super::*;
 
+mod admission;
+mod targets;
+pub(super) use admission::{
+    Admission as ProbeAdmission, resume as resume_probe, waiting as waiting_for_probe,
+};
+pub(crate) use targets::ProbeTarget;
+pub(super) use targets::collect_group_probe_targets;
+
 pub(super) fn build_probe_owner_index(
     table: &PolicyTable,
 ) -> HashMap<(String, ProbeRouteIdentity), Vec<String>> {
     let mut owners = HashMap::new();
     for group in table.groups.values() {
-        let mut leaves = Vec::new();
         let mut seen = HashSet::new();
-        let mut visiting = HashSet::new();
-        for member in group.members.iter().chain(group.default_member.iter()) {
-            collect_probe_owner_leaves(table, member, &mut leaves, &mut seen, &mut visiting, 0);
-        }
-        for leaf_name in leaves {
-            let Some(mut leaf) = table.find_leaf(&leaf_name).cloned() else {
+        let mut expanded = HashSet::new();
+        let mut pending = group
+            .members
+            .iter()
+            .chain(group.default_member.iter())
+            .map(|name| (name.as_str(), group.underlying.as_deref(), 0u8))
+            .collect::<VecDeque<_>>();
+        // This is a conservative owner index, not a validated membership path.
+        // Breadth-first traversal visits each context at its shortest depth;
+        // target expansion and direct-owner projection still validate ancestry.
+        while let Some((name, underlying, depth)) = pending.pop_front() {
+            if depth >= MAX_POLICY_CHAIN_HOPS {
+                continue;
+            }
+            if let Some(route) = probe_route_identity(table, name, underlying) {
+                if seen.insert(route.clone()) {
+                    owners
+                        .entry((route.leaf.clone(), route))
+                        .or_insert_with(Vec::new)
+                        .push(group.name.clone());
+                }
+                continue;
+            }
+            let Some(nested) = table.find_group(name) else {
                 continue;
             };
-            if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
-                && let Some(underlying) = &group.underlying
-            {
-                leaf.underlying = Some(underlying.clone());
+            let underlying = underlying.or(nested.underlying.as_deref());
+            let context = (
+                policy_identity_key(&nested.name),
+                underlying.map(policy_identity_key),
+            );
+            if !expanded.insert(context) {
+                continue;
             }
-            let route = ProbeRouteIdentity {
-                leaf: policy_identity_key(&leaf_name),
-                underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
-            };
-            owners
-                .entry((policy_identity_key(&leaf_name), route))
-                .or_insert_with(Vec::new)
-                .push(group.name.clone());
+            pending.extend(
+                nested
+                    .members
+                    .iter()
+                    .chain(nested.default_member.iter())
+                    .map(|member| (member.as_str(), underlying, depth + 1)),
+            );
         }
     }
     owners
-}
-
-fn collect_probe_owner_leaves(
-    table: &PolicyTable,
-    name: &str,
-    out: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    visiting: &mut HashSet<String>,
-    depth: u8,
-) {
-    if depth >= MAX_POLICY_CHAIN_HOPS {
-        return;
-    }
-    if let Some(leaf) =
-        canonical_policy_name(table, name).filter(|name| table.find_leaf(name).is_some())
-    {
-        let identity = policy_identity_key(leaf);
-        if seen.insert(identity) {
-            out.push(leaf.to_string());
-        }
-        return;
-    }
-    let Some(group) = table.find_group(name) else {
-        return;
-    };
-    let identity = policy_identity_key(&group.name);
-    if !visiting.insert(identity.clone()) {
-        return;
-    }
-    for member in group.members.iter().chain(group.default_member.iter()) {
-        collect_probe_owner_leaves(table, member, out, seen, visiting, depth.saturating_add(1));
-    }
-    visiting.remove(&identity);
-}
-
-/// Recursively collect effective leaf policies for probing.
-pub(super) fn expand_probe_target(
-    table: &PolicyTable,
-    state: &GroupRuntimeState,
-    name: &str,
-    out: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    visiting: &mut HashSet<String>,
-    depth: u8,
-) {
-    if depth > MAX_POLICY_CHAIN_HOPS {
-        return;
-    }
-    if let Some(nested) = table.find_group(name) {
-        let identity = policy_identity_key(&nested.name);
-        if !visiting.insert(identity.clone()) {
-            return;
-        }
-        if matches!(
-            nested.kind,
-            GroupKind::Select | GroupKind::Subnet | GroupKind::Other
-        ) {
-            if let Some(member) = current_probe_choice(nested, state) {
-                expand_probe_target(
-                    table,
-                    state,
-                    &member,
-                    out,
-                    seen,
-                    visiting,
-                    depth.saturating_add(1),
-                );
-            }
-        } else {
-            for member in nested.members.iter().chain(nested.default_member.iter()) {
-                expand_probe_target(
-                    table,
-                    state,
-                    member,
-                    out,
-                    seen,
-                    visiting,
-                    depth.saturating_add(1),
-                );
-            }
-        }
-        visiting.remove(&identity);
-        return;
-    }
-    if seen.insert(policy_identity_key(name)) {
-        out.push(name.to_string());
-    }
 }
 
 pub(super) fn is_auto_group_kind(kind: GroupKind) -> bool {
@@ -134,6 +74,117 @@ pub(super) struct EffectiveGroupProbeHealth {
     pub(super) checked_at: Option<Instant>,
     pub(super) last_probe: Option<GroupProbeSnapshot>,
     pub(super) last_udp_probe: Option<GroupUdpProbeSnapshot>,
+}
+
+pub(super) fn probe_route_identity(
+    table: &PolicyTable,
+    member: &str,
+    underlying: Option<&str>,
+) -> Option<ProbeRouteIdentity> {
+    let member = canonical_policy_name(table, member)?;
+    let leaf = table.find_leaf(member)?;
+    let underlying_entry = if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
+        None
+    } else {
+        underlying
+            .or(leaf.underlying.as_deref())
+            .map(policy_identity_key)
+    };
+    Some(ProbeRouteIdentity {
+        leaf: policy_identity_key(member),
+        underlying_entry,
+    })
+}
+
+pub(super) fn contextual_member_probe_health(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    group: &GroupDef,
+    member: &str,
+) -> Option<EffectiveGroupProbeHealth> {
+    let mut visiting = vec![group.name.clone()];
+    contextual_member_health(
+        table,
+        state,
+        group,
+        member,
+        group.underlying.as_deref(),
+        &mut visiting,
+    )
+    .map(|health| EffectiveGroupProbeHealth {
+        alive: health.alive,
+        rtt_ms: health.rtt_ms,
+        checked_at: health.checked_at,
+        last_probe: health.last_probe,
+        last_udp_probe: health.last_udp_probe,
+    })
+}
+
+fn contextual_member_health(
+    table: &PolicyTable,
+    state: &GroupRuntimeState,
+    owner: &GroupDef,
+    member: &str,
+    underlying: Option<&str>,
+    visiting: &mut Vec<String>,
+) -> Option<MemberHealth> {
+    if let Some(route) = probe_route_identity(table, member, underlying) {
+        let mut path = visiting.clone();
+        path.push(member.to_string());
+        table
+            .validate_probe_leaf_underlying(member, route.underlying_entry.as_deref(), &path)
+            .ok()?;
+        let own_route = probe_route_identity(table, member, owner.underlying.as_deref())?;
+        return (route == own_route)
+            .then(|| state.health.get(&health_key(&owner.name, member)))
+            .flatten()
+            .or_else(|| state.probe_health.get(&route))
+            .cloned();
+    }
+    let nested = table.find_group(member)?;
+    if visiting.len() >= usize::from(MAX_POLICY_CHAIN_HOPS)
+        || visiting
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&nested.name))
+    {
+        return None;
+    }
+    visiting.push(nested.name.clone());
+    let effective = underlying.or(nested.underlying.as_deref());
+    let mut projection = GroupRuntimeState::default();
+    // Keep the nested group's actual choice. Probing an outer override must not
+    // invent a different selector for that context or alter the child's state.
+    let chosen = current_probe_choice(nested, state);
+    if let Some(chosen) = &chosen {
+        projection
+            .selected
+            .insert(nested.name.clone(), chosen.clone());
+    }
+    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
+        if chosen
+            .as_ref()
+            .is_some_and(|chosen| !chosen.eq_ignore_ascii_case(candidate))
+        {
+            continue;
+        }
+        if let Some(health) =
+            contextual_member_health(table, state, nested, candidate, effective, visiting)
+        {
+            projection
+                .health
+                .insert(health_key(&nested.name, candidate), health);
+        }
+    }
+    visiting.pop();
+    let health = effective_group_probe_health(nested, &projection)?;
+    Some(MemberHealth {
+        alive: health.alive,
+        rtt_ms: health.rtt_ms,
+        checked_at: health.checked_at,
+        last_probe: health.last_probe,
+        last_udp_probe: health.last_udp_probe,
+        ..MemberHealth::default()
+    })
 }
 
 pub(super) fn effective_group_probe_health(
@@ -341,7 +392,7 @@ pub(super) fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) ->
 pub(crate) async fn probe_leaves_pooled(
     engine: &Arc<PolicyEngine>,
     group: &Arc<GroupDef>,
-    leaves: Vec<String>,
+    leaves: Vec<ProbeTarget>,
     resolver: Option<Arc<DnsResolver>>,
     mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
 ) -> Result<Vec<GroupProbeResult>> {
@@ -384,7 +435,7 @@ fn spawn_indexed_probe(
     engine: &Arc<PolicyEngine>,
     group: &Arc<GroupDef>,
     index: usize,
-    member: String,
+    target: ProbeTarget,
     resolver: Option<Arc<DnsResolver>>,
 ) {
     let engine = Arc::clone(engine);
@@ -392,11 +443,14 @@ fn spawn_indexed_probe(
     probes.spawn(async move {
         let started = Instant::now();
         let (outcome, udp) = engine
-            .probe_member_health(group.as_ref(), &member, resolver)
+            .probe_target_health(group.as_ref(), &target, resolver)
             .await;
+        let member = target.member;
         let result = match outcome {
             Ok(latency_ms) => GroupProbeResult {
                 member,
+                paths: target.paths,
+                underlying: target.leaf.underlying,
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
@@ -404,6 +458,8 @@ fn spawn_indexed_probe(
             },
             Err(error) => GroupProbeResult {
                 member,
+                paths: target.paths,
+                underlying: target.leaf.underlying,
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(probe_error_detail(&error)),
@@ -480,131 +536,6 @@ pub(super) fn health_key(group: &str, member: &str) -> String {
     format!("{group}\\0{member}")
 }
 
-pub(super) fn resolve_member_probe_snapshot(
-    table: &PolicyTable,
-    state: &GroupRuntimeState,
-    group: &GroupDef,
-    member: &str,
-    visited: &mut HashSet<String>,
-    depth: u8,
-) -> Option<GroupProbeSnapshot> {
-    let direct = state
-        .health
-        .get(&health_key(&group.name, member))
-        .and_then(|health| health.last_probe.clone());
-    if depth >= MAX_POLICY_CHAIN_HOPS {
-        return direct;
-    }
-
-    let Some(nested) = table.find_group(member) else {
-        return direct;
-    };
-    let identity = policy_identity_key(&nested.name);
-    if !visited.insert(identity.clone()) {
-        return None;
-    }
-
-    // Parent entries for group-typed members are synthesized during the
-    // parent's last test. Follow the current child choice so a later override
-    // or child test cannot expose that stale parent snapshot.
-    if let Some(selected) = current_probe_choice(nested, state) {
-        let snapshot = resolve_member_probe_snapshot(
-            table,
-            state,
-            nested,
-            &selected,
-            visited,
-            depth.saturating_add(1),
-        );
-        visited.remove(&identity);
-        return snapshot;
-    }
-    if direct.is_some() {
-        visited.remove(&identity);
-        return direct;
-    }
-
-    let mut best = None;
-    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
-        let Some(snapshot) = resolve_member_probe_snapshot(
-            table,
-            state,
-            nested,
-            candidate,
-            visited,
-            depth.saturating_add(1),
-        ) else {
-            continue;
-        };
-        if probe_snapshot_is_better(best.as_ref(), &snapshot) {
-            best = Some(snapshot);
-        }
-    }
-    visited.remove(&identity);
-    best
-}
-
-pub(super) fn resolve_member_udp_probe_snapshot(
-    table: &PolicyTable,
-    state: &GroupRuntimeState,
-    group: &GroupDef,
-    member: &str,
-    visited: &mut HashSet<String>,
-    depth: u8,
-) -> Option<GroupUdpProbeSnapshot> {
-    let direct = state
-        .health
-        .get(&health_key(&group.name, member))
-        .and_then(|health| health.last_udp_probe.clone());
-    if depth >= MAX_POLICY_CHAIN_HOPS {
-        return direct;
-    }
-
-    let Some(nested) = table.find_group(member) else {
-        return direct;
-    };
-    let identity = policy_identity_key(&nested.name);
-    if !visited.insert(identity.clone()) {
-        return None;
-    }
-    // Keep UDP reporting aligned with the effective TCP selection above.
-    if let Some(selected) = current_probe_choice(nested, state) {
-        let snapshot = resolve_member_udp_probe_snapshot(
-            table,
-            state,
-            nested,
-            &selected,
-            visited,
-            depth.saturating_add(1),
-        );
-        visited.remove(&identity);
-        return snapshot;
-    }
-    if direct.is_some() {
-        visited.remove(&identity);
-        return direct;
-    }
-
-    let mut best = None;
-    for candidate in nested.members.iter().chain(nested.default_member.iter()) {
-        let Some(snapshot) = resolve_member_udp_probe_snapshot(
-            table,
-            state,
-            nested,
-            candidate,
-            visited,
-            depth.saturating_add(1),
-        ) else {
-            continue;
-        };
-        if udp_probe_snapshot_is_better(best.as_ref(), &snapshot) {
-            best = Some(snapshot);
-        }
-    }
-    visited.remove(&identity);
-    best
-}
-
 fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
     if let Some(selected) = state.selected.get(&group.name) {
         return Some(selected.clone());
@@ -635,40 +566,6 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
             .or_else(|| group.members.first().cloned())
             .or_else(|| group.default_member.clone()),
         GroupKind::LoadBalance => None,
-    }
-}
-
-fn probe_snapshot_is_better(
-    current: Option<&GroupProbeSnapshot>,
-    candidate: &GroupProbeSnapshot,
-) -> bool {
-    let Some(current) = current else {
-        return true;
-    };
-    match (current.ok, candidate.ok) {
-        (false, true) => true,
-        (true, false) => false,
-        (true, true) => {
-            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
-        }
-        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
-    }
-}
-
-fn udp_probe_snapshot_is_better(
-    current: Option<&GroupUdpProbeSnapshot>,
-    candidate: &GroupUdpProbeSnapshot,
-) -> bool {
-    let Some(current) = current else {
-        return true;
-    };
-    match (current.ok, candidate.ok) {
-        (false, true) => true,
-        (true, false) => false,
-        (true, true) => {
-            candidate.latency_ms.unwrap_or(u64::MAX) < current.latency_ms.unwrap_or(u64::MAX)
-        }
-        (false, false) => candidate.checked_at_unix_ms > current.checked_at_unix_ms,
     }
 }
 
@@ -817,11 +714,11 @@ pub(super) async fn probe_policy_without_group(
 
 pub(super) async fn probe_policy(
     engine: &Arc<PolicyEngine>,
-    group: &GroupDef,
-    policy: &str,
+    target: &ProbeTarget,
     test_url: &str,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
+    let policy = &target.member;
     let ProbeUrl {
         host,
         port,
@@ -834,73 +731,40 @@ pub(super) async fn probe_policy(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
     );
-    let group_underlying = group
-        .members
-        .iter()
-        .any(|member| member.eq_ignore_ascii_case(policy))
-        .then_some(group.underlying.as_deref())
-        .flatten();
+    let chain = target
+        .paths
+        .first()
+        .cloned()
+        .context("probe target has no membership path")?;
+    let context = DialContext {
+        target_addresses: resolved_addresses,
+        probe_resolver: resolver,
+        proxy_target: None,
+        group_underlying: None,
+    };
     // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
-    let (stream, forward) = if is_https_url {
-        let stream = if group_underlying.is_some() {
+    let started = Instant::now();
+    let dial = with_dial_deadline(engine.dial_options().timeout, policy, &host, port, async {
+        if is_https_url {
             engine
-                .dial_group_member(
-                    policy,
-                    group_underlying,
-                    &host,
-                    port,
-                    vec![group.name.clone()],
-                    DialContext {
-                        target_addresses: resolved_addresses,
-                        probe_resolver: resolver.clone(),
-                        proxy_target: None,
-                        group_underlying: None,
-                    },
-                )
+                .dial_leaf(policy, &target.leaf, &host, port, chain, context)
                 .await
+                .map(|stream| HttpDial {
+                    stream,
+                    forward: None,
+                })
         } else {
             engine
-                .dial_with_resolution(
-                    policy,
-                    &host,
-                    port,
-                    resolved_addresses,
-                    resolver.clone(),
-                    None,
-                )
-                .await
-        };
-        (
-            wrap_probe_tls(
-                stream.with_context(|| format!("probe policy `{policy}`"))?,
-                &host,
-            )
-            .await?,
-            None,
-        )
-    } else {
-        let dial = if group_underlying.is_some() {
-            engine
-                .dial_http_group_member(
-                    policy,
-                    group_underlying,
-                    &host,
-                    port,
-                    vec![group.name.clone()],
-                    DialContext {
-                        target_addresses: resolved_addresses,
-                        probe_resolver: resolver,
-                        proxy_target: None,
-                        group_underlying: None,
-                    },
-                )
-                .await
-        } else {
-            engine
-                .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
+                .dial_http_leaf(policy, &target.leaf, &host, port, chain, context)
                 .await
         }
-        .with_context(|| format!("probe policy `{policy}`"))?;
+    })
+    .await;
+    engine.metrics.observe_outbound_connect(started.elapsed());
+    let dial = dial.with_context(|| format!("probe policy `{policy}`"))?;
+    let (stream, forward) = if is_https_url {
+        (wrap_probe_tls(dial.stream, &host).await?, None)
+    } else {
         (dial.stream, dial.forward)
     };
     let target = if forward.is_some() { &absolute } else { &path };
@@ -952,67 +816,40 @@ async fn measure_probe_rounds(mut stream: AnyStream, req: &str, policy: &str) ->
 
 pub(super) async fn probe_udp_policy(
     engine: &Arc<PolicyEngine>,
-    group: &GroupDef,
-    policy: &str,
+    policy: &ProbeTarget,
     target: &crate::runtime::general::UdpProbeTarget,
     probe_timeout: Duration,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
-    probe_udp_policy_at_port(
-        engine,
-        Some(group),
-        policy,
-        target,
-        53,
-        probe_timeout,
-        resolver,
-    )
-    .await
+    probe_udp_target_at_port(engine, policy, target, 53, probe_timeout, resolver).await
 }
 
-pub(super) async fn probe_udp_policy_at_port(
+async fn probe_udp_target_at_port(
     engine: &Arc<PolicyEngine>,
-    group: Option<&GroupDef>,
-    policy: &str,
+    policy: &ProbeTarget,
     target: &crate::runtime::general::UdpProbeTarget,
     server_port: u16,
     probe_timeout: Duration,
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
+    resume_probe().await;
     let server = target.server.to_string();
     let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
-    let override_leaf = group.and_then(|group| {
-        group
-            .members
-            .iter()
-            .any(|member| member.eq_ignore_ascii_case(policy))
-            .then(|| engine.concrete_member_with_underlying(policy, group.underlying.as_deref()))
-            .flatten()
-            .map(|leaf| (group.name.clone(), leaf))
-    });
-    let datagram = if let Some((group_name, (leaf_name, leaf))) = override_leaf {
-        crate::runtime::udp_relay::open_leaf_probe_datagram(
-            engine,
-            &leaf_name,
-            leaf,
-            vec![group_name],
-            probe_timeout,
-            engine.dial_options(),
-            resolver,
-        )
-        .await
-    } else {
-        crate::runtime::udp_relay::open_policy_probe_datagram(
-            engine,
-            policy,
-            &server,
-            Vec::new(),
-            probe_timeout,
-            engine.dial_options(),
-            resolver,
-        )
-        .await
-    };
+    let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
+        engine,
+        &policy.member,
+        policy.leaf.clone(),
+        policy
+            .paths
+            .first()
+            .cloned()
+            .context("probe target has no membership path")?,
+        probe_timeout,
+        engine.dial_options(),
+        resolver,
+    )
+    .await;
+    let policy = &policy.member;
     let mut datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
 
     let started = Instant::now();
@@ -1032,6 +869,70 @@ pub(super) async fn probe_udp_policy_at_port(
             .with_context(|| format!("invalid UDP DNS response through policy `{policy}`"))?;
         return Ok((started.elapsed().as_millis() as u64).max(1));
     }
+}
+
+#[cfg(test)]
+pub(super) async fn probe_udp_policy_at_port(
+    engine: &Arc<PolicyEngine>,
+    group: Option<&GroupDef>,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    server_port: u16,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    let resolved = if let Some(group) = group {
+        let targets = engine
+            .expand_group_probe_targets(
+                group,
+                group
+                    .members
+                    .iter()
+                    .chain(group.default_member.iter())
+                    .cloned()
+                    .collect(),
+            )
+            .await?;
+        let mut candidates = targets
+            .into_iter()
+            .filter(|target| target.member.eq_ignore_ascii_case(policy));
+        let resolved = candidates.next().context("unknown UDP probe target")?;
+        ensure!(candidates.next().is_none(), "ambiguous UDP probe target");
+        resolved
+    } else {
+        let member = canonical_policy_name(engine.table(), policy)
+            .context("unknown UDP probe policy")?
+            .to_string();
+        let leaf = engine
+            .table()
+            .find_leaf(&member)
+            .context("UDP probe policy is not a leaf")?
+            .clone();
+        let state = engine.state.read().await;
+        let route = ProbeRouteIdentity {
+            leaf: policy_identity_key(&member),
+            underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
+        };
+        ProbeTarget {
+            network_epoch: state.network_epoch,
+            transport_revision: state.probe_route_revision(&route),
+            automatic_transport_revision: state.automatic_probe_route_revision(&route),
+            route,
+            paths: vec![vec![member.clone()]],
+            member,
+            leaf,
+            validation_error: None,
+        }
+    };
+    probe_udp_target_at_port(
+        engine,
+        &resolved,
+        target,
+        server_port,
+        probe_timeout,
+        resolver,
+    )
+    .await
 }
 
 pub(super) fn build_probe_request(

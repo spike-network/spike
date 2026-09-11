@@ -2,5 +2,6 @@
 
 pub(crate) use spike_state::{
     DeviceStore, FakeIpStore, GroupRuntimeStore, PersistedFakeIpLease, PersistedGroupMemberState,
-    PersistedGroupRuntimeState, PersistedGroupState, PersistedSmartSiteState, SelectionStore,
+    PersistedGroupRuntimeState, PersistedGroupState, PersistedProbeRouteState,
+    PersistedProbeSnapshot, PersistedSmartSiteState, SelectionStore,
 };

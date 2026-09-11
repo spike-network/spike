@@ -232,7 +232,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | `url-test` / `url` | 🟡 部分生效 | HTTP `HEAD` 探测，支持 `interval`、按已测 RTT 过滤候选的 `timeout`、`tolerance`、`evaluate-before-use`；单次探测预算只取 per-policy / `[General] test-timeout`；connector 就绪后计时发首次 HEAD，若响应允许 keep-alive 再发第二次（对齐 Surge `Start second test`），**上报第二次 RTT**；第二次有界超时（约 `5×` 首次 RTT，夹在 800 ms–5 s）失败/超时则回退首次 RTT；任意 HTTP 状态均算成功；health/winner 与手工 override 都可跨重启恢复 |
 | `fallback` | 🟡 部分生效 | 按健康状态、组 `timeout` RTT 过滤和成员顺序回退；`evaluate-before-use=true` 会在 TCP/HTTP/UDP 首次选路前等待一轮共享并行探测；health 与手工 override 都可跨重启恢复，override 清除前失败也不自动换成员 |
 | `load-balance` | 🟡 部分生效 | 非持久模式从当前通过健康状态与组 `timeout` RTT 过滤的成员均匀随机选择；没有合格成员时使用全部成员；`evaluate-before-use=true` 会在 TCP/HTTP/UDP 首次选路前等待一轮共享并行探测；`persistent=true` 使用有界 host 粘滞表；可持久化手工 override，清除前跳过 balancing |
-| 嵌套组测速 | 🟢 生效 | 嵌套 `select` 通过当前成员测试；其他嵌套组展开成员集合后回填该组的有效结果，`load-balance` 对可用成员 RTT 取均值；后台轮测与控制 API 使用同一语义 |
+| 嵌套组测速 | 🟢 生效 | 嵌套 `select` / `subnet` 通过当前成员测试；自动组展开候选与默认成员。保留最外层 underlying 覆盖，同名叶子的不同有效路径分别测速；仅向兼容路径传播结果，`load-balance` 对可用成员 RTT 取均值。父组覆盖下的测速不刷新未测到的子组自身路径周期；后台轮测与控制 API 使用同一目标语义 |
 | Linux 网络变化 | 🟢 生效 | 通过 route netlink 监听 link/address/route 变化，250 ms 防抖后清理真实 DNS cache、real-IP domain mapping 与 DNS 连接池、自动组健康/粘滞状态和长连接会话；手工组选择与 fake-IP lease 保留；`/status` 显示计数和最近事件 |
 | `subnet` / `ssid` | ✅ 生效 | 条件按声明顺序首个命中；支持 `SSID`（区分大小写 glob）、`BSSID`（不区分大小写 glob）、`ROUTER`（默认网关 IP）、`TYPE:WIFI/WIRED/CELLULAR`、`MCCMNC` 与 legacy bare 条件；deprecated `cellular=` 在 cellular 网络上优先于普通条件，未命中使用 `default`。Linux 自动读取默认路由/interface 类型，Wi-Fi/蜂窝元数据可由 `SPIKE_SSID`、`SPIKE_BSSID`、`SPIKE_NETWORK_TYPE`、`SPIKE_MCCMNC` 注入；netlink 网络变化会失效选择与长连接，手工 override 保留至清除 |
 | `smart` | 🟡 部分生效 | 使用真实流量首包延迟、应用层失败 EWMA，以及 Linux 真实 TCP socket 的 `TCP_INFO` 重传增量评分；重传率按 Surge 文档约每 1% 增加 50 ms，Control API/metrics 分别公开样本来源与计数。非 Linux、QUIC、复用 session 或无法取得 socket 的 transport 显式报告降级且不伪造零丢包；约 1 小时站点亲和、使用频率衰减和 `policy-priority` 参与评分；首次发送后 3 秒无任何 TCP/UDP 响应会记为失败并影响后续连接；即使空闲也固定每 5 分钟复测，超过 12 个成员时后台轮次只测 most-used 与 least-recently-tested 子集，手工测试仍覆盖全部；TCP/HTTP 支持自适应 backup connector；health、评分、使用频率、winner、未过期站点亲和及手工 override 均有界持久化；无法复制未公开的全部内部决策细节 |
@@ -251,7 +251,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | `policy-path` 本地/远程 | 🟡 部分生效 | 本地文件在启动/重载时加载；远程 URL 在**启动与普通热重载**时只读已有缓存（不发起网络），无缓存或成功加载为空时该组使用 `DIRECT/SUBSTITUTE`；**后台调度**与控制面 `POST /providers/refresh`（全部或按 `id` 单条）会强制拉取，下载/解析错误保留旧 snapshot |
 | `update-interval` | ✅ 生效 | URL `policy-path` 的缓存新鲜度和后台刷新周期；默认 86400 秒，调度器最小 1 秒并增加有界抖动 |
 | `external-policy-name-prefix`, `external-policy-modifier` | ✅ 生效 | 导入 `policy-path` 时应用（如 `underlying-proxy=…` 注入到每条导入代理） |
-| group `underlying-proxy` | ✅ 生效 | 组直接选中的具体代理成员统一经指定 policy 建连；包括 provider 与 `include-other-group` 展开后成为直接成员的叶子。仅对经该组产生的路由生效，并覆盖该叶子自身的 `underlying-proxy`；显式嵌套的子组继续使用子组自身链路，`DIRECT` / `REJECT` 不套底层代理。TCP、UDP、健康探测、路由解释和 Control API 使用同一语义。 |
+| group `underlying-proxy` | ✅ 生效 | 作用于经该组最终选中的具体代理成员，包括显式嵌套组、provider 与 `include-other-group` 展开的叶子。最外层已指定的 underlying 优先于子组和叶子自身的配置；单独使用子组时仍使用子组自己的路径，`DIRECT` / `REJECT` 不套底层代理。TCP、UDP、健康探测、路由解释和 Control API 使用同一语义。 |
 | smart `interval` | 🟠 仅解析 | **条件性无效**：smart 固定每 5 分钟复测，配置值不生效 |
 | smart `policy-priority` | ✅ 生效 | 按配置顺序应用首个匹配的 `REGEX:FACTOR`；与 `policy-regex-filter` 共用 fancy-regex 语义：默认区分大小写、支持 look-around、Unicode `\\x{…}` 与内联 `(?i)`。factor 必须为有限正数，`0`、负数、非有限数和无效正则会在 check/启动阶段拒绝；单值最多 64 KiB、256 条规则，单条 regex 最多 4 KiB |
 | smart 成员/嵌套约束 | ✅ 生效 | `DIRECT` / `REJECT*` 与显式 group 成员按 Smart 语义静默忽略，未知名称仍作为配置错误；可通过 `include-other-group` 导入其他组的叶子成员；smart 也不能作为 `url-test`、`fallback`、`load-balance` 的显式成员 |

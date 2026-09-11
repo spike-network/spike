@@ -946,6 +946,20 @@ impl PolicyTable {
         })
     }
 
+    pub(crate) fn validate_probe_leaf_underlying(
+        &self,
+        member: &str,
+        underlying: Option<&str>,
+        membership_path: &[String],
+    ) -> Result<()> {
+        let mut path = membership_path
+            .iter()
+            .take(membership_path.len().saturating_sub(1))
+            .map(|name| (name.clone(), false, false))
+            .collect();
+        self.validate_underlying_path(member, underlying, false, true, true, &mut path)
+    }
+
     fn validate_underlying_path(
         &self,
         policy: &str,

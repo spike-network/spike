@@ -3,10 +3,16 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
+type ProbeGate = (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 struct Proxies {
     runtime: tokio::runtime::Runtime,
     addresses: Vec<SocketAddr>,
     requests: Arc<Mutex<Vec<(usize, String)>>>,
+    probe_gate: Arc<Mutex<Option<ProbeGate>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -29,9 +35,11 @@ impl Proxies {
             .map(|listener| listener.local_addr().unwrap())
             .collect::<Vec<_>>();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let probe_gate = Arc::new(Mutex::new(None));
         let tasks = listeners.into_iter().enumerate().map(|(index, listener)| {
             let destinations = addresses.clone();
             let requests = Arc::clone(&requests);
+            let probe_gate = Arc::clone(&probe_gate);
             runtime.spawn(async move {
                 let mut clients = JoinSet::new();
                 loop {
@@ -40,8 +48,9 @@ impl Proxies {
                             let (stream, _) = accepted.unwrap();
                             let destinations = destinations.clone();
                             let requests = Arc::clone(&requests);
+                            let probe_gate = Arc::clone(&probe_gate);
                             clients.spawn(async move {
-                                tokio::time::timeout(Duration::from_secs(10), serve_proxy(stream, index, destinations, requests)).await.unwrap();
+                                tokio::time::timeout(Duration::from_secs(10), serve_proxy(stream, index, destinations, requests, probe_gate)).await.unwrap();
                             });
                         }
                         completed = clients.join_next(), if !clients.is_empty() => {
@@ -55,6 +64,7 @@ impl Proxies {
             runtime,
             addresses,
             requests,
+            probe_gate,
             tasks,
         }
     }
@@ -66,6 +76,18 @@ impl Proxies {
             .iter()
             .filter(|(_, line)| line.starts_with("HEAD http://probe.example.test/"))
             .count()
+    }
+
+    fn pause_next_probe(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.probe_gate.lock().unwrap() = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
     }
 
     fn assert_running(&self) {
@@ -94,6 +116,7 @@ async fn serve_proxy(
     index: usize,
     destinations: Vec<SocketAddr>,
     requests: Arc<Mutex<Vec<(usize, String)>>>,
+    probe_gate: Arc<Mutex<Option<ProbeGate>>>,
 ) {
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
@@ -121,6 +144,14 @@ async fn serve_proxy(
             line.starts_with("HEAD http://probe.example.test/")
                 || line.starts_with("HEAD http://request.example.test/")
         );
+        let gate = line
+            .starts_with("HEAD http://probe.example.test/")
+            .then(|| probe_gate.lock().unwrap().take())
+            .flatten();
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
         stream
             .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
@@ -151,7 +182,7 @@ fn profile(proxies: &Proxies, change: &str) -> String {
          Other=http,127.0.0.1,{other_port},test-url=http://probe.example.test/other\n\
          RelayA=http,127.0.0.1,{relay_a}\nRelayB=http,127.0.0.1,{relay_b}\n\
          [Proxy Group]\nGroup=url-test,Leaf,evaluate-before-use=true,interval=3600,hidden={hidden}\n\
-         Via=url-test,Leaf,underlying-proxy={underlying},evaluate-before-use=true,interval=3600\n\
+         Via=url-test,Group,underlying-proxy={underlying},evaluate-before-use=true,interval=3600\n\
          Untouched=url-test,Other,evaluate-before-use=true,interval=3600\n\
          Chosen=select,Leaf,Other\n[Rule]\nFINAL,Via\n"
     )
@@ -390,4 +421,263 @@ fn changed_configuration_invalidates_history_on_real_reload() {
 #[test]
 fn changed_configuration_invalidates_history_on_real_restart() {
     check_configuration_history(true);
+}
+
+#[test]
+fn real_probe_apis_preserve_same_leaf_distinct_routes() {
+    let proxies = Proxies::start();
+    let mut runtime = RunningSpike::start();
+    runtime.command.arg("--no-profile-watch");
+    runtime.restart();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let source = profile(&proxies, "unchanged").replace(
+        "[Rule]",
+        "ViaB=url-test,Group,underlying-proxy=RelayB\nOuter=url-test,Via,ViaB\n[Rule]",
+    );
+    std::fs::write(runtime.dir.join("profile.conf"), source).unwrap();
+    assert_eq!(
+        post(&runtime, &client, "/spike/reload", serde_json::json!({}))["ok"],
+        true
+    );
+    for asynchronous in [false, true] {
+        let offset = proxies.requests.lock().unwrap().len();
+        let mut response = post(
+            &runtime,
+            &client,
+            if asynchronous {
+                "/spike/group-tests"
+            } else {
+                "/spike/groups/test"
+            },
+            serde_json::json!({"group":"Outer"}),
+        );
+        if asynchronous {
+            let id = response["id"].as_u64().unwrap();
+            let namespace = response["task_namespace"].clone();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(response["status"].as_str(), Some("queued" | "running")) {
+                assert!(Instant::now() < deadline, "probe task did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+                response = get(&runtime, &client, &format!("/spike/group-tests/{id}"));
+                assert_eq!(response["id"], id);
+                assert_eq!(response["task_namespace"], namespace);
+            }
+            assert_eq!(response["status"], "completed", "{response}");
+            assert_eq!(response["total"], 2);
+            assert_eq!(response["completed"], 2);
+            assert_eq!(response["targets"], serde_json::json!(["Leaf", "Leaf"]));
+        }
+        let results = response["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "{response}");
+        for (result, (via, relay)) in results.iter().zip([("Via", "RelayA"), ("ViaB", "RelayB")]) {
+            assert_eq!(result["member"], "Leaf");
+            assert_eq!(
+                result["paths"],
+                serde_json::json!([["Outer", via, "Group", "Leaf"]])
+            );
+            assert_eq!(result["underlying"], relay);
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        let requests = proxies.requests.lock().unwrap();
+        for relay in [2, 3] {
+            assert_eq!(
+                requests[offset..]
+                    .iter()
+                    .filter(|(index, line)| *index == relay && line.starts_with("CONNECT "))
+                    .count(),
+                1,
+                "both distinct result paths must actually use their relay"
+            );
+        }
+        drop(requests);
+        // Outer measurements do not manufacture a sample for Group's direct route.
+        assert_eq!(
+            observation(&get(&runtime, &client, "/spike/groups"), "Group"),
+            serde_json::json!([null, null, null])
+        );
+        proxies.assert_running();
+    }
+}
+
+#[test]
+fn underlying_switch_rejects_a_late_real_probe_response() {
+    let proxies = Proxies::start();
+    let mut runtime = RunningSpike::start();
+    runtime.command.arg("--no-profile-watch");
+    runtime.restart();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let source = profile(&proxies, "unchanged")
+        .replace(
+            "[General]",
+            "[General]\nproxy-test-udp=probe.example.test@127.0.0.1",
+        )
+        .replace("underlying-proxy=RelayA", "underlying-proxy=Transport")
+        .replace("[Rule]", "Transport=select,RelayA,RelayB\n[Rule]");
+    std::fs::write(runtime.dir.join("profile.conf"), source).unwrap();
+    post(&runtime, &client, "/spike/reload", serde_json::json!({}));
+    for name in ["Group", "Via", "Untouched"] {
+        assert_eq!(
+            post(
+                &runtime,
+                &client,
+                "/spike/groups/test",
+                serde_json::json!({"group": name})
+            )["results"][0]["ok"],
+            true
+        );
+    }
+    let before = get(&runtime, &client, "/spike/groups");
+    let (arrived, release) = proxies.pause_next_probe();
+    let native = spike_control_client::ControlApiClient::new(
+        &runtime.base_url,
+        Some(spike_control_client::ControlAuth::bearer(CONTROL_PASSWORD)),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let client = &client;
+        let probe = scope
+            .spawn(move || serde_json::to_value(native.test_group("Via", None).unwrap()).unwrap());
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        post(
+            &runtime,
+            client,
+            "/spike/select",
+            serde_json::json!({"group":"Transport", "member":"RelayB"}),
+        );
+        let after = get(&runtime, client, "/spike/groups");
+        assert_eq!(
+            observation(&after, "Via"),
+            serde_json::json!([null, null, null])
+        );
+        for name in ["Group", "Untouched"] {
+            assert_eq!(observation(&after, name), observation(&before, name));
+        }
+        release.send(()).unwrap();
+        let result = probe.join().unwrap();
+        assert_eq!(result["results"][0]["ok"], false, "{result}");
+        assert_eq!(result["results"][0]["udp_ok"], false);
+        assert!(result["results"][0]["udp_latency_ms"].is_null());
+        assert!(
+            result["results"][0]["udp_error"]
+                .as_str()
+                .unwrap()
+                .contains("underlying selection changed")
+        );
+        assert!(
+            result["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("underlying selection changed")
+        );
+    });
+    assert_eq!(
+        observation(&get(&runtime, &client, "/spike/groups"), "Via"),
+        serde_json::json!([null, null, null])
+    );
+    let offset = proxies.requests.lock().unwrap().len();
+    let tested = post(
+        &runtime,
+        &client,
+        "/spike/groups/test",
+        serde_json::json!({"group":"Via"}),
+    );
+    assert_eq!(tested["results"][0]["ok"], true, "{tested}");
+    assert!(
+        proxies.requests.lock().unwrap()[offset..]
+            .iter()
+            .any(|(index, line)| *index == 3 && line.starts_with("CONNECT "))
+    );
+    assert_eq!(
+        observation(&get(&runtime, &client, "/spike/groups"), "Via")[0],
+        true
+    );
+    let before = get(&runtime, &client, "/spike/groups");
+    for restart in [false, true] {
+        if restart {
+            stop_and_flush(&mut runtime);
+            runtime.child = runtime.command.spawn().unwrap();
+            runtime.wait_ready();
+        } else {
+            post(&runtime, &client, "/spike/reload", serde_json::json!({}));
+        }
+        let after = get(&runtime, &client, "/spike/groups");
+        assert_eq!(group(&after, "Transport")["selected"], "RelayB");
+        assert_eq!(
+            observation(&after, "Via"),
+            observation(&before, "Via"),
+            "unchanged manual transport lost its history: restart={restart}"
+        );
+    }
+    // Model the two stores being persisted at different times: the manual
+    // choice is newer, while the automatic history still belongs to RelayB.
+    stop_and_flush(&mut runtime);
+    let files = std::fs::read_dir(runtime.dir.join("state/selections"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 1);
+    let mut selections: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    selections["selections"]["Transport"] = serde_json::json!("RelayA");
+    std::fs::write(&files[0], serde_json::to_vec(&selections).unwrap()).unwrap();
+    runtime.child = runtime.command.spawn().unwrap();
+    runtime.wait_ready();
+    let after = get(&runtime, &client, "/spike/groups");
+    assert_eq!(group(&after, "Transport")["selected"], "RelayA");
+    assert_eq!(
+        observation(&after, "Via"),
+        serde_json::json!([null, null, null])
+    );
+    for name in ["Group", "Untouched"] {
+        assert_eq!(observation(&after, name), observation(&before, name));
+    }
+    let status = get(&runtime, &client, "/spike/status");
+    let mixed = status["listeners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|listener| listener["kind"] == "mixed")
+        .unwrap()["address"]
+        .as_str()
+        .unwrap();
+    let data = Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{mixed}")).unwrap())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let count = proxies.probe_count();
+    let (arrived, release) = proxies.pause_next_probe();
+    std::thread::scope(|scope| {
+        let request = scope.spawn(move || {
+            data.head("http://request.example.test/payload")
+                .send()
+                .unwrap()
+        });
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        post(
+            &runtime,
+            &client,
+            "/spike/select",
+            serde_json::json!({"group":"Transport", "member":"RelayB"}),
+        );
+        release.send(()).unwrap();
+        assert_eq!(request.join().unwrap().status(), 204);
+    });
+    assert!(
+        proxies.probe_count() >= count + 2,
+        "evaluate-before-use accepted an obsolete transport batch"
+    );
+    assert_eq!(
+        observation(&get(&runtime, &client, "/spike/groups"), "Via")[0],
+        true
+    );
+    proxies.assert_running();
 }

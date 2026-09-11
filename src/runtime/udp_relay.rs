@@ -912,61 +912,6 @@ pub(crate) fn open_policy_datagram<'a>(
     )
 }
 
-/// Open a datagram path for an observational health probe. Unlike ordinary
-/// traffic, an unsupported leaf is reported as a probe failure instead of
-/// applying the configured runtime DIRECT fallback.
-pub(crate) fn open_policy_probe_datagram<'a>(
-    engine: &'a Arc<PolicyEngine>,
-    policy: &'a str,
-    target_host: &'a str,
-    chain: Vec<String>,
-    idle_timeout: Duration,
-    dial_options: DialOptions,
-    probe_resolver: Option<Arc<DnsResolver>>,
-) -> PolicyDatagramFuture<'a> {
-    Box::pin(async move {
-        if chain
-            .iter()
-            .any(|visited| visited.eq_ignore_ascii_case(policy))
-        {
-            let mut cycle = chain;
-            cycle.push(policy.to_string());
-            bail!("UDP policy chain cycle: {}", cycle.join(" -> "));
-        }
-        if chain.len() >= 64 {
-            bail!("UDP policy chain is deeper than 64 nodes at `{policy}`");
-        }
-        let mut chain = chain;
-        chain.push(policy.to_string());
-        let resolved = engine
-            .resolve_udp_leaf_with_resolver(policy, target_host, probe_resolver.clone())
-            .await?;
-        if resolved.leaf.outbound.is_reject() || !resolved.leaf.outbound.udp_capable() {
-            bail!("policy `{}` does not support UDP relay", resolved.leaf_name);
-        }
-        open_leaf_datagram(
-            engine,
-            &resolved.leaf_name,
-            resolved.leaf,
-            chain,
-            idle_timeout,
-            dial_options,
-            OpenDatagramContext {
-                smart: resolved.smart_group.map(|group| SmartDatagramContext {
-                    group,
-                    target_host: target_host.to_string(),
-                }),
-                resolvers: DatagramResolvers {
-                    target: None,
-                    probe: probe_resolver,
-                    suppress_smart_failure: Arc::new(AtomicBool::new(true)),
-                },
-            },
-        )
-        .await
-    })
-}
-
 /// Open an already resolved concrete leaf for a group-scoped health probe.
 pub(crate) async fn open_leaf_probe_datagram(
     engine: &Arc<PolicyEngine>,

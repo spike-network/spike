@@ -11,6 +11,8 @@ type Context = (String, Option<String>);
 pub(super) struct HistoryIdentities {
     groups: HashMap<String, Arc<ConfigurationIdentity>>,
     members: HashMap<String, Arc<ConfigurationIdentity>>,
+    routes: HashMap<ProbeRouteIdentity, Arc<ConfigurationIdentity>>,
+    probe_transport_groups: HashSet<String>,
 }
 
 struct ConfigurationIdentity {
@@ -31,7 +33,11 @@ fn digest(value: &Value) -> Fingerprint {
 }
 
 impl HistoryIdentities {
-    pub(super) fn new(table: &PolicyTable, options: outbound::DialOptions) -> Self {
+    pub(super) fn new<'a>(
+        table: &PolicyTable,
+        options: outbound::DialOptions,
+        routes: impl Iterator<Item = &'a ProbeRouteIdentity>,
+    ) -> Self {
         let mut leaves = HashMap::new();
         let settings = table
             .groups
@@ -62,6 +68,8 @@ impl HistoryIdentities {
         let mut result = Self {
             groups: HashMap::new(),
             members: HashMap::new(),
+            routes: HashMap::new(),
+            probe_transport_groups: HashSet::new(),
         };
         for group in table.groups.values() {
             if let Some(fingerprint) = identity(&group.name, None) {
@@ -81,7 +89,22 @@ impl HistoryIdentities {
                 }
             }
         }
+        for route in routes {
+            if let Some(fingerprint) = identity(&route.leaf, route.underlying_entry.as_deref()) {
+                result.probe_transport_groups.extend(
+                    fingerprint
+                        .manual_groups
+                        .iter()
+                        .filter_map(|name| table.find_group(name).map(|group| group.name.clone())),
+                );
+                result.routes.insert(route.clone(), fingerprint);
+            }
+        }
         result
+    }
+
+    pub(super) fn is_probe_transport_group(&self, canonical_name: &str) -> bool {
+        self.probe_transport_groups.contains(canonical_name)
     }
 
     pub(super) fn bind(&self, state: &GroupRuntimeState) -> BoundHistoryIdentities<'_> {
@@ -115,6 +138,13 @@ impl BoundHistoryIdentities<'_> {
                     digest(&json!([identity.fingerprint, selections]))
                 }
             })
+    }
+
+    pub(super) fn route(&self, route: &ProbeRouteIdentity) -> Option<Fingerprint> {
+        self.configuration
+            .routes
+            .get(route)
+            .map(|identity| self.fingerprint(identity))
     }
 
     pub(super) fn group(&self, name: &str) -> Option<Fingerprint> {
@@ -341,4 +371,57 @@ fn dial_options(options: outbound::DialOptions) -> Value {
         tos,
         ecn
     ])
+}
+
+/// A saved parent summary cannot stand in for a missing contextual leaf sample.
+pub(super) fn invalidate_missing_probe_history(
+    engine: &PolicyEngine,
+    state: &mut GroupRuntimeState,
+) {
+    let table = engine.table();
+    let mut incomplete = Vec::new();
+    for group in table.groups.values() {
+        for member in group.members.iter().chain(group.default_member.iter()) {
+            if state
+                .health
+                .get(&health_key(&group.name, member))
+                .is_some_and(|health| health.last_probe.is_some())
+                && contextual_member_probe_health(table, state, group, member)
+                    .is_none_or(|health| health.last_probe.is_none())
+            {
+                incomplete.push((group.name.clone(), member.clone()));
+            }
+        }
+    }
+    let mut queue = VecDeque::new();
+    for (group, member) in incomplete {
+        state.health.remove(&health_key(&group, &member));
+        queue.push_back(policy_identity_key(&group));
+    }
+    let mut visited = HashSet::new();
+    while let Some(key) = queue.pop_front() {
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Some(group) = table.find_group(&key) else {
+            continue;
+        };
+        state.last_eval.remove(&group.name);
+        state.url_test_winner.remove(&group.name);
+        state.smart_last_selected.remove(&group.name);
+        for parent in engine.group_dependents.get(&key).into_iter().flatten() {
+            if let Some(parent_group) = table.find_group(parent) {
+                for member in parent_group
+                    .members
+                    .iter()
+                    .chain(parent_group.default_member.iter())
+                {
+                    if member.eq_ignore_ascii_case(&group.name) {
+                        state.health.remove(&health_key(&parent_group.name, member));
+                    }
+                }
+            }
+            queue.push_back(parent.clone());
+        }
+    }
 }

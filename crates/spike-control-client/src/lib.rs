@@ -1190,6 +1190,9 @@ fn validate_throughput_test_task(
 }
 
 fn group_test_result_is_invalid(result: &ControlGroupTestResult) -> bool {
+    let invalid_path = result.paths.iter().any(|path| {
+        path.len() < 2 || path.last() != Some(&result.member) || path.iter().any(String::is_empty)
+    }) || result.underlying.as_ref().is_some_and(String::is_empty);
     let invalid_tcp = result.member.is_empty()
         || result.latency_ms.is_none()
         || (result.ok && result.error.is_some())
@@ -1197,9 +1200,9 @@ fn group_test_result_is_invalid(result: &ControlGroupTestResult) -> bool {
     let invalid_udp = match result.udp_ok {
         None => result.udp_latency_ms.is_some() || result.udp_error.is_some(),
         Some(true) => result.udp_latency_ms.is_none() || result.udp_error.is_some(),
-        Some(false) => result.udp_latency_ms.is_none() || result.udp_error.is_none(),
+        Some(false) => result.udp_error.is_none(),
     };
-    invalid_tcp || invalid_udp
+    invalid_tcp || invalid_udp || invalid_path
 }
 
 fn decode_json_response<T: DeserializeOwned>(
@@ -1595,6 +1598,8 @@ mod tests {
     fn group_test_result_validates_udp_fields_independently() {
         let valid = ControlGroupTestResult {
             member: "Node".into(),
+            paths: Vec::new(),
+            underlying: None,
             ok: true,
             latency_ms: Some(20),
             error: None,
@@ -1604,6 +1609,31 @@ mod tests {
             udp_error: Some("timeout".into()),
         };
         assert!(!group_test_result_is_invalid(&valid));
+
+        let mut invalidated = valid.clone();
+        invalidated.udp_latency_ms = None;
+        invalidated.udp_error = Some("underlying selection changed during group probe".into());
+        assert!(!group_test_result_is_invalid(&invalidated));
+        invalidated.udp_ok = Some(true);
+        invalidated.udp_error = None;
+        assert!(group_test_result_is_invalid(&invalidated));
+
+        let mut routed = valid.clone();
+        routed.paths = vec![vec!["Outer".into(), "Inner".into(), "Node".into()]];
+        routed.underlying = Some("Relay".into());
+        assert!(!group_test_result_is_invalid(&routed));
+        let roundtrip: ControlGroupTestResult =
+            serde_json::from_value(serde_json::to_value(&routed).unwrap()).unwrap();
+        assert_eq!(roundtrip, routed);
+        routed.paths[0].pop();
+        assert!(group_test_result_is_invalid(&routed));
+        let mut legacy = serde_json::to_value(&valid).unwrap();
+        legacy.as_object_mut().unwrap().remove("paths");
+        legacy.as_object_mut().unwrap().remove("underlying");
+        assert_eq!(
+            serde_json::from_value::<ControlGroupTestResult>(legacy).unwrap(),
+            valid
+        );
 
         let mut invalid = valid.clone();
         invalid.udp_error = None;

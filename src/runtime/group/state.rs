@@ -12,6 +12,7 @@ pub(super) struct MemberHealth {
     /// Last explicit UDP DNS round-trip. This does not influence TCP health,
     /// latency ordering, fail streaks, or automatic group selection.
     pub(super) last_udp_probe: Option<GroupUdpProbeSnapshot>,
+    pub(super) last_udp_probe_observed_at: Option<Instant>,
     pub(super) alive: bool,
     /// Consecutive failures (probe or dial).
     pub(super) fail_streak: u32,
@@ -40,6 +41,7 @@ impl Default for MemberHealth {
             checked_at: None,
             last_probe: None,
             last_udp_probe: None,
+            last_udp_probe_observed_at: None,
             alive: true, // optimistic until proven dead
             fail_streak: 0,
             first_data_delay_ms: None,
@@ -57,6 +59,97 @@ impl Default for MemberHealth {
 }
 
 impl MemberHealth {
+    pub(super) fn persist_probe_route(
+        &self,
+        route: &ProbeRouteIdentity,
+        fingerprint: [u8; 32],
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> PersistedProbeRouteState {
+        PersistedProbeRouteState {
+            member: route.leaf.clone(),
+            underlying: route.underlying_entry.clone(),
+            history_fingerprint: Some(fingerprint),
+            rtt_ms: self.rtt_ms,
+            checked_at_unix_ms: self
+                .checked_at
+                .map(|at| unix_ms_for_instant(at, now, now_unix_ms)),
+            alive: self.alive,
+            fail_streak: self.fail_streak,
+            tcp: self
+                .last_probe
+                .as_ref()
+                .map(|probe| PersistedProbeSnapshot {
+                    ok: probe.ok,
+                    latency_ms: probe.latency_ms,
+                    checked_at_unix_ms: probe.checked_at_unix_ms,
+                }),
+            udp: self
+                .last_udp_probe
+                .as_ref()
+                .map(|probe| PersistedProbeSnapshot {
+                    ok: probe.ok,
+                    latency_ms: probe.latency_ms,
+                    checked_at_unix_ms: probe.checked_at_unix_ms,
+                }),
+        }
+    }
+
+    pub(super) fn restore_probe_route(
+        saved: &PersistedProbeRouteState,
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> Self {
+        Self {
+            rtt_ms: saved.rtt_ms,
+            checked_at: saved
+                .checked_at_unix_ms
+                .and_then(|at| instant_from_unix_ms(at, now, now_unix_ms)),
+            alive: saved.alive,
+            fail_streak: saved.fail_streak,
+            last_probe: saved.tcp.as_ref().map(|probe| GroupProbeSnapshot {
+                ok: probe.ok,
+                latency_ms: probe.latency_ms,
+                checked_at_unix_ms: probe.checked_at_unix_ms,
+            }),
+            last_udp_probe: saved.udp.as_ref().map(|probe| GroupUdpProbeSnapshot {
+                ok: probe.ok,
+                latency_ms: probe.latency_ms,
+                checked_at_unix_ms: probe.checked_at_unix_ms,
+            }),
+            last_udp_probe_observed_at: saved
+                .udp
+                .as_ref()
+                .and_then(|probe| instant_from_unix_ms(probe.checked_at_unix_ms, now, now_unix_ms)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record_reachability(
+        &mut self,
+        alive: bool,
+        rtt: Option<u64>,
+        checked_at: Instant,
+        smart: bool,
+    ) -> bool {
+        let changed = self.alive != alive;
+        self.alive = alive;
+        self.checked_at = Some(checked_at);
+        if alive {
+            self.fail_streak = 0;
+            if let Some(rtt) = rtt {
+                self.rtt_ms = Some(rtt);
+                if smart {
+                    self.first_data_delay_ms =
+                        Some(ewma(self.first_data_delay_ms, rtt.max(1) as f64, 0.2));
+                }
+            }
+        } else {
+            self.fail_streak = self.fail_streak.saturating_add(1);
+        }
+        changed
+    }
+
     pub(super) fn in_cooldown(&self) -> bool {
         if self.alive {
             return false;
@@ -174,10 +267,17 @@ pub(super) fn insert_sticky_affinity(
 
 #[derive(Debug, Default)]
 pub(super) struct GroupRuntimeState {
+    /// Invalidates observations from probes started on an earlier network.
+    pub(super) network_epoch: u64,
     /// select: currently chosen member
     pub(super) selected: HashMap<String, String>,
     /// url-test / fallback health keyed by "group\\0member"
     pub(super) health: HashMap<String, MemberHealth>,
+    /// Concrete probe observations, bounded by configured leaf/underlying pairs.
+    pub(super) probe_health: HashMap<ProbeRouteIdentity, MemberHealth>,
+    /// Manual transport changes, bounded by configured policy identities.
+    pub(super) probe_transport_revisions: HashMap<String, u64>,
+    pub(super) automatic_probe_transport_revisions: HashMap<String, u64>,
     /// url-test: last full evaluation
     pub(super) last_eval: HashMap<String, Instant>,
     /// url-test: current winner
@@ -268,6 +368,24 @@ pub(crate) struct GroupSelectionSnapshot {
 }
 
 impl GroupRuntimeState {
+    pub(super) fn automatic_probe_route_revision(&self, route: &ProbeRouteIdentity) -> u64 {
+        route
+            .underlying_entry
+            .as_ref()
+            .and_then(|entry| self.automatic_probe_transport_revisions.get(entry))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn probe_route_revision(&self, route: &ProbeRouteIdentity) -> u64 {
+        route
+            .underlying_entry
+            .as_ref()
+            .and_then(|entry| self.probe_transport_revisions.get(entry))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(super) fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
         let recorded_at = record.recorded_at;
         if let Some(previous) = self.smart_sites.insert(key.clone(), record) {

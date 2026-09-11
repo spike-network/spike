@@ -2510,6 +2510,8 @@ impl ControlPlane {
             .into_iter()
             .map(|result| crate::runtime::ControlGroupTestResult {
                 member: result.member,
+                paths: result.paths,
+                underlying: result.underlying,
                 ok: result.ok,
                 latency_ms: result.latency_ms,
                 error: result.error,
@@ -2574,6 +2576,8 @@ impl ControlPlane {
             .into_iter()
             .map(|result| crate::runtime::ControlGroupTestResult {
                 member: result.member,
+                paths: result.paths,
+                underlying: result.underlying,
                 ok: result.ok,
                 latency_ms: result.latency_ms,
                 error: result.error,

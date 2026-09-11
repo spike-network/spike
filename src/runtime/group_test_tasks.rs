@@ -2,7 +2,9 @@
 
 use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
-use crate::runtime::group::{GROUP_PROBE_CONCURRENCY, PolicyEngine};
+use crate::runtime::group::{
+    GROUP_PROBE_CONCURRENCY, PolicyEngine, ProbeBatchCoverage, ProbeTarget,
+};
 use crate::runtime::policy::GroupDef;
 use crate::runtime::{
     CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
@@ -26,8 +28,8 @@ struct GroupTestRun {
     engine: Arc<PolicyEngine>,
     resolver: Arc<DnsResolver>,
     definition: GroupDef,
-    /// Expanded, de-duplicated leaf policy names to probe.
-    leaves: Vec<String>,
+    /// Expanded effective transports, retaining their membership paths.
+    leaves: Vec<ProbeTarget>,
     testing_all: bool,
     cancellation: watch::Receiver<bool>,
 }
@@ -112,7 +114,9 @@ impl GroupTestTaskManager {
             .with_context(|| format!("unknown group `{group}`"))?;
         let (requested, configured, testing_all) = group_members(&definition, member)?;
         // Nested groups expand to a flat leaf list; de-duped for a global pool.
-        let leaves = engine.expand_probe_targets(configured).await;
+        let leaves = engine
+            .expand_group_probe_targets(&definition, configured)
+            .await?;
         let total = leaves.len();
         if total == 0 {
             bail!("group `{}` has no probe targets", definition.name);
@@ -121,11 +125,11 @@ impl GroupTestTaskManager {
         let member = if leaves.len() == 1
             && requested
                 .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&leaves[0]))
+                .is_some_and(|name| name.eq_ignore_ascii_case(&leaves[0].member))
         {
             requested.clone()
         } else if leaves.len() == 1 {
-            Some(leaves[0].clone())
+            Some(leaves[0].member.clone())
         } else {
             None
         };
@@ -169,7 +173,7 @@ impl GroupTestTaskManager {
                 group: definition.name.clone(),
                 member,
                 requested_member: requested,
-                targets: leaves.clone(),
+                targets: leaves.iter().map(|target| target.member.clone()).collect(),
                 status: ControlGroupTestTaskStatus::Queued,
                 cancel_requested: false,
                 created_at_unix_ms: unix_time_ms(),
@@ -360,6 +364,7 @@ impl GroupTestTaskManager {
         }
 
         // Flat global leaf pool: up to GROUP_PROBE_CONCURRENCY probes in flight.
+        let coverage = ProbeBatchCoverage::from_targets(&leaves);
         let mut pending = leaves.into_iter().enumerate();
         let group = Arc::new(definition.clone());
         let mut probes = JoinSet::new();
@@ -426,7 +431,7 @@ impl GroupTestTaskManager {
             return;
         }
         if testing_all {
-            engine.finalize_group_test(&definition).await;
+            engine.finalize_probe_batch(&definition, &coverage).await;
         }
         indexed_results.sort_by_key(|(index, _)| *index);
         let results = indexed_results
@@ -552,6 +557,8 @@ mod progress_event_tests {
             completed: 512,
             result: ControlGroupTestResult {
                 member: "Node".into(),
+                paths: vec![vec!["Auto".into(), "Node".into()]],
+                underlying: None,
                 ok: true,
                 latency_ms: Some(20),
                 error: None,
@@ -608,16 +615,19 @@ fn spawn_leaf_probe(
     group: Arc<GroupDef>,
     resolver: Arc<DnsResolver>,
     index: usize,
-    member: String,
+    target: ProbeTarget,
 ) {
     probes.spawn(async move {
         let started = Instant::now();
         let (outcome, udp) = engine
-            .probe_member_health(group.as_ref(), &member, Some(resolver))
+            .probe_target_health(group.as_ref(), &target, Some(resolver))
             .await;
+        let member = target.member;
         let result = match outcome {
             Ok(latency_ms) => ControlGroupTestResult {
                 member,
+                paths: target.paths,
+                underlying: target.leaf.underlying,
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
@@ -628,6 +638,8 @@ fn spawn_leaf_probe(
             },
             Err(error) => ControlGroupTestResult {
                 member,
+                paths: target.paths,
+                underlying: target.leaf.underlying,
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(format!("{error:#}")),

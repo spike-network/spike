@@ -43,6 +43,33 @@ struct SelectionStateFile {
 pub struct PersistedGroupRuntimeState {
     #[serde(default)]
     pub groups: Vec<PersistedGroupState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_routes: Vec<PersistedProbeRouteState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedProbeSnapshot {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub checked_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedProbeRouteState {
+    pub member: String,
+    pub underlying: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "history_fingerprint"
+    )]
+    pub history_fingerprint: Option<[u8; 32]>,
+    pub rtt_ms: Option<u64>,
+    pub checked_at_unix_ms: Option<u64>,
+    pub alive: bool,
+    pub fail_streak: u32,
+    pub tcp: Option<PersistedProbeSnapshot>,
+    pub udp: Option<PersistedProbeSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +162,8 @@ struct GroupRuntimeStateFile {
     schema_version: u32,
     #[serde(default)]
     groups: Vec<PersistedGroupState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    probe_routes: Vec<PersistedProbeRouteState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +756,7 @@ async fn read_group_runtime_state(path: &Path) -> Result<PersistedGroupRuntimeSt
     }
     let state = PersistedGroupRuntimeState {
         groups: state.groups,
+        probe_routes: state.probe_routes,
     };
     validate_group_runtime_state(&state)?;
     Ok(state)
@@ -740,6 +770,12 @@ async fn write_group_runtime_state(
     tokio::task::spawn_blocking(move || {
         validate_group_runtime_state(&state)?;
         let mut groups = state.groups.clone();
+        let mut probe_routes = state.probe_routes.clone();
+        probe_routes.sort_by(|left, right| {
+            left.member
+                .cmp(&right.member)
+                .then_with(|| left.underlying.cmp(&right.underlying))
+        });
         groups.sort_by(|left, right| left.name.cmp(&right.name));
         for group in &mut groups {
             group
@@ -754,6 +790,7 @@ async fn write_group_runtime_state(
         let mut bytes = serde_json::to_vec_pretty(&GroupRuntimeStateFile {
             schema_version: GROUP_RUNTIME_STATE_SCHEMA_VERSION,
             groups,
+            probe_routes,
         })?;
         bytes.push(b'\n');
         if bytes.len() > MAX_GROUP_RUNTIME_STATE_BYTES {
@@ -774,9 +811,30 @@ fn validate_group_runtime_state(state: &PersistedGroupRuntimeState) -> Result<()
         .groups
         .iter()
         .map(|group| group.members.len())
-        .sum::<usize>();
+        .sum::<usize>()
+        .saturating_add(state.probe_routes.len());
     if members > MAX_GROUP_RUNTIME_MEMBERS {
         bail!("group runtime state exceeds {MAX_GROUP_RUNTIME_MEMBERS} members");
+    }
+    let mut routes = std::collections::HashSet::new();
+    for route in &state.probe_routes {
+        if route.member.trim().is_empty()
+            || route
+                .underlying
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+        {
+            bail!("group runtime state contains an empty probe route identity");
+        }
+        if !routes.insert((
+            route.member.to_ascii_lowercase(),
+            route
+                .underlying
+                .as_ref()
+                .map(|name| name.to_ascii_lowercase()),
+        )) {
+            bail!("group runtime state contains a duplicate probe route identity");
+        }
     }
     let sites = state
         .groups

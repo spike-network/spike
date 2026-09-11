@@ -259,6 +259,16 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         directories.clone(),
     );
     if options.activate_runtime_state {
+        // Prime only this candidate's in-memory choices before interpreting
+        // automatic history. Persistence and warnings remain at activation.
+        for (group, member) in selection_store
+            .snapshot()
+            .await
+            .iter()
+            .chain(selects.iter().map(|(group, member)| (group, member)))
+        {
+            let _ = engine.select_member(group, member).await;
+        }
         if let Some(error) = group_runtime_store.take_load_warning() {
             warn!(%error, "group runtime state ignored; starting with empty automatic history");
         }
@@ -495,6 +505,14 @@ pub(in crate::runtime) async fn apply_group_selections(
                 member: Some(member),
                 detail: error.to_string(),
             }),
+        }
+    }
+
+    // A reload candidate may have read an earlier selection snapshot while
+    // loading dependencies. Absence in the activation snapshot clears it too.
+    for group in engine.table().groups.values() {
+        if group.kind.supports_manual_selection() && !valid.contains_key(&group.name) {
+            let _ = engine.clear_member_selection(&group.name).await;
         }
     }
 
