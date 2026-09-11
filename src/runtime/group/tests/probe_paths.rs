@@ -1609,7 +1609,13 @@ async fn invalid_ancestry_does_not_poison_a_shared_valid_probe_transport() {
     engine.select_member("Inner", "Leaf").await.unwrap();
     let state = engine.state.read().await;
     assert!(
-        contextual_member_probe_health(engine.table(), &state, group, "Inner").is_none(),
+        contextual_member_probe_health(
+            engine.table(),
+            group,
+            "Inner",
+            &mut ProbeProjection::new(&engine.probe_projection, &state)
+        )
+        .is_none(),
         "a valid transport sample cannot validate an ancestor cycle"
     );
 }

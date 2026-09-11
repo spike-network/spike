@@ -7,6 +7,7 @@ use tokio::net::TcpListener;
 
 mod history;
 mod probe_paths;
+mod projection;
 
 fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
     let profile = parse_str(

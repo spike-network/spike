@@ -98,18 +98,19 @@ pub(super) fn probe_route_identity(
 
 pub(super) fn contextual_member_probe_health(
     table: &PolicyTable,
-    state: &GroupRuntimeState,
     group: &GroupDef,
     member: &str,
+    cache: &mut ProbeProjection<'_>,
 ) -> Option<EffectiveGroupProbeHealth> {
     let mut visiting = vec![group.name.clone()];
     contextual_member_health(
         table,
-        state,
+        cache.state,
         group,
         member,
         group.underlying.as_deref(),
         &mut visiting,
+        cache,
     )
     .map(|health| EffectiveGroupProbeHealth {
         alive: health.alive,
@@ -127,6 +128,7 @@ fn contextual_member_health(
     member: &str,
     underlying: Option<&str>,
     visiting: &mut Vec<String>,
+    cache: &mut ProbeProjection<'_>,
 ) -> Option<MemberHealth> {
     if let Some(route) = probe_route_identity(table, member, underlying) {
         let mut path = visiting.clone();
@@ -149,8 +151,16 @@ fn contextual_member_health(
     {
         return None;
     }
-    visiting.push(nested.name.clone());
     let effective = underlying.or(nested.underlying.as_deref());
+    let key = cache.key(&nested.name, effective, visiting);
+    if let Some(health) = key.as_ref().and_then(|key| cache.get(key)) {
+        return health;
+    }
+    #[cfg(test)]
+    {
+        cache.computed_groups += 1;
+    }
+    visiting.push(nested.name.clone());
     let mut projection = GroupRuntimeState::default();
     // Keep the nested group's actual choice. Probing an outer override must not
     // invent a different selector for that context or alter the child's state.
@@ -168,7 +178,7 @@ fn contextual_member_health(
             continue;
         }
         if let Some(health) =
-            contextual_member_health(table, state, nested, candidate, effective, visiting)
+            contextual_member_health(table, state, nested, candidate, effective, visiting, cache)
         {
             projection
                 .health
@@ -176,15 +186,18 @@ fn contextual_member_health(
         }
     }
     visiting.pop();
-    let health = effective_group_probe_health(nested, &projection)?;
-    Some(MemberHealth {
+    let health = effective_group_probe_health(nested, &projection).map(|health| MemberHealth {
         alive: health.alive,
         rtt_ms: health.rtt_ms,
         checked_at: health.checked_at,
         last_probe: health.last_probe,
         last_udp_probe: health.last_udp_probe,
         ..MemberHealth::default()
-    })
+    });
+    if let Some(key) = key {
+        cache.insert(key, health.clone());
+    }
+    health
 }
 
 pub(super) fn effective_group_probe_health(

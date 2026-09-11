@@ -3,6 +3,7 @@
 mod dial;
 mod history;
 mod probe;
+mod projection;
 mod selection;
 mod state;
 mod udp;
@@ -43,6 +44,7 @@ use probe::{
     build_probe_request, probe_udp_policy_at_port, read_http_response_headers,
     response_allows_connection_reuse, validate_http_status_line,
 };
+use projection::{ProbeProjection, ProjectionPlan};
 #[cfg(test)]
 use selection::subnet_group_member_for;
 use selection::{
@@ -478,6 +480,7 @@ pub struct PolicyEngine {
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     probe_permits: Arc<tokio::sync::Semaphore>,
     probe_owners: HashMap<(String, ProbeRouteIdentity), Vec<String>>,
+    probe_projection: ProjectionPlan,
     smart_feedback_tx: tokio::sync::mpsc::Sender<SmartStreamFeedback>,
     smart_feedback_rx: StdMutex<Option<tokio::sync::mpsc::Receiver<SmartStreamFeedback>>>,
     smart_feedback_worker: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -554,6 +557,7 @@ impl PolicyEngine {
             underlying_dependents,
         } = policy_generation_index(&table);
         let probe_owners = build_probe_owner_index(&table);
+        let probe_projection = ProjectionPlan::new(&table);
         let history = history::HistoryIdentities::new(
             &table,
             history_options,
@@ -579,6 +583,7 @@ impl PolicyEngine {
             probe_flights: StdMutex::new(HashMap::new()),
             probe_permits: Arc::new(tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY)),
             probe_owners,
+            probe_projection,
             smart_feedback_tx,
             smart_feedback_rx: StdMutex::new(Some(smart_feedback_rx)),
             smart_feedback_worker: StdMutex::new(None),
@@ -1087,11 +1092,12 @@ impl PolicyEngine {
         group: &GroupDef,
     ) -> HashMap<String, GroupProbeSnapshot> {
         let state = self.state.read().await;
+        let mut projection = ProbeProjection::new(&self.probe_projection, &state);
         group
             .members
             .iter()
             .filter_map(|member| {
-                contextual_member_probe_health(&self.table, &state, group, member)
+                contextual_member_probe_health(&self.table, group, member, &mut projection)
                     .and_then(|health| health.last_probe)
                     .map(|snapshot| (member.clone(), snapshot))
             })
@@ -1103,11 +1109,12 @@ impl PolicyEngine {
         group: &GroupDef,
     ) -> HashMap<String, GroupUdpProbeSnapshot> {
         let state = self.state.read().await;
+        let mut projection = ProbeProjection::new(&self.probe_projection, &state);
         group
             .members
             .iter()
             .filter_map(|member| {
-                contextual_member_probe_health(&self.table, &state, group, member)
+                contextual_member_probe_health(&self.table, group, member, &mut projection)
                     .and_then(|health| health.last_udp_probe)
                     .map(|snapshot| (member.clone(), snapshot))
             })
@@ -2743,6 +2750,7 @@ impl PolicyEngine {
     /// effective test result after its leaves have been probed.
     async fn sync_group_member_health(&self, group: &GroupDef) {
         let mut state = self.state.write().await;
+        let mut projection = ProbeProjection::new(&self.probe_projection, &state);
         let previous_probe_choice = self.stable_automatic_probe_choice(&group.name, &state);
         let updates = group
             .members
@@ -2752,7 +2760,7 @@ impl PolicyEngine {
                 self.table.find_group(member)?;
                 Some((
                     member.clone(),
-                    contextual_member_probe_health(self.table(), &state, group, member),
+                    contextual_member_probe_health(self.table(), group, member, &mut projection),
                 ))
             })
             .collect::<Vec<_>>();

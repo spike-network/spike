@@ -380,13 +380,14 @@ pub(super) fn invalidate_missing_probe_history(
 ) {
     let table = engine.table();
     let mut incomplete = Vec::new();
+    let mut projection = ProbeProjection::new(&engine.probe_projection, state);
     for group in table.groups.values() {
         for member in group.members.iter().chain(group.default_member.iter()) {
             if state
                 .health
                 .get(&health_key(&group.name, member))
                 .is_some_and(|health| health.last_probe.is_some())
-                && contextual_member_probe_health(table, state, group, member)
+                && contextual_member_probe_health(table, group, member, &mut projection)
                     .is_none_or(|health| health.last_probe.is_none())
             {
                 incomplete.push((group.name.clone(), member.clone()));
