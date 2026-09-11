@@ -234,27 +234,36 @@ export function outboundPolicyNames(
   return [...names];
 }
 
-/** Restore the core's in-memory probe snapshots after a page reconnect. */
+export function memberInfoProbeResult(info: GroupMemberInfo): ProbeResult | undefined {
+  if (typeof info.last_test_ok !== "boolean") return undefined;
+  return {
+    member: info.name,
+    ok: info.last_test_ok,
+    latency_ms: info.last_test_ms ?? null,
+    error: null,
+    tested_at_unix_ms: info.last_test_at_unix_ms ?? null,
+    udp_ok: info.last_udp_test_ok ?? null,
+    udp_latency_ms: info.last_udp_test_ms ?? null,
+  };
+}
+
+/** A successful /groups snapshot replaces current health, including absent samples. */
 export function mergePersistedProbeResults(
   current: Record<string, ProbeResult[]>,
   groups: Group[],
 ): Record<string, ProbeResult[]> {
-  let next = current;
+  const next: Record<string, ProbeResult[]> = {};
   for (const group of groups) {
-    const persisted = (group.member_info ?? [])
-      .filter((info) => typeof info.last_test_ok === "boolean")
-      .map((info) => ({
-        member: info.name,
-        ok: info.last_test_ok === true,
-        latency_ms: info.last_test_ms ?? null,
-        error: null,
-        tested_at_unix_ms: info.last_test_at_unix_ms ?? null,
-        udp_ok: info.last_udp_test_ok ?? null,
-        udp_latency_ms: info.last_udp_test_ms ?? null,
-      }));
-    if (!persisted.length) continue;
-    if (next === current) next = { ...current };
-    next[group.name] = mergeProbeResultsByMember(next[group.name] ?? [], persisted);
+    const authoritative = new Set(group.member_info?.map((info) => info.name));
+    const members = new Set(group.members);
+    const legacy = (current[group.name] ?? []).filter(
+      (result) => members.has(result.member) && !authoritative.has(result.member),
+    );
+    const persisted = (group.member_info ?? []).flatMap((info) => {
+      const result = memberInfoProbeResult(info);
+      return result ? [result] : [];
+    });
+    next[group.name] = [...legacy, ...persisted];
   }
   return next;
 }

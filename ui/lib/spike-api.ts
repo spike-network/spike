@@ -198,6 +198,8 @@ export type ControlGroupTestStatus = "queued" | "running" | "completed" | "cance
 
 export interface ControlGroupTestResult {
   member: string;
+  paths?: string[][];
+  underlying?: string | null;
   ok: boolean;
   latency_ms?: number | null;
   error?: string | null;

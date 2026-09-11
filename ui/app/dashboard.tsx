@@ -102,6 +102,7 @@ export function Dashboard() {
   const eventSequence = useRef(0);
   const eventNamespace = useRef("");
   const refreshTimer = useRef<number | null>(null);
+  const groupHealthRefreshNeeded = useRef(false);
 
   const adoptEventNamespace = useCallback((namespace: string | undefined, reset = false) => {
     if (!namespace || (namespace === eventNamespace.current && !reset)) return false;
@@ -238,6 +239,7 @@ export function Dashboard() {
             if (!ticket.current() || namespace !== eventNamespace.current) return;
             setOverview((current) => (current ? { ...current, groups } : current));
             setProbeResults((current) => mergePersistedProbeResults(current, groups.groups));
+            groupHealthRefreshNeeded.current = false;
             setError("");
             return;
           }
@@ -260,9 +262,11 @@ export function Dashboard() {
           }
           setOverview(payload);
           setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
+          groupHealthRefreshNeeded.current = false;
           setError("");
         } catch (loadError) {
           if (!ticket.current() || namespace !== eventNamespace.current) return;
+          groupHealthRefreshNeeded.current = true;
           setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
         }
       });
@@ -327,34 +331,40 @@ export function Dashboard() {
     setProbeResults({});
   }, []);
 
-  const recordGroupTask = useCallback((task: GroupTestTask) => {
-    if (
-      task.task_namespace &&
-      groupTaskNamespace.current &&
-      task.task_namespace !== groupTaskNamespace.current
-    ) {
-      return false;
-    }
-    const previous = acceptedGroupTasks.current[task.group];
-    if (!shouldAcceptGroupTask(previous, task)) return false;
-    if (
-      previous?.task_namespace &&
-      task.task_namespace &&
-      previous.task_namespace !== task.task_namespace
-    ) {
-      acceptedGroupTasks.current = {};
-      setGroupTasks({});
-      setProbeResults({});
-    }
-    acceptedGroupTasks.current[task.group] = task;
-    setGroupTasks((current) => ({ ...current, [task.group]: task }));
-    if (task.results.length) {
-      setProbeResults((current) =>
-        fanOutProbeResults(current, task.group, task.results, task.member, groupsRef.current),
-      );
-    }
-    return true;
-  }, []);
+  const recordGroupTask = useCallback(
+    (task: GroupTestTask) => {
+      if (
+        task.task_namespace &&
+        groupTaskNamespace.current &&
+        task.task_namespace !== groupTaskNamespace.current
+      ) {
+        return false;
+      }
+      const previous = acceptedGroupTasks.current[task.group];
+      if (!shouldAcceptGroupTask(previous, task)) return false;
+      if (
+        previous?.task_namespace &&
+        task.task_namespace &&
+        previous.task_namespace !== task.task_namespace
+      ) {
+        acceptedGroupTasks.current = {};
+        setGroupTasks({});
+        setProbeResults({});
+      }
+      acceptedGroupTasks.current[task.group] = task;
+      setGroupTasks((current) => ({ ...current, [task.group]: task }));
+      if (task.results.length) {
+        setProbeResults((current) =>
+          fanOutProbeResults(current, task.group, task.results, task.member, groupsRef.current),
+        );
+        if (!previous || previous.id !== task.id || previous.completed !== task.completed) {
+          void loadGroups();
+        }
+      }
+      return true;
+    },
+    [loadGroups],
+  );
 
   const activeGroupTaskIds = useMemo(
     () =>
@@ -404,7 +414,7 @@ export function Dashboard() {
             )
               finished = true;
           }
-          if (finished) void loadGroups();
+          if (finished || groupHealthRefreshNeeded.current) void loadGroups();
           // Active tasks are not truncated by the history limit. Only remove entries
           // absent from that authoritative set and untouched since this read began.
           if (response.active_tasks) {
@@ -824,6 +834,7 @@ export function Dashboard() {
     setGroupTasks({});
     acceptedGroupTasks.current = {};
     groupTaskNamespace.current = "";
+    groupHealthRefreshNeeded.current = false;
     setProbeResults({});
     setLogs([]);
     setEvents([]);

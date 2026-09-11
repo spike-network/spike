@@ -10,6 +10,7 @@ import {
   isTerminalGroupTest,
   latencyClass,
   memberTypeLabel,
+  memberInfoProbeResult,
   resolveMemberProbeResult,
 } from "./dashboard-model";
 import { groupMemberAction, isAutomaticGroupKind } from "./group-selection";
@@ -624,14 +625,11 @@ function GroupGrid({
             <div className="group-body" id={`group-members-${group.name}`} hidden={!expanded}>
               <div className="member-list">
                 {expanded &&
-                  group.members.map((member, memberIndex) => {
-                    const result = resolveMemberProbeResult(
-                      member,
-                      resultMap,
-                      allGroups,
-                      probeResults,
-                    );
-                    const info = memberInfo.get(member) ?? group.member_info?.[memberIndex];
+                  group.members.map((member) => {
+                    const info = memberInfo.get(member);
+                    const result = info
+                      ? memberInfoProbeResult(info)
+                      : resolveMemberProbeResult(member, resultMap, allGroups, probeResults);
                     const typeLabel = memberTypeLabel(info);
                     const testedAtUnixMs =
                       result?.tested_at_unix_ms ?? info?.last_test_at_unix_ms ?? null;

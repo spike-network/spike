@@ -1,5 +1,6 @@
 interface ProbeSample {
   member: string;
+  paths?: string[][];
   tested_at_unix_ms?: number | null;
 }
 
@@ -16,6 +17,7 @@ interface GroupTestSnapshot {
 interface GroupShape {
   name: string;
   members: string[];
+  member_info?: { name: string }[];
 }
 
 const TERMINAL_GROUP_TEST_STATUSES = new Set(["completed", "cancelled", "failed"]);
@@ -47,8 +49,14 @@ export function fanOutProbeResults<T extends ProbeSample>(
   targetGroup: string,
   results: T[],
   member: string | undefined,
-  _groups: GroupShape[],
+  groups: GroupShape[],
 ): Record<string, T[]> {
+  const authoritative = new Set(
+    groups.find((group) => group.name === targetGroup)?.member_info?.map((info) => info.name),
+  );
+  results = results.filter(
+    (result) => isDirectGroupProbeResult(targetGroup, result) && !authoritative.has(result.member),
+  );
   if (!results.length) return current;
   const next: Record<string, T[]> = { ...current };
   next[targetGroup] = member
@@ -58,6 +66,17 @@ export function fanOutProbeResults<T extends ProbeSample>(
       )
     : mergeProbeResultsByMember(next[targetGroup] ?? [], results);
   return next;
+}
+
+export function isDirectGroupProbeResult(group: string, result: ProbeSample): boolean {
+  if (result.paths === undefined) return true;
+  return (
+    Array.isArray(result.paths) &&
+    result.paths.some(
+      (path) =>
+        Array.isArray(path) && path.length === 2 && path[0] === group && path[1] === result.member,
+    )
+  );
 }
 
 export function resolveMemberProbeResult<T extends ProbeSample>(

@@ -14,6 +14,8 @@ let holdRead = false;
 let releaseRead;
 let listReads = 0;
 let groupReads = 0;
+let memberInfo = [];
+let failGroupReads = false;
 let cancellations = 0;
 let disconnected = false;
 const terminal = (task) => ["completed", "cancelled", "failed"].includes(task.status);
@@ -135,7 +137,7 @@ const api = createHttpServer(async (req, res) => {
       profile: "/profiles/mock.conf",
       revision: 1,
       loaded_at_unix: 1,
-      groups: 1,
+      groups: 2,
       leaves: 3,
       rules: 1,
       geoip_loaded: false,
@@ -147,16 +149,23 @@ const api = createHttpServer(async (req, res) => {
         {
           name: "Mock Group",
           kind: "select",
-          members: ["Node A", "Node B", "Node C"],
+          members: ["Node A", "Inner", "Node C"],
           selected: "Node A",
-          member_info: [],
+          member_info: memberInfo,
         },
+        { name: "Inner", kind: "select", members: ["Node A"], selected: "Node A", member_info: [] },
       ],
     },
     "/spike/connections": { sequence: 0, live: [], recent: [] },
     "/spike/events": { event_namespace: journal, sequence, events: [] },
   };
-  if (url.pathname === "/spike/groups") groupReads += 1;
+  if (url.pathname === "/spike/groups") {
+    groupReads += 1;
+    if (failGroupReads) {
+      reply(res, {}, 503);
+      return;
+    }
+  }
   const payload = payloads[url.pathname];
   reply(res, payload ?? {}, payload ? 200 : 404);
 });
@@ -234,7 +243,15 @@ try {
 
   tasks[0].completed = 1;
   tasks[0].update_sequence = 2;
-  tasks[0].results = [{ member: "Node A", ok: true, latency_ms: 12 }];
+  tasks[0].results = [
+    {
+      member: "Node A",
+      paths: [["Mock Group", "Node A"]],
+      ok: true,
+      latency_ms: 12,
+      tested_at_unix_ms: 1,
+    },
+  ];
   publish("group-test.progress", {
     schema_version: 1,
     id: 7,
@@ -248,9 +265,82 @@ try {
   });
   await page.clock.runFor(200);
   await until(async () => (await group.locator(".group-test-count").textContent()) === "1/3");
+  tasks[0].completed = 2;
+  tasks[0].update_sequence = 3;
+  tasks[0].results.push({
+    member: "Node A",
+    paths: [["Mock Group", "Inner", "Node A"]],
+    underlying: "Relay",
+    ok: true,
+    latency_ms: 90,
+    tested_at_unix_ms: 2,
+  });
+  publish("group-test.progress", tasks[0]);
+  await page.clock.runFor(200);
+  await until(async () => (await group.locator(".group-test-count").textContent()) === "2/3");
+  if ((await group.locator(".group-summary").getAttribute("aria-expanded")) !== "true") {
+    await group.locator(".group-summary").click();
+  }
+  await group.getByRole("button", { name: "Retest Node A (last 12 ms)", exact: true }).waitFor();
+  assert.equal(
+    await group.getByRole("button", { name: "Retest Node A (last 90 ms)", exact: true }).count(),
+    0,
+  );
   await group.locator(".cancel-probe").click();
   await group.getByRole("progressbar", { name: "Group test cancelled" }).waitFor();
   assert.equal(cancellations, 1);
+
+  // Current member_info is authoritative even when the old task has a newer sample.
+  const info = { name: "Node A", type: "socks5", udp: true };
+  memberInfo = [{ ...info, last_test_ok: true, last_test_ms: 17, last_test_at_unix_ms: 10 }];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await group.getByRole("button", { name: "Retest Node A (last 17 ms)", exact: true }).waitFor();
+  memberInfo = [info];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await group.getByRole("button", { name: "Test Node A", exact: true }).waitFor();
+  memberInfo = [{ ...info, last_test_ok: null, last_test_ms: null, last_test_at_unix_ms: null }];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  assert.equal(await group.getByRole("button", { name: "Test Node A", exact: true }).count(), 1);
+  tasks[0].results[0] = { ...tasks[0].results[0], latency_ms: 99, tested_at_unix_ms: 100 };
+  tasks[0].update_sequence += 1;
+  publish("group-test.cancelled", tasks[0]);
+  await page.clock.runFor(250);
+  assert.equal(await group.getByRole("button", { name: "Test Node A", exact: true }).count(), 1);
+  memberInfo = [{ ...info, last_test_ok: true, last_test_ms: 31, last_test_at_unix_ms: 20 }];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await group.getByRole("button", { name: "Retest Node A (last 31 ms)", exact: true }).waitFor();
+  failGroupReads = true;
+  const readsBeforeFailure = groupReads;
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await until(() => groupReads > readsBeforeFailure);
+  assert.equal(
+    await group.getByRole("button", { name: "Retest Node A (last 31 ms)", exact: true }).count(),
+    1,
+  );
+  failGroupReads = false;
+  memberInfo = [info];
+  await page.clock.runFor(5000);
+  await group.getByRole("button", { name: "Test Node A", exact: true }).waitFor();
+  memberInfo = [{ ...info, last_test_ok: true, last_test_ms: 31, last_test_at_unix_ms: 20 }];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await group.getByRole("button", { name: "Retest Node A (last 31 ms)", exact: true }).waitFor();
+  memberInfo = [
+    { name: "Node C", type: "socks5", udp: true, last_test_ok: true, last_test_ms: 43 },
+  ];
+  publish("group.selected", {});
+  await page.clock.runFor(250);
+  await group.getByRole("button", { name: "Retest Node C (last 43 ms)", exact: true }).waitFor();
+  assert.equal(
+    await group.getByRole("button", { name: "Retest Node A (last 31 ms)", exact: true }).count(),
+    1,
+    "partial metadata is matched by name, never by array position",
+  );
 
   // An older list response cannot regress a terminal SSE snapshot.
   await start(8);
@@ -343,7 +433,7 @@ try {
   await page.screenshot({ path: "../scratch/group-task-browser.png" });
   assert.deepEqual(errors, []);
   console.log(
-    "Group task browser: external start/progress/cancel, stale read, reconnect, watchdog, transient failure and restart passed",
+    "Group task browser: path-scoped samples, external start/progress/cancel, stale read, reconnect, watchdog, transient failure and restart passed",
   );
 } finally {
   releaseRead?.();
