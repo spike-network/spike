@@ -69,6 +69,34 @@ pub const CONTROL_API_MIN_VERSION: u32 = 1;
 pub const CONTROL_API_INFO_SCHEMA_VERSION: u32 = 1;
 /// Optional request and response header used for native API negotiation.
 pub const CONTROL_API_VERSION_HEADER: &str = "spike-control-api-version";
+pub const CONTROL_API_RUNTIME_HEADER: &str = "spike-control-runtime-namespace";
+pub const CONTROL_LOCAL_CLIENT_FORMAT: &str = "spike-local-control-client";
+
+/// Opt-in, owner-only local credential file. Never return this through the API.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ControlLocalClientConfig {
+    pub format: String,
+    pub schema_version: u32,
+    pub socket: std::path::PathBuf,
+    pub process_id: u32,
+    pub event_namespace: String,
+    pub startup_generation: String,
+    pub bearer: Option<String>,
+}
+
+impl std::fmt::Debug for ControlLocalClientConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ControlLocalClientConfig")
+            .field("schema_version", &self.schema_version)
+            .field("socket", &self.socket)
+            .field("process_id", &self.process_id)
+            .field("event_namespace", &self.event_namespace)
+            .field("startup_generation", &self.startup_generation)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
 pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_LOG_SCHEMA_VERSION: u32 = 1;
@@ -99,6 +127,8 @@ impl ControlApiInfo {
             minimum_supported_api_version: CONTROL_API_MIN_VERSION,
             features: BTreeMap::from([
                 ("client_policy_read_lease".into(), 1),
+                ("local_client_config".into(), 1),
+                ("runtime_precondition".into(), 1),
                 ("connection_decision_trace".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 2),

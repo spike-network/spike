@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_CONTROL_SOCKET_MODE: u32 = 0o600;
 pub const DEFAULT_CONTROL_SOCKET_NAME: &str = "control.sock";
 
+#[cfg(unix)]
+mod client_config;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlSocketConfig {
     pub path: PathBuf,
     pub mode: u32,
+    pub client_config_generation: Option<String>,
 }
 
 impl ControlSocketConfig {
@@ -26,11 +30,27 @@ impl ControlSocketConfig {
         if mode & !0o777 != 0 || mode & 0o600 != 0o600 {
             bail!("control API socket mode must grant owner read/write and stay within 0777");
         }
-        Ok(Self { path, mode })
+        Ok(Self {
+            path,
+            mode,
+            client_config_generation: None,
+        })
     }
 
     pub fn in_runtime_dir(runtime_dir: &Path, mode: u32) -> Result<Self> {
         Self::new(runtime_dir.join(DEFAULT_CONTROL_SOCKET_NAME), mode)
+    }
+
+    pub fn with_client_config(mut self, generation: String) -> Result<Self> {
+        if generation.len() > 128
+            || !generation
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        {
+            bail!("control client generation must contain at most 128 ASCII identifier characters");
+        }
+        self.client_config_generation = Some(generation);
+        Ok(self)
     }
 }
 
@@ -161,6 +181,7 @@ mod unix {
     pub struct ControlUnixListener {
         listener: UnixListener,
         _owned: OwnedSocketPath,
+        client_config: Option<super::client_config::OwnedClientConfig>,
     }
 
     impl ControlUnixListener {
@@ -210,7 +231,26 @@ mod unix {
             Ok(Self {
                 listener,
                 _owned: owned,
+                client_config: None,
             })
+        }
+
+        pub fn publish_client_config(
+            &mut self,
+            generation: &str,
+            event_namespace: &str,
+            password: Option<&str>,
+        ) -> Result<()> {
+            if !self._owned.still_owned() || self.client_config.is_some() {
+                bail!("control client configuration requires a newly owned socket");
+            }
+            self.client_config = Some(super::client_config::OwnedClientConfig::publish(
+                &self._owned.path,
+                generation,
+                event_namespace,
+                password,
+            )?);
+            Ok(())
         }
 
         pub async fn accept(&self) -> io::Result<(UnixStream, tokio::net::unix::SocketAddr)> {

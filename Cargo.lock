@@ -3868,6 +3868,7 @@ dependencies = [
 name = "spike-control-client"
 version = "0.1.0-beta.3"
 dependencies = [
+ "libc",
  "rcgen",
  "reqwest",
  "rustls",

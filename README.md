@@ -201,6 +201,15 @@ Environment variables affect `run` only. They do not silently alter `check`, `ef
 
 The default Unix socket is local and mode `0600`. An unauthenticated TCP Control API is accepted only on loopback; non-loopback and wildcard binds require authentication. Public data listeners likewise require shared proxy authentication or the explicit LAN restriction.
 
+Local supervisors can opt into `run --api-socket --api-client-config
+--api-client-generation startup-1`. Core writes `<socket>.client.json` with the
+actual startup credentials and process namespace, mode `0600`; treat it as a secret.
+Use `status --client-config /run/spike/control.sock.client.json
+--client-generation startup-1 --json` when the configured runtime directory is
+`/run/spike`. The client does not reparse a changed Profile or fall back to TCP.
+See [local supervisor connections](docs/reference/control-api.md#local-supervisor-connections)
+for lifecycle, compatibility and cleanup details.
+
 Browser requests to an unauthenticated TCP Control API must be same-origin
 (scheme, host, and port); cross-origin and opaque (`Origin: null`) requests are
 rejected. Native clients without an Origin header remain supported. Configure a

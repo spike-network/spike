@@ -150,6 +150,199 @@ fn reserve_port() -> u16 {
         .port()
 }
 
+#[test]
+fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_requests() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let root = TestRoot::new("local-client");
+    let socket = root.path().join("control.sock");
+    let client_file = root.path().join("control.sock.client.json");
+    let include = root.path().join("control.conf");
+    let port = reserve_port();
+    let profile = root.profile(None);
+    let body = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(
+        &profile,
+        body.replacen("[General]\n", "[General]\n#!include control.conf\n", 1),
+    )
+    .unwrap();
+    std::fs::write(
+        &include,
+        format!("[General]\nhttp-api = mock-secret=one@127.0.0.1:{port}\n"),
+    )
+    .unwrap();
+    let mut command = root.command();
+    command.args([
+        "run",
+        "--file",
+        profile.to_str().unwrap(),
+        "--mixed-port",
+        &reserve_port().to_string(),
+        "--no-profile-watch",
+        "--api-socket",
+        socket.to_str().unwrap(),
+        "--api-client-config",
+        "--api-client-generation",
+        "fixture-startup",
+    ]);
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_socket(&socket);
+    assert_status_retry(&[
+        "status",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--bearer",
+        "mock-secret=one",
+        "--json",
+    ]);
+    let first: Value = serde_json::from_slice(&std::fs::read(&client_file).unwrap()).unwrap();
+    assert_status_retry(&[
+        "status",
+        "--client-config",
+        client_file.to_str().unwrap(),
+        "--client-generation",
+        "fixture-startup",
+        "--json",
+    ]);
+    let wrong_generation = spike_output(&[
+        "status",
+        "--client-config",
+        client_file.to_str().unwrap(),
+        "--client-generation",
+        "other-startup",
+        "--json",
+    ]);
+    assert!(!wrong_generation.status.success());
+    assert!(!String::from_utf8_lossy(&wrong_generation.stderr).contains("mock-secret"));
+    assert_eq!(first["bearer"], "mock-secret=one");
+    assert_eq!(first["startup_generation"], "fixture-startup");
+    assert_eq!(first["process_id"], runtime.child.id());
+    assert_eq!(
+        std::fs::metadata(&client_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let namespace = first["event_namespace"].as_str().unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |token: &str, namespace: &str| {
+        client
+            .put("http://localhost/spike/outbound")
+            .bearer_auth(token)
+            .header("spike-control-runtime-namespace", namespace)
+            .header("content-type", "application/json")
+            .body(r#"{"mode":"direct"}"#)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(send("mock-secret=one", "old-process").status(), 412);
+    assert_eq!(send("wrong-secret", "old-process").status(), 401);
+    assert_eq!(send("mock-secret=one", "").status(), 412);
+    let duplicate = client
+        .put("http://localhost/spike/outbound")
+        .bearer_auth("mock-secret=one")
+        .header("spike-control-runtime-namespace", namespace)
+        .header("spike-control-runtime-namespace", namespace)
+        .header("content-type", "application/json")
+        .body(r#"{"mode":"direct"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(duplicate.status(), 412);
+    // A valid credential and socket must not let a stale file address this process.
+    let stale_file = root.path().join("stale-client.json");
+    let mut stale = first.clone();
+    stale["event_namespace"] = Value::String("old-process".into());
+    std::fs::write(&stale_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+    std::fs::set_permissions(&stale_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for mut args in [vec!["status"], vec!["outbound", "set", "direct"]] {
+        args.extend([
+            "--client-config",
+            stale_file.to_str().unwrap(),
+            "--client-generation",
+            "fixture-startup",
+            "--json",
+        ]);
+        let output = spike_output(&args);
+        assert!(!output.status.success(), "stale client was accepted");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("runtime has changed"), "{error}");
+        assert!(!error.contains("mock-secret"));
+    }
+    let outbound: Value = serde_json::from_str(
+        &client
+            .get("http://localhost/spike/outbound")
+            .bearer_auth("mock-secret=one")
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outbound["mode"], "rule");
+    assert!(send("mock-secret=one", namespace).status().is_success());
+
+    std::fs::write(
+        &include,
+        format!("[General]\nhttp-api = mock-secret=two@127.0.0.1:{port}\n"),
+    )
+    .unwrap();
+    let unchanged: Value = serde_json::from_slice(&std::fs::read(&client_file).unwrap()).unwrap();
+    assert_eq!(unchanged, first);
+    assert_status_retry(&[
+        "status",
+        "--client-config",
+        client_file.to_str().unwrap(),
+        "--client-generation",
+        "fixture-startup",
+        "--json",
+    ]);
+    runtime.child.kill().unwrap();
+    runtime.child.wait().unwrap();
+    drop(runtime);
+    assert!(
+        client_file.exists(),
+        "SIGKILL leaves a recognized stale export"
+    );
+    let mut restarted = RunningSpike::spawn(&mut command);
+    restarted.wait_for_socket(&socket);
+    assert_status_retry(&[
+        "status",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--bearer",
+        "mock-secret=two",
+        "--json",
+    ]);
+    let next: Value = serde_json::from_slice(&std::fs::read(&client_file).unwrap()).unwrap();
+    assert_eq!(next["bearer"], "mock-secret=two");
+    assert_eq!(next["startup_generation"], "fixture-startup");
+    assert_ne!(next["event_namespace"], first["event_namespace"]);
+    // Use a fresh connection, rather than a pooled connection to the dead daemon.
+    let client = reqwest::blocking::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .put("http://localhost/spike/outbound")
+        .bearer_auth("mock-secret=two")
+        .header("spike-control-runtime-namespace", namespace)
+        .header("content-type", "application/json")
+        .body(r#"{"mode":"direct"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 412);
+    restarted.terminate();
+    assert!(!client_file.exists());
+}
+
 fn spike_output(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spike"))
         .args(args)

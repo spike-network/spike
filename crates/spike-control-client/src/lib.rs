@@ -160,6 +160,7 @@ pub struct ControlApiClientImpl<G> {
     auth: Option<ControlAuth>,
     client: Client,
     unix_socket: Option<PathBuf>,
+    runtime_namespace: Option<String>,
     _gateway: PhantomData<fn() -> G>,
 }
 
@@ -185,6 +186,66 @@ impl<G> ControlApiClientImpl<G> {
             )));
         }
         Self::build("http://localhost", auth, timeout, Some(path.to_path_buf()))
+    }
+
+    #[cfg(unix)]
+    pub fn from_local_config(
+        path: &Path,
+        generation: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let invalid = || {
+            ControlClientError::Configuration("invalid private control client configuration".into())
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| invalid())?;
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() != 1
+            || (uid != 0 && metadata.uid() != uid)
+        {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?;
+        if bytes.len() > 65536 {
+            return Err(invalid());
+        }
+        let config: ControlLocalClientConfig =
+            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if config.format != CONTROL_LOCAL_CLIENT_FORMAT
+            || config.schema_version != 1
+            || config.event_namespace.is_empty()
+            || config.event_namespace.len() > 128
+            || !config
+                .event_namespace
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            || config.process_id == 0
+        {
+            return Err(invalid());
+        }
+        if generation.is_some_and(|expected| expected != config.startup_generation) {
+            return Err(ControlClientError::Configuration(
+                "control client startup generation has changed".into(),
+            ));
+        }
+        let mut client = Self::new_unix_socket(
+            &config.socket,
+            config.bearer.map(ControlAuth::bearer),
+            timeout,
+        )
+        .map_err(|_| invalid())?;
+        client.runtime_namespace = Some(config.event_namespace);
+        Ok(client)
     }
 
     fn build(
@@ -250,6 +311,7 @@ impl<G> ControlApiClientImpl<G> {
             auth,
             client,
             unix_socket,
+            runtime_namespace: None,
             _gateway: PhantomData,
         })
     }
@@ -927,6 +989,10 @@ impl<G> ControlApiClientImpl<G> {
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
         let request = request.header(CONTROL_API_VERSION_HEADER, CONTROL_API_VERSION);
+        let request = match self.runtime_namespace.as_deref() {
+            Some(namespace) => request.header(CONTROL_API_RUNTIME_HEADER, namespace),
+            None => request,
+        };
         match &self.auth {
             Some(ControlAuth::Bearer(token)) => request.bearer_auth(token),
             Some(ControlAuth::Basic { username, password }) => {

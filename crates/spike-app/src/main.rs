@@ -380,6 +380,12 @@ struct RunArgs {
         env = "SPIKE_API_SOCKET_MODE"
     )]
     api_socket_mode: Option<u32>,
+    /// Write owner-only socket.client.json with startup credentials for a local supervisor
+    #[arg(long, requires = "api_socket")]
+    api_client_config: bool,
+    /// Opaque supervisor generation recorded in the private local client configuration
+    #[arg(long, requires = "api_client_config")]
+    api_client_generation: Option<String>,
     /// Disable automatic hot-reload of the profile on file changes
     #[arg(long, env = "SPIKE_NO_PROFILE_WATCH")]
     no_profile_watch: bool,
@@ -534,6 +540,12 @@ impl RunGatewayArgs {
 
 #[derive(Args, Clone, Debug)]
 struct ControlClientArgs {
+    /// Read endpoint, credentials and runtime identity from a private local client file
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["url", "socket", "bearer", "basic"])]
+    client_config: Option<PathBuf>,
+    /// Require this supervisor startup generation in the private client file
+    #[arg(long, requires = "client_config")]
+    client_generation: Option<String>,
     /// Control API base URL
     #[arg(
         long,
@@ -558,6 +570,19 @@ struct ControlClientArgs {
 
 impl ControlClientArgs {
     fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
+        if let Some(path) = self.client_config {
+            #[cfg(unix)]
+            return ControlApiClient::from_local_config(
+                &path,
+                self.client_generation.as_deref(),
+                Duration::from_secs(self.timeout),
+            );
+            #[cfg(not(unix))]
+            return Err(ControlClientError::Configuration(format!(
+                "local control client configuration is not supported on this platform: {}",
+                path.display()
+            )));
+        }
         let auth = match (self.bearer, self.basic) {
             (Some(token), None) => Some(ControlAuth::bearer(token.0)),
             (None, Some(credentials)) => Some(ControlAuth::basic(
@@ -1446,6 +1471,8 @@ fn run() -> Result<ExitCode> {
             mtproto_port,
             api_socket,
             api_socket_mode,
+            api_client_config,
+            api_client_generation,
             no_profile_watch,
             disable_skip_proxy,
             log_format,
@@ -1517,10 +1544,15 @@ fn run() -> Result<ExitCode> {
             let api_socket = resolve_control_socket_path(api_socket, &directories.runtime_dir)
                 .map_err(anyhow::Error::msg)?
                 .map(|path| {
-                    ControlSocketConfig::new(
+                    let config = ControlSocketConfig::new(
                         path,
                         api_socket_mode.unwrap_or(DEFAULT_CONTROL_SOCKET_MODE),
-                    )
+                    )?;
+                    if api_client_config {
+                        config.with_client_config(api_client_generation.unwrap_or_default())
+                    } else {
+                        Ok(config)
+                    }
                 })
                 .transpose()?;
 

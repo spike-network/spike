@@ -366,6 +366,7 @@ fn control_cors() -> CorsLayer {
             CONTENT_TYPE,
             HeaderName::from_static("x-key"),
             HeaderName::from_static(client::CONTROL_API_VERSION_HEADER),
+            HeaderName::from_static(client::CONTROL_API_RUNTIME_HEADER),
         ])
         .expose_headers([HeaderName::from_static(client::CONTROL_API_VERSION_HEADER)])
         .max_age(Duration::from_secs(3600))
@@ -458,6 +459,19 @@ async fn control_guard(
         }
     }
 
+    let mut namespaces = request
+        .headers()
+        .get_all(client::CONTROL_API_RUNTIME_HEADER)
+        .iter();
+    if let Some(namespace) = namespaces.next()
+        && (namespaces.next().is_some()
+            || namespace.as_bytes() != state.plane.events.namespace().as_bytes())
+    {
+        return control_error(
+            StatusCode::PRECONDITION_FAILED,
+            "control API runtime has changed",
+        );
+    }
     control_response(next.run(request).await)
 }
 

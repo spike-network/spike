@@ -37,6 +37,49 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Local supervisor connections
+
+The local client file contains plaintext authentication and must not be served by
+an API, copied into diagnostics or committed to version control. Export is opt-in:
+`run --api-socket --api-client-config` writes `<socket-path>.client.json`, mode
+`0600`, in the private socket directory. `--api-client-generation startup-1`
+optionally records a supervisor's startup identifier (up to 128 ASCII letters,
+digits, `.`, `_` or `-`). It does not change Profile identity or reload semantics.
+
+The version-1 JSON file uses `format: "spike-local-control-client"` and contains
+`schema_version`, `socket`, `process_id`, `event_namespace`, `startup_generation`
+and nullable `bearer`. Values come from Core's resolved startup configuration,
+including includes, rather than another parser in the supervisor. Authentication
+is startup-only; edits and hot reload do not silently change this export.
+
+All native control commands accept `--client-config PATH` and optional
+`--client-generation ID`. These are mutually exclusive with explicit URL, socket
+and authentication arguments. The reader requires a private regular file with
+exactly one hard link, validates its format and generation, and uses only its Unix endpoint.
+Example for a service configured with runtime directory `/run/spike`:
+
+```sh
+spike status --client-config /run/spike/control.sock.client.json \
+  --client-generation startup-1 --json
+```
+
+`features.local_client_config = 1` advertises this opt-in format.
+`features.runtime_precondition = 1` advertises the optional
+`Spike-Control-Runtime-Namespace` request header. A configured client sends the
+file's event namespace on every request. After authentication, Core rejects a
+mismatched or duplicated header with `412 Precondition Failed` before executing
+the endpoint. Clients without this header retain their existing behavior. Do not
+assume an older server enforces this precondition without the feature contract.
+This is a process-identity check, not a snapshot revision check or a mutation
+deduplication key; a transport failure is not permission to replay an operation.
+
+Export publication uses one bounded pending file and a lifetime lock. Recognized
+stale exports can be replaced after process death; unrelated files, links and
+insecure permissions fail startup visibly. Graceful listener shutdown removes
+only its owned export; the empty companion `.lock` remains. A restart creates a
+new event namespace even when the supervisor keeps the same startup generation.
+Do not remove or replace a live companion lock.
+
 ## Module update tasks
 
 The `module_update_tasks: 1` feature adds asynchronous module mutations without

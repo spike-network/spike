@@ -602,7 +602,15 @@ pub async fn run_with_dashboard_assets(
     }
     #[cfg(unix)]
     if let Some(config) = opts.api_socket.as_ref() {
-        let listener = crate::runtime::control::socket::ControlUnixListener::bind(config).await?;
+        let mut listener =
+            crate::runtime::control::socket::ControlUnixListener::bind(config).await?;
+        if let Some(generation) = config.client_config_generation.as_deref() {
+            listener.publish_client_config(
+                generation,
+                events.namespace(),
+                plan.api_password.as_deref(),
+            )?;
+        }
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
         let connection_permits = Arc::clone(&control_permits);
