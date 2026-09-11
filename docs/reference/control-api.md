@@ -73,6 +73,13 @@ Legacy per-file caches are imported on the first runtime build; standalone
 parsers cannot overwrite a published generation. The cache layout is internal,
 not an interface for editing resources or sharing writes with older binaries.
 
+Concurrent cache writers wait for the current writer for at most ten seconds.
+A waiter stages its candidate from the generation published before it acquires
+the lock, not from an earlier snapshot. Timeout or cancellation while waiting
+does not create a candidate or queue a later background mutation. Readers and
+writers explicitly release their locks when their lease ends, even if a temporary
+duplicate descriptor remains open.
+
 This transaction does not include local source files, the installed module
 catalog, GeoIP downloads, or MTProto's separate DC cache. Their existing loading
 and failure contracts are unchanged. A post-publication directory sync failure

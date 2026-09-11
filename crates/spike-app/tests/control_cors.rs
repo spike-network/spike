@@ -8,10 +8,11 @@
 //! instead of a 401.
 
 use axum::http::header::HeaderValue;
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
@@ -29,6 +30,10 @@ impl RunningSpike {
     }
 
     fn start_with_password(password: Option<&str>) -> Self {
+        Self::start_with_cache(password, None)
+    }
+
+    fn start_with_cache(password: Option<&str>, cache: Option<&Path>) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
@@ -43,14 +48,11 @@ impl RunningSpike {
         // changes, and a shared temp dir picks up unrelated *.conf
         // writes from other test binaries.
         let root = std::env::temp_dir().join(format!(
-            "control-cors-{}-{:x}",
+            "control-cors-{}-{:032x}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            rand::random::<u128>()
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
         let profile = root.join("profile.conf");
         let authentication = password
             .map(|value| format!("{value}@"))
@@ -69,6 +71,14 @@ impl RunningSpike {
         let api_port = ports[1];
         let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
         command
+            .env(
+                "XDG_CACHE_HOME",
+                cache
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.join("cache")),
+            )
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
             .args([
                 "run",
                 "--file",
@@ -83,7 +93,7 @@ impl RunningSpike {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(std::fs::File::create(root.join("stderr.log")).unwrap());
         let child = command.spawn().unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
@@ -97,7 +107,10 @@ impl RunningSpike {
                 return runtime;
             }
             if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
+                panic!(
+                    "Spike exited before control API startup: {status}: {}",
+                    runtime.startup_diagnostic()
+                );
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -110,6 +123,16 @@ impl RunningSpike {
             .no_proxy()
             .build()
             .unwrap()
+    }
+
+    fn startup_diagnostic(&self) -> String {
+        let mut bytes = Vec::new();
+        if let Err(error) = std::fs::File::open(self.root.join("stderr.log"))
+            .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes))
+        {
+            return format!("cannot read startup diagnostic: {error}");
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     fn restart(&mut self) {
@@ -126,7 +149,11 @@ impl RunningSpike {
             {
                 return;
             }
-            assert!(self.child.try_wait().unwrap().is_none(), "restart failed");
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "restart failed: {}",
+                self.startup_diagnostic()
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("restarted daemon did not become ready");
@@ -143,6 +170,32 @@ impl Drop for RunningSpike {
 
 fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> {
     response.headers().get("access-control-allow-origin")
+}
+
+#[test]
+fn concurrent_daemons_can_share_a_cache_without_startup_failure() {
+    let owner = RunningSpike::start();
+    let cache = owner.root.join("cache");
+    let runtimes = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| RunningSpike::start_with_cache(Some(CONTROL_PASSWORD), Some(&cache)))
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for runtime in runtimes {
+        let response = runtime
+            .client()
+            .get(format!("{}/spike/status", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap();
+        assert!(response.status().is_success());
+    }
 }
 
 #[test]

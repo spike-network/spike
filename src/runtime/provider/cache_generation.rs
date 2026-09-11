@@ -6,7 +6,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
+use super::file_lease::FileLease;
 use crate::runtime::directories::ensure_private_directory;
 
 const CURRENT: &str = "remote-cache.json";
@@ -15,6 +17,8 @@ const LOCK: &str = "remote-cache.lock";
 const LEASE: &str = "generation.lock";
 const PREPARED: &str = "prepared-current.json";
 const MAX_GENERATIONS: usize = 32;
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_LOCK_RETRY: Duration = Duration::from_millis(25);
 const NAMESPACES: &[&str] = &["include", "policy-path", "ruleset", "map-local", "scripts"];
 
 #[derive(Serialize, Deserialize)]
@@ -84,7 +88,7 @@ pub(super) fn resolve_cache_dir(directory: &Path) -> Result<PathBuf> {
 /// A read-only build pins one generation while a writer may prepare a successor.
 pub(crate) struct CacheRead {
     pub(crate) root: PathBuf,
-    _lock: Option<File>,
+    _lock: Option<FileLease>,
 }
 
 impl CacheRead {
@@ -108,7 +112,7 @@ impl CacheRead {
                         if file.try_lock_shared().is_err() {
                             continue;
                         }
-                        Some(file)
+                        Some(FileLease::acquired(file))
                     }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::NotFound && active == root =>
@@ -137,19 +141,25 @@ pub(crate) struct CacheGeneration {
     root: PathBuf,
     directory: PathBuf,
     // Releasing the exclusive file lock also marks this generation committed.
-    lock: Mutex<Option<File>>,
+    lock: Mutex<Option<FileLease>>,
 }
 
 impl CacheGeneration {
     pub(crate) async fn begin(root: &Path) -> Result<Self> {
         let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || Self::begin_sync(root))
+        let lock_root = root.clone();
+        let lock = tokio::task::spawn_blocking(move || Self::open_write_lock(&lock_root))
+            .await
+            .context("open remote cache write lock task")??;
+        Self::acquire_write_lock(&lock, WRITE_LOCK_TIMEOUT).await?;
+        let lock = FileLease::acquired(lock);
+        tokio::task::spawn_blocking(move || Self::begin_sync(root, lock))
             .await
             .context("stage remote cache generation task")?
     }
 
-    fn begin_sync(root: PathBuf) -> Result<Self> {
-        ensure_private_directory(&root)?;
+    fn open_write_lock(root: &Path) -> Result<File> {
+        ensure_private_directory(root)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         no_follow(&mut options);
@@ -158,11 +168,30 @@ impl CacheGeneration {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lock = options
+        options
             .open(root.join(LOCK))
-            .context("open remote cache write lock")?;
-        lock.try_lock()
-            .context("remote cache is in use by another build")?;
+            .context("open remote cache write lock")
+    }
+
+    async fn acquire_write_lock(lock: &File, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(error) => return Err(error).context("acquire remote cache write lock"),
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                bail!("timed out waiting for another remote cache build");
+            }
+            // Wait outside the blocking pool; cancellation drops the unopened
+            // transaction without leaving a future writer queued behind the lock.
+            tokio::time::sleep(WRITE_LOCK_RETRY.min(deadline - now)).await;
+        }
+    }
+
+    fn begin_sync(root: PathBuf, lock: FileLease) -> Result<Self> {
         let source = active_root(&root)?;
         let generations = root.join(GENERATIONS);
         ensure_private_directory(&generations)?;
@@ -523,7 +552,14 @@ mod tests {
         let old = reader.root.clone();
         for _ in 0..4 {
             let next = CacheGeneration::begin(&fixture.0).await.unwrap();
-            assert!(CacheGeneration::begin(&fixture.0).await.is_err());
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(60),
+                    CacheGeneration::begin(&fixture.0),
+                )
+                .await
+                .is_err()
+            );
             // A writer downloading a candidate must not interrupt previews.
             let current_reader = CacheRead::open(&fixture.0).await.unwrap();
             assert_eq!(current_reader.root, active_root(&fixture.0).unwrap());
@@ -539,6 +575,64 @@ mod tests {
             2
         );
         drop(next);
+        assert_eq!(
+            fs::read_dir(fixture.0.join(GENERATIONS)).unwrap().count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn contending_writer_waits_for_publication_and_copies_the_committed_generation() {
+        let fixture = Fixture::new();
+        let first = CacheGeneration::begin(&fixture.0).await.unwrap();
+        write(first.directory(), "ruleset", b"first");
+        let waiting = CacheGeneration::begin(&fixture.0);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_dir(fixture.0.join(GENERATIONS)).unwrap().count(),
+            1
+        );
+        publish(&first);
+        let second = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(resource(second.directory(), "ruleset")).unwrap(),
+            b"first"
+        );
+        publish(&second);
+    }
+
+    #[tokio::test]
+    async fn writer_lock_timeout_and_cancellation_leave_no_queued_transaction() {
+        let fixture = Fixture::new();
+        let first = CacheGeneration::begin(&fixture.0).await.unwrap();
+        let other_lock = CacheGeneration::open_write_lock(&fixture.0).unwrap();
+        let error = CacheGeneration::acquire_write_lock(&other_lock, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(40),
+                CacheGeneration::begin(&fixture.0)
+            )
+            .await
+            .is_err()
+        );
+        drop(first);
+        assert_eq!(
+            fs::read_dir(fixture.0.join(GENERATIONS)).unwrap().count(),
+            0
+        );
+        let next = CacheGeneration::begin(&fixture.0).await.unwrap();
+        publish(&next);
         assert_eq!(
             fs::read_dir(fixture.0.join(GENERATIONS)).unwrap().count(),
             1
