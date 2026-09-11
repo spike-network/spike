@@ -46,7 +46,7 @@ use probe::{
 use selection::subnet_group_member_for;
 use selection::{
     group_accepts_probe_score, group_member_is_available, smart_order, subnet_group_member,
-    url_test_order,
+    url_test_first, url_test_order,
 };
 use state::*;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -1900,10 +1900,8 @@ impl PolicyEngine {
                 Ok((selected, basis))
             }
             GroupKind::UrlTest => {
-                let member = url_test_order(group, state)
-                    .into_iter()
-                    .next()
-                    .or_else(|| group.default_member.clone())
+                let member = url_test_first(group, state)
+                    .cloned()
                     .unwrap_or_else(|| "DIRECT".to_string());
                 let basis = if member.eq_ignore_ascii_case("DIRECT")
                     && group.members.is_empty()

@@ -48,6 +48,21 @@ Criterion 另外覆盖两类容易被单地址规则基线遗漏的路径：
 
 新 benchmark group 首次进入主分支前在 policy 中标记为 `required: false`，因为旧 base ref 不会生成对应 Criterion baseline；一旦 base ref 已包含该 group，有比较证据时阈值仍照常执行。后续提交再将其切换为 required，避免首次引入时产生虚假的 missing-group 失败。
 
+## 自动组首选查询
+
+仅查询 URL-test 首选成员时使用线性扫描，不分配完整候选列表、不排序；真正拨号仍生成完整的重试顺序。
+两条路径共享健康分层，并保留配置顺序的并列优先级、当前 winner 的 tolerance、超时边界与空组默认值。
+差分测试覆盖这些条件的组合，避免以改变选组语义换取性能。
+
+在同一 release 测试二进制中比较 500/2000 成员的完整排序与首选扫描：
+
+```bash
+cargo test --release -p spike-core --lib url_test_first_cost -- --ignored --nocapture
+```
+
+每种算法输出五组、每组 1,000 次查询的每次平均耗时及其中位数。fixture 构造不计时，两个算法都包含
+最终首选名称的复制。这是无网络 I/O 的局部查询成本，不代表数据面吞吐、锁争用尾延迟或跨硬件性能承诺。
+
 ## DNS 淘汰与日志分页
 
 Criterion 的 `dns_cache_eviction` 覆盖 256/4096/16384 项缓存的精确最旧项淘汰；

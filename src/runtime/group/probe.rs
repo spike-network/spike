@@ -627,10 +627,7 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
             .cloned()
             .or_else(|| group.members.first().cloned())
             .or_else(|| group.default_member.clone()),
-        GroupKind::UrlTest => url_test_order(group, state)
-            .into_iter()
-            .next()
-            .or_else(|| group.default_member.clone()),
+        GroupKind::UrlTest => url_test_first(group, state).cloned(),
         GroupKind::Smart => state
             .smart_last_selected
             .get(&group.name)

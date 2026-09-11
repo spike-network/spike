@@ -10,25 +10,85 @@ struct SmartCandidate {
     cooling: bool,
 }
 
+enum UrlTestRank {
+    Healthy(u64),
+    Unknown,
+    Unavailable,
+}
+
+fn url_test_rank(group: &GroupDef, health: Option<&MemberHealth>) -> UrlTestRank {
+    match health {
+        Some(health)
+            if health.alive
+                && health
+                    .rtt_ms
+                    .is_some_and(|rtt| group_accepts_probe_score(group, rtt)) =>
+        {
+            UrlTestRank::Healthy(health.rtt_ms.unwrap())
+        }
+        Some(health) if health.rtt_ms.is_some() || health.in_cooldown() || !health.alive => {
+            UrlTestRank::Unavailable
+        }
+        _ => UrlTestRank::Unknown,
+    }
+}
+
+pub(super) fn url_test_first<'a>(
+    group: &'a GroupDef,
+    state: &GroupRuntimeState,
+) -> Option<&'a String> {
+    let mut best: Option<(&String, u64)> = None;
+    let mut current = None;
+    let mut unknown = None;
+    let mut unavailable = None;
+    let winner = state.url_test_winner.get(&group.name);
+    let mut key = health_key(&group.name, "");
+    let prefix_len = key.len();
+    for member in &group.members {
+        key.truncate(prefix_len);
+        key.push_str(member);
+        match url_test_rank(group, state.health.get(&key)) {
+            UrlTestRank::Healthy(rtt) => {
+                if best.is_none_or(|(_, best_rtt)| rtt < best_rtt) {
+                    best = Some((member, rtt));
+                }
+                if winner == Some(member) {
+                    current = Some((member, rtt));
+                }
+            }
+            UrlTestRank::Unknown => {
+                unknown.get_or_insert(member);
+            }
+            UrlTestRank::Unavailable => {
+                unavailable.get_or_insert(member);
+            }
+        }
+    }
+    if let Some((member, rtt)) = current
+        && best.is_some_and(|(_, best_rtt)| rtt <= best_rtt.saturating_add(group.tolerance_ms))
+    {
+        return Some(member);
+    }
+    best.map(|(member, _)| member)
+        .or(unknown)
+        .or(unavailable)
+        .or(group.default_member.as_ref())
+}
+
 pub(super) fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec<String> {
     let mut good: Vec<(String, u64)> = Vec::new();
     let mut unknown: Vec<String> = Vec::new();
     let mut unavailable: Vec<String> = Vec::new();
     for member in &group.members {
         let key = health_key(&group.name, member);
-        match state.health.get(&key) {
-            Some(health)
-                if health.alive
-                    && health
-                        .rtt_ms
-                        .is_some_and(|rtt| group_accepts_probe_score(group, rtt)) =>
-            {
-                good.push((member.clone(), health.rtt_ms.unwrap()));
+        match url_test_rank(group, state.health.get(&key)) {
+            UrlTestRank::Healthy(rtt) => {
+                good.push((member.clone(), rtt));
             }
-            Some(health) if health.rtt_ms.is_some() || health.in_cooldown() || !health.alive => {
+            UrlTestRank::Unavailable => {
                 unavailable.push(member.clone());
             }
-            _ => unknown.push(member.clone()),
+            UrlTestRank::Unknown => unknown.push(member.clone()),
         }
     }
 
@@ -240,4 +300,211 @@ pub(super) fn smart_order(
         push_unique_member(&mut order, &mut ordered_members, candidate.member);
     }
     (order, advance_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn test_group() -> GroupDef {
+        let profile = parse_str(
+            "[Proxy]\nA=direct\nB=direct\nC=direct\n[Proxy Group]\nAuto=url-test,A,B,C\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyTable::from_profile(&profile)
+            .unwrap()
+            .find_group("Auto")
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    #[ignore = "release-only local cost measurement; no network I/O"]
+    fn url_test_first_cost() {
+        for size in [500, 2000] {
+            let mut group = test_group();
+            group.members = (0..size).map(|index| format!("Node{index:04}")).collect();
+            let mut state = GroupRuntimeState::default();
+            for (index, member) in group.members.iter().enumerate() {
+                state.health.insert(
+                    health_key(&group.name, member),
+                    MemberHealth {
+                        rtt_ms: Some((index * 37 % 127 + 1) as u64),
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                url_test_first(&group, &state),
+                url_test_order(&group, &state).first()
+            );
+            let mut sorted = Vec::new();
+            let mut scanned = Vec::new();
+            for _ in 0..5 {
+                for (full_order, samples) in [(true, &mut sorted), (false, &mut scanned)] {
+                    let started = Instant::now();
+                    for _ in 0..1000 {
+                        let group = std::hint::black_box(&group);
+                        let state = std::hint::black_box(&state);
+                        let selected = if full_order {
+                            url_test_order(group, state).into_iter().next()
+                        } else {
+                            url_test_first(group, state).cloned()
+                        };
+                        std::hint::black_box(selected);
+                    }
+                    samples.push(started.elapsed().as_nanos() / 1000);
+                }
+            }
+            sorted.sort_unstable();
+            scanned.sort_unstable();
+            eprintln!(
+                "url_test_first members={size} sort_median_ns={} scan_median_ns={} sort_samples_ns={sorted:?} scan_samples_ns={scanned:?}",
+                sorted[2], scanned[2]
+            );
+        }
+    }
+
+    #[test]
+    fn url_test_first_matches_complete_order() {
+        let mut group = test_group();
+        // Vary key lengths to exercise reuse of the health-key buffer.
+        group.name = "Auto\\0Group".into();
+        group.members = vec!["LongMemberName".into(), "B".into(), "CC".into()];
+        let mut states = vec![None, Some(MemberHealth::default())];
+        for rtt in [0, 10, 11, 20, u64::MAX] {
+            states.push(Some(MemberHealth {
+                rtt_ms: Some(rtt),
+                ..Default::default()
+            }));
+        }
+        for rtt_ms in [None, Some(1)] {
+            states.push(Some(MemberHealth {
+                alive: false,
+                rtt_ms,
+                checked_at: Some(Instant::now()),
+                fail_streak: 4,
+                ..Default::default()
+            }));
+        }
+        let mut state = GroupRuntimeState::default();
+        for timeout in [
+            None,
+            Some(Duration::from_millis(10)),
+            Some(Duration::from_millis(20)),
+        ] {
+            group.timeout = timeout;
+            for tolerance in [0, 1, u64::MAX] {
+                group.tolerance_ms = tolerance;
+                for combination in 0..states.len().pow(3) {
+                    let mut remaining = combination;
+                    state.health.clear();
+                    for member in &group.members {
+                        if let Some(health) = &states[remaining % states.len()] {
+                            state
+                                .health
+                                .insert(health_key(&group.name, member), health.clone());
+                        }
+                        remaining /= states.len();
+                    }
+                    for winner in [
+                        None,
+                        Some("LongMemberName"),
+                        Some("B"),
+                        Some("CC"),
+                        Some("Missing"),
+                    ] {
+                        state.url_test_winner.clear();
+                        if let Some(winner) = winner {
+                            state
+                                .url_test_winner
+                                .insert(group.name.clone(), winner.into());
+                        }
+                        assert_eq!(
+                            url_test_first(&group, &state),
+                            url_test_order(&group, &state).first(),
+                            "timeout={timeout:?} tolerance={tolerance} state={combination} winner={winner:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn url_test_first_preserves_tiers_ties_and_empty_default() {
+        let mut group = test_group();
+        group.members = vec!["C".into(), "B".into(), "A".into()];
+        group.tolerance_ms = 1;
+        group.timeout = Some(Duration::from_millis(20));
+        let mut state = GroupRuntimeState::default();
+        let first = |group: &GroupDef, state: &GroupRuntimeState| {
+            url_test_first(group, state)
+                .map(String::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(first(&group, &state).as_deref(), Some("C"));
+        for member in &group.members {
+            state.health.insert(
+                health_key(&group.name, member),
+                MemberHealth {
+                    rtt_ms: Some(10),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(first(&group, &state).as_deref(), Some("C"));
+        state.url_test_winner.insert(group.name.clone(), "A".into());
+        state
+            .health
+            .get_mut(&health_key(&group.name, "A"))
+            .unwrap()
+            .rtt_ms = Some(11);
+        assert_eq!(first(&group, &state).as_deref(), Some("A"));
+        state
+            .health
+            .get_mut(&health_key(&group.name, "A"))
+            .unwrap()
+            .rtt_ms = Some(12);
+        assert_eq!(first(&group, &state).as_deref(), Some("C"));
+        state
+            .health
+            .get_mut(&health_key(&group.name, "C"))
+            .unwrap()
+            .alive = false;
+        assert_eq!(first(&group, &state).as_deref(), Some("B"));
+        state
+            .health
+            .get_mut(&health_key(&group.name, "B"))
+            .unwrap()
+            .rtt_ms = Some(20);
+        assert_eq!(first(&group, &state).as_deref(), Some("A"));
+        state
+            .health
+            .get_mut(&health_key(&group.name, "A"))
+            .unwrap()
+            .rtt_ms = None;
+        assert_eq!(first(&group, &state).as_deref(), Some("A"));
+        state
+            .health
+            .get_mut(&health_key(&group.name, "A"))
+            .unwrap()
+            .alive = false;
+        assert_eq!(first(&group, &state).as_deref(), Some("C"));
+        group.default_member = Some("Default".into());
+        assert_eq!(first(&group, &state).as_deref(), Some("C"));
+        group.members.clear();
+        assert_eq!(first(&group, &state).as_deref(), Some("Default"));
+        assert_eq!(
+            url_test_first(&group, &state),
+            url_test_order(&group, &state).first()
+        );
+        group.default_member = None;
+        assert_eq!(first(&group, &state), None);
+    }
 }
