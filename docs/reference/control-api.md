@@ -108,6 +108,21 @@ counts removed domain mappings, not the retained anonymous reservations. A faile
 reservation write returns an error and leaves Fake-IP mappings intact; other DNS
 cache entries may already have been cleared.
 
+## Automatic group history
+
+Automatic history is reused only within the same canonical Profile and with a
+matching effective configuration fingerprint. Changing a member's endpoint,
+authentication, TLS identity, underlying dependencies or probe settings discards
+its old health. Changes to the complete group scope invalidate its evaluation
+interval and cached decision; compatible member samples and member-bound
+affinities can still be retained. Group visibility does not affect this identity.
+Fingerprints also bind the manual selections of referenced groups, so a newer
+selection file cannot restore automatic health from an older transport choice.
+Unchanged manual transport choices retain compatible history across reload/restart.
+State files without fingerprints remain readable, but their automatic history is
+not restored. Manual selections use a separate store and are not cleared by this
+history-format transition.
+
 ## Event and log cursors
 
 Event/log snapshots and entries expose `event_namespace`, which identifies one

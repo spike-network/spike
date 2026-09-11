@@ -5,6 +5,8 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 
+mod history;
+
 fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
     let profile = parse_str(
         source,
@@ -123,7 +125,10 @@ async fn compatible_probe_state_survives_engine_reload() {
         Some("Keep")
     );
     let state = current.state.read().await;
-    assert!(state.last_eval.contains_key("Auto"));
+    assert!(
+        !state.last_eval.contains_key("Auto"),
+        "the new candidate has not been probed"
+    );
     assert_eq!(
         state
             .health

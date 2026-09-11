@@ -154,6 +154,44 @@ impl fmt::Debug for TailscaleConfig {
 }
 
 impl TailscaleConfig {
+    pub(super) fn history_fingerprint(&self) -> [u8; 32] {
+        let Self {
+            section_name,
+            auth_key,
+            interactive_login,
+            control_url,
+            hostname,
+            derp_only,
+            auto_add_magic_dns_rule,
+            exit_node,
+            idle_keepalive,
+            prefer_ipv6,
+            dns_servers,
+            mtu,
+            identity_digest: _,
+            config_digest: _,
+        } = self;
+        let exit_node = match exit_node {
+            ExitNodeSelector::None => serde_json::json!(["none"]),
+            ExitNodeSelector::Auto => serde_json::json!(["auto"]),
+            ExitNodeSelector::Explicit(value) => serde_json::json!(["explicit", value]),
+        };
+        super::history::digest(serde_json::json!([
+            section_name,
+            auth_key,
+            interactive_login,
+            control_url,
+            hostname,
+            derp_only,
+            auto_add_magic_dns_rule,
+            exit_node,
+            idle_keepalive,
+            prefer_ipv6,
+            dns_servers,
+            mtu
+        ]))
+    }
+
     pub(crate) fn auto_add_magic_dns_rule(&self) -> bool {
         self.auto_add_magic_dns_rule
     }

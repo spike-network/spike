@@ -7,6 +7,7 @@ pub(crate) mod ecn_udp;
 pub(crate) mod external;
 pub(crate) mod h2_connect;
 pub(crate) mod h3_connect;
+mod history;
 pub(crate) mod hysteria2;
 pub(crate) mod pool_metrics;
 pub(crate) mod port_hopping;

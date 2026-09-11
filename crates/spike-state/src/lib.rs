@@ -48,6 +48,12 @@ pub struct PersistedGroupRuntimeState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedGroupState {
     pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "history_fingerprint"
+    )]
+    pub history_fingerprint: Option<[u8; 32]>,
     pub kind: String,
     pub last_eval_unix_ms: Option<u64>,
     pub url_test_winner: Option<String>,
@@ -61,6 +67,12 @@ pub struct PersistedGroupState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedGroupMemberState {
     pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "history_fingerprint"
+    )]
+    pub history_fingerprint: Option<[u8; 32]>,
     pub rtt_ms: Option<u64>,
     pub checked_at_unix_ms: Option<u64>,
     pub alive: bool,
@@ -91,6 +103,31 @@ pub struct PersistedSmartSiteState {
     pub success: bool,
     pub delay_ms: Option<u64>,
     pub recorded_at_unix_ms: u64,
+}
+
+mod history_fingerprint {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        fingerprint: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match fingerprint {
+            Some(bytes) => {
+                serializer.serialize_some(blake3::Hash::from_bytes(*bytes).to_hex().as_str())
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| blake3::Hash::from_hex(value).map(|hash| *hash.as_bytes()))
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

@@ -63,6 +63,27 @@ pub struct ShadowTlsConfig {
 }
 
 impl ShadowTlsConfig {
+    pub(crate) fn history_fingerprint(&self) -> [u8; 32] {
+        let Self {
+            password,
+            sni,
+            version,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            server_cert_verify_name,
+        } = self;
+        super::history::digest(serde_json::json!([
+            password,
+            sni,
+            version.as_u8(),
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            server_cert_verify_name
+        ]))
+    }
+
     pub(crate) fn new(
         password: String,
         sni: Option<String>,

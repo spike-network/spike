@@ -12,6 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CONTROL_PASSWORD: &str = "control-secret";
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(unix)]
+#[path = "spike_api/group_history.rs"]
+mod group_history;
+
 struct RunningSpike {
     _runtime_lock: MutexGuard<'static, ()>,
     child: Child,

@@ -191,6 +191,62 @@ impl fmt::Debug for WireGuardConfig {
 }
 
 impl WireGuardConfig {
+    pub(super) fn history_fingerprint(&self) -> [u8; 32] {
+        let Self {
+            private_key,
+            self_ipv4,
+            self_ipv6,
+            dns_servers,
+            prefer_ipv6,
+            mtu,
+            peers,
+            identity_digest: _,
+        } = self;
+        let dns = dns_servers
+            .iter()
+            .map(|server| match server {
+                DnsServer::Address(address) => serde_json::json!(["address", address]),
+                DnsServer::System => serde_json::json!(["system"]),
+            })
+            .collect::<Vec<_>>();
+        let peers = peers
+            .iter()
+            .map(|peer| {
+                let WireGuardPeerConfig {
+                    public_key,
+                    preshared_key,
+                    allowed_ips,
+                    endpoint_host,
+                    endpoint_port,
+                    keepalive,
+                    client_id,
+                } = peer;
+                let allowed = allowed_ips
+                    .iter()
+                    .map(|AllowedIp { network, prefix }| serde_json::json!([network, prefix]))
+                    .collect::<Vec<_>>();
+                serde_json::json!([
+                    public_key,
+                    preshared_key,
+                    allowed,
+                    endpoint_host,
+                    endpoint_port,
+                    keepalive,
+                    client_id
+                ])
+            })
+            .collect::<Vec<_>>();
+        super::history::digest(serde_json::json!([
+            private_key,
+            self_ipv4,
+            self_ipv6,
+            dns,
+            prefer_ipv6,
+            mtu,
+            peers
+        ]))
+    }
+
     pub(crate) fn peers(&self) -> &[WireGuardPeerConfig] {
         &self.peers
     }

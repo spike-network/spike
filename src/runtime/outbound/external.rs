@@ -58,6 +58,20 @@ impl fmt::Debug for ExternalConfig {
 }
 
 impl ExternalConfig {
+    pub(super) fn history_fingerprint(&self) -> [u8; 32] {
+        let Self {
+            executable,
+            arguments,
+            local_port,
+            addresses,
+            udp_relay,
+            digest: _,
+        } = self;
+        super::history::digest(serde_json::json!([
+            executable, arguments, local_port, addresses, udp_relay
+        ]))
+    }
+
     pub(crate) fn from_parsed(parsed: &ParsedProxy) -> Result<Arc<Self>> {
         let executable = required_scalar(parsed, "exec")?;
         ensure!(

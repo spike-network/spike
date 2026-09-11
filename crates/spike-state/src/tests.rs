@@ -83,12 +83,14 @@ async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
     let state = PersistedGroupRuntimeState {
         groups: vec![PersistedGroupState {
             name: "Automatic".into(),
+            history_fingerprint: Some([1; 32]),
             kind: "smart".into(),
             last_eval_unix_ms: Some(123),
             url_test_winner: None,
             smart_last_selected: Some("Leaf".into()),
             members: vec![PersistedGroupMemberState {
                 name: "Leaf".into(),
+                history_fingerprint: Some([2; 32]),
                 rtt_ms: Some(42),
                 checked_at_unix_ms: Some(123),
                 alive: true,
@@ -128,6 +130,15 @@ async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
     let decoded: GroupRuntimeStateFile =
         serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
     assert_eq!(decoded.schema_version, GROUP_RUNTIME_STATE_SCHEMA_VERSION);
+    let mut encoded = serde_json::to_value(&state).unwrap();
+    assert_eq!(encoded["groups"][0]["history_fingerprint"], "01".repeat(32));
+    assert_eq!(
+        encoded["groups"][0]["members"][0]["history_fingerprint"],
+        "02".repeat(32)
+    );
+    encoded["groups"][0]["history_fingerprint"] = serde_json::json!("not-a-fingerprint");
+    assert!(serde_json::from_value::<PersistedGroupRuntimeState>(encoded).is_err());
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -1,6 +1,7 @@
 //! Proxy group runtime: select / url-test / fallback / load-balance.
 
 mod dial;
+mod history;
 mod probe;
 mod selection;
 mod state;
@@ -443,6 +444,7 @@ fn active_route_retest_decision(
 
 pub struct PolicyEngine {
     table: PolicyTable,
+    history: history::HistoryIdentities,
     state: RwLock<GroupRuntimeState>,
     probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
     probe_permits: tokio::sync::Semaphore,
@@ -514,6 +516,7 @@ impl PolicyEngine {
         directories: crate::runtime::RuntimeDirectories,
     ) -> Arc<Self> {
         let udp_policy_not_supported_behaviour = table.udp_policy_not_supported_behaviour;
+        let history_options = dial_opts;
         let capture_interface = dial_opts.interface.map(Arc::new);
         let dial_opts = dial_opts.with_interface(None);
         let PolicyGenerationIndex {
@@ -522,6 +525,7 @@ impl PolicyEngine {
             underlying_dependents,
         } = policy_generation_index(&table);
         let probe_owners = build_probe_owner_index(&table);
+        let history = history::HistoryIdentities::new(&table, history_options);
         let mut initial_state = GroupRuntimeState::default();
         for group in table
             .groups
@@ -536,6 +540,7 @@ impl PolicyEngine {
             tokio::sync::mpsc::channel(SMART_FEEDBACK_QUEUE_CAPACITY);
         Arc::new(Self {
             table,
+            history,
             state: RwLock::new(initial_state),
             probe_flights: StdMutex::new(HashMap::new()),
             probe_permits: tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY),
@@ -566,12 +571,15 @@ impl PolicyEngine {
 
     /// Carry volatile group health across an in-process profile reload.
     ///
-    /// Only groups of the same kind and members still present in the new
-    /// profile are copied. Persisted manual selections are applied separately
-    /// by the control plane after this migration.
+    /// Only matching effective member identities are copied. Group decisions
+    /// additionally require the same complete candidate/configuration scope.
+    /// The control plane checks canonical Profile identity and applies manual
+    /// selections separately.
     pub(crate) async fn inherit_compatible_group_state(&self, previous: &PolicyEngine) {
         let previous_state = previous.state.read().await;
         let mut state = self.state.write().await;
+        let history = self.history.bind(&state);
+        let previous_history = previous.history.bind(&previous_state);
         let mut sticky_affinities = Vec::new();
 
         for group in self.table.groups.values() {
@@ -591,6 +599,15 @@ impl PolicyEngine {
                 else {
                     continue;
                 };
+                if !history.compatible_member(
+                    &previous_history,
+                    group,
+                    previous_group,
+                    member,
+                    previous_member,
+                ) {
+                    continue;
+                }
                 let Some(health) = previous_state
                     .health
                     .get(&health_key(&previous_group.name, previous_member))
@@ -602,21 +619,26 @@ impl PolicyEngine {
                     .insert(health_key(&group.name, member), health.clone());
             }
 
-            if let Some(last_eval) = previous_state.last_eval.get(&previous_group.name) {
-                state.last_eval.insert(group.name.clone(), *last_eval);
+            let compatible_group = history.group(&group.name).is_some_and(|fingerprint| {
+                Some(fingerprint) == previous_history.group(&previous_group.name)
+            });
+            if compatible_group {
+                if let Some(last_eval) = previous_state.last_eval.get(&previous_group.name) {
+                    state.last_eval.insert(group.name.clone(), *last_eval);
+                }
+                migrate_group_choice(
+                    &previous_state.url_test_winner,
+                    &mut state.url_test_winner,
+                    previous_group,
+                    group,
+                );
+                migrate_group_choice(
+                    &previous_state.smart_last_selected,
+                    &mut state.smart_last_selected,
+                    previous_group,
+                    group,
+                );
             }
-            migrate_group_choice(
-                &previous_state.url_test_winner,
-                &mut state.url_test_winner,
-                previous_group,
-                group,
-            );
-            migrate_group_choice(
-                &previous_state.smart_last_selected,
-                &mut state.smart_last_selected,
-                previous_group,
-                group,
-            );
             if group.kind == GroupKind::LoadBalance && group.persistent && previous_group.persistent
             {
                 let previous_prefix = format!("{}\\0", previous_group.name);
@@ -627,6 +649,15 @@ impl PolicyEngine {
                     let Some(member) = configured_group_member(group, &affinity.member) else {
                         continue;
                     };
+                    if !history.compatible_member(
+                        &previous_history,
+                        group,
+                        previous_group,
+                        member,
+                        &affinity.member,
+                    ) {
+                        continue;
+                    }
                     sticky_affinities.push((
                         affinity.last_access.load(Ordering::Relaxed),
                         format!("{}\\0{host}", group.name),
@@ -635,7 +666,9 @@ impl PolicyEngine {
                 }
             }
             if group.kind == GroupKind::Smart {
-                if let Some(cursor) = previous_state.smart_cursor.get(&previous_group.name) {
+                if compatible_group
+                    && let Some(cursor) = previous_state.smart_cursor.get(&previous_group.name)
+                {
                     state.smart_cursor.insert(
                         group.name.clone(),
                         AtomicU64::new(cursor.load(Ordering::Relaxed)),
@@ -649,6 +682,15 @@ impl PolicyEngine {
                     let Some(member) = configured_group_member(group, &record.member) else {
                         continue;
                     };
+                    if !history.compatible_member(
+                        &previous_history,
+                        group,
+                        previous_group,
+                        member,
+                        &record.member,
+                    ) {
+                        continue;
+                    }
                     if record.recorded_at.elapsed() >= SMART_SITE_TTL {
                         continue;
                     }
@@ -689,6 +731,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let now_unix_ms = unix_time_ms();
         let mut state = self.state.write().await;
+        let history = self.history.bind(&state);
         for saved_group in &persisted.groups {
             let Some(group) = self.table.find_group(&saved_group.name) else {
                 continue;
@@ -697,27 +740,39 @@ impl PolicyEngine {
                 continue;
             }
 
-            if let Some(saved) = saved_group.last_eval_unix_ms
-                && now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
-                && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
-            {
-                state.last_eval.insert(group.name.clone(), saved);
+            let compatible = saved_group
+                .history_fingerprint
+                .is_some_and(|fingerprint| Some(fingerprint) == history.group(&group.name));
+            if compatible {
+                if let Some(saved) = saved_group.last_eval_unix_ms
+                    && now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
+                    && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
+                {
+                    state.last_eval.insert(group.name.clone(), saved);
+                }
+                restore_group_choice(
+                    &mut state.url_test_winner,
+                    group,
+                    saved_group.url_test_winner.as_deref(),
+                );
+                restore_group_choice(
+                    &mut state.smart_last_selected,
+                    group,
+                    saved_group.smart_last_selected.as_deref(),
+                );
             }
-            restore_group_choice(
-                &mut state.url_test_winner,
-                group,
-                saved_group.url_test_winner.as_deref(),
-            );
-            restore_group_choice(
-                &mut state.smart_last_selected,
-                group,
-                saved_group.smart_last_selected.as_deref(),
-            );
 
+            let mut compatible_members = HashSet::new();
             for saved_member in &saved_group.members {
                 let Some(member) = configured_group_member(group, &saved_member.name) else {
                     continue;
                 };
+                if !saved_member.history_fingerprint.is_some_and(|fingerprint| {
+                    Some(fingerprint) == history.member(&group.name, member)
+                }) {
+                    continue;
+                }
+                compatible_members.insert(member);
                 let checked_at = saved_member
                     .checked_at_unix_ms
                     .and_then(|saved| instant_from_unix_ms(saved, now, now_unix_ms));
@@ -780,6 +835,9 @@ impl PolicyEngine {
                 let Some(member) = configured_group_member(group, &site.member) else {
                     continue;
                 };
+                if !compatible_members.contains(member) {
+                    continue;
+                }
                 if !matches!(site.protocol.as_str(), "TCP" | "UDP") || site.host.is_empty() {
                     continue;
                 }
@@ -807,6 +865,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let now_unix_ms = unix_time_ms();
         let state = self.state.read().await;
+        let history = self.history.bind(&state);
         let mut groups = Vec::new();
         for group in self
             .table
@@ -823,6 +882,7 @@ impl PolicyEngine {
                     let use_score = health.decayed_use_score(now);
                     Some(PersistedGroupMemberState {
                         name: member.clone(),
+                        history_fingerprint: history.member(&group.name, member),
                         rtt_ms: health.rtt_ms,
                         checked_at_unix_ms: health
                             .checked_at
@@ -893,6 +953,7 @@ impl PolicyEngine {
             };
             groups.push(PersistedGroupState {
                 name: group.name.clone(),
+                history_fingerprint: history.group(&group.name),
                 kind: group.kind.as_str().into(),
                 last_eval_unix_ms: state
                     .last_eval

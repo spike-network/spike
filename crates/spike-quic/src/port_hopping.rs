@@ -83,12 +83,10 @@ impl PortHoppingConfig {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn ports(&self) -> &[u16] {
         &self.ports
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn interval(&self) -> Duration {
         self.interval
     }
