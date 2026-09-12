@@ -1,22 +1,12 @@
 [profile.ci]
 test-threads = "num-cpus"
 
-# These integration targets use process-local mutexes to protect listener
-# handoff or shared runtime state. Nextest runs each test in its own process,
-# so preserve the same exclusion with runner-level groups.
+# These integration targets launch the Spike binary after releasing reserved
+# listener ports. Nextest runs each test in its own process, so a process-local
+# mutex cannot protect that handoff from another integration target.
 [test-groups]
-control-ui = { max-threads = 1 }
-provider-refresh = { max-threads = 1 }
-runtime-boundaries = { max-threads = 1 }
+runtime-listener-handoff = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = "binary_id(spike-app::control_ui)"
-test-group = "control-ui"
-
-[[profile.default.overrides]]
-filter = "binary_id(spike-app::provider_refresh)"
-test-group = "provider-refresh"
-
-[[profile.default.overrides]]
-filter = "binary_id(spike-app::runtime_boundaries)"
-test-group = "runtime-boundaries"
+filter = "binary_id(/^spike-app::(capture_plan_cli|capture_recovery_cli|compat_cli|connection_cli|control_cors|control_tls|control_ui|control_unix|device_control|dns_cli|dns_hijack|doctor_cli|effective_cli|fake_ip_reload|group_cli|group_state|http_inspect|http_persistence|http_upgrade|interop_shadow_tls|listener_security|logging_cli|port_forwarding|provider_refresh|proxy_auth|reject_extensions|reload_cli|remote_include|rule_cli|run_precedence|runtime_boundaries|runtime_limits|spike_api|status_cli|throughput|tproxy_cli|tun_cli|unix_signals|version_cli)$/)"
+test-group = "runtime-listener-handoff"
