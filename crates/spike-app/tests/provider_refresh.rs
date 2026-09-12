@@ -793,8 +793,10 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     let started = runtime.start_refresh_task();
     assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
     let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
-    assert_eq!(started["schema_version"], 2);
+    assert_eq!(started["schema_version"], 3);
     assert_eq!(started["status"], "running");
+    let task_namespace = started["task_namespace"].as_str().unwrap().to_owned();
+    assert!(!task_namespace.is_empty());
     assert_eq!(started["provider_results"].as_array().unwrap().len(), 2);
     assert!(
         started["provider_results"]
@@ -816,6 +818,7 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(completed["completed_at_unix_ms"].as_u64().unwrap() > 0);
+    assert_eq!(completed["task_namespace"], task_namespace);
     assert!(completed["revision"].as_u64().unwrap() > initial_revision);
     assert!(
         completed["provider_results"]
@@ -848,6 +851,7 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
         std::thread::sleep(Duration::from_millis(25));
     };
     let results = failed["provider_results"].as_array().unwrap();
+    assert_eq!(failed["task_namespace"], task_namespace);
     assert!(results.iter().any(|result| {
         result["provider_id"]
             .as_str()
@@ -863,6 +867,20 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
             .is_some_and(|id| id.starts_with("ruleset-"))
             && result["status"] == "skipped"
     }));
+
+    runtime.restart();
+    server.serve_policy("Node-C");
+    let restarted: Value = serde_json::from_str(
+        &runtime
+            .start_refresh_task()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restarted["id"], task_id);
+    assert_ne!(restarted["task_namespace"], task_namespace);
 }
 
 #[test]

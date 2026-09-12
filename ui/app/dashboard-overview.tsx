@@ -560,11 +560,32 @@ function ExternalResourcesDialog({
   const [notReadyOnly, setNotReadyOnly] = useState(false);
   const [rowBusy, setRowBusy] = useState("");
   const taskStorageKey = `spike.eui.provider-refresh-task:${connection.baseUrl}`;
-  const [taskId, setTaskId] = useState<number | null>(() => {
+  const [taskReference, setTaskReference] = useState<Pick<
+    ControlProviderRefreshTask,
+    "id" | "task_namespace"
+  > | null>(() => {
     try {
-      const value = Number(window.localStorage.getItem(taskStorageKey));
-      return Number.isSafeInteger(value) && value > 0 ? value : null;
+      const value = JSON.parse(window.localStorage.getItem(taskStorageKey) ?? "null") as {
+        id?: unknown;
+        task_namespace?: unknown;
+      } | null;
+      if (
+        value &&
+        Number.isSafeInteger(value.id) &&
+        Number(value.id) > 0 &&
+        typeof value.task_namespace === "string" &&
+        value.task_namespace.length > 0
+      ) {
+        return { id: Number(value.id), task_namespace: value.task_namespace };
+      }
+      window.localStorage.removeItem(taskStorageKey);
+      return null;
     } catch {
+      try {
+        window.localStorage.removeItem(taskStorageKey);
+      } catch {
+        // Storage can be unavailable; start without a persisted reference.
+      }
       return null;
     }
   });
@@ -596,7 +617,7 @@ function ExternalResourcesDialog({
   }, [loadProviders]);
 
   useEffect(() => {
-    if (taskId == null) return;
+    if (taskReference == null) return;
     let cancelled = false;
     let timer = 0;
     let failures = 0;
@@ -607,16 +628,26 @@ function ExternalResourcesDialog({
       } catch {
         // Storage can be unavailable; in-page task tracking still works.
       }
-      setTaskId(null);
+      setTaskReference(null);
     };
     const pollTask = async () => {
       try {
         const next = await apiFetch<ControlProviderRefreshTask>(
           connection,
-          `/spike/provider-refreshes/${taskId}`,
+          `/spike/provider-refreshes/${taskReference.id}`,
           { signal: controller.signal },
         );
         if (cancelled) return;
+        if (next.task_namespace !== taskReference.task_namespace) {
+          forgetTask();
+          setTask(null);
+          setRefreshing(false);
+          setTaskError(
+            "Core restarted before the refresh outcome was known. Check provider status.",
+          );
+          await loadProviders();
+          return;
+        }
         failures = 0;
         setTaskError("");
         setTask(next);
@@ -649,10 +680,10 @@ function ExternalResourcesDialog({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [connection, loadProviders, taskId, taskStorageKey, retry]);
+  }, [connection, loadProviders, taskReference, taskStorageKey, retry]);
 
   useEffect(() => {
-    if (taskId != null || !refreshing) return;
+    if (taskReference != null || !refreshing) return;
     let cancelled = false;
     let timer = 0;
     const synchronize = async () => {
@@ -664,7 +695,7 @@ function ExternalResourcesDialog({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [loadProviders, refreshing, taskId]);
+  }, [loadProviders, refreshing, taskReference]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -684,12 +715,18 @@ function ExternalResourcesDialog({
     try {
       const started = await onRefresh(id);
       if (!started) return;
+      if (!started.task_namespace) {
+        setTaskError("Core returned a refresh task without process identity.");
+        await loadProviders();
+        return;
+      }
       setTaskError("");
       setTask(started);
-      setTaskId(started.id);
+      const reference = { id: started.id, task_namespace: started.task_namespace };
+      setTaskReference(reference);
       setRefreshing(true);
       try {
-        window.localStorage.setItem(taskStorageKey, String(started.id));
+        window.localStorage.setItem(taskStorageKey, JSON.stringify(reference));
       } catch {
         // The accepted task remains tracked until this dialog is closed.
       }
@@ -700,7 +737,7 @@ function ExternalResourcesDialog({
 
   const refreshingAll =
     busy === "refresh-providers" ||
-    taskId != null ||
+    taskReference != null ||
     refreshing ||
     task?.status === "running" ||
     rowBusy === "*";
@@ -736,7 +773,7 @@ function ExternalResourcesDialog({
                 type="button"
                 className="button secondary small"
                 onClick={() => {
-                  if (taskId != null) setRetry((value) => value + 1);
+                  if (taskReference != null) setRetry((value) => value + 1);
                   else void loadProviders();
                 }}
               >

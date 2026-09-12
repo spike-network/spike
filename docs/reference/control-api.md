@@ -121,6 +121,15 @@ completion of an in-flight request solely from equality of module inventory.
 
 ## Provider refresh transactions
 
+`features.provider_refresh_tasks = 3` identifies each asynchronous refresh by
+the pair `(task_namespace, id)`. `POST /spike/provider-refreshes` and
+`GET /spike/provider-refreshes/{id}` return `schema_version = 3` and the current
+process namespace. The namespace is stable across Profile reloads and changes on
+daemon restart. A client that persists a task reference must compare both fields;
+an equal numeric ID from a different namespace is unrelated work. On namespace
+change, report the old outcome as unknown and reread provider inventory. Do not
+replay the refresh automatically.
+
 Both full and single-provider refreshes stage remote resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, provider parse, dependent
 snapshot validation, or listener activation keeps the previous runtime and its

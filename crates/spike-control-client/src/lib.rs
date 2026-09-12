@@ -1046,6 +1046,7 @@ fn validate_provider_refresh_task(
     };
     if task.schema_version != CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION
         || task.id == 0
+        || task.task_namespace.is_empty()
         || task.started_at_unix_ms == 0
         || !valid_provider_results
         || !valid_status
@@ -1914,6 +1915,27 @@ mod tests {
         assert!(validate_device_name("contains\nnewline").is_err());
         assert!(validate_device_name(&"a".repeat(128)).is_ok());
         assert!(validate_device_name(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn rejects_provider_refresh_task_without_process_identity() {
+        let task = ControlProviderRefreshTask {
+            schema_version: CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
+            id: 1,
+            task_namespace: String::new(),
+            status: ControlProviderRefreshTaskStatus::Running,
+            provider_id: None,
+            started_at_unix_ms: 1,
+            completed_at_unix_ms: None,
+            revision: None,
+            error: None,
+            provider_results: Vec::new(),
+        };
+
+        assert!(matches!(
+            validate_provider_refresh_task(&task),
+            Err(ControlClientError::InvalidReload(_))
+        ));
     }
 
     #[test]

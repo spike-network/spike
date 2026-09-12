@@ -1498,6 +1498,7 @@ impl ControlPlane {
         let task = crate::runtime::ControlProviderRefreshTask {
             schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
             id,
+            task_namespace: self.events.namespace().to_owned(),
             status: crate::runtime::ControlProviderRefreshTaskStatus::Running,
             provider_id: provider_id.clone(),
             started_at_unix_ms: unix_time_millis(),

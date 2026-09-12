@@ -318,6 +318,7 @@ export interface ControlProviderRefreshItem {
 export interface ControlProviderRefreshTask {
   schema_version: number;
   id: number;
+  task_namespace: string;
   status: ControlProviderRefreshTaskStatus;
   provider_id?: string;
   started_at_unix_ms: number;

@@ -29,6 +29,7 @@ try {
   let eventsEnabled = false;
   let heldEvents;
   let taskId = 0;
+  let providerTaskNamespace = "provider-process-1";
   let taskRunning = false;
   let taskReads = 0;
   let taskResponses = [];
@@ -153,8 +154,9 @@ try {
       taskId += 1;
       taskRunning = true;
       await reply(route, {
-        schema_version: 1,
+        schema_version: 3,
         id: taskId,
+        task_namespace: providerTaskNamespace,
         status: "running",
         started_at_unix_ms: 1,
       });
@@ -167,11 +169,15 @@ try {
       else if (typeof result === "number")
         await reply(route, { error: "fixture query failure" }, result);
       else {
-        taskRunning = result === "running";
+        const status = typeof result === "object" ? result.status : result;
+        const namespace =
+          typeof result === "object" ? result.task_namespace : providerTaskNamespace;
+        taskRunning = status === "running";
         await reply(route, {
-          schema_version: 1,
+          schema_version: 3,
           id: taskId,
-          status: result,
+          task_namespace: namespace,
+          status,
           started_at_unix_ms: 1,
         });
       }
@@ -274,7 +280,10 @@ try {
     page.evaluate(() =>
       localStorage.getItem("spike.eui.provider-refresh-task:http://b.example.test"),
     );
-  assert.equal(await storedTask(), "1");
+  assert.deepEqual(JSON.parse(await storedTask()), {
+    id: 1,
+    task_namespace: providerTaskNamespace,
+  });
   assert.equal(
     await dialog.getByRole("button", { name: "Updating…", exact: true }).isEnabled(),
     false,
@@ -294,7 +303,10 @@ try {
     [7, 6401],
   ]) {
     await dialog.getByRole("button", { name: "Check status", exact: true }).waitFor();
-    assert.equal(await storedTask(), "2");
+    assert.deepEqual(JSON.parse(await storedTask()), {
+      id: 2,
+      task_namespace: providerTaskNamespace,
+    });
     await page.waitForTimeout(30);
     await page.clock.fastForward(delay);
     await until(() => taskReads === expectedReads);
@@ -322,6 +334,18 @@ try {
   await dialog.getByRole("button", { name: "Update all", exact: true }).click();
   await dialog.getByText("Provider refresh failed", { exact: true }).waitFor();
   assert.equal(await storedTask(), null);
+
+  taskResponses = [{ status: "running", task_namespace: "provider-process-2" }];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await dialog
+    .getByText("Core restarted before the refresh outcome was known. Check provider status.", {
+      exact: true,
+    })
+    .waitFor();
+  assert.equal(await storedTask(), null);
+  taskRunning = false;
+  await page.clock.fastForward(1501);
+  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
   assert.equal(
     await dialog.getByRole("button", { name: "Update all", exact: true }).isEnabled(),
     true,

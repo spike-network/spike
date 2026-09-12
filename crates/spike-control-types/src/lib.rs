@@ -102,7 +102,7 @@ pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_LOG_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
-pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 3;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
@@ -131,7 +131,7 @@ impl ControlApiInfo {
                 ("runtime_precondition".into(), 1),
                 ("connection_decision_trace".into(), 1),
                 ("group_test_tasks".into(), 1),
-                ("provider_refresh_tasks".into(), 2),
+                ("provider_refresh_tasks".into(), 3),
                 ("module_update_tasks".into(), 1),
                 ("reload_preview".into(), 1),
                 ("operational_event_metadata".into(), 1),
@@ -438,6 +438,7 @@ pub struct ControlProviderRefreshItem {
 pub struct ControlProviderRefreshTask {
     pub schema_version: u32,
     pub id: u64,
+    pub task_namespace: String,
     pub status: ControlProviderRefreshTaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
