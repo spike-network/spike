@@ -229,6 +229,18 @@ pub async fn run_with_dashboard_assets(
     opts.limits.validate()?;
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
+    let mut shutdown_signals = ShutdownSignals::new()?;
+    #[cfg(unix)]
+    let reload_signal = {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::hangup()) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                warn_signal(error);
+                None
+            }
+        }
+    };
     let listener_security = ListenerSecurityConfig::new(
         ListenerOverrides {
             host: opts.listen.clone(),
@@ -644,13 +656,9 @@ pub async fn run_with_dashboard_assets(
         tokio::spawn(async move {
             #[cfg(unix)]
             {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut hup = match signal(SignalKind::hangup()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn_signal(e);
-                        return;
-                    }
+                let mut hup = match reload_signal {
+                    Some(signal) => signal,
+                    None => return,
                 };
                 loop {
                     hup.recv().await;
@@ -771,7 +779,6 @@ pub async fn run_with_dashboard_assets(
     drop(tproxy_accepted_tx);
 
     let mut connection_tasks = JoinSet::new();
-    let mut shutdown_signals = ShutdownSignals::new()?;
     readiness.mark_serving();
     if let Err(error) = systemd.ready() {
         warn!(%error, "failed to notify systemd that the runtime is ready");
