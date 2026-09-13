@@ -39,6 +39,7 @@ try {
   let groupReads = 0;
   let logSequence = 100000;
   let logMessage = "old-process-log";
+  let silentLogStream = false;
   const streamRequests = [];
   const logEntry = () => ({
     event_namespace: bootNamespace,
@@ -124,7 +125,11 @@ try {
       const namespace = url.searchParams.get("namespace");
       const reset = (namespace && namespace !== bootNamespace) || after > logSequence;
       let body = `event: stream\ndata: ${JSON.stringify({ event_namespace: bootNamespace, reset, resume_after: reset ? 0 : after })}\n\n`;
-      if (url.pathname === "/spike/logs/stream" && (reset || logSequence > after)) {
+      if (
+        !silentLogStream &&
+        url.pathname === "/spike/logs/stream" &&
+        (reset || logSequence > after)
+      ) {
         body += `event: log\nid: ${logSequence}\ndata: ${JSON.stringify(logEntry())}\n\n`;
       }
       await route.fulfill({
@@ -369,6 +374,15 @@ try {
     assert.equal(await page.locator(".log-line").count(), 1);
   }
   assert.ok(streamRequests.some((url) => url.searchParams.get("namespace") === "boot-a"));
+  silentLogStream = true;
+  logSequence += 1;
+  logMessage = "log-without-stream-delivery";
+  await page.clock.fastForward(3100);
+  await page.getByText(logMessage, { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Clear view", exact: true }).click();
+  await page.clock.fastForward(3100);
+  assert.equal(await page.locator(".log-line").count(), 0);
+  silentLogStream = false;
   const destinations = [
     ["config", "Profile and modules"],
     ["connections", "Connections"],

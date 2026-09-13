@@ -557,14 +557,29 @@ export function Dashboard() {
     if (!ticket) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, ticket.signal]);
-    let fallbackTimer: number | undefined;
+    let syncing = true;
+    const syncLogs = async () => {
+      if (signal.aborted || document.hidden || syncing) return;
+      syncing = true;
+      try {
+        await loadLogs(true);
+      } finally {
+        syncing = false;
+      }
+    };
+    const onVisible = () => {
+      if (!document.hidden) void syncLogs();
+    };
+    const fallbackTimer = window.setInterval(() => void syncLogs(), 3000);
+    document.addEventListener("visibilitychange", onVisible);
     const initial = window.setTimeout(() => {
       void (async () => {
         const snapshot = await loadLogs();
-        if (!snapshot || signal.aborted) return;
+        syncing = false;
+        if (signal.aborted) return;
+        if (!snapshot) setLogStreamState("reconnecting");
         if (!overview?.capabilities.runtime_log_stream) {
           setLogStreamState("fallback");
-          fallbackTimer = window.setInterval(() => void loadLogs(), 3000);
           return;
         }
 
@@ -620,7 +635,8 @@ export function Dashboard() {
     }, 0);
     return () => {
       window.clearTimeout(initial);
-      if (fallbackTimer !== undefined) window.clearInterval(fallbackTimer);
+      window.clearInterval(fallbackTimer);
+      document.removeEventListener("visibilitychange", onVisible);
       controller.abort();
     };
   }, [
