@@ -52,6 +52,86 @@ fn addr(a: u8, port: u16) -> SocketAddr {
 }
 
 #[tokio::test]
+async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
+    let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let engine = engine_from_profile(&format!(
+        "[Proxy]\nProxy = ss, 127.0.0.1, {port}, encrypt-method=none, password=mock-secret, udp-relay=true\n"
+    ));
+    let log = ConnectionLog::new(16);
+    let open = || async {
+        let resolved = engine
+            .resolve_udp_leaf("Proxy", "example.test")
+            .await
+            .unwrap();
+        let (send, recv) = mpsc::channel(8);
+        let handle = open_udp_session(
+            UdpReplySink::Channel(send),
+            UdpSessionLog {
+                peer: "127.0.0.1:1000".into(),
+                host: "example.test".into(),
+                port: 443,
+                kind: "socks5-udp",
+                process: None,
+                client: None,
+            },
+            UdpSessionRoute {
+                engine: Arc::clone(&engine),
+                resolver: DnsResolver::new(crate::runtime::dns::DnsConfig::default()),
+                policy: "Proxy".into(),
+                group: "Proxy".into(),
+                rule: "FINAL".into(),
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: None,
+                smart_target_host: "example.test".into(),
+                group_choices: resolved.group_choices,
+                dns: crate::runtime::ControlConnectionDnsDecision {
+                    mode: "remote".into(),
+                    addresses: vec![],
+                },
+                pre_matching: false,
+            },
+            Arc::clone(&log),
+            Duration::from_secs(30),
+            engine.dial_options(),
+            None,
+        )
+        .await
+        .unwrap();
+        (handle, recv)
+    };
+    let (old, mut old_replies) = open().await;
+    let cutoff = log.sleep_connection_cutoff();
+    let (new, mut new_replies) = open().await;
+    assert_eq!(log.cancel_before_system_wake(cutoff).await, 1);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !old.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        assert!(old_replies.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+    assert!(old.suppress_smart_failure.load(Ordering::Acquire));
+    new.try_send("example.test".into(), 443, b"hello".to_vec())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut packet = [0; 1024];
+        let (size, peer) = server.recv_from(&mut packet).await.unwrap();
+        server.send_to(&packet[..size], peer).await.unwrap();
+        let (_, _, reply) = new_replies.recv().await.unwrap();
+        assert_eq!(reply, b"hello");
+    })
+    .await
+    .unwrap();
+    old.shutdown().await;
+    new.shutdown().await;
+    assert_eq!(log.metrics().await.live, 0);
+    assert_eq!(log.metrics().await.failed_total, 0);
+}
+
+#[tokio::test]
 async fn vmess_udp_receives_replies_without_another_outbound_datagram() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

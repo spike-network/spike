@@ -570,4 +570,51 @@ mod tests {
         assert_eq!(connects.load(Ordering::Relaxed), 1);
         drop(second);
     }
+
+    #[tokio::test]
+    async fn system_wake_scope_isolates_late_old_insertions_and_new_sessions() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let prefix = format!("wake-test-{}:", rand::random::<u64>());
+        let old = format!("{prefix}wake=0:policy");
+        let new = format!("{prefix}wake=1:policy");
+        let dial = |scope: String| {
+            let connects = Arc::clone(&connects);
+            async move {
+                dial_anytls_over_reused(
+                    scope,
+                    "proxy.example.test",
+                    443,
+                    "mock-secret",
+                    None,
+                    true,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    "example.test",
+                    443,
+                    Duration::from_secs(1),
+                    move || async move {
+                        connects.fetch_add(1, Ordering::Relaxed);
+                        let (client, server) = tokio::io::duplex(4096);
+                        tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(server));
+                        Ok(AnyStream::new(client))
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let first = dial(old.clone()).await;
+        let fresh = dial(new.clone()).await;
+        clear_reused_transport_scopes(&format!("{prefix}wake=0:"));
+        let fresh_second = dial(new.clone()).await;
+        assert_eq!(connects.load(Ordering::Relaxed), 2);
+        // A dial started before retirement may insert into the old key late.
+        let late_old = dial(old).await;
+        let fresh_third = dial(new).await;
+        assert_eq!(connects.load(Ordering::Relaxed), 3);
+        drop((first, fresh, fresh_second, late_old, fresh_third));
+        clear_reused_transport_scopes(&prefix);
+    }
 }

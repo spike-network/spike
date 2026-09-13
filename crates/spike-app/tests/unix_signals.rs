@@ -145,6 +145,23 @@ fn wait_for_listener_to_close(port: u16) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_power_listener_registers_and_shutdown_releases_its_thread() {
+    let port = reserve_port();
+    let mut runtime = start_runtime(port, &["--wifi-access=false"]);
+    wait_for_listener(&mut runtime, port);
+    send_signal(&runtime.child, "TERM");
+    assert!(wait_for_exit(&mut runtime.child).success());
+    let logs = runtime.read_logs();
+    assert!(
+        logs.contains("macOS system sleep/wake listener started"),
+        "{logs}"
+    );
+    assert!(!logs.contains("power listener exited"), "{logs}");
+    wait_for_listener_to_close(port);
+}
+
 fn open_connect_tunnel(proxy_port: u16, target_port: u16) -> TcpStream {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).unwrap();
     stream

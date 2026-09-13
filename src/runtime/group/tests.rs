@@ -3361,6 +3361,32 @@ async fn network_change_invalidates_automatic_state_but_keeps_manual_selection()
 }
 
 #[tokio::test]
+async fn system_wake_keeps_manual_overrides_and_retires_only_old_transport_prefix() {
+    let engine = engine_from_profile(
+        "[Proxy Group]\nChosen = select, DIRECT, REJECT\nAuto = url-test, DIRECT, REJECT\n",
+    );
+    engine.select_member("Chosen", "REJECT").await.unwrap();
+    engine.select_member("Auto", "REJECT").await.unwrap();
+    engine.mark_alive("Auto", "DIRECT", Some(20)).await;
+    let scope = engine.reusable_transport_scope("DIRECT", None);
+    let epoch = crate::runtime::network_change::transport_wake_epoch();
+    assert!(scope.starts_with(&format!("{:p}:wake={epoch}:", Arc::as_ptr(&engine))));
+    engine.clear_retired_wake_transports(epoch.wrapping_sub(1));
+    engine.invalidate_after_system_wake().await;
+    assert_eq!(engine.reusable_transport_scope("DIRECT", None), scope);
+    let state = engine.state.read().await;
+    assert_eq!(
+        state.selected.get("Chosen").map(String::as_str),
+        Some("REJECT")
+    );
+    assert_eq!(
+        state.selected.get("Auto").map(String::as_str),
+        Some("REJECT")
+    );
+    assert!(state.health.is_empty());
+}
+
+#[tokio::test]
 async fn group_probe_honors_underlying_proxy() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();

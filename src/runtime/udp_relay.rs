@@ -737,6 +737,7 @@ pub(crate) async fn open_udp_session(
         return Err(crate::runtime::reject::RejectError::new(*reject).into());
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
+    let wake_epoch = crate::runtime::network_change::transport_wake_epoch();
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,
@@ -765,6 +766,13 @@ pub(crate) async fn open_udp_session(
         .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
     let cid = connection.id();
+    // Register before checking the epoch: a wake after this check is covered
+    // by the connection cutoff, and a wake during dial/admission is caught here.
+    if wake_epoch != crate::runtime::network_change::transport_wake_epoch() {
+        suppress_smart_failure.store(true, Ordering::Release);
+        conn_log.cancel_for_system_wake(cid).await;
+        bail!(crate::runtime::stats::CONNECTION_SYSTEM_WAKE_ERROR);
+    }
     conn_log.set_process_metadata(cid, log.process).await;
     conn_log.set_client_metadata(cid, log.client).await;
     let mut policy_chain = vec![policy.clone()];
@@ -813,6 +821,7 @@ pub(crate) async fn open_udp_session(
     connection.delegate_drop_cleanup();
     let task_conn_log = Arc::clone(&conn_log);
     let activity = connection.activity_marker();
+    let task_suppress_smart_failure = Arc::clone(&suppress_smart_failure);
     let span = tracing::error_span!(
         "data_plane",
         connection = cid,
@@ -855,6 +864,9 @@ pub(crate) async fn open_udp_session(
                 Ok(())
             };
             let result = connection.run(operation).await;
+            if connection.system_wake_requested() {
+                task_suppress_smart_failure.store(true, Ordering::Release);
+            }
             let outcome = UdpSessionOutcome {
                 ok: result.is_ok(),
                 error: result.err().as_ref().map(format_error_chain),

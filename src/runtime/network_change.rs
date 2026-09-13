@@ -3,6 +3,23 @@
 use crate::runtime::control::ControlPlane;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+mod power;
+
+#[cfg(target_os = "macos")]
+static TRANSPORT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn transport_wake_epoch() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        TRANSPORT_WAKE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashSet;
 
@@ -505,6 +522,22 @@ fn default_interface_indices() -> HashSet<u32> {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
+    let routes = async {
+        if let Err(error) = run_macos_routes(Arc::clone(&plane)).await {
+            tracing::error!(%error, "macOS route listener exited");
+        }
+    };
+    let power = async {
+        if let Err(error) = power::run(Arc::clone(&plane)).await {
+            tracing::error!(%error, "macOS power listener exited; wake recovery unavailable");
+        }
+    };
+    tokio::join!(routes, power);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

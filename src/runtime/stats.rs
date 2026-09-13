@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
 
+#[cfg(test)]
+mod wake_tests;
+
 pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
     5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
 ];
@@ -294,6 +297,7 @@ pub(crate) const CONNECTION_KILLED_ERROR: &str = "connection killed by control A
 pub(crate) const CONNECTION_POLICY_CHANGED_ERROR: &str =
     "connection killed because its policy route changed";
 pub(crate) const CONNECTION_SHUTDOWN_ERROR: &str = "connection closed during shutdown";
+pub(crate) const CONNECTION_SYSTEM_WAKE_ERROR: &str = "connection closed after system wake";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ConnectionCancellation {
@@ -302,6 +306,7 @@ enum ConnectionCancellation {
     Control,
     PolicyChanged,
     Shutdown,
+    SystemWake,
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +415,10 @@ impl TrackedConnection {
         *self.cancellation.borrow() != ConnectionCancellation::None
     }
 
+    pub(crate) fn system_wake_requested(&self) -> bool {
+        *self.cancellation.borrow() == ConnectionCancellation::SystemWake
+    }
+
     pub(crate) fn activity_marker(&self) -> ConnectionActivityMarker {
         self.activity.clone()
     }
@@ -431,6 +440,7 @@ impl TrackedConnection {
                         bail!(CONNECTION_POLICY_CHANGED_ERROR)
                     }
                     ConnectionCancellation::Shutdown => bail!(CONNECTION_SHUTDOWN_ERROR),
+                    ConnectionCancellation::SystemWake => bail!(CONNECTION_SYSTEM_WAKE_ERROR),
                     ConnectionCancellation::None => unreachable!("cancellation wait returned none"),
                 }
             }
@@ -525,6 +535,28 @@ struct LiveConnectionSnapshot {
     download_bytes: u64,
 }
 
+fn cancel_after_system_wake(connection: &mut LiveConn) -> bool {
+    let leaf = connection
+        .resolved_route
+        .as_ref()
+        .map_or(connection.view.policy.as_str(), |route| route.node.as_str());
+    let local = connection.dial_host.eq_ignore_ascii_case("localhost")
+        || connection
+            .dial_host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if (leaf.eq_ignore_ascii_case("DIRECT") && local)
+        || connection.cancellation_reason != ConnectionCancellation::None
+    {
+        return false;
+    }
+    connection.cancellation_reason = ConnectionCancellation::SystemWake;
+    connection
+        .cancellation
+        .send_replace(ConnectionCancellation::SystemWake);
+    true
+}
+
 impl LiveConnectionSnapshot {
     fn materialize(self) -> ControlConnection {
         let mut record = (*self.view).clone();
@@ -538,6 +570,7 @@ impl LiveConnectionSnapshot {
 
 #[derive(Debug, Default)]
 struct ConnectionState {
+    wake_cutoff: u64,
     sequence: u64,
     live: HashMap<u64, LiveConn>,
     recent: VecDeque<Arc<ControlConnection>>,
@@ -680,6 +713,12 @@ impl ConnectionLog {
             },
         );
         state.started_total = state.started_total.saturating_add(1);
+        // A start may have reserved its ID before sleep but waited for this lock
+        // until after wake cleanup. Apply the same cutoff to late admission.
+        if id < state.wake_cutoff {
+            let connection = state.live.get_mut(&id).expect("just inserted connection");
+            cancel_after_system_wake(connection);
+        }
         state.sequence = state.sequence.saturating_add(1);
         drop(state);
         if let Some(events) = &self.events {
@@ -793,6 +832,7 @@ impl ConnectionLog {
                     Some(CONNECTION_SHUTDOWN_ERROR.to_string()),
                     Some("shutdown".to_string()),
                 ),
+                ConnectionCancellation::SystemWake => (true, None, Some("system_wake".to_string())),
             };
             let idle_timeout = end_reason.as_deref() == Some("idle_timeout");
             let mut record = Arc::unwrap_or_clone(connection.view);
@@ -902,8 +942,36 @@ impl ConnectionLog {
             .await
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn sleep_connection_cutoff(&self) -> u64 {
+        self.next_id.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
+        let mut state = self.state.write().await;
+        state.wake_cutoff = state.wake_cutoff.max(cutoff);
+        let mut cancelled = 0;
+        for connection in state
+            .live
+            .values_mut()
+            .filter(|connection| connection.id < cutoff)
+        {
+            cancelled += usize::from(cancel_after_system_wake(connection));
+        }
+        if cancelled > 0 {
+            state.sequence = state.sequence.saturating_add(1);
+        }
+        cancelled
+    }
+
     pub(crate) async fn kill_for_policy_change(&self, id: u64) -> KillConnectionStatus {
         self.request_cancellation(id, ConnectionCancellation::PolicyChanged)
+            .await
+    }
+
+    pub(crate) async fn cancel_for_system_wake(&self, id: u64) -> KillConnectionStatus {
+        self.request_cancellation(id, ConnectionCancellation::SystemWake)
             .await
     }
 
@@ -926,6 +994,7 @@ impl ConnectionLog {
                     ConnectionCancellation::Control => "control",
                     ConnectionCancellation::PolicyChanged => "policy_changed",
                     ConnectionCancellation::Shutdown => "shutdown",
+                    ConnectionCancellation::SystemWake => "system_wake",
                     ConnectionCancellation::None => "none",
                 };
                 events.publish(

@@ -73,6 +73,24 @@ impl ControlPlane {
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) async fn handle_network_change(&self, source: &str) {
+        self.handle_network_change_inner(source, false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn handle_system_wake(&self, cancelled: usize, cutoff: u64, epoch: u64) {
+        self.events.publish(
+            "network.system-wake",
+            serde_json::json!({
+                "cancelled_connections": cancelled,
+                "connection_cutoff": cutoff,
+                "transport_epoch": epoch,
+            }),
+        );
+        self.handle_network_change_inner("system-wake", true).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         #[cfg(target_os = "macos")]
         let capture_refresh = match self.refresh_capture_network().await {
             Ok(refresh) => refresh,
@@ -83,7 +101,11 @@ impl ControlPlane {
         };
         let snap = self.state.load_full();
         let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
-        snap.engine.invalidate_network_state().await;
+        if system_wake {
+            snap.engine.invalidate_after_system_wake().await;
+        } else {
+            snap.engine.invalidate_network_state().await;
+        }
         snap.client_metadata.invalidate();
         let changed_at = unix_time_millis();
         let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;

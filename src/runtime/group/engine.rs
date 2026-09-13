@@ -989,18 +989,27 @@ impl PolicyEngine {
         clear_wireguard: bool,
     ) {
         let prefix = format!("{:p}:", self);
-        crate::runtime::outbound::anytls::clear_reused_transport_scopes(&prefix);
-        crate::runtime::outbound::h2_connect::clear_session_scopes(&prefix);
-        crate::runtime::outbound::snell::v6::reuse::clear_scope(&prefix);
-        crate::runtime::outbound::hysteria2::clear_session_scopes(&prefix);
-        crate::runtime::outbound::tuic::clear_session_scopes(&prefix);
-        crate::runtime::outbound::h3_connect::clear_session_scopes(&prefix);
-        crate::runtime::outbound::ssh::clear_session_scopes(&prefix);
+        self.clear_transport_scope_prefix(&prefix, clear_wireguard);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn clear_retired_wake_transports(&self, epoch: u64) {
+        self.clear_transport_scope_prefix(&format!("{:p}:wake={epoch}:", self), true);
+    }
+
+    fn clear_transport_scope_prefix(&self, prefix: &str, clear_wireguard: bool) {
+        crate::runtime::outbound::anytls::clear_reused_transport_scopes(prefix);
+        crate::runtime::outbound::h2_connect::clear_session_scopes(prefix);
+        crate::runtime::outbound::snell::v6::reuse::clear_scope(prefix);
+        crate::runtime::outbound::hysteria2::clear_session_scopes(prefix);
+        crate::runtime::outbound::tuic::clear_session_scopes(prefix);
+        crate::runtime::outbound::h3_connect::clear_session_scopes(prefix);
+        crate::runtime::outbound::ssh::clear_session_scopes(prefix);
         if clear_wireguard {
-            crate::runtime::outbound::wireguard::clear_session_scopes(&prefix);
+            crate::runtime::outbound::wireguard::clear_session_scopes(prefix);
         }
-        crate::runtime::outbound::tailscale::clear_session_scopes(&prefix);
-        crate::runtime::outbound::external::clear_process_scopes(&prefix);
+        crate::runtime::outbound::tailscale::clear_session_scopes(prefix);
+        crate::runtime::outbound::external::clear_process_scopes(prefix);
     }
 
     pub(in crate::runtime::group) fn clear_policy_scoped_sessions(&self) {
@@ -1011,6 +1020,16 @@ impl PolicyEngine {
     /// network path while preserving explicit operator selections.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) async fn invalidate_network_state(&self) {
+        self.invalidate_network_state_inner(true).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub(crate) async fn invalidate_after_system_wake(&self) {
+        self.invalidate_network_state_inner(false).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    async fn invalidate_network_state_inner(&self, clear_transports: bool) {
         let _finalization = self.probe_finalization_gate.write().await;
         let automatic_groups = self
             .table
@@ -1063,7 +1082,9 @@ impl PolicyEngine {
             self.bump_policy_generation(&group);
         }
         self.mark_group_runtime_dirty();
-        self.clear_policy_scoped_sessions_with_wireguard(false);
+        if clear_transports {
+            self.clear_policy_scoped_sessions_with_wireguard(false);
+        }
     }
 
     pub(in crate::runtime::group) fn bump_policy_generation(&self, group: &str) {
@@ -1263,8 +1284,9 @@ impl PolicyEngine {
             .unwrap_or(0);
         let underlying = underlying.as_deref().unwrap_or("direct");
         format!(
-            "{:p}:p={}:{}@{policy_generation}:u={}:{}@{underlying_generation}",
+            "{:p}:wake={}:p={}:{}@{policy_generation}:u={}:{}@{underlying_generation}",
             Arc::as_ptr(self),
+            crate::runtime::network_change::transport_wake_epoch(),
             policy.len(),
             policy,
             underlying.len(),

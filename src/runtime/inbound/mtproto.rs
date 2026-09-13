@@ -1493,7 +1493,7 @@ pub async fn handle_connection(
     // A DC that closes or fails before returning its first byte is unhealthy.
     // Client-side resets, cancellation, and errors after useful data do not
     // identify an endpoint failure and must not perturb the next selection.
-    if remote_health.failed_before_data() && !rejected {
+    if remote_health.failed_before_data() && !rejected && !killed {
         runtime.mark_endpoint_failed(signed_dc, target);
     }
 

@@ -43,6 +43,17 @@
 
 `--proxy-auth USERNAME:PASSWORD` 同时覆盖所有数据 listener（含 Wi-Fi/LAN），但认证本身不加密明文 HTTP/SOCKS5 链路，且 CLI 参数可能出现在 shell history / 进程参数中；应配合受控主机、可信网络或外层安全隧道使用。
 
+## macOS 休眠恢复
+
+macOS 使用独立的 IOKit 系统休眠/唤醒通知，不依赖默认路由指纹发生变化。每个实际休眠周期只处理一次唤醒；显示器亮屏本身不触发连接清理。
+
+- 休眠前已登记的非本机直连 TCP/UDP 转发连接会主动取消，让客户端重连；明确为 `DIRECT` 的 loopback/localhost 连接保留。Control API 不在数据面连接表中，不参与清理。
+- 休眠和唤醒通知推进复用会话代际。唤醒清理只移除旧代际，不清理新代际；旧拨号迟到写入缓存也不会被新代际复用。缓存仍受各协议既有容量上限约束。
+- 保留手动选组及自动组 override，刷新 DNS、网络相关缓存和自动组健康状态；不主动发起全组测速。主动关闭记录为 `end_reason=system_wake`，不计为连接失败。
+- 网络尚未可用时，新的拨号仍可能失败，需要客户端重试。这不是应用恢复时延保证，也不改变 MTProto 的地址族配置或路由规则。
+
+现有回归覆盖通知去重、连接取消及并发隔离、AnyTLS 复用代际和手动选择保留；不替代真实合盖、dark wake、Wi-Fi 重连及各协议跨休眠互操作验证。监听注册失败会明确记录错误，路由变化监听仍独立运行。通知接入依据 [Apple IOKit 休眠/唤醒通知说明](https://developer.apple.com/library/archive/qa/qa1340/_index.html)。
+
 ## TCP 出站
 
 <!-- capability-inventory:proxy:start -->
