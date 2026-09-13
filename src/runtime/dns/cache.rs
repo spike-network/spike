@@ -176,7 +176,7 @@ pub(super) struct FakeIpPool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum FakeIpFamily {
+pub(crate) enum FakeIpFamily {
     Ipv4,
     Ipv6,
 }

@@ -1,0 +1,2753 @@
+impl ControlPlane {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        conn_log: Arc<ConnectionLog>,
+        directories: crate::runtime::RuntimeDirectories,
+        stores: RuntimeStores,
+        events: Arc<RuntimeEventLog>,
+        transparent: TransparentControl,
+        readiness: Arc<RuntimeReadiness>,
+        listeners: crate::runtime::live_listeners::LiveListenerSet,
+        log_filter: tracing_subscriber::reload::Handle<
+            tracing_subscriber::EnvFilter,
+            tracing_subscriber::Registry,
+        >,
+        profile_log_reload: bool,
+    ) -> Self {
+        let current = state.load();
+        let provider_refresh = current.provider_refresh;
+        let profile_path = current.profile_path.clone();
+        let current_revision = current.revision;
+        drop(current);
+        let group_tests = GroupTestTaskManager::new(
+            Arc::clone(&events),
+            100,
+            crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
+            current_revision,
+        );
+        let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
+        let started_at = Instant::now();
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        Self {
+            state,
+            conn_log,
+            profile_path: profile_path.clone(),
+            active_profile: StdMutex::new(profile_path),
+            directories,
+            stores: ArcSwap::from_pointee(stores),
+            events,
+            group_tests,
+            throughput_tests,
+            started_at,
+            started_at_unix,
+            provider_refresh_state: ProviderRefreshState::new(provider_refresh),
+            provider_refresh_notify: tokio::sync::Notify::new(),
+            provider_refresh_lock: tokio::sync::Mutex::new(()),
+            provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
+            provider_refresh_task_ids: AtomicU64::new(0),
+            module_updates: module_tasks::ModuleUpdates::default(),
+            reload_lock: tokio::sync::Mutex::new(()),
+            outbound_lock: tokio::sync::Mutex::new(()),
+            selection_lock: tokio::sync::Mutex::new(()),
+            device_lock: tokio::sync::Mutex::new(()),
+            transparent,
+            readiness,
+            listeners: tokio::sync::Mutex::new(listeners),
+            log_filter,
+            profile_log_reload,
+            network_change_events: AtomicU64::new(0),
+            last_network_change: StdMutex::new(None),
+            script_control_plane: StdMutex::new(None),
+            managed_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(super) fn current_stores(&self) -> Arc<RuntimeStores> {
+        self.stores.load_full()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) async fn handle_network_change(&self, source: &str) {
+        #[cfg(target_os = "macos")]
+        let capture_refresh = match self.refresh_capture_network().await {
+            Ok(refresh) => refresh,
+            Err(error) => {
+                warn!(error = %error, "macOS capture path refresh failed; retaining previous physical binding");
+                None
+            }
+        };
+        let snap = self.state.load_full();
+        let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
+        snap.engine.invalidate_network_state().await;
+        snap.client_metadata.invalidate();
+        let changed_at = unix_time_millis();
+        let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;
+        *self
+            .last_network_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((changed_at, source.to_string()));
+        let event = serde_json::json!({
+            "revision": snap.revision,
+            "source": source,
+            "events_total": events_total,
+            "dns_cache_entries_removed": dns_cache_entries_removed,
+        });
+        #[cfg(target_os = "macos")]
+        let event = {
+            let mut event = event;
+            if let Some(object) = event.as_object_mut() {
+                object.insert(
+                    "capture_interface".into(),
+                    capture_refresh
+                        .as_ref()
+                        .map(|(_, next, _)| serde_json::Value::String(next.clone()))
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                object.insert(
+                    "capture_interface_changed".into(),
+                    serde_json::Value::Bool(
+                        capture_refresh
+                            .as_ref()
+                            .is_some_and(|(_, _, changed)| *changed),
+                    ),
+                );
+            }
+            event
+        };
+        self.events.publish("network.changed", event);
+        let scripts = Arc::clone(&snap.scripts);
+        tokio::spawn(async move {
+            scripts
+                .fire_event("network-changed", serde_json::json!({}))
+                .await;
+        });
+        info!(
+            source,
+            events_total, dns_cache_entries_removed, "network change invalidated runtime state"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn refresh_capture_network(&self) -> Result<Option<(String, String, bool)>> {
+        let Some(routes) = &self.transparent.routes else {
+            return Ok(None);
+        };
+        let next_name = crate::runtime::network::default_route_interface()
+            .context("detect physical interface after macOS network change")?;
+        let next_binding = crate::runtime::outbound::InterfaceBinding::new(&next_name, false, true)
+            .context("configure macOS TUN outbound interface binding")?;
+
+        let _reload_guard = self.reload_lock.lock().await;
+        let _device_guard = self.device_lock.lock().await;
+        let current_config = self
+            .transparent
+            .gateway_config()
+            .context("macOS TUN network refresh lost its gateway config")?;
+        let previous_binding = current_config
+            .outbound_interface()
+            .context("macOS TUN network refresh lost its physical binding")?;
+        let previous_name = previous_binding.name().to_string();
+        let current = self.state.load_full();
+        let gateway = current
+            .gateway
+            .as_ref()
+            .context("macOS TUN network refresh lost its gateway policy")?;
+        routes
+            .lock()
+            .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
+            .rebind(&current.profile, gateway.plan(), &next_name)
+            .context("rebind macOS TUN route plan")?;
+
+        current.engine.update_capture_interface(Some(next_binding));
+        self.transparent.gateway_config.store(Some(Arc::new(
+            current_config
+                .as_ref()
+                .clone()
+                .with_outbound_interface(Some(next_binding)),
+        )));
+        let changed = previous_binding != next_binding;
+        if changed {
+            info!(
+                previous_interface = %previous_name,
+                interface = %next_name,
+                "macOS TUN physical path rebound"
+            );
+        }
+        Ok(Some((previous_name, next_name, changed)))
+    }
+
+    pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
+        let last = self
+            .last_network_change
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        crate::runtime::ControlNetworkChange {
+            supported: cfg!(any(target_os = "linux", target_os = "macos")),
+            events_total: self.network_change_events.load(Ordering::Relaxed),
+            last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
+            last_source: last.map(|(_, source)| source),
+        }
+    }
+
+    pub(crate) async fn flush_group_runtime_state(&self) -> Result<()> {
+        let snapshot = self.state.load_full();
+        let stores = self.current_stores();
+        stores
+            .group_runtime
+            .replace(snapshot.engine.group_runtime_state().await)
+            .await
+    }
+
+    pub(crate) async fn flush_fake_ip_state(&self) -> Result<()> {
+        self.current_stores().fake_ip.flush().await
+    }
+
+    pub fn readiness(&self) -> crate::runtime::ControlReadiness {
+        let snap = self.state.load_full();
+        let runtime = self.readiness.snapshot();
+        let provider = self.provider_refresh_status();
+        readiness_report(snap.revision, runtime, &provider)
+    }
+
+    /// Active explicit proxy and TCP forwarding listeners for `/status`.
+    pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
+        let snap = self.state.load();
+        let plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&snap.profile);
+        let mut listeners: Vec<_> = plan
+            .data_addrs()
+            .into_iter()
+            .map(|(address, kind)| crate::runtime::ControlListener {
+                kind: kind.into(),
+                address: address.to_string(),
+            })
+            .collect();
+        listeners.extend(snap.port_forwarding.iter().map(|config| {
+            crate::runtime::ControlListener {
+                kind: "port-forward".into(),
+                address: config.listen.to_string(),
+            }
+        }));
+        listeners
+    }
+
+    pub fn devices(&self) -> crate::runtime::ControlDevices {
+        let snapshot = self.state.load_full();
+        crate::runtime::ControlDevices {
+            schema_version: crate::runtime::CONTROL_DEVICE_SCHEMA_VERSION,
+            ok: true,
+            revision: snapshot.revision,
+            devices: snapshot
+                .devices
+                .records()
+                .into_iter()
+                .map(|device| crate::runtime::ControlDevice {
+                    mac_address: device.mac_address,
+                    name: device.name,
+                    source: device.source.into(),
+                })
+                .collect(),
+        }
+    }
+
+    pub async fn set_device(
+        &self,
+        mac_address: &str,
+        name: &str,
+    ) -> Result<crate::runtime::ControlDevices> {
+        let _device_guard = self.device_lock.lock().await;
+        let mac_address = crate::profile::normalize_mac_address(mac_address)
+            .context("invalid device MAC address")?;
+        crate::profile::validate_device_name(name)?;
+        let snapshot = self.state.load_full();
+        let stores = self.current_stores();
+        let mut overrides = stores.device.snapshot().await;
+        overrides.insert(mac_address.clone(), name.to_string());
+        snapshot.devices.validate_overrides(&overrides)?;
+        stores.device.replace(overrides.clone()).await?;
+        snapshot.devices.replace_overrides(&overrides)?;
+        self.events.publish(
+            "device.override-changed",
+            serde_json::json!({
+                "revision": snapshot.revision,
+                "mac_address": mac_address,
+                "name": name,
+                "action": "set",
+            }),
+        );
+        drop(snapshot);
+        Ok(self.devices())
+    }
+
+    pub async fn clear_device(&self, mac_address: &str) -> Result<crate::runtime::ControlDevices> {
+        let _device_guard = self.device_lock.lock().await;
+        let mac_address = crate::profile::normalize_mac_address(mac_address)
+            .context("invalid device MAC address")?;
+        let snapshot = self.state.load_full();
+        let stores = self.current_stores();
+        let mut overrides = stores.device.snapshot().await;
+        overrides.remove(&mac_address);
+        snapshot.devices.validate_overrides(&overrides)?;
+        stores.device.replace(overrides.clone()).await?;
+        snapshot.devices.replace_overrides(&overrides)?;
+        self.events.publish(
+            "device.override-changed",
+            serde_json::json!({
+                "revision": snapshot.revision,
+                "mac_address": mac_address,
+                "action": "clear",
+            }),
+        );
+        drop(snapshot);
+        Ok(self.devices())
+    }
+
+    pub async fn start_group_test(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<crate::runtime::ControlGroupTestTask> {
+        let snap = self.state.load_full();
+        self.group_tests
+            .start(
+                Arc::clone(&snap.engine),
+                Arc::clone(&snap.dns),
+                snap.revision,
+                group,
+                member,
+            )
+            .await
+    }
+
+    pub fn group_test_task(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
+        self.group_tests.get(id)
+    }
+
+    pub fn group_test_tasks(&self, limit: usize) -> crate::runtime::ControlGroupTestTasks {
+        self.group_tests.list(limit)
+    }
+
+    pub fn cancel_group_test(&self, id: u64) -> Option<crate::runtime::ControlGroupTestTask> {
+        self.group_tests.cancel(id)
+    }
+
+    pub fn start_throughput_test(
+        &self,
+        request: crate::runtime::ControlThroughputTestRequest,
+    ) -> Result<crate::runtime::ControlThroughputTestTask> {
+        let snapshot = self.state.load_full();
+        self.throughput_tests.start(
+            Arc::clone(&snapshot.engine),
+            Arc::clone(&snapshot.dns),
+            snapshot.revision,
+            &snapshot.testing,
+            request,
+        )
+    }
+
+    pub fn throughput_test(&self, id: u64) -> Option<crate::runtime::ControlThroughputTestTask> {
+        self.throughput_tests.get(id)
+    }
+
+    pub fn throughput_tests(&self, limit: usize) -> crate::runtime::ControlThroughputTestTasks {
+        self.throughput_tests.list(limit)
+    }
+
+    pub fn cancel_throughput_test(
+        &self,
+        id: u64,
+    ) -> Option<crate::runtime::ControlThroughputTestTask> {
+        self.throughput_tests.cancel(id)
+    }
+
+    pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
+        let snap = self.state.load_full();
+        let connections = self.conn_log.metrics().await;
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let traffic = runtime_metrics.traffic_snapshot();
+        let latency = runtime_metrics.latency_snapshot();
+        let smart_tcp_retransmissions = runtime_metrics.smart_tcp_retransmission_snapshot();
+        let dns = snap.dns.metrics().await;
+        let (event_sequence, retained_events) = self.events.metrics();
+        let group_tests = self.group_tests.metrics();
+        crate::runtime::ControlMetrics {
+            schema_version: crate::runtime::CONTROL_METRICS_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            started_at_unix: self.started_at_unix,
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            connections: crate::runtime::ControlConnectionMetrics {
+                live: connections.live,
+                started_total: connections.started_total,
+                finished_total: connections.finished_total,
+                succeeded_total: connections.succeeded_total,
+                failed_total: connections.failed_total,
+                idle_timeouts_total: connections.idle_timeouts_total,
+                kill_requests_total: connections.kill_requests_total,
+            },
+            traffic: crate::runtime::ControlTrafficMetrics {
+                upload_bytes_total: traffic.upload_bytes_total,
+                download_bytes_total: traffic.download_bytes_total,
+                active_upload_bytes: connections.active_upload_bytes,
+                active_download_bytes: connections.active_download_bytes,
+                upload_bytes_per_second: traffic.upload_bytes_per_second,
+                download_bytes_per_second: traffic.download_bytes_per_second,
+                sampled_at_unix_ms: traffic.sampled_at_unix_ms,
+            },
+            latency: crate::runtime::ControlLatencyMetrics {
+                outbound_connect: control_latency_histogram(latency.outbound_connect),
+                first_remote_byte: control_latency_histogram(latency.first_remote_byte),
+                group_probe: control_latency_histogram(latency.group_probe),
+            },
+            smart_tcp_retransmissions: crate::runtime::ControlSmartTcpRetransmissionMetrics {
+                samples_total: smart_tcp_retransmissions.samples_total,
+                retransmitted_segments_total: smart_tcp_retransmissions
+                    .retransmitted_segments_total,
+                segments_out_total: smart_tcp_retransmissions.segments_out_total,
+                unsupported_platform_total: smart_tcp_retransmissions.unsupported_platform_total,
+                unsupported_transport_total: smart_tcp_retransmissions.unsupported_transport_total,
+                sampling_errors_total: smart_tcp_retransmissions.sampling_errors_total,
+            },
+            dns: crate::runtime::ControlDnsMetrics {
+                cache_entries: dns.cache_entries,
+                stale_cache_entries: dns.stale_cache_entries,
+                refreshing_entries: dns.refreshing_entries,
+                refresh_successes_total: dns.refresh_successes_total,
+                refresh_failures_total: dns.refresh_failures_total,
+                fake_ip_entries: dns.fake_ip_entries,
+                real_ip_mappings: dns.real_ip_mappings,
+            },
+            events: crate::runtime::ControlEventMetrics {
+                sequence: event_sequence,
+                retained: retained_events,
+            },
+            group_tests: crate::runtime::ControlGroupTestTaskMetrics {
+                queued: group_tests.queued,
+                running: group_tests.running,
+                completed: group_tests.completed,
+                cancelled: group_tests.cancelled,
+                failed: group_tests.failed,
+            },
+            provider_refresh: self.provider_refresh_status(),
+            session_pools: crate::runtime::outbound::pool_metrics::snapshots()
+                .into_iter()
+                .map(|pool| crate::runtime::ControlSessionPoolMetrics {
+                    name: pool.name.to_string(),
+                    max_keys: pool.max_keys,
+                    max_sessions_per_key: pool.max_sessions_per_key,
+                    keys: pool.keys,
+                    sessions: pool.sessions,
+                    active: pool.active,
+                    reuses_total: pool.reuses_total,
+                    misses_total: pool.misses_total,
+                    created_total: pool.created_total,
+                    rebuilds_total: pool.rebuilds_total,
+                    evictions_total: pool.evictions_total,
+                    failures_total: pool.failures_total,
+                    last_failure: pool.last_failure.map(str::to_string),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn current(&self) -> arc_swap::Guard<Arc<RuntimeSnapshot>> {
+        self.state.load()
+    }
+
+    pub(crate) fn attach_current_scripts(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        *self
+            .script_control_plane
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
+        let snap = self.current();
+        bind_script_runtime(&snap, &self.events, Some(weak));
+    }
+
+    pub(super) fn active_profile_path(&self) -> PathBuf {
+        self.active_profile
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(super) fn script_control_plane(&self) -> Option<Weak<ControlPlane>> {
+        self.script_control_plane
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) async fn evaluate_http_api_script(&self, body: &Value) -> Result<Value> {
+        if let Some(source) = body.get("script_text").and_then(Value::as_str) {
+            let mock_type = body.get("mock_type").and_then(Value::as_str).unwrap_or("");
+            let timeout = body.get("timeout").and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_f64().map(|seconds| seconds as u64))
+                    .map(std::time::Duration::from_secs)
+            });
+            return match self
+                .current()
+                .scripts
+                .evaluate_text(source, mock_type, timeout)
+                .await
+            {
+                Ok(output) => Ok(serde_json::json!({
+                    "ok": true,
+                    "result": output.value,
+                })),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            };
+        }
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return Ok(control_error_value("script_text is required"));
+        };
+        let trigger = body
+            .get("trigger")
+            .and_then(Value::as_str)
+            .unwrap_or("http-api");
+        match self
+            .current()
+            .scripts
+            .run_named(
+                name,
+                Some(trigger),
+                crate::runtime::script::ScriptInput::default(),
+            )
+            .await
+        {
+            Ok(output) => Ok(serde_json::json!({
+                "ok": true,
+                "name": name,
+                "result": output.value,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn evaluate_cron_script_by_name(&self, body: &Value) -> Result<Value> {
+        let Some(name) = body
+            .get("script_name")
+            .or_else(|| body.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return Ok(control_error_value("script_name is required"));
+        };
+        let snap = self.current();
+        let Some(script) = snap.scripts.find(name) else {
+            return Ok(control_error_value(format!(
+                "script `{name}` is not defined"
+            )));
+        };
+        if script.kind != crate::runtime::script::ScriptKind::Cron {
+            return Ok(control_error_value(format!(
+                "script `{name}` is not a cron script"
+            )));
+        }
+        match snap
+            .scripts
+            .run_named(
+                name,
+                Some("http-api"),
+                crate::runtime::script::ScriptInput::default(),
+            )
+            .await
+        {
+            Ok(output) => Ok(serde_json::json!({
+                "ok": true,
+                "name": name,
+                "result": output.value,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub fn outbound(&self) -> crate::runtime::ControlOutbound {
+        let snapshot = self.state.load();
+        let (mode, global_policy) = snapshot.router.outbound_mode();
+        crate::runtime::ControlOutbound {
+            schema_version: crate::runtime::CONTROL_OUTBOUND_SCHEMA_VERSION,
+            ok: true,
+            mode,
+            global_policy,
+        }
+    }
+
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    pub(crate) async fn call_surge_http_api(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let encoded_body = serde_json::to_vec(&body).context("encode $httpAPI body")?;
+        if encoded_body.len() > MAX_CONTROL_BODY_BYTES {
+            bail!("$httpAPI body exceeds {MAX_CONTROL_BODY_BYTES} bytes");
+        }
+        let method = method.trim().to_ascii_uppercase();
+        let (route, query) = split_http_api_path(path);
+        let route = normalize_surge_http_api_route(route);
+        let query = parse_http_api_query(query);
+        match (method.as_str(), route) {
+            ("GET", "/features/mitm") => self.spike_feature_value("mitm"),
+            ("GET", "/features/capture") => self.spike_feature_value("capture"),
+            ("GET", "/features/rewrite") => self.spike_feature_value("rewrite"),
+            ("GET", "/features/scripting") => self.spike_feature_value("scripting"),
+            ("GET", "/features/system_proxy") => self.spike_feature_value("system_proxy"),
+            ("GET", "/features/enhanced_mode") => self.spike_feature_value("enhanced_mode"),
+            ("POST", route) if route.starts_with("/features/") => {
+                let name = route.trim_start_matches("/features/");
+                let Some(requested) = body.get("enabled").and_then(Value::as_bool) else {
+                    return Ok(control_error_value("enabled must be a boolean"));
+                };
+                let Some(enabled) = self.spike_feature_enabled(name) else {
+                    bail!("unsupported $httpAPI route POST {route}");
+                };
+                if requested != enabled {
+                    return Ok(control_error_value(format!(
+                        "feature `{name}` cannot be toggled through the /spike API"
+                    )));
+                }
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            ("GET", "/outbound") => Ok(serde_json::json!({
+                "mode": spike_outbound_mode(self.outbound().mode)
+            })),
+            ("POST", "/outbound") => {
+                let Some(mode) = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_spike_outbound_mode)
+                else {
+                    return Ok(control_error_value("mode must be direct, proxy, or rule"));
+                };
+                let policy = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match self
+                    .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
+                    .await
+                {
+                    Ok(outbound) => Ok(serde_json::json!({
+                        "mode": spike_outbound_mode(outbound.mode)
+                    })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/outbound/global") => Ok(serde_json::json!({
+                "policy": self.outbound().global_policy
+            })),
+            ("POST", "/outbound/global") => {
+                let Some(policy) = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return Ok(control_error_value("policy is required"));
+                };
+                match self
+                    .set_outbound(crate::runtime::ControlOutboundRequest {
+                        mode: crate::runtime::router::OutboundMode::Global,
+                        policy: Some(policy),
+                    })
+                    .await
+                {
+                    Ok(outbound) => Ok(serde_json::json!({ "policy": outbound.global_policy })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/policies") => {
+                let policies = self.list_policies().await;
+                let names = policies
+                    .policies
+                    .iter()
+                    .map(|policy| policy.name.clone())
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policies": names, "details": policies.policies }))
+            }
+            ("GET", "/policies/detail") => {
+                let Some(policy_name) = http_api_param(&body, &query, "policy_name") else {
+                    return Ok(control_error_value("policy_name is required"));
+                };
+                Ok(self.surge_policy_detail(&policy_name).await)
+            }
+            ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
+            ("GET", "/policy_groups") => {
+                let groups = self.list_groups().await;
+                let policy_groups = groups
+                    .groups
+                    .into_iter()
+                    .map(|group| {
+                        serde_json::json!({
+                            "name": group.name,
+                            "type": group.kind,
+                            "policies": group.members,
+                            "policy": group.selected,
+                            "hidden": group.hidden,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policy_groups": policy_groups }))
+            }
+            ("GET", "/policy_groups/test_results") => {
+                Ok(self.surge_policy_group_test_results().await)
+            }
+            ("GET", "/policy_groups/select") => {
+                let Some(group_name) = http_api_param(&body, &query, "group_name") else {
+                    return Ok(control_error_value("group_name is required"));
+                };
+                let Some(selected) = self.selected_group_member(&group_name).await else {
+                    return Ok(control_error_value(format!(
+                        "group `{group_name}` was not found"
+                    )));
+                };
+                Ok(serde_json::json!({ "policy": selected }))
+            }
+            ("POST", "/policy_groups/select") => {
+                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
+                if group.is_empty() || policy.is_empty() {
+                    return Ok(control_error_value("group_name and policy are required"));
+                }
+                match self.select_group(group, policy).await {
+                    Ok(selection) => Ok(serde_json::json!({ "policy": selection.member })),
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("POST", "/policy_groups/test") => {
+                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                if group.is_empty() {
+                    return Ok(control_error_value("group_name is required"));
+                }
+                Ok(self.surge_policy_group_test(group).await)
+            }
+            ("GET", "/requests/recent") => Ok(self.surge_requests(false).await),
+            ("GET", "/requests/active") => Ok(self.surge_requests(true).await),
+            ("POST", "/requests/kill") => {
+                let Some(id) = body.get("id").and_then(Value::as_u64) else {
+                    return Ok(control_error_value("id is required"));
+                };
+                Ok(self.surge_request_kill(id).await)
+            }
+            ("GET", "/profiles/current") => self.surge_current_profile(&query).await,
+            ("GET", "/profiles") => Ok(self.surge_profile_list().await),
+            ("POST", "/profiles/switch") => self.surge_profile_switch(&body).await,
+            ("POST", "/profiles/check") => Ok(self.surge_profile_check(&body).await),
+            ("POST", "/profiles/reload") => match self.reload().await {
+                Ok(reload) => Ok(serde_json::to_value(reload)
+                    .unwrap_or_else(|_| control_error_value("failed to encode reload response"))),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            },
+            ("POST", "/dns/flush") => match self.flush_dns().await {
+                Ok(flushed) => Ok(serde_json::to_value(flushed).unwrap_or_else(|_| {
+                    control_error_value("failed to encode DNS flush response")
+                })),
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            },
+            ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("POST", "/test/dns_delay") => Ok(self.surge_dns_delay().await),
+            ("GET", "/modules") => Ok(self.surge_modules()),
+            ("POST", "/modules") => self.surge_modules_update(&body).await,
+            ("GET", "/scripting") => {
+                let snap = self.current();
+                let scripts: Vec<_> = snap
+                    .scripts
+                    .definitions()
+                    .iter()
+                    .map(|script| {
+                        serde_json::json!({
+                            "name": script.name,
+                            "type": script.kind.as_str(),
+                            "timeout_ms": script.timeout.as_millis(),
+                            "cronexp": script.cronexp,
+                            "event_name": script.event_name,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "revision": snap.revision,
+                    "scripts": scripts,
+                }))
+            }
+            ("POST", "/scripting/evaluate") => self.evaluate_http_api_script(&body).await,
+            ("POST", "/scripting/cron/evaluate") => self.evaluate_cron_script_by_name(&body).await,
+            ("GET", "/devices") | ("POST", "/devices") | ("GET", "/resources/devices-icon") => {
+                Ok(surge_unsupported_value(
+                    "device management is macOS product-surface behavior and is not mapped for the Linux headless runtime",
+                ))
+            }
+            ("POST", "/stop") => Ok(surge_unsupported_value(
+                "remote engine shutdown is not exposed by the compatibility API; stop Spike via its supervisor or process signal",
+            )),
+            ("GET", "/events") => Ok(self.surge_events(&query)),
+            ("GET", "/rules") => Ok(self.surge_rules()),
+            ("GET", "/traffic") => Ok(self.surge_traffic().await),
+            ("POST", "/log/level") => {
+                let Some(level) = body.get("level").and_then(Value::as_str) else {
+                    return Ok(control_error_value("level is required"));
+                };
+                Ok(self.surge_log_level(level))
+            }
+            ("GET", "/mitm/ca") => Ok(surge_unsupported_value(
+                "MITM CA download is not exposed by the compatibility API yet",
+            )),
+            _ => bail!("unsupported $httpAPI route {method} {route}"),
+        }
+    }
+
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    pub(super) fn spike_feature_enabled(&self, name: &str) -> Option<bool> {
+        let snap = self.current();
+        match name {
+            "mitm" => Some(snap.http_inspect.mitm.is_some()),
+            "rewrite" => Some(
+                !snap.http_inspect.rewrite.url.is_empty()
+                    || !snap.http_inspect.rewrite.headers.is_empty()
+                    || !snap.http_inspect.body.is_empty()
+                    || !snap.http_inspect.map_local.is_empty(),
+            ),
+            "scripting" => Some(!snap.scripts.definitions().is_empty()),
+            "capture" => self
+                .readiness()
+                .checks
+                .iter()
+                .find(|check| check.name == "capture")
+                .and_then(|check| check.expected)
+                .map(|expected| expected > 0),
+            "system_proxy" | "enhanced_mode" => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    pub(super) fn spike_feature_value(&self, name: &str) -> Result<Value> {
+        let Some(enabled) = self.spike_feature_enabled(name) else {
+            bail!("unsupported $httpAPI feature `{name}`");
+        };
+        Ok(serde_json::json!({ "enabled": enabled }))
+    }
+
+    pub(super) async fn surge_policy_detail(&self, policy_name: &str) -> Value {
+        let policies = self.list_policies().await;
+        match policies
+            .policies
+            .into_iter()
+            .find(|policy| policy.name == policy_name)
+        {
+            Some(policy) => serde_json::json!({ "policy": policy }),
+            None => control_error_value(format!("policy `{policy_name}` was not found")),
+        }
+    }
+
+    pub(super) async fn surge_policy_group_test_results(&self) -> Value {
+        let groups = self.list_groups().await;
+        let mut results = serde_json::Map::new();
+        for group in groups.groups {
+            let mut members = serde_json::Map::new();
+            for member in group.member_info {
+                if member.last_test_ok.is_some()
+                    || member.last_test_ms.is_some()
+                    || member.last_udp_test_ok.is_some()
+                    || member.last_udp_test_ms.is_some()
+                {
+                    members.insert(
+                        member.name,
+                        serde_json::json!({
+                            "delay": member.last_test_ms,
+                            "ok": member.last_test_ok,
+                            "udp_delay": member.last_udp_test_ms,
+                            "udp_ok": member.last_udp_test_ok,
+                            "updated_at": member.last_test_at_unix_ms,
+                            "udp_updated_at": member.last_udp_test_at_unix_ms,
+                        }),
+                    );
+                }
+            }
+            results.insert(group.name, Value::Object(members));
+        }
+        serde_json::json!({ "results": results })
+    }
+
+    pub(super) async fn surge_policy_group_test(&self, group: &str) -> Value {
+        match self.test_group(group, None).await {
+            Ok(test) => {
+                let available = test
+                    .results
+                    .iter()
+                    .filter(|result| result.ok)
+                    .map(|result| result.member.clone())
+                    .collect::<Vec<_>>();
+                serde_json::json!({ "available": available, "results": test.results })
+            }
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    pub(super) async fn surge_requests(&self, active: bool) -> Value {
+        if active {
+            let (_sequence, live) = self.conn_log.snapshot_live().await;
+            serde_json::json!({ "requests": live })
+        } else {
+            let (_sequence, recent) = self.conn_log.snapshot_recent().await;
+            serde_json::json!({ "requests": recent })
+        }
+    }
+
+    pub(super) async fn surge_request_kill(&self, id: u64) -> Value {
+        match self.conn_log.kill(id).await {
+            crate::runtime::stats::KillConnectionStatus::Requested
+            | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+                serde_json::json!({ "ok": true, "id": id })
+            }
+            crate::runtime::stats::KillConnectionStatus::NotFound => {
+                control_error_value(format!("request {id} is not active"))
+            }
+        }
+    }
+
+    pub(super) fn surge_events(&self, query: &BTreeMap<String, String>) -> Value {
+        let after = query
+            .get("after")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let limit = query
+            .get("limit")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CONTROL_EVENT_LIMIT)
+            .clamp(1, MAX_CONTROL_EVENT_LIMIT);
+        let snapshot = self.events.snapshot(after, limit, None);
+        serde_json::json!({
+            "sequence": snapshot.sequence,
+            "events": snapshot.events,
+        })
+    }
+
+    pub(super) fn surge_rules(&self) -> Value {
+        let snap = self.current();
+        let mut rules = Vec::new();
+        for section in snap.profile.sections_named("Rule") {
+            for entry in &section.entries {
+                if let crate::profile::Entry::List {
+                    value, line, file, ..
+                } = entry
+                {
+                    rules.push(serde_json::json!({
+                        "line": line,
+                        "file": file.as_ref().map(|path| path.display().to_string()),
+                        "rule": Self::redact_control_rule(value),
+                    }));
+                }
+            }
+        }
+        serde_json::json!({
+            "rules": rules,
+            "rule_count": snap.router.rule_count(),
+        })
+    }
+
+    pub(super) fn redact_control_rule(value: &str) -> String {
+        let Ok(fields) = crate::profile::split_rule_csv(value) else {
+            return "<invalid-rule>".to_string();
+        };
+        fields
+            .into_iter()
+            .map(|field| {
+                let (unquoted, quote) = match field.as_bytes() {
+                    [b'"', .., b'"'] if field.len() >= 2 => (&field[1..field.len() - 1], Some('"')),
+                    [b'\'', .., b'\''] if field.len() >= 2 => {
+                        (&field[1..field.len() - 1], Some('\''))
+                    }
+                    _ => (field, None),
+                };
+                let (prefix, candidate) = unquoted
+                    .split_once('=')
+                    .filter(|(_, value)| {
+                        crate::runtime::provider::remote_cache::looks_like_url(value)
+                    })
+                    .map_or((None, unquoted), |(key, value)| (Some(key), value));
+                if !crate::runtime::provider::remote_cache::looks_like_url(candidate) {
+                    return field.to_string();
+                }
+                let redacted = crate::runtime::provider::remote_cache::redact_remote_url(candidate);
+                let redacted = prefix.map_or(redacted.clone(), |key| format!("{key}={redacted}"));
+                quote.map_or(redacted.clone(), |quote| {
+                    format!("{quote}{redacted}{quote}")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub(super) async fn surge_traffic(&self) -> Value {
+        let metrics = self.metrics().await;
+        serde_json::json!({
+            "upload": metrics.traffic.upload_bytes_total,
+            "download": metrics.traffic.download_bytes_total,
+            "uploadTotal": metrics.traffic.upload_bytes_total,
+            "downloadTotal": metrics.traffic.download_bytes_total,
+            "uploadSpeed": metrics.traffic.upload_bytes_per_second,
+            "downloadSpeed": metrics.traffic.download_bytes_per_second,
+            "activeUpload": metrics.traffic.active_upload_bytes,
+            "activeDownload": metrics.traffic.active_download_bytes,
+        })
+    }
+
+    pub(super) fn surge_log_level(&self, level: &str) -> Value {
+        let Some(level) = crate::runtime::general::LogLevel::parse(level) else {
+            return control_error_value("level must be verbose, info, notify, or warning");
+        };
+        match self
+            .log_filter
+            .reload(tracing_subscriber::EnvFilter::new(level.env_filter()))
+        {
+            Ok(()) => serde_json::json!({ "ok": true, "level": level.env_filter() }),
+            Err(error) => control_error_value(format!("failed to update log level: {error}")),
+        }
+    }
+
+    pub async fn set_outbound(
+        &self,
+        request: crate::runtime::ControlOutboundRequest,
+    ) -> Result<crate::runtime::ControlOutbound> {
+        let _outbound_guard = self.outbound_lock.lock().await;
+        let snapshot = self.state.load();
+        let (_, remembered_policy) = snapshot.router.outbound_mode();
+        let global_policy = match request.mode {
+            crate::runtime::router::OutboundMode::Global => {
+                let requested = request.policy.or(remembered_policy).context(
+                    "global outbound mode requires `policy` until a global policy has been selected",
+                )?;
+                let canonical = snapshot
+                    .engine
+                    .table()
+                    .canonical_policy_name(requested.trim())
+                    .with_context(|| format!("unknown global outbound policy `{requested}`"))?;
+                Some(canonical)
+            }
+            crate::runtime::router::OutboundMode::Direct
+            | crate::runtime::router::OutboundMode::Rule => remembered_policy,
+        };
+        snapshot
+            .router
+            .set_outbound_mode(request.mode, global_policy.clone());
+        let response = crate::runtime::ControlOutbound {
+            schema_version: crate::runtime::CONTROL_OUTBOUND_SCHEMA_VERSION,
+            ok: true,
+            mode: request.mode,
+            global_policy,
+        };
+        self.events.publish("outbound.changed", &response);
+        Ok(response)
+    }
+
+    pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
+        match self.reload_snapshot(false, false, false).await {
+            Ok(reload) => {
+                self.provider_refresh_notify.notify_one();
+                self.events.publish("runtime.reloaded", &reload);
+                Ok(reload)
+            }
+            Err(error) => {
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": format!("{error:#}") }),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn preview_reload(&self) -> crate::runtime::ControlReloadPreview {
+        let _reload_guard = self.reload_lock.lock().await;
+        let _device_guard = self.device_lock.lock().await;
+        let current = self.state.load_full();
+        let Some(revision) = current.revision.checked_add(1) else {
+            return invalid_reload_preview(current.revision, "revision_exhausted");
+        };
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let profile_path = self.active_profile_path();
+        let stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
+        let candidate = load_snapshot_at_revision(
+            &profile_path,
+            Vec::new(),
+            revision,
+            &stores.selection,
+            &stores.group_runtime,
+            &stores.fake_ip,
+            &stores.device,
+            &self.directories,
+            SnapshotLoadOptions {
+                gateway_config: gateway_config.as_deref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
+                allow_stale_on_error: true,
+                force_provider_refresh: false,
+                policy_path_cache_only: true,
+                remote_cache_only: false,
+                remote_cache_writes: false,
+                cache_generation: None,
+                require_complete_policy_paths: false,
+                activate_runtime_state: false,
+                activate_selection_state: false,
+                remote_policy: Some(&current),
+                reuse_geoip: Some(&current.geoip),
+                installed_modules_dir: None,
+                runtime_metrics: &runtime_metrics,
+            },
+        )
+        .await;
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+        };
+        let changes = match reload_changes(&current, &candidate, &self.transparent.reload_config) {
+            Ok(changes) => changes,
+            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+        };
+        crate::runtime::ControlReloadPreview {
+            schema_version: crate::runtime::CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
+            ok: true,
+            classification: changes.classification(),
+            current_revision: current.revision,
+            candidate_revision: Some(candidate.revision),
+            hot_applied: changes.hot_applied,
+            restart_required: changes.restart_required,
+            errors: Vec::new(),
+        }
+    }
+
+    pub(crate) fn list_providers(&self) -> crate::runtime::ControlProviders {
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let refreshing = self.provider_refresh_status().refreshing;
+        let providers = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        )
+        .into_iter()
+        .map(|provider| control_provider_from_external(provider, refreshing))
+        .collect();
+        crate::runtime::ControlProviders {
+            schema_version: crate::runtime::CONTROL_PROVIDERS_SCHEMA_VERSION,
+            ok: true,
+            refreshing,
+            providers,
+        }
+    }
+
+    pub(crate) fn start_provider_refresh_task(
+        self: &Arc<Self>,
+        provider_id: Option<String>,
+    ) -> std::result::Result<crate::runtime::ControlProviderRefreshTask, ProviderRefreshRequestError>
+    {
+        if self.provider_refresh_status().refreshing {
+            return Err(ProviderRefreshRequestError::Busy);
+        }
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let inventory = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        );
+        if inventory.is_empty() {
+            return Err(ProviderRefreshRequestError::Disabled);
+        }
+        if provider_id
+            .as_deref()
+            .is_some_and(|id| find_external_provider(&inventory, id).is_none())
+        {
+            return Err(ProviderRefreshRequestError::NotFound);
+        }
+
+        let id = self
+            .provider_refresh_task_ids
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let task = crate::runtime::ControlProviderRefreshTask {
+            schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
+            id,
+            task_namespace: self.events.namespace().to_owned(),
+            status: crate::runtime::ControlProviderRefreshTaskStatus::Running,
+            provider_id: provider_id.clone(),
+            started_at_unix_ms: unix_time_millis(),
+            completed_at_unix_ms: None,
+            revision: None,
+            error: None,
+            provider_results: inventory
+                .iter()
+                .map(|provider| crate::runtime::ControlProviderRefreshItem {
+                    provider_id: provider.id.clone(),
+                    status: crate::runtime::ControlProviderRefreshItemStatus::Pending,
+                    error: None,
+                })
+                .collect(),
+        };
+        {
+            let mut tasks = self
+                .provider_refresh_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tasks.values().any(|task| {
+                task.status == crate::runtime::ControlProviderRefreshTaskStatus::Running
+            }) {
+                return Err(ProviderRefreshRequestError::Busy);
+            }
+            while tasks.len() >= MAX_PROVIDER_REFRESH_TASKS {
+                let Some(oldest) = tasks.keys().next().copied() else {
+                    break;
+                };
+                tasks.remove(&oldest);
+            }
+            tasks.insert(id, task.clone());
+        }
+
+        let plane = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = plane
+                .force_refresh_providers_request(provider_id.as_deref())
+                .await;
+            plane.finish_provider_refresh_task(id, result, &inventory);
+        });
+        Ok(task)
+    }
+
+    pub(crate) fn provider_refresh_task(
+        &self,
+        id: u64,
+    ) -> Option<crate::runtime::ControlProviderRefreshTask> {
+        self.provider_refresh_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    pub(super) fn finish_provider_refresh_task(
+        &self,
+        id: u64,
+        result: std::result::Result<
+            crate::runtime::ControlProviderRefreshResult,
+            ProviderRefreshRequestError,
+        >,
+        before: &[ExternalProvider],
+    ) {
+        let mut tasks = self
+            .provider_refresh_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(task) = tasks.get_mut(&id) else {
+            return;
+        };
+        task.completed_at_unix_ms = Some(unix_time_millis());
+        let error = result.as_ref().err().map(bounded_provider_refresh_error);
+        let after = self.list_providers().providers;
+        task.provider_results = provider_refresh_results(
+            before,
+            &after,
+            task.provider_id.as_deref(),
+            result.is_ok(),
+            error.as_deref(),
+        );
+        match result {
+            Ok(refreshed) => {
+                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Succeeded;
+                task.revision = Some(refreshed.reload.revision);
+                task.error = None;
+            }
+            Err(error) => {
+                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Failed;
+                task.error = Some(bounded_provider_refresh_error(&error));
+            }
+        }
+    }
+
+    pub(crate) async fn force_refresh_providers_request(
+        &self,
+        id: Option<&str>,
+    ) -> std::result::Result<
+        crate::runtime::ControlProviderRefreshResult,
+        ProviderRefreshRequestError,
+    > {
+        let _refresh_guard = self
+            .provider_refresh_lock
+            .try_lock()
+            .map_err(|_| ProviderRefreshRequestError::Busy)?;
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let inventory = list_external_providers(
+            &snap.profile,
+            snap.engine.table(),
+            &self.directories.cache_dir,
+            base_dir,
+        );
+        if inventory.is_empty() {
+            return Err(ProviderRefreshRequestError::Disabled);
+        }
+
+        let selected = if let Some(id) = id {
+            let Some(provider) = find_external_provider(&inventory, id).cloned() else {
+                return Err(ProviderRefreshRequestError::NotFound);
+            };
+            Some(provider)
+        } else {
+            None
+        };
+        let plan = snap.provider_refresh;
+
+        self.provider_refresh_state.begin_attempt();
+        self.events.publish(
+            "provider.refresh-requested",
+            serde_json::json!({
+                "policy_providers": plan.policy_providers,
+                "ruleset_providers": plan.ruleset_providers,
+                "id": selected.as_ref().map(|provider| provider.id.clone()),
+            }),
+        );
+
+        let result = async {
+            if let Some(provider) = selected.as_ref() {
+                // Stage only the target, then rebuild from the same cache view
+                // without pulling unrelated stale providers.
+                self.activate_provider_caches(provider)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)
+            } else {
+                self.refresh_providers(true)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)
+            }
+        }
+        .await;
+
+        let result = match result {
+            Ok(reload) => {
+                self.provider_refresh_state.record_success();
+                self.events.publish("provider.refresh-succeeded", &reload);
+                // Stamp "last updated" for the operator-visible inventory.
+                // Single-target refresh may rewrite identical bytes; still bump
+                // mtime so UI does not keep a multi-hour-old relative time.
+                if let Some(provider) = selected.as_ref() {
+                    self.touch_provider_cache(provider);
+                }
+                let refreshed_id = selected.as_ref().map(|provider| provider.id.clone());
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                let mut providers = self.list_providers().providers;
+                for entry in &mut providers {
+                    let touched = match &refreshed_id {
+                        Some(id) => entry.id == *id,
+                        None => true,
+                    };
+                    if touched {
+                        entry.last_updated_unix = Some(
+                            entry
+                                .last_updated_unix
+                                .map(|previous| previous.max(now))
+                                .unwrap_or(now),
+                        );
+                        if entry.status == "missing" {
+                            entry.status = "ready".into();
+                        }
+                    }
+                }
+                Ok(crate::runtime::ControlProviderRefreshResult {
+                    schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
+                    ok: true,
+                    reload,
+                    provider_refresh: self.provider_refresh_status(),
+                    refreshed_id,
+                    providers,
+                })
+            }
+            Err(error) => {
+                let detail = match &error {
+                    ProviderRefreshRequestError::Failed(err) => format!("{err:#}"),
+                    other => other.to_string(),
+                };
+                let consecutive_failures = self.provider_refresh_state.record_failure();
+                self.events.publish(
+                    "provider.refresh-failed",
+                    serde_json::json!({
+                        "error": detail,
+                        "consecutive_failures": consecutive_failures,
+                        "operator_requested": true,
+                        "id": id,
+                    }),
+                );
+                Err(error)
+            }
+        };
+        self.provider_refresh_notify.notify_one();
+        result
+    }
+
+    pub(super) fn touch_provider_cache(&self, provider: &ExternalProvider) {
+        if provider.source_kind != "remote" {
+            return;
+        }
+        let (cache_dir, namespace) = if provider.type_name == "policy-group" {
+            (self.directories.cache_dir.join("policy-path"), "")
+        } else {
+            (self.directories.cache_dir.clone(), "ruleset")
+        };
+        let _ = crate::runtime::provider::remote_cache::touch_cache_mtime(
+            &cache_dir,
+            namespace,
+            &provider.source,
+        );
+    }
+
+    pub(super) async fn prefetch_external_provider(
+        &self,
+        provider: &ExternalProvider,
+        cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
+    ) -> Result<()> {
+        if provider.source_kind != "remote" {
+            // Local files are re-read during the subsequent reload.
+            return Ok(());
+        }
+        let snap = self.current();
+        let base_dir = self
+            .profile_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let mut fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        fetch_policy.require_cache_writes = true;
+        fetch_policy.pinned_cache = true;
+        fetch_policy.cache_generation = Some(Arc::clone(cache_generation));
+        let cache_root = cache_generation.directory();
+        let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
+        let (cache_dir, namespace, resource_kind) = if provider.type_name == "policy-group" {
+            (cache_root.join("policy-path"), "", "policy-path")
+        } else {
+            (cache_root.to_path_buf(), "ruleset", "ruleset")
+        };
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+            cache_dir: cache_dir.clone(),
+            force_refresh: true,
+            cache_only: false,
+            allow_stale_on_error: false,
+            cache_writes: true,
+            ..Default::default()
+        };
+        crate::runtime::provider::remote_cache::load_text_with_policy(
+            &provider.source,
+            &base_dir,
+            namespace,
+            resource_kind,
+            interval,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "force-fetch {} provider {} from {}",
+                provider.type_name,
+                provider.id,
+                crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
+            )
+        })?;
+        Ok(())
+    }
+
+    pub(super) async fn refresh_providers(
+        &self,
+        force_refresh: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot(true, force_refresh, false).await
+    }
+
+    pub(super) async fn activate_provider_caches(
+        &self,
+        provider: &ExternalProvider,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.reload_snapshot_with_provider_locked(true, false, true, Some(provider))
+            .await
+    }
+
+    pub(super) async fn reload_snapshot(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.reload_snapshot_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+        )
+        .await
+    }
+
+    pub(super) async fn reload_snapshot_locked(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot_with_provider_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn reload_snapshot_with_provider_locked(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+        provider: Option<&ExternalProvider>,
+    ) -> Result<crate::runtime::ControlReload> {
+        let cache_generation = Arc::new(
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                &self.directories.cache_dir,
+            )
+            .await?,
+        );
+        if let Some(provider) = provider {
+            self.prefetch_external_provider(provider, &cache_generation)
+                .await?;
+        }
+        let _device_guard = self.device_lock.lock().await;
+        let current = self.state.load_full();
+        let revision = current
+            .revision
+            .checked_add(1)
+            .context("runtime revision exhausted")?;
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let profile_path = self.active_profile_path();
+        let current_stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
+        let same_profile = current_stores.is_profile(&profile_path).await;
+        let candidate_stores = if same_profile {
+            current_stores
+        } else {
+            Arc::new(
+                RuntimeStores::open_for_reload(&profile_path, &self.directories.state_dir).await,
+            )
+        };
+        let snap = load_snapshot_at_revision(
+            &profile_path,
+            Vec::new(),
+            revision,
+            &candidate_stores.selection,
+            &candidate_stores.group_runtime,
+            &candidate_stores.fake_ip,
+            &candidate_stores.device,
+            &self.directories,
+            SnapshotLoadOptions {
+                gateway_config: gateway_config.as_deref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
+                allow_stale_on_error: provider_cache_only || !scheduled_provider_refresh,
+                force_provider_refresh,
+                policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
+                remote_cache_only: provider_cache_only,
+                remote_cache_writes: true,
+                cache_generation: Some(&cache_generation),
+                require_complete_policy_paths: scheduled_provider_refresh,
+                activate_runtime_state: true,
+                activate_selection_state: false,
+                remote_policy: Some(&current),
+                reuse_geoip: None,
+                installed_modules_dir: None,
+                runtime_metrics: &runtime_metrics,
+            },
+        )
+        .await?;
+        snap.prepare_remote_cache()
+            .await
+            .context("prepare remote resource caches")?;
+        let changes = reload_changes(&current, &snap, &self.transparent.reload_config)?;
+        let reload = crate::runtime::ControlReload {
+            schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
+            ok: true,
+            message: format!(
+                "reloaded {} groups={} leaves={} rules={}",
+                snap.profile_path.display(),
+                snap.engine.table().groups.len(),
+                snap.engine.table().leaves.len(),
+                snap.router.rule_count(),
+            ),
+            revision: snap.revision,
+            profile: snap.profile_path.display().to_string(),
+            loaded_at_unix: snap.loaded_at_unix,
+            groups: snap.engine.table().groups.len(),
+            leaves: snap.engine.table().leaves.len(),
+            rules: snap.router.rule_count(),
+            classification: changes.classification(),
+            hot_applied: changes.hot_applied,
+            restart_required: changes.restart_required,
+        };
+        let candidate_gateway = snap.gateway.as_ref();
+        let current_plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&current.profile);
+        let candidate_plan = self
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&snap.profile);
+        let current_mtproto_listen = current
+            .mtproto
+            .as_ref()
+            .map(|runtime| runtime.config.listen_addr())
+            .transpose()
+            .context("current MTProto listen address")?;
+        let candidate_mtproto_listen = snap
+            .mtproto
+            .as_ref()
+            .map(|runtime| runtime.config.listen_addr())
+            .transpose()
+            .context("candidate MTProto listen address")?;
+        let candidate_startup = self
+            .transparent
+            .reload_config
+            .candidate_startup(&snap.profile)?;
+        let mut routes_applied = false;
+        if let Some(routes) = &self.transparent.routes {
+            let gateway = candidate_gateway
+                .as_ref()
+                .context("TUN route reload lost its gateway policy")?;
+            let profile = Arc::clone(&snap.profile);
+            let gateway = gateway.plan().clone();
+            run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
+                manager.reconcile(&profile, &gateway)
+            })
+            .await
+            .context("apply reloaded TUN route plan")?;
+            routes_applied = true;
+        }
+        let mut tproxy_applied = false;
+        if let Some(tproxy) = &self.transparent.tproxy {
+            let gateway = candidate_gateway
+                .as_ref()
+                .context("Linux TPROXY reload lost its gateway policy")?;
+            let profile = Arc::clone(&snap.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
+                .context("apply reloaded Linux TPROXY plan");
+            if let Err(error) = result {
+                let rollback = self
+                    .rollback_reload_network(&current, false, routes_applied)
+                    .await;
+                return Err(reload_activation_failure(error, rollback));
+            }
+            tproxy_applied = true;
+        }
+        {
+            let mut listeners = self.listeners.lock().await;
+            let result = listeners
+                .reconcile(
+                    candidate_plan.data_addrs(),
+                    candidate_mtproto_listen,
+                    snap.port_forwarding.iter().cloned().collect(),
+                )
+                .await
+                .context("migrate reusable listeners");
+            if let Err(error) = result {
+                let mut rollback = Vec::new();
+                if let Err(rollback_error) = listeners
+                    .reconcile(
+                        current_plan.data_addrs(),
+                        current_mtproto_listen,
+                        current.port_forwarding.iter().cloned().collect(),
+                    )
+                    .await
+                    .context("restore previous listeners")
+                {
+                    rollback.push(rollback_error);
+                }
+                drop(listeners);
+                rollback.extend(
+                    self.rollback_reload_network(&current, tproxy_applied, routes_applied)
+                        .await,
+                );
+                return Err(reload_activation_failure(error, rollback));
+            }
+        }
+        if same_profile {
+            snap.engine
+                .inherit_compatible_group_state(&current.engine)
+                .await;
+        }
+        // Provider downloads are intentionally complete before taking this
+        // short lock. Re-apply the latest persisted choices under the same
+        // lock as the snapshot swap so a selection made while the candidate
+        // was loading cannot be lost at activation.
+        let (prev, selection_warnings) = {
+            let _selection_guard = self.selection_lock.lock().await;
+            let _outbound_guard = self.outbound_lock.lock().await;
+            let fallback_policy = snap
+                .router
+                .inherit_outbound_mode(&current.router, snap.engine.table());
+            let selection_warnings =
+                apply_group_selections(&snap.engine, &candidate_stores.selection, Vec::new()).await;
+            snap.engine
+                .attach_connection_log(Arc::clone(&self.conn_log));
+            bind_script_runtime(&snap, &self.events, self.script_control_plane());
+            let dns = Arc::clone(&snap.dns);
+            let fake_activation = match async {
+                let activation = dns
+                    .prepare_fake_ip_activation()
+                    .await
+                    .context("activate fake-IP state")?;
+                snap.commit_remote_cache()
+                    .context("publish remote resource caches")?;
+                Ok::<_, anyhow::Error>(activation)
+            }
+            .await
+            {
+                Ok(activation) => activation,
+                Err(error) => {
+                    drop(_outbound_guard);
+                    drop(_selection_guard);
+                    let mut rollback = Vec::new();
+                    if let Err(error) = self
+                        .listeners
+                        .lock()
+                        .await
+                        .reconcile(
+                            current_plan.data_addrs(),
+                            current_mtproto_listen,
+                            current.port_forwarding.iter().cloned().collect(),
+                        )
+                        .await
+                        .context("restore previous listeners")
+                    {
+                        rollback.push(error);
+                    }
+                    rollback.extend(
+                        self.rollback_reload_network(&current, tproxy_applied, routes_applied)
+                            .await,
+                    );
+                    return Err(reload_activation_failure(
+                        error.context("prepare snapshot activation"),
+                        rollback,
+                    ));
+                }
+            };
+            if self.profile_log_reload
+                && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
+                    snap.general.loglevel.env_filter(),
+                ))
+            {
+                warn!(%error, "log filter reload failed; keeping the previous filter");
+            }
+            self.transparent
+                .reload_config
+                .apply_hot_listeners(&candidate_startup);
+            if let Some(policy) = fallback_policy {
+                self.events.publish(
+                    "outbound.fallback",
+                    serde_json::json!({ "revision": snap.revision, "policy": policy, "mode": "rule" }),
+                );
+            }
+            fake_activation.commit();
+            let previous = self.state.swap(snap);
+            self.group_tests.activate_revision(reload.revision);
+            self.stores.store(Arc::clone(&candidate_stores));
+            (previous, selection_warnings)
+        };
+        // Abort previous hijack listeners so :53 can re-bind.
+        prev.hijack.abort();
+        log_selection_warning_entries(&selection_warnings);
+        if scheduled_provider_refresh {
+            info!(
+                revision = reload.revision,
+                groups = reload.groups,
+                leaves = reload.leaves,
+                rules = reload.rules,
+                "provider refresh activated"
+            );
+        } else {
+            info!(
+                revision = reload.revision,
+                profile = %reload.profile,
+                groups = reload.groups,
+                leaves = reload.leaves,
+                rules = reload.rules,
+                "runtime reloaded"
+            );
+        }
+        Ok(reload)
+    }
+
+    pub(super) async fn rollback_reload_network(
+        &self,
+        current: &RuntimeSnapshot,
+        tproxy_applied: bool,
+        routes_applied: bool,
+    ) -> Vec<anyhow::Error> {
+        let mut errors = Vec::new();
+        let Some(gateway) = current.gateway.as_ref() else {
+            if tproxy_applied || routes_applied {
+                errors.push(anyhow::anyhow!(
+                    "previous runtime snapshot has no gateway plan"
+                ));
+            }
+            return errors;
+        };
+        if tproxy_applied && let Some(tproxy) = &self.transparent.tproxy {
+            let profile = Arc::clone(&current.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
+                .context("restore previous Linux TPROXY plan");
+            if let Err(error) = result {
+                errors.push(error);
+            }
+        }
+        if routes_applied && let Some(routes) = &self.transparent.routes {
+            let profile = Arc::clone(&current.profile);
+            let gateway = gateway.plan().clone();
+            let result =
+                run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
+                    manager.reconcile(&profile, &gateway)
+                })
+                .await
+                .context("restore previous TUN route plan");
+            if let Err(error) = result {
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    pub(super) async fn validate_profile_candidate_locked(
+        &self,
+        profile_path: &Path,
+        installed_modules_dir: Option<&Path>,
+    ) -> Result<()> {
+        let current = self.state.load_full();
+        let revision = current
+            .revision
+            .checked_add(1)
+            .context("runtime revision exhausted")?;
+        let runtime_metrics = self.conn_log.runtime_metrics();
+        let stores = self.current_stores();
+        let gateway_config = self.transparent.gateway_config();
+        let candidate = load_snapshot_at_revision(
+            profile_path,
+            Vec::new(),
+            revision,
+            &stores.selection,
+            &stores.group_runtime,
+            &stores.fake_ip,
+            &stores.device,
+            &self.directories,
+            SnapshotLoadOptions {
+                gateway_config: gateway_config.as_deref(),
+                listener_security: Some(&self.transparent.reload_config.active_listener_security),
+                candidate_listener_security: Some(
+                    &self.transparent.reload_config.candidate_listener_security,
+                ),
+                mtproto_port: self.transparent.reload_config.effective.mtproto_port,
+                disable_skip_proxy: self.transparent.reload_config.disable_skip_proxy,
+                transparent_hijack_port: self.transparent.reload_config.transparent_hijack_port,
+                allow_stale_on_error: true,
+                force_provider_refresh: false,
+                policy_path_cache_only: true,
+                remote_cache_only: false,
+                remote_cache_writes: false,
+                cache_generation: None,
+                require_complete_policy_paths: false,
+                activate_runtime_state: false,
+                activate_selection_state: false,
+                remote_policy: Some(&current),
+                reuse_geoip: None,
+                installed_modules_dir,
+                runtime_metrics: &runtime_metrics,
+            },
+        )
+        .await?;
+        reload_changes(&current, &candidate, &self.transparent.reload_config)?;
+        Ok(())
+    }
+
+    pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
+        self.provider_refresh_state.snapshot()
+    }
+
+    pub async fn select_group(
+        &self,
+        group: &str,
+        member: &str,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
+        self.select_group_with_options(group, member, true).await
+    }
+
+    pub async fn select_group_with_options(
+        &self,
+        group: &str,
+        member: &str,
+        retest_active: bool,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
+        let _selection_guard = self.selection_lock.lock().await;
+        let snap = self.state.load_full();
+        let (group, member) = snap.engine.canonical_selection(group, member)?;
+        let override_active = snap
+            .engine
+            .table()
+            .find_group(&group)
+            .is_some_and(|group| group.kind.supports_manual_override());
+        let stores = self.current_stores();
+        stores
+            .selection
+            .set(group.clone(), member.clone())
+            .await
+            .context("persist group selection")?;
+        snap.engine.select_member(&group, &member).await?;
+        let active_retest = if retest_active {
+            let summary = snap.engine.retest_active_routes_for_group(&group).await?;
+            Some(client::ControlActiveRetest {
+                examined: summary.examined,
+                pending: summary.pending,
+                unaffected: summary.unaffected,
+                unchanged: summary.unchanged,
+                kill_requested: summary.kill_requested,
+                indeterminate: summary.indeterminate > 0,
+            })
+        } else {
+            None
+        };
+        let selection = crate::runtime::ControlGroupSelection {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            group,
+            member,
+            override_active,
+            active_retest,
+        };
+        self.events.publish("group.selected", &selection);
+        Ok(selection)
+    }
+
+    pub async fn clear_group_selection_with_options(
+        &self,
+        group: &str,
+        retest_active: bool,
+    ) -> Result<crate::runtime::ControlGroupSelection> {
+        let _selection_guard = self.selection_lock.lock().await;
+        let snap = self.state.load_full();
+        let definition = snap
+            .engine
+            .table()
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        if !definition.kind.supports_manual_selection() {
+            anyhow::bail!(
+                "policy group `{}` ({}) does not support manual selection",
+                definition.name,
+                definition.kind.as_str()
+            );
+        }
+        let group = definition.name.clone();
+        let stores = self.current_stores();
+        stores
+            .selection
+            .remove(&group)
+            .await
+            .context("persist cleared group selection")?;
+        snap.engine.clear_member_selection(&group).await?;
+        let member = snap
+            .engine
+            .current_selection(&group)
+            .await
+            .with_context(|| format!("policy group `{group}` has no members"))?;
+        let active_retest = if retest_active {
+            let summary = snap.engine.retest_active_routes_for_group(&group).await?;
+            Some(client::ControlActiveRetest {
+                examined: summary.examined,
+                pending: summary.pending,
+                unaffected: summary.unaffected,
+                unchanged: summary.unchanged,
+                kill_requested: summary.kill_requested,
+                indeterminate: summary.indeterminate > 0,
+            })
+        } else {
+            None
+        };
+        let selection = crate::runtime::ControlGroupSelection {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            group,
+            member,
+            override_active: false,
+            active_retest,
+        };
+        self.events.publish("group.selection_cleared", &selection);
+        Ok(selection)
+    }
+
+    pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
+        let snap = self.state.load_full();
+        let table = snap.engine.table();
+        let mut out = Vec::new();
+        for name in &table.group_order {
+            let Some(g) = table.groups.get(name) else {
+                continue;
+            };
+            let selection = snap.engine.current_selection_snapshot(name).await;
+            let selected = selection
+                .as_ref()
+                .and_then(|selection| selection.selected.clone());
+            let override_member = snap.engine.current_override(name).await;
+            let smart = snap.engine.smart_group_report(g).await;
+            let probe_snapshots = snap.engine.group_probe_snapshots(g).await;
+            let udp_probe_snapshots = snap.engine.group_udp_probe_snapshots(g).await;
+            let member_info = g
+                .members
+                .iter()
+                .map(|member| {
+                    control_group_member_info(
+                        table,
+                        member,
+                        probe_snapshots.get(member),
+                        udp_probe_snapshots.get(member),
+                    )
+                })
+                .collect();
+            out.push(crate::runtime::ControlGroup {
+                name: name.clone(),
+                kind: g.kind.as_str().into(),
+                members: g.members.clone(),
+                member_info,
+                hidden: g.hidden,
+                selected,
+                selection_basis: selection.map(|selection| selection.basis.into()),
+                override_member,
+                underlying_proxy: g.underlying.clone(),
+                smart,
+            });
+        }
+        crate::runtime::ControlGroups {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            groups: out,
+        }
+    }
+
+    pub(super) async fn selected_group_member(&self, group: &str) -> Option<String> {
+        let snap = self.state.load_full();
+        let group = snap.engine.table().find_group(group)?;
+        snap.engine.current_selection(&group.name).await
+    }
+
+    pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {
+        let snap = self.state.load_full();
+        let engine_scope = format!("{:p}", Arc::as_ptr(&snap.engine));
+        let directories = snap.engine.runtime_directories().clone();
+        let dial_options = snap.engine.dial_options();
+        let policies = snap
+            .engine
+            .table()
+            .leaves
+            .iter()
+            .map(|(name, leaf)| {
+                let tailscale = match &leaf.outbound {
+                    crate::runtime::outbound::Outbound::Tailscale(config) => {
+                        Some(Arc::clone(config))
+                    }
+                    _ => None,
+                };
+                let wireguard = match &leaf.outbound {
+                    crate::runtime::outbound::Outbound::WireGuard(config) => {
+                        Some(Arc::clone(config))
+                    }
+                    _ => None,
+                };
+                (
+                    name.clone(),
+                    leaf.outbound.kind().to_string(),
+                    leaf.outbound.udp_capable(),
+                    leaf.underlying.clone(),
+                    tailscale,
+                    wireguard,
+                    leaf.physical_dial_options(dial_options).ecn,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut policies = stream::iter(policies)
+            .map(
+                |(name, policy_type, udp, underlying, tailscale, wireguard, ecn)| {
+                    let engine_scope = engine_scope.clone();
+                    let directories = directories.clone();
+                    async move {
+                        let chained = underlying
+                            .as_deref()
+                            .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+                        let scope = format!(
+                            "{engine_scope}:{name}:{}",
+                            underlying.as_deref().unwrap_or("DIRECT")
+                        );
+                        let tailscale = match tailscale {
+                            Some(config) => {
+                                let status = crate::runtime::outbound::tailscale::runtime_status(
+                                    &scope,
+                                    &config,
+                                    &directories,
+                                    chained,
+                                    POLICY_STATUS_TIMEOUT,
+                                )
+                                .await;
+                                Some(control_tailscale_status(status))
+                            }
+                            None => None,
+                        };
+                        let wireguard = wireguard.map(|config| {
+                            let status = crate::runtime::outbound::wireguard::runtime_status(
+                                &scope, &config, ecn, chained,
+                            );
+                            control_wireguard_status(status)
+                        });
+                        crate::runtime::ControlPolicy {
+                            name,
+                            r#type: policy_type,
+                            udp,
+                            underlying_proxy: underlying,
+                            tailscale,
+                            wireguard,
+                        }
+                    }
+                },
+            )
+            .buffer_unordered(POLICY_STATUS_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        policies.sort_by(|left, right| {
+            left.name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        crate::runtime::ControlPolicies {
+            schema_version: crate::runtime::CONTROL_POLICIES_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            policies,
+        }
+    }
+
+    pub async fn test_group(
+        &self,
+        group: &str,
+        member: Option<&str>,
+    ) -> Result<crate::runtime::ControlGroupTest> {
+        let snap = self.state.load_full();
+        let definition = snap
+            .engine
+            .table()
+            .find_group(group)
+            .with_context(|| format!("unknown group `{group}`"))?;
+        let group = definition.name.clone();
+        let results = snap
+            .engine
+            .test_group(&group, member, Some(Arc::clone(&snap.dns)))
+            .await?;
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|result| crate::runtime::ControlGroupTestResult {
+                member: result.member,
+                paths: result.paths,
+                underlying: result.underlying,
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result.error,
+                tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
+                udp_ok: result.udp.as_ref().map(|udp| udp.ok),
+                udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error: result.udp.and_then(|udp| udp.error),
+            })
+            .collect();
+        let test = crate::runtime::ControlGroupTest {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: results.iter().all(|result| result.ok),
+            revision: snap.revision,
+            group,
+            results,
+        };
+        self.events.publish("group.test-completed", &test);
+        Ok(test)
+    }
+
+    pub(crate) async fn test_policies_http_api(&self, body: &Value) -> Result<Value> {
+        let Some(names) = body.get("policy_names").and_then(Value::as_array) else {
+            return Ok(control_error_value("policy_names is required"));
+        };
+        let names = names
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let Some(url) = body.get("url").and_then(Value::as_str) else {
+            return Ok(control_error_value("url is required"));
+        };
+        match self.test_policies(&names, url).await {
+            Ok(results) => Ok(serde_json::json!({
+                "ok": results.iter().all(|result| result.ok),
+                "results": results
+                    .into_iter()
+                    .map(|result| {
+                        serde_json::json!({
+                            "policy": result.member,
+                            "ok": result.ok,
+                            "latency_ms": result.latency_ms,
+                            "error": result.error,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub async fn test_policies(
+        &self,
+        names: &[String],
+        url: &str,
+    ) -> Result<Vec<crate::runtime::ControlGroupTestResult>> {
+        let snap = self.state.load_full();
+        let results = snap
+            .engine
+            .test_policies(names, url, Some(Arc::clone(&snap.dns)))
+            .await?;
+        Ok(results
+            .into_iter()
+            .map(|result| crate::runtime::ControlGroupTestResult {
+                member: result.member,
+                paths: result.paths,
+                underlying: result.underlying,
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result.error,
+                tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
+                udp_ok: None,
+                udp_latency_ms: None,
+                udp_error: None,
+            })
+            .collect())
+    }
+
+    pub async fn query_dns(
+        &self,
+        name: &str,
+        qtype: u16,
+        client_mode: bool,
+    ) -> Result<crate::runtime::ControlDnsQuery> {
+        let snap = self.state.load_full();
+        let diagnostic = snap.dns.query_diagnostic(name, qtype, client_mode).await?;
+        let addresses = diagnostic
+            .addresses
+            .into_iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>();
+        Ok(crate::runtime::ControlDnsQuery {
+            schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
+            ok: !addresses.is_empty(),
+            revision: snap.revision,
+            name: diagnostic.name,
+            qtype: if qtype == 1 { "A" } else { "AAAA" }.into(),
+            mode: if client_mode { "client" } else { "real" }.into(),
+            source: diagnostic.source,
+            cached: diagnostic.cached,
+            addresses,
+            steps: diagnostic.steps,
+        })
+    }
+
+    pub async fn flush_dns(&self) -> Result<crate::runtime::ControlDnsFlush> {
+        let snap = self.state.load_full();
+        let result = snap.dns.flush().await?;
+        let flushed = crate::runtime::ControlDnsFlush {
+            schema_version: crate::runtime::CONTROL_DNS_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            cache_entries_removed: result.cache_entries_removed,
+            fake_ip_entries_removed: result.fake_ip_entries_removed,
+            real_ip_mappings_removed: result.real_ip_mappings_removed,
+        };
+        self.events.publish("dns.flushed", &flushed);
+        Ok(flushed)
+    }
+
+    pub(crate) async fn surge_dns_cache(&self) -> Value {
+        const MAX_DNS_CACHE_DUMP: usize = 256;
+        let entries = self.current().dns.dump_cache(MAX_DNS_CACHE_DUMP).await;
+        serde_json::json!({
+            "dnsCache": entries
+                .into_iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "domain": entry.domain,
+                        "address": entry.address,
+                        "expires": entry.expires_in,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    pub(crate) async fn surge_dns_delay(&self) -> Value {
+        match self.current().dns.measure_delay().await {
+            Ok(delay) => serde_json::json!({ "delay": delay }),
+            Err(error) => control_error_value(error),
+        }
+    }
+
+    pub(crate) async fn list_profile_names(&self) -> Vec<String> {
+        let current = self.active_profile_path();
+        let dir = current
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let mut names = std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| {
+                            let path = entry.path();
+                            if path.extension().and_then(|ext| ext.to_str()) == Some("conf") {
+                                path.file_stem()
+                                    .and_then(|name| name.to_str())
+                                    .map(ToOwned::to_owned)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names.dedup();
+            names
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(super) fn resolve_named_profile(&self, name: &str) -> Result<PathBuf> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "profile name is required");
+        ensure!(
+            !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+            "profile name must be a basename"
+        );
+        let current = self.active_profile_path();
+        let dir = current.parent().unwrap_or_else(|| Path::new("."));
+        let path = dir.join(format!("{name}.conf"));
+        ensure!(path.is_file(), "profile `{name}` was not found");
+        Ok(path)
+    }
+
+    pub(crate) async fn check_named_profile(&self, name: &str) -> Result<()> {
+        let path = self.resolve_named_profile(name)?;
+        tokio::task::spawn_blocking(move || {
+            let profile = crate::profile::parse_file(
+                &path,
+                &crate::profile::ParseOptions {
+                    expand_includes: true,
+                    base_dir: path.parent().map(Path::to_path_buf),
+                    ..Default::default()
+                },
+            )?;
+            let report = crate::profile::validate(
+                &profile,
+                &crate::profile::ValidateOptions {
+                    ruleset_base_dir: path.parent().map(Path::to_path_buf),
+                    ..Default::default()
+                },
+            );
+            if !report.ok() {
+                let first = report
+                    .diagnostics
+                    .iter()
+                    .find(|diag| diag.severity == crate::profile::Severity::Error)
+                    .map(|diag| diag.message.clone())
+                    .unwrap_or_else(|| "profile check failed".into());
+                bail!("{first}");
+            }
+            Ok(())
+        })
+        .await
+        .context("profile check blocking task failed")?
+    }
+
+    pub(crate) async fn export_current_profile(&self, sensitive: bool) -> Result<String> {
+        if sensitive {
+            bail!("exporting unredacted profile text is not allowed");
+        }
+        let path = self.active_profile_path();
+        tokio::task::spawn_blocking(move || {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            Ok(crate::runtime::control::effective::redact_profile_text(
+                &text,
+            ))
+        })
+        .await
+        .context("profile export blocking task failed")?
+    }
+
+    pub(crate) async fn switch_named_profile(&self, name: &str) -> Result<Value> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.check_named_profile(name).await?;
+        let next = self.resolve_named_profile(name)?;
+        let previous = self.active_profile_path();
+        {
+            let mut guard = self
+                .active_profile
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *guard = next;
+        }
+        match self.reload_snapshot_locked(false, false, false).await {
+            Ok(reload) => {
+                self.provider_refresh_notify.notify_one();
+                self.events.publish("runtime.reloaded", &reload);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": name.trim(),
+                    "revision": reload.revision,
+                }))
+            }
+            Err(error) => {
+                let mut guard = self
+                    .active_profile
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = previous;
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": format!("{error:#}") }),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn surge_profile_list(&self) -> Value {
+        serde_json::json!({ "profiles": self.list_profile_names().await })
+    }
+
+    pub(crate) async fn surge_profile_check(&self, body: &Value) -> Value {
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return control_error_value("name is required");
+        };
+        match self.check_named_profile(name).await {
+            Ok(()) => serde_json::json!({ "error": serde_json::Value::Null }),
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    pub(crate) async fn surge_current_profile(
+        &self,
+        query: &BTreeMap<String, String>,
+    ) -> Result<Value> {
+        let sensitive = query
+            .get("sensitive")
+            .map(|value| value != "0" && value != "false")
+            .unwrap_or(false);
+        match self.export_current_profile(sensitive).await {
+            Ok(profile) => Ok(serde_json::json!({ "profile": profile })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn surge_profile_switch(&self, body: &Value) -> Result<Value> {
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return Ok(control_error_value("name is required"));
+        };
+        match self.switch_named_profile(name).await {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) fn surge_modules(&self) -> Value {
+        match self.list_modules() {
+            Ok(value) => value,
+            Err(error) => control_error_value(format!("{error:#}")),
+        }
+    }
+
+    pub(crate) async fn surge_modules_update(&self, body: &Value) -> Result<Value> {
+        let _guard = self.module_updates.gate.lock().await;
+        match self.update_modules(body, None).await {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(super) fn module_catalog(&self) -> Result<crate::runtime::modules::ModuleCatalog> {
+        crate::runtime::modules::ModuleCatalog::open(&self.directories.state_dir)
+    }
+
+    pub(super) fn listed_profile_modules(&self) -> Result<Vec<String>> {
+        let path = self.active_profile_path();
+        let profile = crate::profile::parse_file(
+            &path,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .with_context(|| format!("parse {}", path.display()))?;
+        crate::profile::profile_module_names(&profile).map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    pub(super) fn list_modules(&self) -> Result<Value> {
+        let catalog = self.module_catalog()?;
+        let installed = catalog.list()?;
+        let profile_names = self.listed_profile_modules().unwrap_or_default();
+        let mut available = profile_names.clone();
+        for module in &installed {
+            if !available.iter().any(|name| name == &module.name) {
+                available.push(module.name.clone());
+            }
+        }
+        available.sort();
+        let mut enabled = profile_names;
+        for module in &installed {
+            if module.enabled && !enabled.iter().any(|name| name == &module.name) {
+                enabled.push(module.name.clone());
+            }
+        }
+        enabled.sort();
+        let modules = installed
+            .into_iter()
+            .map(|module| {
+                serde_json::json!({
+                    "name": module.name,
+                    "url": module.url,
+                    "enabled": module.enabled,
+                    "source": "installed",
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "ok": true,
+            "enabled": enabled,
+            "available": available,
+            "modules": modules,
+        }))
+    }
+
+    pub(super) async fn update_modules(
+        &self,
+        body: &Value,
+        expected_profile: Option<&Path>,
+    ) -> Result<Value> {
+        if let Some(name) = body.get("uninstall").and_then(Value::as_str) {
+            let name = name.to_owned();
+            return self
+                .commit_module_update(expected_profile, move |catalog| catalog.uninstall(&name))
+                .await;
+        }
+        if let Some(names) = body.get("uninstall").and_then(Value::as_array) {
+            let mut uninstall = Vec::with_capacity(names.len());
+            for value in names {
+                let Some(name) = value.as_str() else {
+                    return Ok(control_error_value("uninstall names must be strings"));
+                };
+                uninstall.push(name.to_owned());
+            }
+            return self
+                .commit_module_update(expected_profile, move |catalog| {
+                    for name in uninstall {
+                        catalog.uninstall(&name)?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        if let Some(url) = body.get("url").and_then(Value::as_str) {
+            let Some(name) = body.get("name").and_then(Value::as_str) else {
+                return Ok(control_error_value("name is required to install a module"));
+            };
+            let text = self.fetch_module_text(url).await?;
+            let name = name.to_owned();
+            let url = url.to_owned();
+            let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            return self
+                .commit_module_update(expected_profile, move |catalog| {
+                    catalog.install(&name, &url, text.as_bytes())?;
+                    catalog.set_enabled(&name, enabled)?;
+                    Ok(())
+                })
+                .await;
+        }
+        let mut toggles = Vec::new();
+        if let Some(object) = body.as_object() {
+            for (name, value) in object {
+                if matches!(
+                    name.as_str(),
+                    "url" | "name" | "enabled" | "uninstall" | "ok"
+                ) {
+                    continue;
+                }
+                let Some(enabled) = value.as_bool() else {
+                    return Ok(control_error_value(format!(
+                        "module `{name}` toggle must be a boolean"
+                    )));
+                };
+                toggles.push((name.clone(), enabled));
+            }
+        }
+        if toggles.is_empty() {
+            return Ok(control_error_value(
+                "module update requires url+name, uninstall, or name toggles",
+            ));
+        }
+        self.commit_module_update(expected_profile, move |catalog| {
+            for (name, enabled) in toggles {
+                catalog.set_enabled(&name, enabled)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn commit_module_update<F>(
+        &self,
+        expected_profile: Option<&Path>,
+        mutate: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(&crate::runtime::modules::ModuleCatalog) -> Result<()>,
+    {
+        let _reload_guard = self.reload_lock.lock().await;
+        if let Some(expected) = expected_profile {
+            ensure!(
+                self.active_profile_path() == expected,
+                "active profile changed during module update"
+            );
+        }
+        let catalog = self.module_catalog()?;
+        let stage = catalog.stage()?;
+        mutate(stage.catalog())?;
+        let profile_path = self.active_profile_path();
+        self.validate_profile_candidate_locked(&profile_path, Some(stage.catalog().root()))
+            .await?;
+        let commit = stage.commit()?;
+        let reload = match self.reload_snapshot_locked(false, false, false).await {
+            Ok(reload) => reload,
+            Err(error) => {
+                let message = format!("{error:#}");
+                if let Err(rollback) = commit.rollback() {
+                    self.events.publish(
+                        "runtime.reload-failed",
+                        serde_json::json!({ "error": message }),
+                    );
+                    bail!("module reload failed: {message}; catalog rollback failed: {rollback:#}");
+                }
+                self.events.publish(
+                    "runtime.reload-failed",
+                    serde_json::json!({ "error": message }),
+                );
+                return Ok(control_error_value(message));
+            }
+        };
+        commit.finish();
+        self.provider_refresh_notify.notify_one();
+        self.events.publish("runtime.reloaded", &reload);
+        self.list_modules()
+    }
+
+    pub(super) async fn fetch_module_text(&self, url: &str) -> Result<String> {
+        // Loopback installs are a control-plane action and must not depend on
+        // the current group selection. Public HTTPS still follows runtime policy.
+        let fetch_policy = if url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]")
+        {
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::default()
+        } else {
+            let snap = self.current();
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                Arc::clone(&snap.geoip),
+            )
+        };
+        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+            url,
+            Path::new("."),
+            "modules",
+            "module",
+            Duration::ZERO,
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                cache_writes: false,
+                force_refresh: true,
+                allow_stale_on_error: false,
+                max_bytes: 1024 * 1024,
+                ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+            },
+            &fetch_policy,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "fetch module {}",
+                crate::runtime::provider::remote_cache::redact_remote_url(url)
+            )
+        })?;
+        Ok(text)
+    }
+}
+use super::*;
