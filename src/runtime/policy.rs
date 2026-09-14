@@ -1420,6 +1420,9 @@ fn leaf_from_proxy_body_with_keystore(
         );
     }
     let test_url = param_str(&p, "test-url").filter(|value| !value.is_empty());
+    if let Some(url) = &test_url {
+        crate::runtime::group::validate_probe_url(url).context("invalid policy test-url")?;
+    }
     let test_timeout = match param_str(&p, "test-timeout") {
         Some(value) => Some(
             crate::runtime::general::parse_duration_secs(&value)
@@ -1465,13 +1468,6 @@ fn leaf_from_proxy_body_with_keystore(
         .transpose()?
         .unwrap_or_default();
     let outbound = outbound_from_parsed(&p, keystore, profile)?;
-    if matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_))
-        && test_url
-            .as_deref()
-            .is_some_and(|url| !url.starts_with("http://"))
-    {
-        bail!("layer-3 policy test-url must use plain HTTP");
-    }
     if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
         bail!(
             "interface binding is not supported by {} policies",

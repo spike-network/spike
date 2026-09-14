@@ -35,8 +35,26 @@ emit a correct authority for non-default ports and IPv6 literals.
 
 - Group and standalone tests use the same request exchange semantics.
 - Proxy certificate exceptions never disable HTTPS origin verification.
+- Per-policy `test-url` accepts HTTP and HTTPS for WireGuard and Tailscale too.
+  An explicit URL uses the tunnel's TCP path; unreachable destinations, TLS
+  errors and timeouts do not fall back to native probing. Without an explicit
+  URL, WireGuard without tunnel DNS and Tailscale without an exit node retain
+  their native probes, irrespective of the global URL scheme.
+- HTTPS adds handshake work to total test duration, not the reported HTTP RTT.
+  Default URLs remain HTTP and existing concurrency limits remain unchanged.
+  Large batches may take longer; a test-timeout must cover setup and both HEAD
+  exchanges, not just the displayed latency.
 - Manual overrides remain pinned, and test results affect only new connection
   selection; existing connections retain their established chain.
+
+## Validation Scope
+
+Local regressions cover HTTP/HTTPS policy URL acceptance, invalid URL rejection,
+native-probe selection, trusted TLS with controlled handshake/response delays,
+keep-alive and first-round fallback, and a stalled TLS handshake. Existing group
+path tests check origin certificate rejection through direct and nested
+underlying policies. These checks do not establish HTTPS-specific external
+WireGuard/Tailscale interoperability or large-batch performance.
 
 ## References
 

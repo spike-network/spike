@@ -34,6 +34,7 @@ use arc_swap::ArcSwapOption;
 use dial::*;
 pub(crate) use probe::ProbeTarget;
 pub(crate) use probe::probe_leaves_pooled;
+pub(crate) use probe::validate_probe_url;
 use probe::{
     ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,
     collect_nested_groups, configured_group_member, contextual_member_probe_health,

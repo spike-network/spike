@@ -1566,7 +1566,11 @@ fn proxy_parameter_classification(
             CapabilityStatus::ParseOnly,
             "iOS simultaneous Wi-Fi and cellular dialing has no Linux runtime equivalent",
         ),
-        "test-url" | "test-timeout" => classified(
+        "test-url" => classified(
+            CapabilityStatus::Active,
+            "configures an HTTP or HTTPS probe URL, including for WireGuard and Tailscale; origin TLS is verified independently and excluded from HTTP RTT",
+        ),
+        "test-timeout" => classified(
             CapabilityStatus::Active,
             "configures health probing for this proxy policy",
         ),

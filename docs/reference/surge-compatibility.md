@@ -191,7 +191,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | ✅ 生效 | `allow-dns-svcb` | 默认对 SVCB/HTTPS type 65 返回 NOTIMP，避免 IP hint 绕过 fake-IP；设为 `true` 后按正常 DNS 上游链原样转发；`use-application-dns.net` 始终由 UDP/TCP DNS responder 返回 NXDOMAIN |
 | ✅ 生效 | `skip-proxy` | 匹配精确主机、`*.` 域名后缀、IP 或 CIDR 时在有序规则和 `pre-matching` 前返回 `DIRECT`；`spike run --disable-skip-proxy` 可关闭该 bypass |
 | 🟠 仅解析 | `exclude-simple-hostnames` | **平台不适用**：官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理，也不改变 policy routing |
-| ✅ 生效 | `proxy-test-url`, `internet-test-url`, `test-timeout` | 策略组健康检查默认值 |
+| ✅ 生效 | `proxy-test-url`, `internet-test-url`, `test-timeout` | 策略组健康检查默认值；URL 支持 HTTP/HTTPS，节点 `test-url` 优先。TLS 握手计入总超时但不计入 HTTP RTT，默认仍使用 HTTP；WireGuard/Tailscale 的原生探测条件不变 |
 | ✅ 生效 | `http-api`, `external-controller-access` | 启用控制 API；`http-api` 优先，可携带密码；同一 listener 在 `/spike/*` 暴露 Spike 原生路由，并在 `/v1/*` 与无版本路径暴露 Surge 兼容控制面。兼容面已映射 feature/outbound/policy list/detail/test、group select、requests、profile list/check/switch/redacted export、reload、DNS cache/flush/delay、module 安装/开关/卸载、events/rules/traffic/log-level 与脚本列表/`script_text`/cron 求值；用户发起的兼容 group select 默认重测相关活跃路由并请求取消不匹配连接，原生 `/spike/*` 可用 `retest_active:false` 显式保留；后台 url-test、Smart 观察和 probe 不隐式取消连接；device management、MITM CA download 与 stop 仍显式 unsupported；非 loopback/wildcard TCP bind 必须有非空密码，否则启动前 fail-closed |
 | ✅ 生效 | `http-api-web-dashboard` | 在 API 根路径和 `/assets/*` 提供内嵌的 spike-web 薄客户端；业务能力仍来自同一 Control API，不把 GUI 作为独立产品面 |
 | ✅ 生效 | `proxy-restricted-to-lan` | 将显式代理入站限制为 loopback / 私网来源；公开 bind 没有该限制且没有 `--proxy-auth` 时启动前 fail-closed |

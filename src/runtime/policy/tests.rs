@@ -944,10 +944,17 @@ fn invalid_per_policy_probe_timeout_is_rejected() {
 }
 
 #[test]
-fn layer3_test_url_requires_plain_http() {
+fn layer3_test_url_accepts_http_and_https_and_rejects_invalid_urls() {
     for (url, accepted) in [
         ("http://probe.example.test/", true),
-        ("https://probe.example.test/", false),
+        ("https://probe.example.test/", true),
+        ("https://[2001:db8::1]:8443/probe?check=1", true),
+        ("ftp://probe.example.test/", false),
+        ("http://", false),
+        ("https://mock-user:mock-secret@probe.example.test/", false),
+        ("https://probe.example.test:0/", false),
+        ("https://probe.example.test:65536/", false),
+        ("/probe", false),
     ] {
         let profile = parse_str(
                 &format!(
@@ -985,6 +992,17 @@ fn layer3_test_url_requires_plain_http() {
             "{url}"
         );
     }
+}
+
+#[test]
+fn policy_test_url_validation_does_not_disclose_credentials() {
+    let error = leaf_from_proxy_body(
+        "http, proxy.example.test, 8080, test-url=https://mock-user:mock-secret@probe.example.test/",
+    )
+    .unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(detail.contains("must not contain credentials"));
+    assert!(!detail.contains("mock-secret"));
 }
 
 #[test]

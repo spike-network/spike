@@ -3201,6 +3201,28 @@ G = url-test, Leaf, url=http://group.example.test/204, timeout=5
 }
 
 #[test]
+fn https_probe_defaults_and_policy_overrides_share_url_selection() {
+    for key in ["proxy-test-url", "internet-test-url"] {
+        let engine = engine_from_profile(&format!(
+            "[General]\n{key}=https://general.example.test/204\n\
+             [Proxy]\nDefault=http,127.0.0.1,8080\n\
+             Explicit=http,127.0.0.1,8080,test-url=https://leaf.example.test:8443/204\n\
+             [Proxy Group]\nG=url-test,Default,Explicit,url=https://ignored.example.test/204\n"
+        ));
+        for (name, expected) in [
+            ("Default", "https://general.example.test/204"),
+            ("Explicit", "https://leaf.example.test:8443/204"),
+        ] {
+            let leaf = engine.table().find_leaf(name).unwrap();
+            assert_eq!(
+                probe_test_url(leaf, &engine.table().proxy_test_url),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn legacy_group_probe_url_is_ignored() {
     let engine = engine_from_profile(
         r#"
@@ -3739,15 +3761,20 @@ FINAL,Tailnet
 }
 
 #[test]
-fn wireguard_native_probe_requires_peer_to_peer_defaults() {
+fn layer3_native_probe_selection_respects_explicit_https_and_ignores_global_https() {
     let engine = engine_from_profile(
         r#"
 [General]
-proxy-test-url = http://probe.example.test/
+proxy-test-url = https://probe.example.test/
 [Proxy]
 Peer = wireguard, section-name=peer
 Gateway = wireguard, section-name=gateway
 Explicit = wireguard, section-name=peer, test-url=http://inside.example.test/
+Secure = wireguard, section-name=peer, test-url=https://inside.example.test/
+Tailnet = tailscale, section-name=mock-tailnet
+SecureTailnet = tailscale, section-name=mock-tailnet, test-url=https://inside.example.test/
+[Tailscale mock-tailnet]
+auth-key = mock-secret
 [WireGuard peer]
 private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
 self-ip = 192.0.2.2
@@ -3767,6 +3794,15 @@ peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips =
     ));
     assert!(!uses_native_wireguard_probe(
         engine.table().find_leaf("Explicit").unwrap()
+    ));
+    assert!(!uses_native_wireguard_probe(
+        engine.table().find_leaf("Secure").unwrap()
+    ));
+    assert!(uses_native_tailscale_probe(
+        engine.table().find_leaf("Tailnet").unwrap()
+    ));
+    assert!(!uses_native_tailscale_probe(
+        engine.table().find_leaf("SecureTailnet").unwrap()
     ));
 }
 
