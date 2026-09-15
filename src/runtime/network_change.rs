@@ -622,7 +622,10 @@ async fn wait_for_macos_path_change(
                 return Ok(batch);
             }
             Ok(batch) => {
-                if batch.messages > 0 || batch.malformed_messages > 0 {
+                if batch.route_messages > 0
+                    || batch.other_messages > 0
+                    || batch.malformed_messages > 0
+                {
                     tracing::debug!(
                         messages = batch.messages,
                         ignored_routes = batch.route_messages,
@@ -766,6 +769,9 @@ fn macos_batch_changes_outbound_path(buffer: &[u8]) -> MacosRouteBatch {
                 batch.interface_messages = batch.interface_messages.saturating_add(1);
                 batch.changed = true;
             }
+            // Route queries and lookup misses do not describe a path change.
+            // They are frequent background traffic on macOS routing sockets.
+            libc::RTM_GET | libc::RTM_MISS => {}
             _ => batch.other_messages = batch.other_messages.saturating_add(1),
         }
         offset = offset.saturating_add(length);
