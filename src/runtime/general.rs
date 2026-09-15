@@ -983,8 +983,32 @@ pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
     use crate::runtime::outbound::{BlockQuicMode, Outbound};
     use crate::runtime::policy::LeafPolicy;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn verbose_captures_debug_logs_from_workspace_crates_only() {
+        assert_eq!(LogLevel::Verbose.env_filter(), "spike=debug,warn");
+        let events = RuntimeEventLog::new(16);
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new(
+                LogLevel::Verbose.env_filter(),
+            ))
+            .with(RuntimeEventLayer::new(events.clone()));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "spike_core::runtime", "core debug");
+            tracing::debug!(target: "spike_transport::tcp", "transport debug");
+            tracing::debug!(target: "tokio::net", "dependency debug");
+        });
+
+        let logs = events.logs(0, 16);
+        assert_eq!(logs.entries.len(), 2);
+        assert_eq!(logs.entries[0].message, "core debug");
+        assert_eq!(logs.entries[1].message, "transport debug");
+    }
 
     #[test]
     fn loglevel_from_profile() {
