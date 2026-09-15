@@ -633,7 +633,6 @@ struct ClassifiedRemoteFetch {
     matched_rule: String,
     resolved_addresses: crate::runtime::outbound::ResolvedAddresses,
     empty_group: bool,
-    self_referential: bool,
     bootstrap_error: Option<String>,
     lan_addresses: Vec<IpAddr>,
     ipv4_only: bool,
@@ -710,7 +709,6 @@ async fn classify_remote_fetch(
             matched_rule: "BOOTSTRAP".to_string(),
             resolved_addresses,
             empty_group: false,
-            self_referential: false,
             bootstrap_error: None,
             lan_addresses,
             ipv4_only,
@@ -748,12 +746,9 @@ async fn classify_remote_fetch(
         .filter(|error| error.contains("has no members"))
         .map(str::to_string);
     let empty_group = bootstrap_error.is_some();
-    let self_referential = resource_kind == "policy-path"
-        && policy_path_fetch_is_self_referential(routing, &route.policy, url.as_str());
-    let uses_direct =
-        empty_group || self_referential || route.policy.eq_ignore_ascii_case("DIRECT");
+    let uses_direct = empty_group || route.policy.eq_ignore_ascii_case("DIRECT");
     let route_policy = route.policy.clone();
-    let selected_policy = if empty_group || self_referential {
+    let selected_policy = if empty_group {
         "DIRECT".to_string()
     } else {
         route.policy
@@ -767,7 +762,6 @@ async fn classify_remote_fetch(
         matched_rule: route.rule_type,
         resolved_addresses: route.resolved_addresses,
         empty_group,
-        self_referential,
         bootstrap_error,
         lan_addresses,
         ipv4_only,
@@ -835,26 +829,6 @@ async fn fetch_once_native(
                 policy = %classified.route_policy,
                 error = classified.bootstrap_error.as_deref().unwrap_or("has no members"),
                 "remote resource policy is not bootstrapped; falling back to Spike DIRECT"
-            );
-            let stream = dial_bootstrap_direct(
-                host,
-                port,
-                routing.engine.dial_options(),
-                classified.resolved_addresses.clone(),
-                resource_kind,
-            )
-            .await?;
-            (
-                stream,
-                classified.selected_policy.clone(),
-                classified.matched_rule.clone(),
-            )
-        } else if classified.self_referential {
-            warn!(
-                url = safe_url,
-                resource = resource_kind,
-                policy = %classified.route_policy,
-                "policy-path fetch matched its own group; falling back to Spike DIRECT"
             );
             let stream = dial_bootstrap_direct(
                 host,
@@ -1296,41 +1270,6 @@ async fn fetch_via_system_curl(
     .await;
     let _ = tokio::fs::remove_dir_all(&workdir).await;
     result
-}
-
-/// True when routing a policy-path fetch through `policy_name` would depend on
-/// that same policy-path (chicken-and-egg / self-CONNECT loop).
-fn policy_path_fetch_is_self_referential(
-    routing: &RemotePolicyRouting,
-    policy_name: &str,
-    fetch_url: &str,
-) -> bool {
-    let Some(group) = routing.engine.table().find_group(policy_name) else {
-        return false;
-    };
-    let Some(path) = group.policy_path.as_deref() else {
-        return false;
-    };
-    if !looks_like_url(path) {
-        return false;
-    }
-    policy_path_urls_match(path, fetch_url)
-}
-
-fn policy_path_urls_match(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    let Ok(left) = reqwest::Url::parse(left) else {
-        return left.eq_ignore_ascii_case(right);
-    };
-    let Ok(right) = reqwest::Url::parse(right) else {
-        return false;
-    };
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-        && left.path() == right.path()
 }
 
 async fn dial_bootstrap_direct(
@@ -1828,6 +1767,105 @@ mod tests {
         .unwrap();
 
         assert_eq!(text, "via-proxy");
+        proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_path_refresh_uses_its_current_active_group() {
+        let proxy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let unused_target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let target_port = unused_target.local_addr().unwrap().port();
+        drop(unused_target);
+        let proxy_server = tokio::spawn(async move {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut handshake = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                handshake.extend_from_slice(&chunk[..read]);
+                if handshake.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8(handshake)
+                    .unwrap()
+                    .starts_with(&format!("CONNECT 127.0.0.1:{target_port} "))
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0_u8; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8(request)
+                    .unwrap()
+                    .starts_with("GET /provider ")
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nvia-current-group",
+                )
+                .await
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{target_port}/provider");
+        let profile = crate::profile::parse_str(
+            &format!(
+                "[Proxy]\nFetch Proxy = http, 127.0.0.1, {proxy_port}\n\
+                 [Proxy Group]\nRemote = select, Fetch Proxy, policy-path={url}\n\
+                 [Rule]\nFINAL,Remote\n"
+            ),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let fetch_policy = RemoteFetchPolicy::active(
+            Arc::new(crate::runtime::router::Router::from_profile(
+                &profile,
+                PathBuf::from("."),
+            )),
+            crate::runtime::group::PolicyEngine::new(
+                crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+            ),
+            crate::runtime::geoip::GeoDb::empty(),
+        );
+        let opts = RemoteCacheOptions {
+            cache_dir: temp_dir("current-group-policy-path"),
+            cache_writes: false,
+            allow_stale_on_error: false,
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let (text, _) = load_text_with_policy(
+            &url,
+            Path::new("."),
+            "test",
+            "policy-path",
+            Duration::ZERO,
+            &opts,
+            &fetch_policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "via-current-group");
         proxy_server.await.unwrap();
     }
 

@@ -312,7 +312,7 @@ Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF`
 | 资源 | 状态 | 当前行为与限制 |
 |------|------|----------------|
 | 远程 `RULE-SET` / `DOMAIN-SET` | 🟡 部分生效 | 公网地址要求 HTTPS；localhost/私网可用 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |
-| 远程 `policy-path` | 🟡 部分生效 | 与规则集使用同一安全下载和缓存边界；启动/普通 reload **只读缓存**；到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy |
+| 远程 `policy-path` | 🟡 部分生效 | 与规则集使用同一安全下载和缓存边界；启动/普通 reload **只读缓存**；到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy，URL 命中资源所属组时也使用该组当前已激活的成员 |
 | 远程 `#!include` | ✅ 生效 | 与其他远程资源共用 HTTPS/SSRF/redirect/cache/stale 边界；单文档上限 8 MiB、一次展开最多 128 个文档/32 MiB、默认深度 32；语法无效的文档不保留 fresh cache；仅在命令执行、启动或 reload 时加载，不后台刷新 |
 | 后台刷新 | ✅ 生效 | 按 cache age 调度并加入有界抖动；远程资源先进入候选缓存代，snapshot 验证及启用准备成功后整体发布；失败保留旧 revision 和已发布缓存，并指数退避；`/status.provider_refresh` 暴露 enabled、计数、refreshing、last_result 与累计 attempts/successes/failures |
 | 外部资源清单 API | ✅ 生效 | `GET /providers` 列出当前 profile 的 policy-path / 远程 ruleset：`type`、`source`、`source_kind`、`group`（若有）、`status`（`ready`/`missing`/`refreshing`）、`last_updated_unix`（缓存/本地文件 mtime）、`update_interval_seconds`（`0` 表示关闭自动刷新）；成功刷新响应可附带最新 `providers` 清单供 UI 更新 “Last updated” |

@@ -375,6 +375,7 @@ fn proxy_server(
     peer: Ipv4Addr,
     stop: Arc<AtomicBool>,
     completed: Arc<AtomicU64>,
+    provider_proxied: Arc<AtomicU64>,
 ) -> std::thread::JoinHandle<()> {
     let listener = TcpListener::bind((peer, PROXY_PORT)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -393,6 +394,25 @@ fn proxy_server(
                         continue;
                     }
                     let request = String::from_utf8_lossy(&request);
+                    if request.starts_with(&format!("CONNECT {peer}:{PROVIDER_PORT} ")) {
+                        stream
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        let mut upstream = TcpStream::connect((peer, PROVIDER_PORT)).unwrap();
+                        upstream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        upstream
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let provider_request = read_http_head(&mut stream);
+                        upstream.write_all(&provider_request).unwrap();
+                        let mut response = Vec::new();
+                        upstream.read_to_end(&mut response).unwrap();
+                        stream.write_all(&response).unwrap();
+                        provider_proxied.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     assert!(
                         request.starts_with("CONNECT loop-target.invalid:443 ")
                             || request.starts_with(&format!("CONNECT {GATEWAY_TCP_TARGET}:443 "))
@@ -524,6 +544,7 @@ fn privileged_loop_peer_services() {
     let dns_completed = Arc::new(AtomicU64::new(0));
     let udp_completed = Arc::new(AtomicU64::new(0));
     let provider_refreshed = Arc::new(AtomicU64::new(0));
+    let provider_proxied = Arc::new(AtomicU64::new(0));
     let provider = provider_server(
         peer,
         advertised,
@@ -531,7 +552,12 @@ fn privileged_loop_peer_services() {
         Arc::clone(&stop),
         Arc::clone(&provider_refreshed),
     );
-    let proxy = proxy_server(peer, Arc::clone(&stop), Arc::clone(&proxy_completed));
+    let proxy = proxy_server(
+        peer,
+        Arc::clone(&stop),
+        Arc::clone(&proxy_completed),
+        Arc::clone(&provider_proxied),
+    );
     let dns = dns_server(peer, Arc::clone(&stop), Arc::clone(&dns_completed));
     let udp_v4 = udp_server(
         SocketAddr::from((peer, UDP_PORT)),
@@ -550,14 +576,16 @@ fn privileged_loop_peer_services() {
         || dns_completed.load(Ordering::Relaxed) < 4
         || udp_completed.load(Ordering::Relaxed) < 6
         || provider_refreshed.load(Ordering::Relaxed) == 0
+        || provider_proxied.load(Ordering::Relaxed) == 0
     {
         assert!(
             Instant::now() < deadline,
-            "peer services timed out: proxy={} dns={} udp={} refresh={}",
+            "peer services timed out: proxy={} dns={} udp={} refresh={} provider_proxy={}",
             proxy_completed.load(Ordering::Relaxed),
             dns_completed.load(Ordering::Relaxed),
             udp_completed.load(Ordering::Relaxed),
-            provider_refreshed.load(Ordering::Relaxed)
+            provider_refreshed.load(Ordering::Relaxed),
+            provider_proxied.load(Ordering::Relaxed)
         );
         std::thread::sleep(Duration::from_millis(20));
     }
