@@ -59,6 +59,13 @@ const zhCN: Record<string, string> = {
     "暂时无法查询刷新任务，正在重试；任务可能仍在运行。",
   "Check status": "检查状态",
   "Provider refresh failed": "资源刷新失败",
+  "Updating resources: {completed}/{total}": "正在更新资源：{completed}/{total}",
+  "Updating resources…": "正在更新资源…",
+  "Updating {completed}/{total}": "更新中 {completed}/{total}",
+  "{failed} resources failed; active configuration unchanged.":
+    "{failed} 个资源更新失败，当前运行配置未改变。",
+  "Provider refresh failed; active configuration unchanged.": "资源更新失败，当前运行配置未改变。",
+  "All resources updated.": "全部资源已更新。",
   Appearance: "外观",
   System: "跟随系统",
   Light: "浅色",
@@ -181,6 +188,10 @@ const zhCN: Record<string, string> = {
   Ready: "就绪",
   Missing: "缺失",
   Updating: "更新中",
+  Fetched: "已获取",
+  "Update failed": "更新失败",
+  Skipped: "已跳过",
+  "Download timed out": "下载超时",
   "just now": "刚刚",
   "Group visibility": "策略组显示方式",
   Search: "搜索",
@@ -462,6 +473,7 @@ function translatePattern(value: string): string | null {
     ],
     [/^Loaded (\d+) cached answers \(bounded dump\)\.$/u, "已加载 $1 条缓存结果（有界转储）。"],
     [/^Refresh task #(\d+): (.+)$/u, "刷新任务 #$1：$2"],
+    [/^Download timed out \((.+)\)$/u, "下载超时（$1）"],
     [/^(\d+) minutes? ago$/u, "$1 分钟前"],
     [/^(\d+) hours? ago$/u, "$1 小时前"],
     [/^(\d+) days? ago$/u, "$1 天前"],
@@ -473,6 +485,7 @@ function translatePattern(value: string): string | null {
     return value
       .replace(/^Status:/gmu, "状态：")
       .replace(/^Type:/gmu, "类型：")
+      .replace(/^Error:/gmu, "错误：")
       .replace(/^Source:/gmu, "来源：")
       .replace(/^Path:/gmu, "路径：")
       .replace(/^Group:/gmu, "策略组：")

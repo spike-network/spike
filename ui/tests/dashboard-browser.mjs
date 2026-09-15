@@ -151,6 +151,14 @@ try {
             status: taskRunning ? "refreshing" : "ready",
             last_updated_unix: 1,
           },
+          {
+            id: "slow-provider",
+            type: "ruleset",
+            source: "https://provider.example.test/slow.list",
+            source_kind: "remote",
+            status: taskRunning ? "refreshing" : "ready",
+            last_updated_unix: 1,
+          },
         ],
       });
       return;
@@ -164,6 +172,10 @@ try {
         task_namespace: providerTaskNamespace,
         status: "running",
         started_at_unix_ms: 1,
+        provider_results: ["mock-provider", "slow-provider"].map((provider_id) => ({
+          provider_id,
+          status: "pending",
+        })),
       });
       return;
     }
@@ -176,14 +188,18 @@ try {
       else {
         const status = typeof result === "object" ? result.status : result;
         const namespace =
-          typeof result === "object" ? result.task_namespace : providerTaskNamespace;
+          typeof result === "object"
+            ? (result.task_namespace ?? providerTaskNamespace)
+            : providerTaskNamespace;
+        const details = typeof result === "object" ? result : {};
         taskRunning = status === "running";
         await reply(route, {
           schema_version: 3,
           id: taskId,
-          task_namespace: namespace,
           status,
           started_at_unix_ms: 1,
+          ...details,
+          task_namespace: namespace,
         });
       }
       return;
@@ -299,17 +315,67 @@ try {
   await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
   assert.equal(await storedTask(), null);
 
+  const providerErrors = {
+    "mock-provider": "source: HTTP 500 Internal Server Error",
+    "slow-provider": "source: policy-path download timed out after 30s: deadline has elapsed",
+  };
+  const results = (slowStatus) => [
+    {
+      provider_id: "mock-provider",
+      status: "failed",
+      error: providerErrors["mock-provider"],
+    },
+    {
+      provider_id: "slow-provider",
+      status: slowStatus,
+      ...(slowStatus === "failed" ? { error: providerErrors["slow-provider"] } : {}),
+    },
+  ];
+  const readsBeforeIncremental = taskReads;
+  taskResponses = [
+    { status: "running", provider_results: results("pending") },
+    { status: "running", provider_results: results("failed") },
+    {
+      status: "failed",
+      error: "provider loading failed with 2 errors: full aggregate detail",
+      provider_results: results("failed"),
+    },
+  ];
+  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await until(() => taskReads === readsBeforeIncremental + 1);
+  const fastProvider = dialog.locator('tr[data-provider-id="mock-provider"]');
+  const slowProvider = dialog.locator('tr[data-provider-id="slow-provider"]');
+  await fastProvider.getByText("Update failed", { exact: true }).waitFor();
+  assert.equal(await slowProvider.getByText("Updating", { exact: true }).count(), 1);
+  assert.equal(await dialog.getByText("Updating resources: 1/2", { exact: true }).count(), 1);
+  await page.clock.fastForward(801);
+  await slowProvider.getByText("Update failed", { exact: true }).waitFor();
+  assert.equal(
+    await slowProvider.getByText("Download timed out (30s)", { exact: true }).count(),
+    1,
+  );
+  await page.clock.fastForward(801);
+  await dialog
+    .getByText("2 resources failed; active configuration unchanged.", { exact: true })
+    .waitFor();
+  assert.equal(await dialog.locator(".provider-error-line").count(), 2);
+  assert.equal(
+    await dialog.getByText("provider loading failed with 2 errors: full aggregate detail").count(),
+    0,
+  );
+
+  taskReads = 0;
   taskResponses = ["network", 503, 503, "succeeded"];
   await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await until(() => taskReads === 4);
+  await until(() => taskReads === 1);
   for (const [expectedReads, delay] of [
-    [5, 1601],
-    [6, 3201],
-    [7, 6401],
+    [2, 1601],
+    [3, 3201],
+    [4, 6401],
   ]) {
     await dialog.getByRole("button", { name: "Check status", exact: true }).waitFor();
     assert.deepEqual(JSON.parse(await storedTask()), {
-      id: 2,
+      id: 3,
       task_namespace: providerTaskNamespace,
     });
     await page.waitForTimeout(30);
@@ -337,7 +403,9 @@ try {
   await dialog.getByRole("button", { name: "Check status", exact: true }).click();
   taskResponses = ["failed"];
   await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await dialog.getByText("Provider refresh failed", { exact: true }).waitFor();
+  await dialog
+    .getByText("Provider refresh failed; active configuration unchanged.", { exact: true })
+    .waitFor();
   assert.equal(await storedTask(), null);
 
   taskResponses = [{ status: "running", task_namespace: "provider-process-2" }];

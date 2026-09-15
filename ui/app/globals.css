@@ -672,6 +672,19 @@ button:disabled {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.provider-path-source,
+.provider-error-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-error-line {
+  margin-top: 3px;
+  color: var(--sd-danger);
+  font-family: var(--font-geist-sans), sans-serif;
+  font-size: 12px;
+}
 .provider-status {
   position: relative;
   display: inline-flex;
@@ -698,6 +711,22 @@ button:disabled {
 .provider-status.status-refreshing {
   color: var(--sd-accent);
   background: var(--sd-surface-alt);
+}
+.provider-status.status-refresh_succeeded {
+  color: var(--sd-success);
+  background: var(--sd-surface-alt);
+}
+.provider-status.status-update_failed {
+  color: var(--sd-danger);
+  background: var(--sd-surface);
+}
+.provider-status.status-skipped {
+  color: var(--sd-muted);
+  background: var(--sd-surface-alt);
+}
+.provider-refresh-feedback {
+  margin: 12px 12px 0;
+  padding: 8px 10px;
 }
 .provider-status[data-tooltip]::after {
   content: attr(data-tooltip);

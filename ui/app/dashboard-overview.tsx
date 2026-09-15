@@ -24,6 +24,12 @@ import {
   outboundPolicyNames,
   shortProfile,
 } from "./dashboard-model";
+import {
+  providerRefreshError,
+  providerTaskDisplayStatus,
+  providerTaskProgress,
+  summarizeProviderRefreshError,
+} from "./provider-refresh";
 
 export function OverviewView({
   providersOpen,
@@ -657,7 +663,7 @@ function ExternalResourcesDialog({
           return;
         }
         forgetTask();
-        if (next.status === "failed") setTaskError(next.error ?? "Provider refresh failed");
+        if (next.status === "failed") setTaskError("");
         await loadProviders();
       } catch (err) {
         if (cancelled) return;
@@ -706,7 +712,7 @@ function ExternalResourcesDialog({
   }, [onClose]);
 
   const visible = notReadyOnly
-    ? providers.filter((provider) => providerDisplayStatus(provider) !== "ready")
+    ? providers.filter((provider) => providerDisplayStatus(provider, task) !== "ready")
     : providers;
 
   const runRefresh = async (id?: string) => {
@@ -741,6 +747,7 @@ function ExternalResourcesDialog({
     refreshing ||
     task?.status === "running" ||
     rowBusy === "*";
+  const taskProgress = providerTaskProgress(task);
   // Touch so relative "Last updated" strings recompute after Update.
   void clock;
 
@@ -782,13 +789,31 @@ function ExternalResourcesDialog({
             </p>
           )}
           {task && (
-            <p className={`diagnostic-feedback${task.status === "failed" ? " is-error" : ""}`}>
-              <Message
-                text="Refresh task #{id}: {status}"
-                values={{ id: task.id, status: task.status }}
-              />
-              {task.provider_id ? ` · ${task.provider_id}` : " · all providers"}
-              {task.error ? ` · ${task.error}` : ""}
+            <p
+              className={`diagnostic-feedback provider-refresh-feedback${task.status === "failed" ? " is-error" : task.status === "succeeded" ? " is-success" : ""}`}
+              role="status"
+            >
+              {task.status === "running" ? (
+                taskProgress.total > 0 ? (
+                  <Message text="Updating resources: {completed}/{total}" values={taskProgress} />
+                ) : (
+                  <Message text="Updating resources…" values={{}} />
+                )
+              ) : task.status === "failed" ? (
+                taskProgress.failed > 0 ? (
+                  <Message
+                    text="{failed} resources failed; active configuration unchanged."
+                    values={taskProgress}
+                  />
+                ) : (
+                  <Message
+                    text="Provider refresh failed; active configuration unchanged."
+                    values={{}}
+                  />
+                )
+              ) : (
+                <Message text="All resources updated." values={{}} />
+              )}
             </p>
           )}
           {loading ? (
@@ -817,9 +842,10 @@ function ExternalResourcesDialog({
                   </tr>
                 ) : (
                   visible.map((provider) => {
-                    const displayStatus = providerDisplayStatus(provider);
+                    const displayStatus = providerDisplayStatus(provider, task);
+                    const refreshError = providerRefreshError(task, provider.id);
                     return (
-                      <tr key={provider.id}>
+                      <tr key={provider.id} data-provider-id={provider.id}>
                         <td className="provider-type">{providerTypeLabel(provider.type)}</td>
                         <td
                           className="provider-updated"
@@ -840,14 +866,19 @@ function ExternalResourcesDialog({
                             "—"
                           )}
                         </td>
-                        <td className="provider-path" title={provider.source}>
-                          {provider.source}
+                        <td className="provider-path" title={refreshError || provider.source}>
+                          <span className="provider-path-source">{provider.source}</span>
+                          {refreshError && (
+                            <span className="provider-error-line" title={refreshError}>
+                              {summarizeProviderRefreshError(refreshError)}
+                            </span>
+                          )}
                         </td>
                         <td>
                           <span
                             className={`provider-status status-${displayStatus}`}
                             tabIndex={0}
-                            data-tooltip={providerStatusTooltip(provider)}
+                            data-tooltip={providerStatusTooltip(provider, task)}
                           >
                             {providerStatusLabel(displayStatus)}
                           </span>
@@ -893,7 +924,13 @@ function ExternalResourcesDialog({
               }
               onClick={() => void runRefresh()}
             >
-              {refreshingAll ? "Updating…" : "Update all"}
+              {refreshingAll && taskProgress.total > 1 && taskProgress.completed > 0 ? (
+                <Message text="Updating {completed}/{total}" values={taskProgress} />
+              ) : refreshingAll ? (
+                "Updating…"
+              ) : (
+                "Update all"
+              )}
             </button>
             <button type="button" className="button" onClick={onClose}>
               Done
@@ -916,10 +953,18 @@ function providerStatusLabel(status: string) {
   if (status === "missing") return "Missing";
   if (status === "stale") return "Stale";
   if (status === "refreshing") return "Updating";
+  if (status === "refresh_succeeded") return "Fetched";
+  if (status === "update_failed") return "Update failed";
+  if (status === "skipped") return "Skipped";
   return status;
 }
 
-function providerDisplayStatus(provider: ExternalProvider) {
+function providerDisplayStatus(
+  provider: ExternalProvider,
+  task: ControlProviderRefreshTask | null,
+) {
+  const taskStatus = providerTaskDisplayStatus(task, provider.id);
+  if (taskStatus) return taskStatus;
   if (provider.refreshing || provider.status === "refreshing") return "refreshing";
   const availability =
     provider.availability ?? (provider.status === "missing" ? "missing" : "available");
@@ -928,8 +973,12 @@ function providerDisplayStatus(provider: ExternalProvider) {
   return "ready";
 }
 
-function providerStatusTooltip(provider: ExternalProvider) {
-  const displayStatus = providerDisplayStatus(provider);
+function providerStatusTooltip(
+  provider: ExternalProvider,
+  task: ControlProviderRefreshTask | null,
+) {
+  const displayStatus = providerDisplayStatus(provider, task);
+  const refreshError = providerRefreshError(task, provider.id);
   const lines = [
     `Status: ${providerStatusLabel(displayStatus)}`,
     `Availability: ${provider.availability ?? "unknown"}`,
@@ -939,6 +988,7 @@ function providerStatusTooltip(provider: ExternalProvider) {
     `Path: ${provider.source}`,
   ];
   if (provider.group) lines.push(`Group: ${provider.group}`);
+  if (refreshError) lines.push(`Error: ${refreshError}`);
   lines.push(
     `Last updated: ${
       provider.last_updated_unix ? absoluteTime(provider.last_updated_unix) : "never"
