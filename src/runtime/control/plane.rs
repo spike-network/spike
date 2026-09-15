@@ -1129,6 +1129,7 @@ impl ControlPlane {
                 remote_cache_only: false,
                 remote_cache_writes: false,
                 cache_generation: None,
+                provider_refresh_progress: None,
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,
@@ -1250,8 +1251,15 @@ impl ControlPlane {
 
         let plane = Arc::clone(self);
         tokio::spawn(async move {
+            let progress_plane = Arc::clone(&plane);
+            let progress = move |item| {
+                progress_plane.update_provider_refresh_task_item(id, item);
+            };
             let result = plane
-                .force_refresh_providers_request(provider_id.as_deref())
+                .force_refresh_providers_request_with_progress(
+                    provider_id.as_deref(),
+                    Some(&progress),
+                )
                 .await;
             plane.finish_provider_refresh_task(id, result, &inventory);
         });
@@ -1267,6 +1275,30 @@ impl ControlPlane {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&id)
             .cloned()
+    }
+
+    fn update_provider_refresh_task_item(
+        &self,
+        id: u64,
+        item: crate::runtime::ControlProviderRefreshItem,
+    ) {
+        let mut tasks = self
+            .provider_refresh_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(task) = tasks.get_mut(&id) else {
+            return;
+        };
+        if task.status != crate::runtime::ControlProviderRefreshTaskStatus::Running {
+            return;
+        }
+        if let Some(current) = task
+            .provider_results
+            .iter_mut()
+            .find(|result| result.provider_id == item.provider_id)
+        {
+            *current = item;
+        }
     }
 
     pub(super) fn finish_provider_refresh_task(
@@ -1288,13 +1320,15 @@ impl ControlPlane {
         task.completed_at_unix_ms = Some(unix_time_millis());
         let error = result.as_ref().err().map(bounded_provider_refresh_error);
         let after = self.list_providers().providers;
-        task.provider_results = provider_refresh_results(
+        let inferred_results = provider_refresh_results(
             before,
             &after,
             task.provider_id.as_deref(),
             result.is_ok(),
             error.as_deref(),
         );
+        task.provider_results =
+            merge_provider_refresh_results(&task.provider_results, inferred_results);
         match result {
             Ok(refreshed) => {
                 task.status = crate::runtime::ControlProviderRefreshTaskStatus::Succeeded;
@@ -1311,6 +1345,18 @@ impl ControlPlane {
     pub(crate) async fn force_refresh_providers_request(
         &self,
         id: Option<&str>,
+    ) -> std::result::Result<
+        crate::runtime::ControlProviderRefreshResult,
+        ProviderRefreshRequestError,
+    > {
+        self.force_refresh_providers_request_with_progress(id, None)
+            .await
+    }
+
+    async fn force_refresh_providers_request_with_progress(
+        &self,
+        id: Option<&str>,
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> std::result::Result<
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
@@ -1355,11 +1401,25 @@ impl ControlPlane {
             if let Some(provider) = selected.as_ref() {
                 // Stage only the target, then rebuild from the same cache view
                 // without pulling unrelated stale providers.
-                self.activate_provider_caches(provider)
-                    .await
-                    .map_err(ProviderRefreshRequestError::Failed)
+                let result = self.activate_provider_caches(provider).await;
+                if let Some(progress) = progress {
+                    progress(crate::runtime::ControlProviderRefreshItem {
+                        provider_id: provider.id.clone(),
+                        status: if result.is_ok() {
+                            crate::runtime::ControlProviderRefreshItemStatus::Succeeded
+                        } else {
+                            crate::runtime::ControlProviderRefreshItemStatus::Failed
+                        },
+                        error: result.as_ref().err().map(|error| {
+                            crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
+                                format!("{error:#}"),
+                            )
+                        }),
+                    });
+                }
+                result.map_err(ProviderRefreshRequestError::Failed)
             } else {
-                self.refresh_providers(true)
+                self.refresh_providers(true, progress)
                     .await
                     .map_err(ProviderRefreshRequestError::Failed)
             }
@@ -1508,8 +1568,10 @@ impl ControlPlane {
     pub(super) async fn refresh_providers(
         &self,
         force_refresh: bool,
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot(true, force_refresh, false).await
+        self.reload_snapshot_with_progress(true, force_refresh, false, progress)
+            .await
     }
 
     pub(super) async fn activate_provider_caches(
@@ -1527,11 +1589,29 @@ impl ControlPlane {
         force_provider_refresh: bool,
         provider_cache_only: bool,
     ) -> Result<crate::runtime::ControlReload> {
-        let _reload_guard = self.reload_lock.lock().await;
-        self.reload_snapshot_locked(
+        self.reload_snapshot_with_progress(
             scheduled_provider_refresh,
             force_provider_refresh,
             provider_cache_only,
+            None,
+        )
+        .await
+    }
+
+    async fn reload_snapshot_with_progress(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        self.reload_snapshot_with_provider_and_progress_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+            None,
+            progress,
         )
         .await
     }
@@ -1557,6 +1637,24 @@ impl ControlPlane {
         force_provider_refresh: bool,
         provider_cache_only: bool,
         provider: Option<&ExternalProvider>,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.reload_snapshot_with_provider_and_progress_locked(
+            scheduled_provider_refresh,
+            force_provider_refresh,
+            provider_cache_only,
+            provider,
+            None,
+        )
+        .await
+    }
+
+    async fn reload_snapshot_with_provider_and_progress_locked(
+        &self,
+        scheduled_provider_refresh: bool,
+        force_provider_refresh: bool,
+        provider_cache_only: bool,
+        provider: Option<&ExternalProvider>,
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<crate::runtime::ControlReload> {
         let cache_generation = Arc::new(
             crate::runtime::provider::cache_generation::CacheGeneration::begin(
@@ -1610,6 +1708,7 @@ impl ControlPlane {
                 remote_cache_only: provider_cache_only,
                 remote_cache_writes: true,
                 cache_generation: Some(&cache_generation),
+                provider_refresh_progress: progress,
                 require_complete_policy_paths: scheduled_provider_refresh,
                 activate_runtime_state: true,
                 activate_selection_state: false,
@@ -1925,6 +2024,7 @@ impl ControlPlane {
                 remote_cache_only: false,
                 remote_cache_writes: false,
                 cache_generation: None,
+                provider_refresh_progress: None,
                 require_complete_policy_paths: false,
                 activate_runtime_state: false,
                 activate_selection_state: false,

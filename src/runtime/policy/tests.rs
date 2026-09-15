@@ -1387,6 +1387,102 @@ async fn policy_paths_load_concurrently_before_ordered_injection() {
 }
 
 #[tokio::test]
+async fn policy_path_progress_is_reported_before_the_batch_finishes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, mpsc};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let slow_started = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    tokio::spawn({
+        let slow_started = Arc::clone(&slow_started);
+        let release_slow = Arc::clone(&release_slow);
+        async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let slow_started = Arc::clone(&slow_started);
+                let release_slow = Arc::clone(&release_slow);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let length = socket.read(&mut request).await.unwrap();
+                    let request = String::from_utf8_lossy(&request[..length]);
+                    if request.contains("/slow.list") {
+                        slow_started.notify_one();
+                        release_slow.notified().await;
+                    }
+                    let body = "Mock = http, proxy.example.test, 8080\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        }
+    });
+
+    let fast_url = format!("http://{address}/fast.list");
+    let slow_url = format!("http://{address}/slow.list");
+    let profile = parse_str(
+        &format!(
+            "[Proxy Group]\nFast = select, policy-path={fast_url}\n\
+             Slow = select, policy-path={slow_url}\n"
+        ),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "spike-policy-path-progress-{}",
+        rand::random::<u64>()
+    ));
+    let opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+        cache_dir: cache_dir.clone(),
+        force_refresh: true,
+        allow_stale_on_error: false,
+        timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+    let load = tokio::spawn(async move {
+        let progress = move |item| {
+            progress_tx.send(item).unwrap();
+        };
+        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        table
+            .load_policy_paths_with_policy(&profile, opts, &fetch_policy, Some(&progress))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), slow_started.notified())
+        .await
+        .expect("slow policy-path request did not start");
+    let first = tokio::time::timeout(Duration::from_secs(1), progress_rx.recv())
+        .await
+        .expect("fast policy-path result waited for the slow source")
+        .unwrap();
+    assert_eq!(
+        first.provider_id,
+        crate::runtime::provider::refresh::provider_id("policy-group", "Fast", &fast_url)
+    );
+    assert_eq!(
+        first.status,
+        crate::runtime::ControlProviderRefreshItemStatus::Succeeded
+    );
+
+    release_slow.notify_one();
+    let report = load.await.unwrap().unwrap();
+    assert!(report.ok());
+    assert_eq!(progress_rx.recv().await.unwrap().status, first.status);
+    std::fs::remove_dir_all(cache_dir).unwrap();
+}
+
+#[tokio::test]
 async fn policy_path_names_are_scoped_away_from_case_insensitive_group_collisions() {
     let profile = parse_str(
         r#"

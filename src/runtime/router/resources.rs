@@ -3,7 +3,11 @@
 use crate::profile::{
     ExpandOptions, ExpandReport, Profile, Severity, collect_remote_rulesets, expand_profile_rules,
 };
+use crate::runtime::provider::refresh::{
+    ProviderRefreshProgress, bounded_provider_refresh_item_error, provider_id,
+};
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
+use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
 use anyhow::{Result, bail};
 use futures_util::stream::{self, StreamExt};
 use std::collections::HashMap;
@@ -33,6 +37,7 @@ pub(super) async fn load(
     remote_opts: RemoteCacheOptions,
     update_interval: Duration,
     fetch_policy: &remote_cache::RemoteFetchPolicy,
+    progress: Option<&ProviderRefreshProgress>,
 ) -> Result<(ExpandReport, HashMap<String, String>, usize)> {
     let resources = collect_remote_rulesets(profile, update_interval);
     let mut remote_texts = HashMap::new();
@@ -54,6 +59,19 @@ pub(super) async fn load(
                 fetch_policy,
             )
             .await;
+            if let Some(progress) = progress {
+                progress(ControlProviderRefreshItem {
+                    provider_id: provider_id("ruleset", "", &url),
+                    status: if result.is_ok() {
+                        ControlProviderRefreshItemStatus::Succeeded
+                    } else {
+                        ControlProviderRefreshItemStatus::Failed
+                    },
+                    error: result.as_ref().err().map(|error| {
+                        bounded_provider_refresh_item_error(format!("{safe_url}: {error:#}"))
+                    }),
+                });
+            }
             (url, safe_url, result)
         }
     }))

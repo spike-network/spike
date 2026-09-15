@@ -9,8 +9,12 @@ use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
 use crate::runtime::outbound::ss::SsMethod;
 use crate::runtime::outbound::ssh::{SshAuth, SshConfig};
+use crate::runtime::provider::refresh::{
+    ProviderRefreshProgress, bounded_provider_refresh_item_error, provider_id,
+};
 use crate::runtime::provider::remote_cache;
 use crate::runtime::transport::tls::TlsClientIdentity;
+use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
@@ -690,6 +694,7 @@ impl PolicyTable {
             profile,
             opts,
             &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+            None,
         )
         .await
     }
@@ -699,6 +704,7 @@ impl PolicyTable {
         _profile: &Profile,
         opts: crate::runtime::provider::policy_path::PolicyPathLoadOptions,
         fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+        progress: Option<&ProviderRefreshProgress>,
     ) -> Result<PolicyPathReport> {
         use crate::runtime::provider::policy_path::{
             apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
@@ -731,6 +737,28 @@ impl PolicyTable {
                     fetch_policy,
                 )
                 .await;
+                if let Some(progress) = progress {
+                    let (status, error) = match &result {
+                        Ok((text, _)) if policy_list_is_malformed(text) => (
+                            ControlProviderRefreshItemStatus::Failed,
+                            Some(bounded_provider_refresh_item_error(format!(
+                                "{group_name}: {display_path}: provider returned a malformed policy list"
+                            ))),
+                        ),
+                        Ok(_) => (ControlProviderRefreshItemStatus::Succeeded, None),
+                        Err(error) => (
+                            ControlProviderRefreshItemStatus::Failed,
+                            Some(bounded_provider_refresh_item_error(format!(
+                                "{group_name}: {display_path}: {error:#}"
+                            ))),
+                        ),
+                    };
+                    progress(ControlProviderRefreshItem {
+                        provider_id: provider_id("policy-group", &group_name, &path),
+                        status,
+                        error,
+                    });
+                }
                 (group_name, gdef, display_path, result)
             })
         }))

@@ -9,6 +9,7 @@ mod resources;
 
 use crate::profile::Profile;
 use crate::runtime::outbound::ResolvedAddresses;
+use crate::runtime::provider::refresh::ProviderRefreshProgress;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
 use compiled::CompiledRules;
@@ -128,6 +129,7 @@ impl Router {
             remote_opts,
             update_interval,
             &remote_cache::RemoteFetchPolicy::default(),
+            None,
         )
         .await?;
         Ok((router, loaded))
@@ -139,6 +141,7 @@ impl Router {
         remote_opts: RemoteCacheOptions,
         update_interval: Duration,
         fetch_policy: &remote_cache::RemoteFetchPolicy,
+        progress: Option<&ProviderRefreshProgress>,
     ) -> Result<(Self, HashMap<String, String>, usize)> {
         let (report, remote_texts, loaded) = resources::load(
             profile,
@@ -146,6 +149,7 @@ impl Router {
             remote_opts,
             update_interval,
             fetch_policy,
+            progress,
         )
         .await?;
         Ok((

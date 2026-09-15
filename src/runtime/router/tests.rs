@@ -69,6 +69,7 @@ async fn prepared_resources_survive_source_removal_before_compilation() {
         RemoteCacheOptions::default(),
         Duration::from_secs(60),
         &remote_cache::RemoteFetchPolicy::default(),
+        None,
     )
     .await;
     std::fs::remove_dir_all(root).unwrap();
@@ -103,6 +104,7 @@ async fn resource_preparation_rejects_invalid_expanded_early_rules() {
         RemoteCacheOptions::default(),
         Duration::from_secs(60),
         &remote_cache::RemoteFetchPolicy::default(),
+        None,
     )
     .await
     .unwrap_err();

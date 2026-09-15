@@ -2810,6 +2810,40 @@ mod tests {
     }
 
     #[test]
+    fn terminal_provider_results_preserve_incremental_outcomes() {
+        use crate::runtime::ControlProviderRefreshItemStatus::{
+            Failed, Pending, Skipped, Succeeded,
+        };
+
+        let item = |provider_id: &str, status, error: Option<&str>| {
+            crate::runtime::ControlProviderRefreshItem {
+                provider_id: provider_id.into(),
+                status,
+                error: error.map(str::to_string),
+            }
+        };
+        let progress = vec![
+            item("downloaded", Succeeded, None),
+            item("failed", Failed, Some("specific download failure")),
+            item("pending", Pending, None),
+        ];
+        let inferred = vec![
+            item("downloaded", Skipped, None),
+            item("failed", Failed, Some("aggregate failure")),
+            item("pending", Skipped, None),
+        ];
+
+        let merged = merge_provider_refresh_results(&progress, inferred);
+        assert_eq!(merged[0].status, Succeeded);
+        assert_eq!(merged[1].status, Failed);
+        assert_eq!(
+            merged[1].error.as_deref(),
+            Some("specific download failure")
+        );
+        assert_eq!(merged[2].status, Skipped);
+    }
+
+    #[test]
     fn readiness_transitions_without_failing_on_provider_refresh() {
         use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
 

@@ -5,6 +5,7 @@ use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{
     ControlProviderAvailability, ControlProviderFreshness, ControlProviderRefresh,
+    ControlProviderRefreshItem,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -12,6 +13,11 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const RULESET_REFRESH_INTERVAL: Duration = DEFAULT_RULESET_UPDATE_INTERVAL;
+pub(crate) type ProviderRefreshProgress = dyn Fn(ControlProviderRefreshItem) + Send + Sync;
+
+pub(crate) fn bounded_provider_refresh_item_error(detail: impl AsRef<str>) -> String {
+    detail.as_ref().chars().take(512).collect()
+}
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_JITTER: Duration = Duration::from_secs(60);
@@ -357,7 +363,7 @@ pub(crate) fn find_external_provider<'a>(
     providers.iter().find(|provider| provider.id == id)
 }
 
-fn provider_id(kind: &str, key: &str, source: &str) -> String {
+pub(crate) fn provider_id(kind: &str, key: &str, source: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
     hasher.update([0]);

@@ -56,7 +56,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
 
         let _refresh_guard = plane.provider_refresh_lock.lock().await;
         plane.provider_refresh_state.begin_attempt();
-        match plane.refresh_providers(retrying).await {
+        match plane.refresh_providers(retrying, None).await {
             Ok(reload) => {
                 plane.provider_refresh_state.record_success();
                 retry_delay = None;

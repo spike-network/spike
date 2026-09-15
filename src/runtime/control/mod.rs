@@ -483,6 +483,34 @@ fn provider_refresh_results(
         .collect()
 }
 
+fn merge_provider_refresh_results(
+    progress: &[crate::runtime::ControlProviderRefreshItem],
+    inferred: Vec<crate::runtime::ControlProviderRefreshItem>,
+) -> Vec<crate::runtime::ControlProviderRefreshItem> {
+    use crate::runtime::ControlProviderRefreshItemStatus::{Failed, Pending, Skipped};
+
+    inferred
+        .into_iter()
+        .map(|final_item| {
+            let Some(progress_item) = progress
+                .iter()
+                .find(|item| item.provider_id == final_item.provider_id)
+            else {
+                return final_item;
+            };
+            match (progress_item.status, final_item.status) {
+                (Failed, status)
+                    if status != crate::runtime::ControlProviderRefreshItemStatus::Succeeded =>
+                {
+                    progress_item.clone()
+                }
+                (status, Skipped) if status != Pending => progress_item.clone(),
+                _ => final_item,
+            }
+        })
+        .collect()
+}
+
 fn provider_error_mentions(provider: &ExternalProvider, error: &str) -> bool {
     if error.contains(&format!("provider {}", provider.id)) {
         return true;

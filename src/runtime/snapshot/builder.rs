@@ -10,7 +10,9 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::listen::ListenerSecurityConfig;
 use crate::runtime::policy::{PolicyPathReport, PolicyTable};
 use crate::runtime::provider::cache_generation::{CacheGeneration, CacheRead};
-use crate::runtime::provider::refresh::{ProviderRefreshPlan, RULESET_REFRESH_INTERVAL};
+use crate::runtime::provider::refresh::{
+    ProviderRefreshPlan, ProviderRefreshProgress, RULESET_REFRESH_INTERVAL,
+};
 use crate::runtime::router::Router;
 use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
 use anyhow::{Context, Result, bail};
@@ -54,6 +56,7 @@ pub(crate) async fn load_snapshot(
             remote_cache_only: false,
             remote_cache_writes: true,
             cache_generation: None,
+            provider_refresh_progress: None,
             require_complete_policy_paths: false,
             activate_runtime_state: true,
             activate_selection_state: true,
@@ -83,6 +86,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) remote_cache_only: bool,
     pub(in crate::runtime) remote_cache_writes: bool,
     pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
+    pub(in crate::runtime) provider_refresh_progress: Option<&'a ProviderRefreshProgress>,
     pub(in crate::runtime) require_complete_policy_paths: bool,
     pub(in crate::runtime) activate_runtime_state: bool,
     pub(in crate::runtime) activate_selection_state: bool,
@@ -229,7 +233,12 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         ..Default::default()
     };
     let report = table
-        .load_policy_paths_with_policy(&profile, load_opts, &fetch_policy)
+        .load_policy_paths_with_policy(
+            &profile,
+            load_opts,
+            &fetch_policy,
+            options.provider_refresh_progress,
+        )
         .await
         .context("load policy-path")?;
     for e in &report.errors {
@@ -299,6 +308,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         ruleset_opts,
         RULESET_REFRESH_INTERVAL,
         &fetch_policy,
+        options.provider_refresh_progress,
     )
     .await
     .context("load rulesets")?;

@@ -130,6 +130,12 @@ an equal numeric ID from a different namespace is unrelated work. On namespace
 change, report the old outcome as unknown and reread provider inventory. Do not
 replay the refresh automatically.
 
+While a task is `running`, each entry in `provider_results` moves independently
+from `pending` to `succeeded` or `failed` as that source finishes. Clients should
+render these item states on every poll instead of waiting for the aggregate task
+to settle. Item errors are source-specific and bounded; the aggregate task still
+controls whether the staged generation is activated.
+
 Both full and single-provider refreshes stage remote resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, provider parse, dependent
 snapshot validation, or listener activation keeps the previous runtime and its
