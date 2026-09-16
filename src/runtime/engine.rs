@@ -43,7 +43,7 @@ pub enum LogFormat {
     Json,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
     /// Explicit CLI/environment listener host override. `None` preserves the
@@ -53,8 +53,11 @@ pub struct RunOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub api_listen: Option<String>,
+    pub api_token: Option<String>,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
+    pub wifi_socks_port: Option<u16>,
     pub mtproto_port: Option<u16>,
     pub api_socket: Option<ControlSocketConfig>,
     /// Watch the profile file for changes and hot-reload automatically.
@@ -248,8 +251,11 @@ pub async fn run_with_dashboard_assets(
             http_port: opts.http_port,
             socks_port: opts.socks_port,
             api_port: opts.api_port,
+            api_host: opts.api_listen.clone(),
+            api_token: opts.api_token.clone(),
             wifi_access: opts.wifi_access,
             wifi_http_port: opts.wifi_http_port,
+            wifi_socks_port: opts.wifi_socks_port,
         },
         opts.proxy_auth.is_some(),
     );
@@ -395,8 +401,11 @@ pub async fn run_with_dashboard_assets(
             http_port: opts.http_port,
             socks_port: opts.socks_port,
             api_port: opts.api_port,
+            api_listen: opts.api_listen.clone(),
+            api_token: opts.api_token.clone(),
             wifi_access: opts.wifi_access,
             wifi_http_port: opts.wifi_http_port,
+            wifi_socks_port: opts.wifi_socks_port,
             mtproto_port: opts.mtproto_port,
             proxy_auth: opts.proxy_auth.clone(),
             limits: opts.limits,

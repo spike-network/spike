@@ -5,7 +5,7 @@ use crate::runtime::general::GeneralSettings;
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ListenPlan {
     pub host: String,
     /// Mixed HTTP+SOCKS on one port (preferred when set).
@@ -36,24 +36,27 @@ pub struct ListenerSecurityReport {
     pub unrestricted_public_data: Vec<(SocketAddr, &'static str)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ListenerSecurityConfig {
     plan: ListenerSecurityPlan,
     shared_proxy_auth: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ListenerOverrides {
     pub host: Option<String>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub api_host: Option<String>,
+    pub api_token: Option<String>,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
+    pub wifi_socks_port: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum ListenerSecurityPlan {
     Dynamic(ListenerOverrides),
     Fixed(ListenPlan),
@@ -235,18 +238,25 @@ impl ListenPlan {
 
         // Startup port override wins; else use the configured controller.
         // No implicit default port; the controller is enabled only when configured.
-        let (api_host, api_port, api_password) = if let Some(port) = overrides.api_port {
-            let ctrl = general.controller();
-            (
-                ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
-                Some(port),
-                ctrl.and_then(|c| c.password.clone()),
-            )
-        } else if let Some(ctrl) = general.controller() {
-            (ctrl.host.clone(), Some(ctrl.port), ctrl.password.clone())
-        } else {
-            (host.clone(), None, None)
-        };
+        let (profile_api_host, api_port, profile_api_password) =
+            if let Some(port) = overrides.api_port {
+                let ctrl = general.controller();
+                (
+                    ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
+                    Some(port),
+                    ctrl.and_then(|c| c.password.clone()),
+                )
+            } else if let Some(ctrl) = general.controller() {
+                (ctrl.host.clone(), Some(ctrl.port), ctrl.password.clone())
+            } else {
+                (host.clone(), None, None)
+            };
+        let api_host = overrides.api_host.clone().unwrap_or(profile_api_host);
+        let api_password = overrides
+            .api_token
+            .clone()
+            .filter(|token| !token.is_empty())
+            .or(profile_api_password);
 
         // If conf has http+socks but no mixed, keep both.
         // If nothing set, default mixed 6152.
@@ -262,7 +272,10 @@ impl ListenPlan {
                     .or(general.wifi_access_http_port)
                     .or(http)
                     .or(mixed),
-                general.wifi_access_socks5_port.or(socks),
+                overrides
+                    .wifi_socks_port
+                    .or(general.wifi_access_socks5_port)
+                    .or(socks),
                 general.wifi_access_http_auth.clone(),
             )
         } else {
@@ -482,6 +495,30 @@ mod tests {
     }
 
     #[test]
+    fn startup_api_token_overrides_profile_credential() {
+        let profile = parse_str(
+            "[General]\nhttp-api = profile-secret@127.0.0.1:6159\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                api_port: Some(6170),
+                api_host: Some("127.0.0.1".to_string()),
+                api_token: Some("ephemeral-secret".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.api_port, Some(6170));
+        assert_eq!(plan.api_host, "127.0.0.1");
+        assert_eq!(plan.api_password.as_deref(), Some("ephemeral-secret"));
+    }
+
+    #[test]
     fn api_disabled_without_conf_or_cli() {
         let p = parse_str(
             "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
@@ -693,9 +730,11 @@ mod tests {
             &profile,
             &ListenerOverrides {
                 wifi_http_port: Some(3080),
+                wifi_socks_port: Some(3081),
                 ..Default::default()
             },
         );
         assert_eq!(moved.wifi_http_port, Some(3080));
+        assert_eq!(moved.wifi_socks_port, Some(3081));
     }
 }

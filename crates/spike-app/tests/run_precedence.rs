@@ -417,14 +417,17 @@ fn environment_overrides_wifi_and_mtproto_profile_values() {
 #[test]
 fn cli_overrides_wifi_and_mtproto_ports() {
     let root = TestRoot::new();
-    let ports = reserve_distinct_ports(7);
+    let ports = reserve_distinct_ports(10);
     let http_port = ports[0];
     let profile_wifi_port = ports[1];
-    let profile_mtproto_port = ports[2];
-    let environment_wifi_port = ports[3];
-    let environment_mtproto_port = ports[4];
-    let cli_wifi_port = ports[5];
-    let cli_mtproto_port = ports[6];
+    let profile_wifi_socks_port = ports[2];
+    let profile_mtproto_port = ports[3];
+    let environment_wifi_port = ports[4];
+    let environment_wifi_socks_port = ports[5];
+    let environment_mtproto_port = ports[6];
+    let cli_wifi_port = ports[7];
+    let cli_wifi_socks_port = ports[8];
+    let cli_mtproto_port = ports[9];
     let profile = root.0.join("wifi-mtproto.conf");
     fs::write(
         &profile,
@@ -434,6 +437,7 @@ fn cli_overrides_wifi_and_mtproto_ports() {
              http-listen = 127.0.0.1:{http_port}\n\
              allow-wifi-access = true\n\
              wifi-access-http-port = {profile_wifi_port}\n\
+             wifi-access-socks5-port = {profile_wifi_socks_port}\n\
              [MTProto]\n\
              interface = 127.0.0.1\n\
              port = {profile_mtproto_port}\n\
@@ -447,11 +451,17 @@ fn cli_overrides_wifi_and_mtproto_ports() {
     command
         .env("SPIKE_WIFI_ACCESS", "false")
         .env("SPIKE_WIFI_HTTP_PORT", environment_wifi_port.to_string())
+        .env(
+            "SPIKE_WIFI_SOCKS_PORT",
+            environment_wifi_socks_port.to_string(),
+        )
         .env("SPIKE_MTPROTO_PORT", environment_mtproto_port.to_string())
         .args([
             "--wifi-access",
             "--wifi-http-port",
             &cli_wifi_port.to_string(),
+            "--wifi-socks-port",
+            &cli_wifi_socks_port.to_string(),
             "--mtproto-port",
             &cli_mtproto_port.to_string(),
         ]);
@@ -459,10 +469,16 @@ fn cli_overrides_wifi_and_mtproto_ports() {
     let mut runtime = RunningSpike::spawn(&mut command);
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_wifi_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_wifi_socks_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, cli_mtproto_port));
     assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_wifi_port)));
+    assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_wifi_socks_port)));
     assert!(!can_connect((Ipv4Addr::LOCALHOST, profile_mtproto_port)));
     assert!(!can_connect((Ipv4Addr::LOCALHOST, environment_wifi_port)));
+    assert!(!can_connect((
+        Ipv4Addr::LOCALHOST,
+        environment_wifi_socks_port
+    )));
     assert!(!can_connect((
         Ipv4Addr::LOCALHOST,
         environment_mtproto_port

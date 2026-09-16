@@ -28,6 +28,10 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start(dashboard: bool, password: bool) -> Self {
+        Self::start_with_token(dashboard, password, None)
+    }
+
+    fn start_with_token(dashboard: bool, password: bool, api_token: Option<&str>) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let _port_guard = PORT_LOCK.lock().unwrap();
         let listeners: Vec<_> = (0..2)
@@ -71,19 +75,23 @@ impl RunningSpike {
 
         let mixed_port = ports[0];
         let api_port = ports[1];
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-            ])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command.args([
+            "run",
+            "--file",
+            profile.to_str().unwrap(),
+            "--no-profile-watch",
+            "--listen",
+            "127.0.0.1",
+            "--mixed-port",
+            &mixed_port.to_string(),
+            "--api-port",
+            &api_port.to_string(),
+        ]);
+        if let Some(api_token) = api_token {
+            command.env("SPIKE_API_TOKEN", api_token);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -114,6 +122,44 @@ impl RunningSpike {
             .build()
             .unwrap()
     }
+}
+
+#[test]
+fn environment_api_token_replaces_profile_credential() {
+    const EPHEMERAL_TOKEN: &str = "ephemeral-control-token";
+    let runtime = RunningSpike::start_with_token(false, true, Some(EPHEMERAL_TOKEN));
+    let endpoint = format!("{}/spike/status", runtime.base_url);
+
+    let profile_credential = runtime
+        .client()
+        .get(&endpoint)
+        .header("Authorization", format!("Bearer {CONTROL_PASSWORD}"))
+        .send()
+        .unwrap();
+    assert_eq!(profile_credential.status(), 401);
+
+    let ephemeral_credential = runtime
+        .client()
+        .get(&endpoint)
+        .header("Authorization", format!("Bearer {EPHEMERAL_TOKEN}"))
+        .send()
+        .unwrap();
+    assert_eq!(ephemeral_credential.status(), 200);
+
+    let reload = runtime
+        .client()
+        .post(format!("{}/spike/reload", runtime.base_url))
+        .header("Authorization", format!("Bearer {EPHEMERAL_TOKEN}"))
+        .send()
+        .unwrap();
+    assert_eq!(reload.status(), 200);
+    let after_reload = runtime
+        .client()
+        .get(endpoint)
+        .header("Authorization", format!("Bearer {EPHEMERAL_TOKEN}"))
+        .send()
+        .unwrap();
+    assert_eq!(after_reload.status(), 200);
 }
 
 impl Drop for RunningSpike {

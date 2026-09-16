@@ -20,15 +20,18 @@ use std::path::Path;
 pub const EFFECTIVE_CONFIG_SCHEMA_VERSION: u32 = 9;
 const REDACTED: &str = "<redacted>";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct EffectiveConfigOptions {
     pub listen: Option<String>,
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub api_listen: Option<String>,
+    pub api_token: Option<String>,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
+    pub wifi_socks_port: Option<u16>,
     pub mtproto_port: Option<u16>,
     pub proxy_auth: Option<ProxyAuth>,
     pub limits: RuntimeLimits,
@@ -223,8 +226,11 @@ pub fn effective_config(
             http_port: options.http_port,
             socks_port: options.socks_port,
             api_port: options.api_port,
+            api_host: options.api_listen.clone(),
+            api_token: options.api_token.clone(),
             wifi_access: options.wifi_access,
             wifi_http_port: options.wifi_http_port,
+            wifi_socks_port: options.wifi_socks_port,
         },
     );
     plan.validate_security(

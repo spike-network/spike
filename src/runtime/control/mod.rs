@@ -183,7 +183,6 @@ impl StartupSettings {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct ReloadRuntimeConfig {
     effective: crate::runtime::EffectiveConfigOptions,
     disable_skip_proxy: bool,
@@ -208,8 +207,11 @@ impl ReloadRuntimeConfig {
                 http_port: effective.http_port,
                 socks_port: effective.socks_port,
                 api_port: effective.api_port,
+                api_host: effective.api_listen.clone(),
+                api_token: effective.api_token.clone(),
                 wifi_access: effective.wifi_access,
                 wifi_http_port: effective.wifi_http_port,
+                wifi_socks_port: effective.wifi_socks_port,
             },
             effective.proxy_auth.is_some(),
         );

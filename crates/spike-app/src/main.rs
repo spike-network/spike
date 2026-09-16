@@ -346,6 +346,12 @@ struct RunArgs {
     /// Control API port (disabled unless an override or Profile enables it)
     #[arg(long, env = "SPIKE_API_PORT")]
     api_port: Option<u16>,
+    /// Control API listen address override
+    #[arg(long, env = "SPIKE_API_LISTEN")]
+    api_listen: Option<String>,
+    /// Ephemeral control API credential supplied by a supervising process
+    #[arg(long, env = "SPIKE_API_TOKEN", hide = true, hide_env_values = true)]
+    api_token: Option<SecretString>,
     /// Enable or disable extra LAN/Wi-Fi listeners
     #[arg(
         long,
@@ -359,6 +365,9 @@ struct RunArgs {
     /// LAN/Wi-Fi HTTP proxy port override
     #[arg(long, env = "SPIKE_WIFI_HTTP_PORT")]
     wifi_http_port: Option<u16>,
+    /// LAN/Wi-Fi SOCKS5 proxy port override
+    #[arg(long, env = "SPIKE_WIFI_SOCKS_PORT")]
+    wifi_socks_port: Option<u16>,
     /// MTProto inbound port override (requires a configured `[MTProto]` section)
     #[arg(long, env = "SPIKE_MTPROTO_PORT")]
     mtproto_port: Option<u16>,
@@ -1447,8 +1456,11 @@ fn run() -> Result<ExitCode> {
                     http_port,
                     socks_port,
                     api_port,
+                    api_listen: None,
+                    api_token: None,
                     wifi_access: None,
                     wifi_http_port: None,
+                    wifi_socks_port: None,
                     mtproto_port: None,
                     proxy_auth,
                     limits: limits.into_limits()?,
@@ -1466,8 +1478,11 @@ fn run() -> Result<ExitCode> {
             http_port,
             socks_port,
             api_port,
+            api_listen,
+            api_token,
             wifi_access,
             wifi_http_port,
+            wifi_socks_port,
             mtproto_port,
             api_socket,
             api_socket_mode,
@@ -1565,8 +1580,11 @@ fn run() -> Result<ExitCode> {
                     http_port,
                     socks_port,
                     api_port,
+                    api_listen,
+                    api_token: api_token.map(SecretString::into_inner),
                     wifi_access,
                     wifi_http_port,
+                    wifi_socks_port,
                     mtproto_port,
                     api_socket,
                     profile_watch: !no_profile_watch,
@@ -1663,6 +1681,29 @@ fn run() -> Result<ExitCode> {
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
+    }
+}
+
+#[derive(Clone)]
+struct SecretString(String);
+
+impl SecretString {
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::str::FromStr for SecretString {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(value.to_string()))
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted>")
     }
 }
 
