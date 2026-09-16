@@ -1132,15 +1132,15 @@ export function Dashboard() {
           />
           <NavButton
             index="04"
-            label="Diagnostics"
-            active={tab === "diagnostics"}
-            onClick={() => navigate({ tab: "diagnostics" })}
-          />
-          <NavButton
-            index="05"
             label="Config"
             active={tab === "config"}
             onClick={() => navigate({ tab: "config" })}
+          />
+          <NavButton
+            index="05"
+            label="Runtime logs"
+            active={tab === "logs"}
+            onClick={() => navigate({ tab: "logs" })}
           />
           <NavButton
             index="06"
@@ -1150,9 +1150,9 @@ export function Dashboard() {
           />
           <NavButton
             index="07"
-            label="Runtime logs"
-            active={tab === "logs"}
-            onClick={() => navigate({ tab: "logs" })}
+            label="Diagnostics"
+            active={tab === "diagnostics"}
+            onClick={() => navigate({ tab: "diagnostics" })}
           />
         </nav>
         <div className="sidebar-foot">
