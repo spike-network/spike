@@ -55,7 +55,9 @@ export function DiagnosticsView({
   const [probeBusy, setProbeBusy] = useState(false);
   const [probeError, setProbeError] = useState("");
   const [probeResults, setProbeResults] = useState<ControlPolicyProbe | null>(null);
-  const policyNames = (policies?.policies ?? []).map((policy) => policy.name);
+  const policyNames = (policies?.policies ?? [])
+    .filter((policy) => policy.type.toLowerCase() !== "reject")
+    .map((policy) => policy.name);
 
   const explainRoute = async (event: FormEvent) => {
     event.preventDefault();
@@ -520,28 +522,30 @@ export function DiagnosticsView({
               required
             />
           </label>
-          <fieldset className="policy-probe-list">
+          <fieldset className="policy-probe-fieldset">
             <legend>Policies</legend>
-            {policyNames.length === 0 ? (
-              <p>No policies reported by this core.</p>
-            ) : (
-              policyNames.map((name) => (
-                <label key={name} className="diagnostic-check">
-                  <input
-                    type="checkbox"
-                    checked={probeSelected.includes(name)}
-                    onChange={(event) => {
-                      setProbeSelected((current) =>
-                        event.target.checked
-                          ? [...current, name]
-                          : current.filter((item) => item !== name),
-                      );
-                    }}
-                  />
-                  <span>{name}</span>
-                </label>
-              ))
-            )}
+            <div className="policy-probe-list">
+              {policyNames.length === 0 ? (
+                <p>No policies reported by this core.</p>
+              ) : (
+                policyNames.map((name) => (
+                  <label key={name} className="diagnostic-check">
+                    <input
+                      type="checkbox"
+                      checked={probeSelected.includes(name)}
+                      onChange={(event) => {
+                        setProbeSelected((current) =>
+                          event.target.checked
+                            ? [...current, name]
+                            : current.filter((item) => item !== name),
+                        );
+                      }}
+                    />
+                    <span>{name}</span>
+                  </label>
+                ))
+              )}
+            </div>
           </fieldset>
           <button className="button primary" disabled={probeBusy}>
             {probeBusy ? "Probing…" : "Probe selected"}
