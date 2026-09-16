@@ -196,6 +196,13 @@ counts removed domain mappings, not the retained anonymous reservations. A faile
 reservation write returns an error and leaves Fake-IP mappings intact; other DNS
 cache entries may already have been cleared.
 
+## Group metadata
+
+`GET /spike/groups` returns groups in Profile declaration order. The additive
+`hidden` and `category` fields are presentation metadata: clients normally omit
+hidden groups and fold visible groups sharing a non-empty category into one
+category entry. Neither field changes routing or selection behavior.
+
 ## Group probe results
 
 Synchronous group tests and `/spike/group-tests` task snapshots report one result

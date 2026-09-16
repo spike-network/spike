@@ -32,6 +32,7 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "external-policy-name-prefix",
     "update-interval",
     "hidden",
+    "category",
     "no-alert",
     "icon-url",
     // testing URL override (legacy / occasional)

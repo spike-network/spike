@@ -2190,6 +2190,7 @@ impl ControlPlane {
                 members: g.members.clone(),
                 member_info,
                 hidden: g.hidden,
+                category: g.category.clone(),
                 selected,
                 selection_basis: selection.map(|selection| selection.basis.into()),
                 override_member,

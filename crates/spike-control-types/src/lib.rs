@@ -779,6 +779,9 @@ pub struct ControlGroup {
     pub member_info: Vec<ControlGroupMemberInfo>,
     #[serde(default)]
     pub hidden: bool,
+    /// Optional display category declared by the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub selected: Option<String>,
     /// Stable reason code describing how `selected` was obtained.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1546,6 +1546,24 @@ Target = select, Source, include-other-group=Source
 }
 
 #[test]
+fn group_category_is_preserved_as_display_metadata() {
+    let profile = parse_str(
+        "[Proxy Group]\nMedia = select, DIRECT, category=🎞 media\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(
+        table.find_group("Media").unwrap().category.as_deref(),
+        Some("🎞 media")
+    );
+}
+
+#[test]
 fn smart_group_ignores_internal_and_nested_members() {
     let profile = parse_str(
         r#"

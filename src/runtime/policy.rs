@@ -108,6 +108,8 @@ pub struct GroupDef {
     pub members: Vec<String>,
     /// Hide this group from controller UIs unless the operator asks to see all groups.
     pub hidden: bool,
+    /// Optional controller-facing category used to group related policies.
+    pub category: Option<String>,
     /// Members owned by this group before `include-other-group` expansion.
     direct_members: Vec<String>,
     /// Groups whose members are imported into this group.
@@ -1345,6 +1347,10 @@ pub(super) fn group_def_from_parsed(
     let evaluate_before_use = param_true(&g.params, "evaluate-before-use");
     let persistent = param_true(&g.params, "persistent");
     let hidden = param_true(&g.params, "hidden");
+    let category = param(&g.params, "category")
+        .map(str::trim)
+        .filter(|category| !category.is_empty())
+        .map(str::to_string);
     let default_member = param(&g.params, "default").map(|s| s.to_string());
     let underlying = param(&g.params, "underlying-proxy").map(str::to_string);
     let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
@@ -1372,6 +1378,7 @@ pub(super) fn group_def_from_parsed(
         direct_members: members.clone(),
         members,
         hidden,
+        category,
         include_other_groups,
         interval,
         timeout,

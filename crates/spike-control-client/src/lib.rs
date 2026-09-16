@@ -1723,6 +1723,7 @@ mod tests {
             members: vec!["A".into(), "B".into()],
             member_info: Vec::new(),
             hidden: false,
+            category: None,
             selected: Some("B".into()),
             selection_basis: Some("first_available_member".into()),
             override_member: None,

@@ -367,6 +367,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("external-policy-name-prefix", CapabilityStatus::Active),
     registered("update-interval", CapabilityStatus::Active),
     registered("hidden", CapabilityStatus::Active),
+    registered("category", CapabilityStatus::Active),
     registered("no-alert", CapabilityStatus::ParseOnly),
     registered("icon-url", CapabilityStatus::ParseOnly),
     registered("url", CapabilityStatus::ParseOnly),
@@ -2063,7 +2064,7 @@ fn group_parameter_classification(
     if matches!(group_type, "subnet" | "ssid")
         && !matches!(
             parameter.as_str(),
-            "default" | "cellular" | "hidden" | "icon-url"
+            "default" | "cellular" | "hidden" | "category" | "icon-url"
         )
     {
         return classified(
