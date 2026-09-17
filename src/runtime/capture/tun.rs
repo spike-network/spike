@@ -50,6 +50,104 @@ mod packet_framing_tests {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod packet_tunnel_socket_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn packet_tunnel_socket_preserves_ip_packet_boundaries() {
+        let path = std::env::temp_dir().join(format!(
+            "spike-packet-tunnel-{}-{:016x}.sock",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let server_path = path.clone();
+        let server = std::thread::spawn(move || {
+            TunDevice::open_packet_tunnel(TunDeviceConfig::default(), &server_path).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "packet tunnel socket was not created"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let client_path = path.with_extension("client.sock");
+        let client = connect_datagram(&path, &client_path);
+        let device = server.join().unwrap();
+        let incoming = [0x45, 0, 0, 20];
+        assert_eq!(
+            unsafe { libc::write(client.as_raw_fd(), incoming.as_ptr().cast(), incoming.len()) },
+            incoming.len() as isize
+        );
+        let mut buffer = [0_u8; 64];
+        let read = device.read_frame(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], incoming);
+        let outgoing = [0x60, 0, 0, 0];
+        assert_eq!(device.write_frame(&outgoing).unwrap(), outgoing.len());
+        let read =
+            unsafe { libc::read(client.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(&buffer[..read as usize], outgoing);
+        let _ = std::fs::remove_file(client_path);
+    }
+
+    fn connect_datagram(path: &std::path::Path, client_path: &std::path::Path) -> OwnedFd {
+        let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+        assert!(socket >= 0);
+        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+        let mut client_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        client_address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let client_bytes = client_path.as_os_str().as_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                client_bytes.as_ptr().cast(),
+                client_address.sun_path.as_mut_ptr(),
+                client_bytes.len(),
+            );
+        }
+        let client_length = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+            + client_bytes.len()
+            + 1) as libc::socklen_t;
+        client_address.sun_len = client_length as u8;
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    socket.as_raw_fd(),
+                    (&raw const client_address).cast(),
+                    client_length,
+                )
+            },
+            0
+        );
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().cast(),
+                address.sun_path.as_mut_ptr(),
+                bytes.len(),
+            );
+        }
+        let length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
+            as libc::socklen_t;
+        address.sun_len = length as u8;
+        assert_eq!(
+            unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::write(socket.as_raw_fd(), [0_u8].as_ptr().cast(), 1) },
+            1
+        );
+        socket
+    }
+}
+
 impl Default for TunDeviceConfig {
     fn default() -> Self {
         Self {
@@ -289,7 +387,6 @@ impl fmt::Display for TunIpv6Address {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) enum TunPacketFraming {
-    #[cfg(any(target_os = "linux", test))]
     RawIp,
     #[cfg(any(target_os = "macos", test))]
     Utun,
@@ -299,7 +396,6 @@ pub(crate) enum TunPacketFraming {
 impl TunPacketFraming {
     pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
         match self {
-            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => mtu.saturating_add(64),
             #[cfg(any(target_os = "macos", test))]
             Self::Utun => mtu.saturating_add(68),
@@ -308,7 +404,6 @@ impl TunPacketFraming {
 
     pub(crate) fn decode(self, frame: &[u8]) -> std::io::Result<&[u8]> {
         match self {
-            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => Ok(frame),
             #[cfg(any(target_os = "macos", test))]
             Self::Utun => {
@@ -336,7 +431,6 @@ impl TunPacketFraming {
 
     pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
         match self {
-            #[cfg(any(target_os = "linux", test))]
             Self::RawIp => Ok(Cow::Borrowed(packet)),
             #[cfg(any(target_os = "macos", test))]
             Self::Utun => {
@@ -375,6 +469,10 @@ pub struct TunDevice {
     file: std::fs::File,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     created: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    framing: TunPacketFraming,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    platform: &'static str,
 }
 
 impl TunDevice {
@@ -403,6 +501,8 @@ impl TunDevice {
                 config,
                 file,
                 created,
+                framing: TunPacketFraming::RawIp,
+                platform: "Linux",
             })
         }
         #[cfg(target_os = "macos")]
@@ -426,6 +526,8 @@ impl TunDevice {
                 config,
                 file,
                 created: true,
+                framing: TunPacketFraming::Utun,
+                platform: "macOS",
             })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -435,6 +537,26 @@ impl TunDevice {
                 "TUN device lifecycle is supported only on Linux and macOS"
             ))
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_packet_tunnel(mut config: TunDeviceConfig, path: &std::path::Path) -> Result<Self> {
+        config.validate().map_err(anyhow::Error::msg)?;
+        config.name = "packet-tunnel".into();
+        let file = macos::accept_packet_tunnel(path)?;
+        tracing::info!(socket = %path.display(), mtu = config.mtu, "Network Extension packet tunnel connected");
+        Ok(Self {
+            config,
+            file,
+            created: false,
+            framing: TunPacketFraming::RawIp,
+            platform: "Network Extension",
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn open_packet_tunnel(_config: TunDeviceConfig, _path: &std::path::Path) -> Result<Self> {
+        anyhow::bail!("packet tunnel sockets are only supported on macOS")
     }
 
     pub fn config(&self) -> &TunDeviceConfig {
@@ -456,24 +578,14 @@ impl TunDevice {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn packet_framing(&self) -> TunPacketFraming {
-        TunPacketFraming::RawIp
+        self.framing
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn platform_name(&self) -> &'static str {
-        "Linux"
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn packet_framing(&self) -> TunPacketFraming {
-        TunPacketFraming::Utun
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn platform_name(&self) -> &'static str {
-        "macOS"
+        self.platform
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -629,12 +741,92 @@ fn prefix_mask(prefix: u8) -> u32 {
 mod macos {
     use super::*;
     use std::ffi::CStr;
+    use std::ffi::CString;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
     use std::process::Command;
 
     const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
     const MAX_KCTL_NAME: usize = 96;
+
+    pub(super) fn accept_packet_tunnel(path: &Path) -> Result<std::fs::File> {
+        let bytes = path.as_os_str().as_bytes();
+        let empty_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        ensure!(
+            bytes.len() < empty_address.sun_path.len(),
+            "packet tunnel socket path is too long"
+        );
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("create packet tunnel socket directory {}", parent.display())
+            })?;
+        }
+        let listener = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+        ensure!(
+            listener >= 0,
+            "create packet tunnel socket: {}",
+            io::Error::last_os_error()
+        );
+        let listener = unsafe { OwnedFd::from_raw_fd(listener) };
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let c_path = CString::new(bytes).context("packet tunnel socket path contains NUL")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                c_path.as_ptr(),
+                address.sun_path.as_mut_ptr(),
+                c_path.as_bytes_with_nul().len(),
+            );
+        }
+        let address_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+            + c_path.as_bytes_with_nul().len()) as libc::socklen_t;
+        address.sun_len = address_len as u8;
+        let bound = unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const address).cast::<libc::sockaddr>(),
+                address_len,
+            )
+        };
+        ensure!(
+            bound == 0,
+            "bind packet tunnel socket {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .with_context(|| format!("secure packet tunnel socket {}", path.display()))?;
+        tracing::info!(socket = %path.display(), "waiting for Network Extension packet tunnel");
+        let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        let mut handshake = [0_u8; 1];
+        let received = unsafe {
+            libc::recvfrom(
+                listener.as_raw_fd(),
+                handshake.as_mut_ptr().cast(),
+                handshake.len(),
+                0,
+                (&raw mut peer).cast(),
+                &raw mut peer_len,
+            )
+        };
+        ensure!(
+            received == 1,
+            "receive Network Extension packet tunnel handshake: {}",
+            io::Error::last_os_error()
+        );
+        ensure!(
+            unsafe { libc::connect(listener.as_raw_fd(), (&raw const peer).cast(), peer_len,) }
+                == 0,
+            "connect Network Extension packet tunnel peer: {}",
+            io::Error::last_os_error()
+        );
+        let _ = std::fs::remove_file(path);
+        Ok(listener.into())
+    }
 
     #[repr(C)]
     struct CtlInfo {

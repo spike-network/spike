@@ -428,6 +428,16 @@ struct RunArgs {
     /// Create a TUN device (Linux or macOS)
     #[arg(long, env = "SPIKE_TUN")]
     tun: bool,
+    /// Receive raw IP packets from a macOS Packet Tunnel provider
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "tun",
+        conflicts_with = "tun_auto_route",
+        env = "SPIKE_PACKET_TUNNEL_SOCKET",
+        hide_env_values = true
+    )]
+    packet_tunnel_socket: Option<PathBuf>,
     /// TUN interface name (Linux default: spike0; macOS: spike0 auto-allocates utunN)
     #[arg(long, value_name = "NAME", requires = "tun", env = "SPIKE_TUN_NAME")]
     tun_name: Option<String>,
@@ -1494,6 +1504,7 @@ fn run() -> Result<ExitCode> {
             log_level,
             proxy_auth,
             tun,
+            packet_tunnel_socket,
             tun_name,
             tun_mtu,
             tun_address,
@@ -1594,6 +1605,7 @@ fn run() -> Result<ExitCode> {
                     directories,
                     proxy_auth,
                     tun,
+                    packet_tunnel_socket,
                     routes,
                     tproxy,
                     gateway: gateway.into_config(),

@@ -83,6 +83,45 @@ fn tun_route_options_require_explicit_auto_route_mode() {
 }
 
 #[test]
+fn packet_tunnel_socket_requires_tun_mode() {
+    let root = TempRoot::new();
+    let output = root
+        .command()
+        .args(["run", "--file"])
+        .arg(root.profile())
+        .args(["--packet-tunnel-socket", "/tmp/spike-packet-tunnel.sock"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--packet-tunnel-socket"), "{stderr}");
+    assert!(stderr.contains("--tun"), "{stderr}");
+}
+
+#[test]
+fn packet_tunnel_socket_conflicts_with_host_routes() {
+    let root = TempRoot::new();
+    let output = root
+        .command()
+        .args(["run", "--file"])
+        .arg(root.profile())
+        .args([
+            "--tun",
+            "--packet-tunnel-socket",
+            "/tmp/spike-packet-tunnel.sock",
+            "--tun-auto-route",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--packet-tunnel-socket"), "{stderr}");
+    assert!(stderr.contains("--tun-auto-route"), "{stderr}");
+}
+
+#[test]
 fn invalid_tun_config_fails_before_device_access() {
     let root = TempRoot::new();
     let output = root
@@ -115,6 +154,7 @@ fn run_help_documents_device_only_tun_options() {
         "--tun-address <CIDR>",
         "--tun-ipv6-address <CIDR>",
         "--tun-auto-route",
+        "--packet-tunnel-socket <PATH>",
         "--tun-route-table <TABLE>",
         "--tun-route-priority <PRIORITY>",
         "Transactionally install",

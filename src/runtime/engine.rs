@@ -73,6 +73,8 @@ pub struct RunOptions {
     pub proxy_auth: Option<ProxyAuth>,
     /// Optional TUN interface and TCP/UDP forwarding loop.
     pub tun: Option<TunDeviceConfig>,
+    /// Local Unix datagram endpoint supplied by a macOS Packet Tunnel provider.
+    pub packet_tunnel_socket: Option<PathBuf>,
     /// Optional transactional platform route lifecycle for the TUN.
     pub routes: Option<LinuxRouteConfig>,
     /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
@@ -220,6 +222,14 @@ pub async fn run_with_dashboard_assets(
         !(opts.tun.is_some() && opts.tproxy.is_some()),
         "Linux TUN and TPROXY capture cannot run together"
     );
+    ensure!(
+        opts.packet_tunnel_socket.is_none() || opts.tun.is_some(),
+        "packet tunnel socket requires TUN capture"
+    );
+    ensure!(
+        opts.packet_tunnel_socket.is_none() || opts.routes.is_none(),
+        "packet tunnel socket cannot be combined with host-managed TUN routes"
+    );
     let transparent_capture = opts.tun.is_some() || opts.tproxy.is_some();
     ensure!(
         transparent_capture || !opts.gateway.is_configured(),
@@ -261,7 +271,8 @@ pub async fn run_with_dashboard_assets(
     );
     // Initial load (also sets up tracing)
     let stores = snapshot::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
-    let capture_outbound_interface = capture_outbound_interface(opts.routes.is_some())?;
+    let capture_outbound_interface =
+        capture_outbound_interface(opts.routes.is_some() || opts.packet_tunnel_socket.is_some())?;
     let capture_outbound_interface_name = capture_outbound_interface
         .as_ref()
         .map(|interface| interface.name().to_string());
@@ -443,7 +454,10 @@ pub async fn run_with_dashboard_assets(
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let (mut tun_runtime, active_tun_config) = match opts.tun.clone() {
         Some(config) => {
-            let device = TunDevice::open(config)?;
+            let device = match opts.packet_tunnel_socket.as_deref() {
+                Some(path) => TunDevice::open_packet_tunnel(config, path)?,
+                None => TunDevice::open(config)?,
+            };
             let active_config = device.config().clone();
             let runtime = TunTcpRuntime::start(
                 device,
