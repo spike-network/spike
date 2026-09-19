@@ -732,31 +732,7 @@ async fn control_readiness(State(state): State<ControlApiState>) -> Response {
 }
 
 async fn control_status(State(state): State<ControlApiState>) -> Response {
-    let snap = state.plane.current();
-    let status = crate::runtime::ControlStatus {
-        schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
-        ok: true,
-        revision: Some(snap.revision),
-        profile: snap.profile_path.display().to_string(),
-        loaded_at_unix: snap.loaded_at_unix,
-        groups: snap.engine.table().groups.len(),
-        leaves: snap.engine.table().leaves.len(),
-        rules: snap.router.rule_count(),
-        geoip_loaded: snap.geoip.loaded(),
-        dns_servers: snap
-            .dns
-            .config()
-            .servers
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        listeners: state.plane.listeners(),
-        gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
-        provider_refresh: Some(state.plane.provider_refresh_status()),
-        network_change: Some(state.plane.network_change_status()),
-        outbound: Some(state.plane.outbound()),
-    };
-    control_json(StatusCode::OK, status)
+    control_json(StatusCode::OK, state.plane.status())
 }
 
 async fn control_devices(State(state): State<ControlApiState>) -> Response {
@@ -1202,17 +1178,7 @@ fn append_prometheus_histogram(
 }
 
 async fn control_connections(State(state): State<ControlApiState>) -> Response {
-    let (sequence, live, recent) = state.plane.conn_log.snapshot().await;
-    control_json(
-        StatusCode::OK,
-        crate::runtime::ControlConnections {
-            schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
-            ok: true,
-            sequence,
-            live,
-            recent,
-        },
-    )
+    control_json(StatusCode::OK, state.plane.connections().await)
 }
 
 async fn control_events(
@@ -1477,28 +1443,9 @@ async fn control_connection_kill(
     let Ok(id) = id.parse::<u64>() else {
         return control_error(StatusCode::BAD_REQUEST, "invalid connection id");
     };
-    let status = state.plane.conn_log.kill(id).await;
-    match status {
-        crate::runtime::stats::KillConnectionStatus::Requested
-        | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
-            let already_requested = matches!(
-                status,
-                crate::runtime::stats::KillConnectionStatus::AlreadyRequested
-            );
-            control_json(
-                StatusCode::OK,
-                crate::runtime::ControlConnectionKill {
-                    schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
-                    ok: true,
-                    id,
-                    already_requested,
-                },
-            )
-        }
-        crate::runtime::stats::KillConnectionStatus::NotFound => control_error(
-            StatusCode::NOT_FOUND,
-            format!("connection {id} is not live"),
-        ),
+    match state.plane.terminate_connection(id).await {
+        Ok(kill) => control_json(StatusCode::OK, kill),
+        Err(error) => control_error(StatusCode::NOT_FOUND, format!("{error:#}")),
     }
 }
 

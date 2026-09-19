@@ -238,6 +238,33 @@ impl ControlPlane {
         readiness_report(snap.revision, runtime, &provider)
     }
 
+    pub fn status(&self) -> crate::runtime::ControlStatus {
+        let snap = self.current();
+        crate::runtime::ControlStatus {
+            schema_version: crate::runtime::CONTROL_STATUS_SCHEMA_VERSION,
+            ok: true,
+            revision: Some(snap.revision),
+            profile: snap.profile_path.display().to_string(),
+            loaded_at_unix: snap.loaded_at_unix,
+            groups: snap.engine.table().groups.len(),
+            leaves: snap.engine.table().leaves.len(),
+            rules: snap.router.rule_count(),
+            geoip_loaded: snap.geoip.loaded(),
+            dns_servers: snap
+                .dns
+                .config()
+                .servers
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            listeners: self.listeners(),
+            gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
+            provider_refresh: Some(self.provider_refresh_status()),
+            network_change: Some(self.network_change_status()),
+            outbound: Some(self.outbound()),
+        }
+    }
+
     /// Active explicit proxy and TCP forwarding listeners for `/status`.
     pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
         let snap = self.state.load();
@@ -479,6 +506,55 @@ impl ControlPlane {
                     last_failure: pool.last_failure.map(str::to_string),
                 })
                 .collect(),
+        }
+    }
+
+    pub async fn connections(&self) -> crate::runtime::ControlConnections {
+        let (sequence, live, recent) = self.conn_log.snapshot().await;
+        crate::runtime::ControlConnections {
+            schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+            ok: true,
+            sequence,
+            live,
+            recent,
+        }
+    }
+
+    pub fn recent_events(&self, after: u64, limit: usize) -> crate::runtime::ControlEvents {
+        self.events.snapshot(after, limit, None)
+    }
+
+    pub fn recent_logs(&self, after: u64, limit: usize) -> crate::runtime::ControlLogs {
+        self.events.logs(after, limit)
+    }
+
+    pub fn subscribe_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::runtime::ControlEvent> {
+        self.events.subscribe()
+    }
+
+    pub async fn terminate_connection(
+        &self,
+        id: u64,
+    ) -> Result<crate::runtime::ControlConnectionKill> {
+        let status = self.conn_log.kill(id).await;
+        match status {
+            crate::runtime::stats::KillConnectionStatus::Requested
+            | crate::runtime::stats::KillConnectionStatus::AlreadyRequested => {
+                Ok(crate::runtime::ControlConnectionKill {
+                    schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+                    ok: true,
+                    id,
+                    already_requested: matches!(
+                        status,
+                        crate::runtime::stats::KillConnectionStatus::AlreadyRequested
+                    ),
+                })
+            }
+            crate::runtime::stats::KillConnectionStatus::NotFound => {
+                anyhow::bail!("connection {id} is not live")
+            }
         }
     }
 
@@ -2472,7 +2548,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) async fn list_profile_names(&self) -> Vec<String> {
+    pub async fn list_profile_names(&self) -> Vec<String> {
         let current = self.active_profile_path();
         let dir = current
             .parent()
@@ -2567,7 +2643,7 @@ impl ControlPlane {
         .context("profile export blocking task failed")?
     }
 
-    pub(crate) async fn switch_named_profile(&self, name: &str) -> Result<Value> {
+    pub async fn switch_named_profile(&self, name: &str) -> Result<Value> {
         let _reload_guard = self.reload_lock.lock().await;
         self.check_named_profile(name).await?;
         let next = self.resolve_named_profile(name)?;
