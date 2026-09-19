@@ -137,10 +137,35 @@ impl ShutdownSignal {
 /// The first request starts graceful shutdown. A force request interrupts the
 /// connection drain in the same way that a second process signal does for the
 /// standalone CLI.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct RuntimeControl {
+    lifecycle: Arc<RuntimeLifecycle>,
     shutdown: CancellationToken,
     force_shutdown: CancellationToken,
+}
+
+#[derive(Default)]
+struct RuntimeLifecycle {
+    state: StdMutex<RuntimeLifecycleState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+enum RuntimeLifecycleState {
+    #[default]
+    Starting,
+    Running(Arc<ControlPlane>),
+    Stopped(Option<String>),
+}
+
+impl Default for RuntimeControl {
+    fn default() -> Self {
+        Self {
+            lifecycle: Arc::new(RuntimeLifecycle::default()),
+            shutdown: CancellationToken::new(),
+            force_shutdown: CancellationToken::new(),
+        }
+    }
 }
 
 impl RuntimeControl {
@@ -155,6 +180,64 @@ impl RuntimeControl {
     pub fn force_shutdown(&self) {
         self.shutdown.cancel();
         self.force_shutdown.cancel();
+    }
+
+    /// Return the live control plane after the runtime has finished startup.
+    pub fn control_plane(&self) -> Option<Arc<ControlPlane>> {
+        let state = self
+            .lifecycle
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*state {
+            RuntimeLifecycleState::Running(plane) => Some(Arc::clone(plane)),
+            RuntimeLifecycleState::Starting | RuntimeLifecycleState::Stopped(_) => None,
+        }
+    }
+
+    /// Wait until the embedded runtime is serving or startup has failed.
+    pub async fn wait_until_ready(&self) -> Result<Arc<ControlPlane>> {
+        loop {
+            let changed = self.lifecycle.changed.notified();
+            {
+                let state = self
+                    .lifecycle
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match &*state {
+                    RuntimeLifecycleState::Starting => {}
+                    RuntimeLifecycleState::Running(plane) => return Ok(Arc::clone(plane)),
+                    RuntimeLifecycleState::Stopped(Some(error)) => {
+                        anyhow::bail!("embedded runtime failed to start: {error}")
+                    }
+                    RuntimeLifecycleState::Stopped(None) => {
+                        anyhow::bail!("embedded runtime stopped before becoming ready")
+                    }
+                }
+            }
+            changed.await;
+        }
+    }
+
+    fn mark_running(&self, plane: Arc<ControlPlane>) {
+        *self
+            .lifecycle
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            RuntimeLifecycleState::Running(plane);
+        self.lifecycle.changed.notify_waiters();
+    }
+
+    fn mark_stopped(&self, error: Option<String>) {
+        *self
+            .lifecycle
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            RuntimeLifecycleState::Stopped(error);
+        self.lifecycle.changed.notify_waiters();
     }
 }
 
@@ -189,6 +272,12 @@ impl ShutdownSource {
                 control.force_shutdown.cancelled().await;
                 Ok(ShutdownSignal::Requested)
             }
+        }
+    }
+
+    fn mark_running(&self, plane: Arc<ControlPlane>) {
+        if let Self::Embedded(control) = self {
+            control.mark_running(plane);
         }
     }
 }
@@ -292,7 +381,14 @@ pub async fn run_embedded(
     dashboard_assets: Option<DashboardAssets>,
     control: RuntimeControl,
 ) -> Result<()> {
-    run_with_shutdown_source(opts, dashboard_assets, ShutdownSource::Embedded(control)).await
+    let result = run_with_shutdown_source(
+        opts,
+        dashboard_assets,
+        ShutdownSource::Embedded(control.clone()),
+    )
+    .await;
+    control.mark_stopped(result.as_ref().err().map(|error| format!("{error:#}")));
+    result
 }
 
 async fn run_with_shutdown_source(
@@ -887,6 +983,7 @@ async fn run_with_shutdown_source(
 
     let mut connection_tasks = JoinSet::new();
     readiness.mark_serving();
+    shutdown_source.mark_running(Arc::clone(&plane));
     if let Err(error) = systemd.ready() {
         warn!(%error, "failed to notify systemd that the runtime is ready");
     }
@@ -2406,5 +2503,22 @@ mod tests {
             source.recv_force().await.unwrap(),
             ShutdownSignal::Requested
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_runtime_reports_startup_failure_to_host() {
+        let control = RuntimeControl::new();
+        let waiting = {
+            let control = control.clone();
+            tokio::spawn(async move { control.wait_until_ready().await })
+        };
+        control.mark_stopped(Some("fixture failure".into()));
+
+        let error = match waiting.await.unwrap() {
+            Ok(_) => panic!("runtime unexpectedly became ready"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("fixture failure"));
+        assert!(control.control_plane().is_none());
     }
 }

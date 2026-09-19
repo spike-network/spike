@@ -90,7 +90,6 @@ pub use capture::{
     CapturePlanIssue, CapturePlanReport, CaptureRecoveryReport, CaptureRecoveryStatus,
     recover_linux_capture,
 };
-pub use control::DashboardAssets;
 pub use control::client::{
     CONTROL_API_INFO_SCHEMA_VERSION, CONTROL_API_MIN_VERSION, CONTROL_API_VERSION,
     CONTROL_API_VERSION_HEADER, CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DEVICE_SCHEMA_VERSION,
@@ -144,6 +143,7 @@ pub use control::effective::{
 pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
+pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use engine::{
     LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,

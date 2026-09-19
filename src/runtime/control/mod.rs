@@ -272,9 +272,9 @@ impl TransparentControl {
 
 /// Handle shared by accept loops and control API.
 pub struct ControlPlane {
-    pub state: Arc<ArcSwap<RuntimeSnapshot>>,
-    pub conn_log: Arc<ConnectionLog>,
-    pub profile_path: PathBuf,
+    pub(crate) state: Arc<ArcSwap<RuntimeSnapshot>>,
+    pub(crate) conn_log: Arc<ConnectionLog>,
+    pub(crate) profile_path: PathBuf,
     active_profile: StdMutex<PathBuf>,
     directories: crate::runtime::RuntimeDirectories,
     stores: ArcSwap<RuntimeStores>,
