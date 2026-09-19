@@ -28,6 +28,7 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30 * 60);
 pub(crate) struct ProviderRefreshPlan {
     pub(crate) policy_providers: usize,
     pub(crate) ruleset_providers: usize,
+    pub(crate) geoip_provider: bool,
     pub(crate) next_refresh_after: Option<Duration>,
     pub(crate) interval: Option<Duration>,
 }
@@ -37,6 +38,9 @@ impl ProviderRefreshPlan {
         profile: &Profile,
         table: &PolicyTable,
         cache_root: &std::path::Path,
+        geoip_url: Option<&str>,
+        geoip_auto_update: bool,
+        geoip_loaded: bool,
     ) -> Self {
         let policy_cache = cache_root.join("policy-path");
         let mut plan = Self::default();
@@ -63,6 +67,19 @@ impl ProviderRefreshPlan {
             let remaining =
                 remote_cache::next_refresh_after(cache_root, "ruleset", &resource.url, interval);
             plan.consider(remaining, interval);
+        }
+
+        if geoip_auto_update && geoip_url.is_some_and(|url| !url.is_empty()) {
+            plan.geoip_provider = true;
+            let remaining = if geoip_loaded {
+                crate::runtime::geoip::cache_refresh_after(
+                    &crate::runtime::geoip::db_path(cache_root),
+                    crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
+                )
+            } else {
+                Duration::ZERO
+            };
+            plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
         }
 
         plan
@@ -482,7 +499,8 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
 
         let cache_root = std::env::temp_dir().join("spike-provider-refresh-plan-test");
-        let plan = ProviderRefreshPlan::from_profile(&profile, &table, &cache_root);
+        let plan =
+            ProviderRefreshPlan::from_profile(&profile, &table, &cache_root, None, false, false);
 
         assert!(plan.enabled());
         assert_eq!(plan.policy_providers, 1);
@@ -506,7 +524,8 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
         let cache_root = std::env::temp_dir().join("spike-provider-disabled-refresh-test");
 
-        let plan = ProviderRefreshPlan::from_profile(&profile, &table, &cache_root);
+        let plan =
+            ProviderRefreshPlan::from_profile(&profile, &table, &cache_root, None, false, false);
         assert!(!plan.enabled());
         assert_eq!(plan.ruleset_providers, 1);
         assert_eq!(plan.next_refresh_after, None);
@@ -523,6 +542,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
             ruleset_providers: 0,
+            geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(10)),
             interval: Some(Duration::from_secs(10)),
         };
@@ -546,6 +566,7 @@ mod tests {
             scheduled_delay(ProviderRefreshPlan {
                 policy_providers: 1,
                 ruleset_providers: 0,
+                geoip_provider: false,
                 next_refresh_after: Some(Duration::MAX),
                 interval: Some(Duration::MAX),
             })
@@ -559,6 +580,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
             ruleset_providers: 0,
+            geoip_provider: false,
             next_refresh_after: Some(Duration::ZERO),
             interval: Some(Duration::from_secs(24 * 60 * 60)),
         };
@@ -570,6 +592,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 2,
             ruleset_providers: 1,
+            geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(5)),
             interval: Some(Duration::from_secs(5)),
         };
@@ -592,5 +615,39 @@ mod tests {
         assert_eq!(recovered.failures_total, 1);
         assert_eq!(recovered.consecutive_failures, 0);
         assert_eq!(recovered.last_result.as_deref(), Some("success"));
+    }
+
+    #[test]
+    fn missing_geoip_cache_schedules_background_refresh() {
+        let profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let cache_root = std::env::temp_dir().join(format!(
+            "spike-geoip-refresh-plan-{:032x}",
+            rand::random::<u128>()
+        ));
+
+        let plan = ProviderRefreshPlan::from_profile(
+            &profile,
+            &table,
+            &cache_root,
+            Some("https://geoip.invalid/country.mmdb"),
+            true,
+            false,
+        );
+
+        assert!(plan.enabled());
+        assert!(plan.geoip_provider);
+        assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(
+            plan.interval,
+            Some(crate::runtime::geoip::GEOIP_REFRESH_INTERVAL)
+        );
     }
 }

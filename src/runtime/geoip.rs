@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
 /// GeoIP database handle.
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
@@ -29,9 +32,14 @@ impl GeoDb {
     /// Load from path if present.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let data = std::fs::read(path).with_context(|| format!("read geoip {}", path.display()))?;
-        let reader = maxminddb::Reader::from_source(data)
-            .with_context(|| format!("parse geoip {}", path.display()))?;
+        let database = Self::from_bytes(data, &path.display().to_string())?;
         info!(path = %path.display(), "geoip database loaded");
+        Ok(database)
+    }
+
+    fn from_bytes(data: Vec<u8>, source: &str) -> Result<Arc<Self>> {
+        let reader = maxminddb::Reader::from_source(data)
+            .with_context(|| format!("parse geoip {source}"))?;
         Ok(Arc::new(Self {
             reader: Some(reader),
         }))
@@ -104,43 +112,51 @@ pub async fn load_geoip(
     maxmind_url: Option<&str>,
     disable_auto_update: bool,
     cache_root: &Path,
+    refresh_if_due: bool,
+    force_refresh: bool,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
-) -> Arc<GeoDb> {
+) -> Result<Arc<GeoDb>> {
     let path = db_path(cache_root);
-    if path.is_file() {
-        match GeoDb::open(&path) {
-            Ok(db) => return db,
-            Err(e) => warn!(error = %e, "geoip open failed"),
+    let cached = path.is_file().then(|| GeoDb::open(&path)).transpose();
+    let cached = match cached {
+        Ok(cached) => cached,
+        Err(error) => {
+            warn!(%error, "geoip open failed");
+            None
+        }
+    };
+
+    let refresh_due =
+        cached.is_none() || cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL).is_zero();
+    if refresh_if_due
+        && !disable_auto_update
+        && let Some(url) = maxmind_url.filter(|url| !url.is_empty())
+        && (force_refresh || refresh_due)
+    {
+        match download_db(url, &path, fetch_policy).await {
+            Ok(db) => return Ok(db),
+            Err(error) => {
+                warn!(%error, url = %crate::runtime::provider::remote_cache::redact_remote_url(url), "geoip download failed");
+                return Err(error).context("refresh geoip database");
+            }
         }
     }
 
-    if !disable_auto_update
-        && let Some(url) = maxmind_url
-        && !url.is_empty()
-    {
-        match download_db(url, &path, fetch_policy).await {
-            Ok(()) => {
-                if let Ok(db) = GeoDb::open(&path) {
-                    return db;
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, url = %crate::runtime::provider::remote_cache::redact_remote_url(url), "geoip download failed")
-            }
-        }
+    if let Some(cached) = cached {
+        return Ok(cached);
     }
 
     warn!(
         "geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)"
     );
-    GeoDb::empty()
+    Ok(GeoDb::empty())
 }
 
 async fn download_db(
     url: &str,
     dest: &Path,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
-) -> Result<()> {
+) -> Result<Arc<GeoDb>> {
     if let Some(parent) = dest.parent() {
         crate::runtime::directories::ensure_private_directory(parent)?;
     }
@@ -152,7 +168,7 @@ async fn download_db(
         max_bytes: MAX_GEOIP_SIZE,
         ..Default::default()
     };
-    let bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
+    let mut bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
         url,
         "geoip",
         &fetch_options,
@@ -161,25 +177,42 @@ async fn download_db(
     .await?;
     // Accept raw mmdb or gzip — MaxMind often serves .mmdb or .tar.gz
     if url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) {
-        bail_gzip_hint(dest, &bytes)?;
-    } else {
-        std::fs::write(dest, &bytes)?;
+        bytes = reject_compressed_download(dest, bytes)?;
     }
-    Ok(())
+    let database = GeoDb::from_bytes(bytes.clone(), &safe_url)?;
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::runtime::provider::remote_cache::write_cache_atomic(&dest, &bytes)
+    })
+    .await
+    .context("geoip cache writer task failed")??;
+    Ok(database)
 }
 
-fn bail_gzip_hint(dest: &Path, bytes: &[u8]) -> Result<()> {
+fn reject_compressed_download(dest: &Path, bytes: Vec<u8>) -> Result<Vec<u8>> {
     // Only raw MMDB payloads are accepted here; an HTTP Content-Encoding gzip
     // layer has already been decoded by the shared fetcher.
     if bytes.len() > 16 && !bytes.starts_with(&[0x1f, 0x8b]) {
-        std::fs::write(dest, bytes)?;
-        return Ok(());
+        return Ok(bytes);
     }
     anyhow::bail!(
         "geoip URL returned compressed data; point geoip-maxmind-url at a raw .mmdb file \
          or place GeoLite2-Country.mmdb at {}",
         dest.display()
     )
+}
+
+pub(crate) fn cache_refresh_after(
+    path: &Path,
+    interval: std::time::Duration,
+) -> std::time::Duration {
+    let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+        return std::time::Duration::ZERO;
+    };
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    interval.saturating_sub(age)
 }
 
 #[cfg(test)]
@@ -196,5 +229,40 @@ mod tests {
     fn private_no_country() {
         let db = GeoDb::empty();
         assert!(db.country_code("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_with_missing_database_never_waits_for_the_network() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-geoip-cached-startup-{:032x}",
+            rand::random::<u128>()
+        ));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/country.mmdb", listener.local_addr().unwrap());
+
+        let database = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            load_geoip(
+                Some(&url),
+                false,
+                &root,
+                false,
+                false,
+                &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+            ),
+        )
+        .await
+        .expect("cached startup must not perform network I/O")
+        .unwrap();
+
+        assert!(!database.loaded());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

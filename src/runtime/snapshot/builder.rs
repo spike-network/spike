@@ -55,6 +55,7 @@ pub(crate) async fn load_snapshot(
             policy_path_cache_only: true,
             remote_cache_only: false,
             remote_cache_writes: true,
+            refresh_geoip: false,
             cache_generation: None,
             provider_refresh_progress: None,
             require_complete_policy_paths: false,
@@ -85,6 +86,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) policy_path_cache_only: bool,
     pub(in crate::runtime) remote_cache_only: bool,
     pub(in crate::runtime) remote_cache_writes: bool,
+    pub(in crate::runtime) refresh_geoip: bool,
     pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
     pub(in crate::runtime) provider_refresh_progress: Option<&'a ProviderRefreshProgress>,
     pub(in crate::runtime) require_complete_policy_paths: bool,
@@ -314,7 +316,6 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     .context("load rulesets")?;
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
-    let provider_refresh = ProviderRefreshPlan::from_profile(&profile, engine.table(), cache_root);
     let testing = crate::profile::TestingConfig::from_profile(&profile)
         .context("load [Testing] throughput settings")?;
 
@@ -325,11 +326,21 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
                 general.geoip_maxmind_url.as_deref(),
                 general.disable_geoip_db_auto_update,
                 &directories.cache_dir,
+                options.refresh_geoip,
+                options.force_provider_refresh,
                 &fetch_policy,
             )
-            .await
+            .await?
         }
     };
+    let provider_refresh = ProviderRefreshPlan::from_profile(
+        &profile,
+        engine.table(),
+        cache_root,
+        general.geoip_maxmind_url.as_deref(),
+        !general.disable_geoip_db_auto_update,
+        geoip.loaded(),
+    );
     engine.attach_runtime_router(&router, &geoip);
 
     let dns_cfg = DnsConfig::from_general(&profile, &general)

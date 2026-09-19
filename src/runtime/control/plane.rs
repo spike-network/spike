@@ -1204,6 +1204,7 @@ impl ControlPlane {
                 policy_path_cache_only: true,
                 remote_cache_only: false,
                 remote_cache_writes: false,
+                refresh_geoip: false,
                 cache_generation: None,
                 provider_refresh_progress: None,
                 require_complete_policy_paths: false,
@@ -1273,7 +1274,8 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
         );
-        if inventory.is_empty() {
+        let plan = snap.provider_refresh;
+        if inventory.is_empty() && !plan.geoip_provider {
             return Err(ProviderRefreshRequestError::Disabled);
         }
         if provider_id
@@ -1449,7 +1451,8 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
         );
-        if inventory.is_empty() {
+        let plan = snap.provider_refresh;
+        if inventory.is_empty() && !plan.geoip_provider {
             return Err(ProviderRefreshRequestError::Disabled);
         }
 
@@ -1461,14 +1464,13 @@ impl ControlPlane {
         } else {
             None
         };
-        let plan = snap.provider_refresh;
-
         self.provider_refresh_state.begin_attempt();
         self.events.publish(
             "provider.refresh-requested",
             serde_json::json!({
                 "policy_providers": plan.policy_providers,
                 "ruleset_providers": plan.ruleset_providers,
+                "geoip_provider": plan.geoip_provider,
                 "id": selected.as_ref().map(|provider| provider.id.clone()),
             }),
         );
@@ -1783,6 +1785,7 @@ impl ControlPlane {
                 policy_path_cache_only: provider_cache_only || !scheduled_provider_refresh,
                 remote_cache_only: provider_cache_only,
                 remote_cache_writes: true,
+                refresh_geoip: scheduled_provider_refresh && provider.is_none(),
                 cache_generation: Some(&cache_generation),
                 provider_refresh_progress: progress,
                 require_complete_policy_paths: scheduled_provider_refresh,
@@ -2099,6 +2102,7 @@ impl ControlPlane {
                 policy_path_cache_only: true,
                 remote_cache_only: false,
                 remote_cache_writes: false,
+                refresh_geoip: false,
                 cache_generation: None,
                 provider_refresh_progress: None,
                 require_complete_policy_paths: false,

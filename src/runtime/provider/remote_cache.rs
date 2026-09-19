@@ -1440,7 +1440,7 @@ fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Res
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-pub(super) fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path.parent().context("cache path has no parent")?;
     let name = path
         .file_name()
