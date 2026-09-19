@@ -145,7 +145,9 @@ pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
-pub use engine::{LogFormat, RunOptions, run, run_with_dashboard_assets};
+pub use engine::{
+    LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,
+};
 pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
 };

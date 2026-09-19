@@ -32,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -111,6 +112,7 @@ const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 enum ShutdownSignal {
     Sigint,
     Sigterm,
+    Requested,
 }
 
 impl ShutdownSignal {
@@ -118,13 +120,75 @@ impl ShutdownSignal {
         match self {
             Self::Sigint => "SIGINT",
             Self::Sigterm => "SIGTERM",
+            Self::Requested => "host request",
         }
     }
 
     fn grace_period(self, configured: Duration) -> Duration {
         match self {
             Self::Sigint => configured.min(INTERACTIVE_SHUTDOWN_DEADLINE),
-            Self::Sigterm => configured,
+            Self::Sigterm | Self::Requested => configured,
+        }
+    }
+}
+
+/// Process-independent shutdown control for an embedded runtime.
+///
+/// The first request starts graceful shutdown. A force request interrupts the
+/// connection drain in the same way that a second process signal does for the
+/// standalone CLI.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeControl {
+    shutdown: CancellationToken,
+    force_shutdown: CancellationToken,
+}
+
+impl RuntimeControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    pub fn force_shutdown(&self) {
+        self.shutdown.cancel();
+        self.force_shutdown.cancel();
+    }
+}
+
+enum ShutdownSource {
+    Process(ShutdownSignals),
+    Embedded(RuntimeControl),
+}
+
+impl ShutdownSource {
+    fn process() -> Result<Self> {
+        Ok(Self::Process(ShutdownSignals::new()?))
+    }
+
+    fn observes_reload_signal(&self) -> bool {
+        matches!(self, Self::Process(_))
+    }
+
+    async fn recv(&mut self) -> Result<ShutdownSignal> {
+        match self {
+            Self::Process(signals) => signals.recv().await,
+            Self::Embedded(control) => {
+                control.shutdown.cancelled().await;
+                Ok(ShutdownSignal::Requested)
+            }
+        }
+    }
+
+    async fn recv_force(&mut self) -> Result<ShutdownSignal> {
+        match self {
+            Self::Process(signals) => signals.recv().await,
+            Self::Embedded(control) => {
+                control.force_shutdown.cancelled().await;
+                Ok(ShutdownSignal::Requested)
+            }
         }
     }
 }
@@ -217,6 +281,25 @@ pub async fn run_with_dashboard_assets(
     opts: RunOptions,
     dashboard_assets: Option<DashboardAssets>,
 ) -> Result<()> {
+    run_with_shutdown_source(opts, dashboard_assets, ShutdownSource::process()?).await
+}
+
+/// Run the proxy runtime under an application-owned lifecycle.
+///
+/// Unlike [`run`], this entry point does not install process signal handlers.
+pub async fn run_embedded(
+    opts: RunOptions,
+    dashboard_assets: Option<DashboardAssets>,
+    control: RuntimeControl,
+) -> Result<()> {
+    run_with_shutdown_source(opts, dashboard_assets, ShutdownSource::Embedded(control)).await
+}
+
+async fn run_with_shutdown_source(
+    opts: RunOptions,
+    dashboard_assets: Option<DashboardAssets>,
+    mut shutdown_source: ShutdownSource,
+) -> Result<()> {
     let mut opts = opts;
     ensure!(
         !(opts.tun.is_some() && opts.tproxy.is_some()),
@@ -242,9 +325,8 @@ pub async fn run_with_dashboard_assets(
     opts.limits.validate()?;
     opts.directories.validate_for_profile(&opts.profile)?;
     opts.directories.prepare()?;
-    let mut shutdown_signals = ShutdownSignals::new()?;
     #[cfg(unix)]
-    let reload_signal = {
+    let reload_signal = if shutdown_source.observes_reload_signal() {
         use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::hangup()) {
             Ok(signal) => Some(signal),
@@ -253,6 +335,8 @@ pub async fn run_with_dashboard_assets(
                 None
             }
         }
+    } else {
+        None
     };
     let listener_security = ListenerSecurityConfig::new(
         ListenerOverrides {
@@ -808,7 +892,7 @@ pub async fn run_with_dashboard_assets(
     }
     let signal = loop {
         tokio::select! {
-            result = shutdown_signals.recv() => break result?,
+            result = shutdown_source.recv() => break result?,
             accepted = receive_explicit_connection(&mut accepted_rx, true) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all data listeners stopped unexpectedly");
@@ -975,7 +1059,7 @@ pub async fn run_with_dashboard_assets(
     let stats = drain_connection_tasks(
         &mut connection_tasks,
         shutdown_grace,
-        shutdown_signals.recv(),
+        shutdown_source.recv_force(),
     )
     .await?;
     info!(
@@ -2292,5 +2376,35 @@ mod tests {
             }
         );
         assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn embedded_runtime_uses_host_shutdown_requests() {
+        let control = RuntimeControl::new();
+        let mut source = ShutdownSource::Embedded(control.clone());
+        control.shutdown();
+
+        assert_eq!(source.recv().await.unwrap(), ShutdownSignal::Requested);
+
+        let pending_force = tokio::time::timeout(Duration::from_millis(10), source.recv_force());
+        assert!(pending_force.await.is_err());
+        control.force_shutdown();
+        assert_eq!(
+            source.recv_force().await.unwrap(),
+            ShutdownSignal::Requested
+        );
+    }
+
+    #[tokio::test]
+    async fn force_shutdown_also_starts_embedded_shutdown() {
+        let control = RuntimeControl::new();
+        let mut source = ShutdownSource::Embedded(control.clone());
+        control.force_shutdown();
+
+        assert_eq!(source.recv().await.unwrap(), ShutdownSignal::Requested);
+        assert_eq!(
+            source.recv_force().await.unwrap(),
+            ShutdownSignal::Requested
+        );
     }
 }
