@@ -17,6 +17,7 @@ SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
 
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
+char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 char *spike_runtime_next_event(SpikeRuntime *runtime, uint64_t timeout_ms);
 

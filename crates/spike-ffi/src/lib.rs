@@ -198,6 +198,7 @@ impl SpikeRuntime {
     fn start(config: EmbeddedConfig) -> Result<Self> {
         let options = config.into_options()?;
         let runtime = Builder::new_multi_thread()
+            .worker_threads(embedded_worker_threads())
             .enable_all()
             .thread_name("spike-runtime")
             .build()
@@ -221,8 +222,21 @@ impl SpikeRuntime {
         })
     }
 
-    fn wait_ready(&self) -> Result<Value> {
-        let plane = self.executor.block_on(self.control.wait_until_ready())?;
+    fn wait_ready(&self, timeout: Option<Duration>) -> Result<Value> {
+        let plane = match timeout {
+            Some(timeout) => self
+                .executor
+                .block_on(async {
+                    tokio::time::timeout(timeout, self.control.wait_until_ready()).await
+                })
+                .with_context(|| {
+                    format!(
+                        "embedded runtime did not become ready within {} ms",
+                        timeout.as_millis()
+                    )
+                })??,
+            None => self.executor.block_on(self.control.wait_until_ready())?,
+        };
         let mut state = lock(&self.state);
         if state.event_receiver.is_none() {
             state.event_receiver = Some(plane.subscribe_events());
@@ -364,6 +378,13 @@ impl SpikeRuntime {
     }
 }
 
+fn embedded_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -450,7 +471,23 @@ pub unsafe extern "C" fn spike_runtime_wait_ready(runtime: *mut SpikeRuntime) ->
     let Some(runtime) = (unsafe { runtime.as_ref() }) else {
         return response(Err(anyhow!("runtime must not be null")));
     };
-    response(runtime.wait_ready())
+    response(runtime.wait_ready(None))
+}
+
+#[unsafe(no_mangle)]
+/// Wait for startup, but return an error response once `timeout_ms` elapses.
+///
+/// # Safety
+///
+/// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_wait_ready_timeout(
+    runtime: *mut SpikeRuntime,
+    timeout_ms: u64,
+) -> *mut c_char {
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return response(Err(anyhow!("runtime must not be null")));
+    };
+    response(runtime.wait_ready(Some(Duration::from_millis(timeout_ms))))
 }
 
 #[unsafe(no_mangle)]
@@ -564,5 +601,10 @@ mod tests {
                 retest_active: true,
             } if group == "Proxy" && member == "Direct"
         ));
+    }
+
+    #[test]
+    fn embedded_runtime_worker_count_is_bounded() {
+        assert!((2..=4).contains(&embedded_worker_threads()));
     }
 }
