@@ -88,6 +88,24 @@ impl EmbeddedConfig {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum RuntimeRequest {
+    Status,
+    Readiness,
+    Metrics,
+    Groups,
+    Profiles,
+    Connections,
+    RecentEvents {
+        #[serde(default)]
+        after: u64,
+        #[serde(default = "default_event_limit")]
+        limit: usize,
+    },
+    RecentLogs {
+        #[serde(default)]
+        after: u64,
+        #[serde(default = "default_log_limit")]
+        limit: usize,
+    },
     Snapshot {
         #[serde(default)]
         after_event: u64,
@@ -221,6 +239,30 @@ impl SpikeRuntime {
         let plane = self.plane()?;
         self.executor.block_on(async move {
             match request {
+                RuntimeRequest::Status => {
+                    serde_json::to_value(plane.status()).context("serialize runtime status")
+                }
+                RuntimeRequest::Readiness => {
+                    serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
+                }
+                RuntimeRequest::Metrics => {
+                    serde_json::to_value(plane.metrics().await).context("serialize runtime metrics")
+                }
+                RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
+                    .context("serialize policy groups"),
+                RuntimeRequest::Profiles => Ok(json!({
+                    "profiles": plane.list_profile_names().await,
+                })),
+                RuntimeRequest::Connections => serde_json::to_value(plane.connections().await)
+                    .context("serialize runtime connections"),
+                RuntimeRequest::RecentEvents { after, limit } => {
+                    serde_json::to_value(plane.recent_events(after, limit))
+                        .context("serialize runtime events")
+                }
+                RuntimeRequest::RecentLogs { after, limit } => {
+                    serde_json::to_value(plane.recent_logs(after, limit))
+                        .context("serialize runtime logs")
+                }
                 RuntimeRequest::Snapshot {
                     after_event,
                     after_log,
