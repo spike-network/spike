@@ -1237,7 +1237,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) fn list_providers(&self) -> crate::runtime::ControlProviders {
+    pub fn list_providers(&self) -> crate::runtime::ControlProviders {
         let snap = self.current();
         let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let refreshing = self.provider_refresh_status().refreshing;
@@ -1344,7 +1344,15 @@ impl ControlPlane {
         Ok(task)
     }
 
-    pub(crate) fn provider_refresh_task(
+    pub fn start_embedded_provider_refresh_task(
+        self: &Arc<Self>,
+        provider_id: Option<String>,
+    ) -> anyhow::Result<crate::runtime::ControlProviderRefreshTask> {
+        self.start_provider_refresh_task(provider_id)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
+    pub fn provider_refresh_task(
         &self,
         id: u64,
     ) -> Option<crate::runtime::ControlProviderRefreshTask> {

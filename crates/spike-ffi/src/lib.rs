@@ -94,6 +94,7 @@ enum RuntimeRequest {
     Metrics,
     Groups,
     Profiles,
+    Providers,
     Connections,
     RecentEvents {
         #[serde(default)]
@@ -137,6 +138,12 @@ enum RuntimeRequest {
         member: Option<String>,
     },
     GroupTest {
+        id: u64,
+    },
+    StartProviderRefresh {
+        id: Option<String>,
+    },
+    ProviderRefresh {
         id: u64,
     },
     CancelGroupTest {
@@ -268,6 +275,8 @@ impl SpikeRuntime {
                 RuntimeRequest::Profiles => Ok(json!({
                     "profiles": plane.list_profile_names().await,
                 })),
+                RuntimeRequest::Providers => serde_json::to_value(plane.list_providers())
+                    .context("serialize external resources"),
                 RuntimeRequest::Connections => serde_json::to_value(plane.connections().await)
                     .context("serialize runtime connections"),
                 RuntimeRequest::RecentEvents { after, limit } => {
@@ -328,6 +337,16 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown group test task {id}"))?,
                 )
                 .context("serialize group test"),
+                RuntimeRequest::StartProviderRefresh { id } => {
+                    serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
+                        .context("serialize external resource refresh task")
+                }
+                RuntimeRequest::ProviderRefresh { id } => serde_json::to_value(
+                    plane
+                        .provider_refresh_task(id)
+                        .with_context(|| format!("unknown external resource refresh task {id}"))?,
+                )
+                .context("serialize external resource refresh task"),
                 RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
                     plane
                         .cancel_group_test(id)
@@ -601,6 +620,28 @@ mod tests {
                 retest_active: true,
             } if group == "Proxy" && member == "Direct"
         ));
+    }
+
+    #[test]
+    fn request_contract_supports_external_resource_tasks() {
+        let inventory: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"providers"}"#).expect("inventory parses");
+        assert!(matches!(inventory, RuntimeRequest::Providers));
+
+        let start: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"start_provider_refresh","id":"policy-path-example"}"#,
+        )
+        .expect("refresh start parses");
+        assert!(matches!(
+            start,
+            RuntimeRequest::StartProviderRefresh { id: Some(id) }
+                if id == "policy-path-example"
+        ));
+
+        let status: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"provider_refresh","id":7}"#)
+                .expect("refresh status parses");
+        assert!(matches!(status, RuntimeRequest::ProviderRefresh { id: 7 }));
     }
 
     #[test]
