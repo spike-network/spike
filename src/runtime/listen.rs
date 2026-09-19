@@ -51,6 +51,7 @@ pub(crate) struct ListenerOverrides {
     pub api_port: Option<u16>,
     pub api_host: Option<String>,
     pub api_token: Option<String>,
+    pub disable_control_listener: bool,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
     pub wifi_socks_port: Option<u16>,
@@ -239,7 +240,9 @@ impl ListenPlan {
         // Startup port override wins; else use the configured controller.
         // No implicit default port; the controller is enabled only when configured.
         let (profile_api_host, api_port, profile_api_password) =
-            if let Some(port) = overrides.api_port {
+            if overrides.disable_control_listener {
+                (host.clone(), None, None)
+            } else if let Some(port) = overrides.api_port {
                 let ctrl = general.controller();
                 (
                     ctrl.map(|c| c.host.clone()).unwrap_or_else(|| host.clone()),
@@ -252,11 +255,15 @@ impl ListenPlan {
                 (host.clone(), None, None)
             };
         let api_host = overrides.api_host.clone().unwrap_or(profile_api_host);
-        let api_password = overrides
-            .api_token
-            .clone()
-            .filter(|token| !token.is_empty())
-            .or(profile_api_password);
+        let api_password = if overrides.disable_control_listener {
+            None
+        } else {
+            overrides
+                .api_token
+                .clone()
+                .filter(|token| !token.is_empty())
+                .or(profile_api_password)
+        };
 
         // If conf has http+socks but no mixed, keep both.
         // If nothing set, default mixed 6152.
@@ -516,6 +523,29 @@ mod tests {
         assert_eq!(plan.api_port, Some(6170));
         assert_eq!(plan.api_host, "127.0.0.1");
         assert_eq!(plan.api_password.as_deref(), Some("ephemeral-secret"));
+    }
+
+    #[test]
+    fn embedded_host_can_suppress_profile_control_listener() {
+        let profile = parse_str(
+            "[General]\nhttp-api = profile-secret@127.0.0.1:6159\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                api_port: Some(6170),
+                api_token: Some("ephemeral-secret".to_string()),
+                disable_control_listener: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.api_port, None);
+        assert_eq!(plan.api_password, None);
     }
 
     #[test]

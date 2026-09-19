@@ -63,6 +63,7 @@ impl EmbeddedConfig {
             api_port: None,
             api_listen: None,
             api_token: None,
+            disable_control_listener: true,
             wifi_access: None,
             wifi_http_port: self.wifi_http_port,
             wifi_socks_port: self.wifi_socks_port,
