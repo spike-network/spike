@@ -1,0 +1,525 @@
+//! Stable C ABI for hosting the runtime in a native application process.
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use spike_core::runtime::{
+    ControlOutboundRequest, ControlPlane, DirectoryOverrides, GatewayConfig, LogFormat,
+    OutboundMode, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    run_embedded,
+};
+use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::broadcast;
+
+const DEFAULT_EVENT_LIMIT: usize = 512;
+const DEFAULT_LOG_LIMIT: usize = 512;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddedConfig {
+    profile_path: PathBuf,
+    #[serde(default = "loopback")]
+    listen: String,
+    mixed_port: Option<u16>,
+    http_port: Option<u16>,
+    socks_port: Option<u16>,
+    wifi_http_port: Option<u16>,
+    wifi_socks_port: Option<u16>,
+    mtproto_port: Option<u16>,
+    packet_tunnel_socket: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
+    #[serde(default)]
+    profile_watch: bool,
+    #[serde(default)]
+    disable_skip_proxy: bool,
+}
+
+fn loopback() -> String {
+    "127.0.0.1".into()
+}
+
+impl EmbeddedConfig {
+    fn into_options(self) -> Result<RunOptions> {
+        let directories = RuntimeDirectories::resolve(DirectoryOverrides {
+            cache_dir: self.cache_dir,
+            state_dir: self.state_dir,
+            runtime_dir: self.runtime_dir,
+        })?;
+        let packet_tunnel_enabled = self.packet_tunnel_socket.is_some();
+        Ok(RunOptions {
+            profile: self.profile_path,
+            listen: Some(self.listen),
+            mixed_port: self.mixed_port,
+            http_port: self.http_port,
+            socks_port: self.socks_port,
+            api_port: None,
+            api_listen: None,
+            api_token: None,
+            wifi_access: None,
+            wifi_http_port: self.wifi_http_port,
+            wifi_socks_port: self.wifi_socks_port,
+            mtproto_port: self.mtproto_port,
+            api_socket: None,
+            profile_watch: self.profile_watch,
+            disable_skip_proxy: self.disable_skip_proxy,
+            log_level: None,
+            log_format: LogFormat::Text,
+            directories,
+            proxy_auth: None,
+            tun: packet_tunnel_enabled.then(TunDeviceConfig::default),
+            packet_tunnel_socket: self.packet_tunnel_socket,
+            routes: None,
+            tproxy: None,
+            gateway: GatewayConfig::default(),
+            limits: RuntimeLimits::default(),
+            selects: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum RuntimeRequest {
+    Snapshot {
+        #[serde(default)]
+        after_event: u64,
+        #[serde(default)]
+        after_log: u64,
+        #[serde(default = "default_event_limit")]
+        event_limit: usize,
+        #[serde(default = "default_log_limit")]
+        log_limit: usize,
+    },
+    SetOutbound {
+        mode: OutboundMode,
+        policy: Option<String>,
+    },
+    SelectGroup {
+        group: String,
+        member: String,
+        #[serde(default = "default_true")]
+        retest_active: bool,
+    },
+    ClearGroupSelection {
+        group: String,
+        #[serde(default = "default_true")]
+        retest_active: bool,
+    },
+    StartGroupTest {
+        group: String,
+        member: Option<String>,
+    },
+    GroupTest {
+        id: u64,
+    },
+    CancelGroupTest {
+        id: u64,
+    },
+    Reload,
+    SwitchProfile {
+        name: String,
+    },
+    TerminateConnection {
+        id: u64,
+    },
+}
+
+fn default_event_limit() -> usize {
+    DEFAULT_EVENT_LIMIT
+}
+
+fn default_log_limit() -> usize {
+    DEFAULT_LOG_LIMIT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct Response<T> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl<T> Response<T> {
+    fn success(result: T) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+}
+
+struct RuntimeState {
+    event_receiver: Option<broadcast::Receiver<spike_core::runtime::ControlEvent>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Opaque host object owned by the native application.
+pub struct SpikeRuntime {
+    control: RuntimeControl,
+    executor: Handle,
+    state: Mutex<RuntimeState>,
+}
+
+impl SpikeRuntime {
+    fn start(config: EmbeddedConfig) -> Result<Self> {
+        let options = config.into_options()?;
+        let runtime = Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("spike-runtime")
+            .build()
+            .context("create embedded async runtime")?;
+        let executor = runtime.handle().clone();
+        let control = RuntimeControl::new();
+        let runtime_control = control.clone();
+        let thread = std::thread::Builder::new()
+            .name("spike-runtime-host".into())
+            .spawn(move || {
+                let _ = runtime.block_on(run_embedded(options, None, runtime_control));
+            })
+            .context("start embedded runtime thread")?;
+        Ok(Self {
+            control,
+            executor,
+            state: Mutex::new(RuntimeState {
+                event_receiver: None,
+                thread: Some(thread),
+            }),
+        })
+    }
+
+    fn wait_ready(&self) -> Result<Value> {
+        let plane = self.executor.block_on(self.control.wait_until_ready())?;
+        let mut state = lock(&self.state);
+        if state.event_receiver.is_none() {
+            state.event_receiver = Some(plane.subscribe_events());
+        }
+        serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
+    }
+
+    fn plane(&self) -> Result<Arc<ControlPlane>> {
+        self.control
+            .control_plane()
+            .context("embedded runtime is not ready")
+    }
+
+    fn request(&self, request: RuntimeRequest) -> Result<Value> {
+        let plane = self.plane()?;
+        self.executor.block_on(async move {
+            match request {
+                RuntimeRequest::Snapshot {
+                    after_event,
+                    after_log,
+                    event_limit,
+                    log_limit,
+                } => Ok(json!({
+                    "status": plane.status(),
+                    "readiness": plane.readiness(),
+                    "metrics": plane.metrics().await,
+                    "groups": plane.list_groups().await,
+                    "profiles": plane.list_profile_names().await,
+                    "connections": plane.connections().await,
+                    "events": plane.recent_events(after_event, event_limit),
+                    "logs": plane.recent_logs(after_log, log_limit),
+                })),
+                RuntimeRequest::SetOutbound { mode, policy } => serde_json::to_value(
+                    plane
+                        .set_outbound(ControlOutboundRequest { mode, policy })
+                        .await?,
+                )
+                .context("serialize outbound state"),
+                RuntimeRequest::SelectGroup {
+                    group,
+                    member,
+                    retest_active,
+                } => serde_json::to_value(
+                    plane
+                        .select_group_with_options(&group, &member, retest_active)
+                        .await?,
+                )
+                .context("serialize group selection"),
+                RuntimeRequest::ClearGroupSelection {
+                    group,
+                    retest_active,
+                } => serde_json::to_value(
+                    plane
+                        .clear_group_selection_with_options(&group, retest_active)
+                        .await?,
+                )
+                .context("serialize cleared group selection"),
+                RuntimeRequest::StartGroupTest { group, member } => {
+                    serde_json::to_value(plane.start_group_test(&group, member.as_deref()).await?)
+                        .context("serialize group test")
+                }
+                RuntimeRequest::GroupTest { id } => serde_json::to_value(
+                    plane
+                        .group_test_task(id)
+                        .with_context(|| format!("unknown group test task {id}"))?,
+                )
+                .context("serialize group test"),
+                RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
+                    plane
+                        .cancel_group_test(id)
+                        .with_context(|| format!("unknown group test task {id}"))?,
+                )
+                .context("serialize cancelled group test"),
+                RuntimeRequest::Reload => {
+                    serde_json::to_value(plane.reload().await?).context("serialize reload result")
+                }
+                RuntimeRequest::SwitchProfile { name } => plane.switch_named_profile(&name).await,
+                RuntimeRequest::TerminateConnection { id } => {
+                    serde_json::to_value(plane.terminate_connection(id).await?)
+                        .context("serialize connection termination")
+                }
+            }
+        })
+    }
+
+    fn next_event(&self, timeout: Duration) -> Result<Value> {
+        let mut receiver = {
+            let mut state = lock(&self.state);
+            state
+                .event_receiver
+                .take()
+                .context("wait for runtime readiness before reading events")?
+        };
+        let result = self.executor.block_on(async {
+            match tokio::time::timeout(timeout, receiver.recv()).await {
+                Ok(Ok(event)) => serde_json::to_value(event).context("serialize runtime event"),
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    Err(anyhow!("runtime event reader lagged by {skipped} events"))
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    Err(anyhow!("runtime event stream closed"))
+                }
+                Err(_) => Ok(Value::Null),
+            }
+        });
+        lock(&self.state).event_receiver = Some(receiver);
+        result
+    }
+
+    fn join(&self) {
+        let thread = lock(&self.state).thread.take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+unsafe fn parse_c_string<'a>(value: *const c_char, name: &str) -> Result<&'a str> {
+    if value.is_null() {
+        return Err(anyhow!("{name} must not be null"));
+    }
+    // SAFETY: Callers promise a live, NUL-terminated string for the duration
+    // of the call. The returned slice never escapes the call boundary.
+    let value = unsafe { CStr::from_ptr(value) };
+    value
+        .to_str()
+        .with_context(|| format!("{name} is not UTF-8"))
+}
+
+fn owned_string(value: impl Serialize) -> *mut c_char {
+    let serialized = serde_json::to_string(&value).unwrap_or_else(|error| {
+        format!(r#"{{"ok":false,"error":"response serialization failed: {error}"}}"#)
+    });
+    CString::new(serialized)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+fn response(result: Result<Value>) -> *mut c_char {
+    match result {
+        Ok(result) => owned_string(Response::success(result)),
+        Err(error) => owned_string(Response::<Value> {
+            ok: false,
+            result: None,
+            error: Some(format!("{error:#}")),
+        }),
+    }
+}
+
+fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
+    if error_out.is_null() {
+        return;
+    }
+    let message = CString::new(format!("{error:#}"))
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut());
+    // SAFETY: A non-null error_out is caller-owned storage for one pointer.
+    unsafe { *error_out = message };
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `config_json` must point to a live NUL-terminated string for this call.
+/// When non-null, `error_out` must point to writable storage for one pointer.
+pub unsafe extern "C" fn spike_runtime_create(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut SpikeRuntime {
+    if !error_out.is_null() {
+        // SAFETY: A non-null error_out is caller-owned storage for one pointer.
+        unsafe { *error_out = ptr::null_mut() };
+    }
+    let result = (|| {
+        // SAFETY: Required by this function's public contract.
+        let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
+        let config: EmbeddedConfig =
+            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+        SpikeRuntime::start(config)
+    })();
+    match result {
+        Ok(runtime) => Box::into_raw(Box::new(runtime)),
+        Err(error) => {
+            set_error(error_out, error);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_wait_ready(runtime: *mut SpikeRuntime) -> *mut c_char {
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return response(Err(anyhow!("runtime must not be null")));
+    };
+    response(runtime.wait_ready())
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be a live runtime pointer and `request_json` must point to a
+/// live NUL-terminated string for this call.
+pub unsafe extern "C" fn spike_runtime_request(
+    runtime: *mut SpikeRuntime,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return response(Err(anyhow!("runtime must not be null")));
+    };
+    let result = (|| {
+        // SAFETY: Required by this function's public contract.
+        let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
+        let request = serde_json::from_str(request_json).context("parse runtime request")?;
+        runtime.request(request)
+    })();
+    response(result)
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be a live pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_next_event(
+    runtime: *mut SpikeRuntime,
+    timeout_ms: u64,
+) -> *mut c_char {
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return response(Err(anyhow!("runtime must not be null")));
+    };
+    response(runtime.next_event(Duration::from_millis(timeout_ms)))
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_shutdown(runtime: *mut SpikeRuntime) {
+    if let Some(runtime) = unsafe { runtime.as_ref() } {
+        runtime.control.shutdown();
+    }
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_force_shutdown(runtime: *mut SpikeRuntime) {
+    if let Some(runtime) = unsafe { runtime.as_ref() } {
+        runtime.control.force_shutdown();
+    }
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `runtime` must be null or the sole owned pointer returned by
+/// `spike_runtime_create`. It must not be used after this call.
+pub unsafe extern "C" fn spike_runtime_destroy(runtime: *mut SpikeRuntime) {
+    if runtime.is_null() {
+        return;
+    }
+    // SAFETY: Ownership of the pointer returned by spike_runtime_create is
+    // transferred exactly once to this function.
+    let runtime = unsafe { Box::from_raw(runtime) };
+    runtime.control.force_shutdown();
+    runtime.join();
+}
+
+#[unsafe(no_mangle)]
+/// # Safety
+///
+/// `value` must be null or an owned string returned by this crate, and may be
+/// passed to this function only once.
+pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
+    if value.is_null() {
+        return;
+    }
+    // SAFETY: Ownership of a string returned by this crate is transferred
+    // exactly once to this function.
+    drop(unsafe { CString::from_raw(value) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_configuration_fields() {
+        let error = serde_json::from_str::<EmbeddedConfig>(
+            r#"{"profile_path":"/tmp/default.conf","unexpected":true}"#,
+        )
+        .expect_err("unknown fields must fail");
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn request_contract_uses_tagged_commands() {
+        let request: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"select_group","group":"Proxy","member":"Direct"}"#)
+                .expect("request parses");
+        assert!(matches!(
+            request,
+            RuntimeRequest::SelectGroup {
+                group,
+                member,
+                retest_active: true,
+            } if group == "Proxy" && member == "Direct"
+        ));
+    }
+}

@@ -1,0 +1,32 @@
+#ifndef SPIKE_FFI_H
+#define SPIKE_FFI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SpikeRuntime SpikeRuntime;
+
+/*
+ * Creates a runtime from a UTF-8 JSON configuration object. On failure, the
+ * returned pointer is NULL and error_out receives an owned UTF-8 string.
+ */
+SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
+
+/* All returned strings are owned by the caller and must be freed below. */
+char *spike_runtime_wait_ready(SpikeRuntime *runtime);
+char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
+char *spike_runtime_next_event(SpikeRuntime *runtime, uint64_t timeout_ms);
+
+void spike_runtime_shutdown(SpikeRuntime *runtime);
+void spike_runtime_force_shutdown(SpikeRuntime *runtime);
+void spike_runtime_destroy(SpikeRuntime *runtime);
+void spike_string_free(char *value);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
