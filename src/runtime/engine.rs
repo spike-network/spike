@@ -441,14 +441,30 @@ pub async fn run_embedded(
     dashboard_assets: Option<DashboardAssets>,
     control: RuntimeControl,
 ) -> Result<()> {
-    let result = run_with_shutdown_source(
+    let runtime = run_with_shutdown_source(
         opts,
         dashboard_assets,
         ShutdownSource::Embedded(control.clone()),
-    )
-    .await;
+    );
+    let result = supervise_embedded_startup(&control, runtime).await;
     control.mark_stopped(result.as_ref().err().map(|error| format!("{error:#}")));
     result
+}
+
+async fn supervise_embedded_startup<F>(control: &RuntimeControl, runtime: F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    tokio::pin!(runtime);
+    tokio::select! {
+        biased;
+        result = &mut runtime => result,
+        ready = control.wait_until_ready() => {
+            ready?;
+            runtime.await
+        }
+        () = control.shutdown.cancelled() => Ok(()),
+    }
 }
 
 async fn run_with_shutdown_source(
@@ -2555,5 +2571,24 @@ mod tests {
         };
         assert!(error.to_string().contains("fixture failure"));
         assert!(control.control_plane().is_none());
+    }
+
+    #[tokio::test]
+    async fn host_shutdown_cancels_embedded_startup_before_readiness() {
+        let control = RuntimeControl::new();
+        let shutdown = control.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            shutdown.shutdown();
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervise_embedded_startup(&control, std::future::pending()),
+        )
+        .await
+        .expect("startup cancellation timed out");
+
+        assert!(result.is_ok());
     }
 }
