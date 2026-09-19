@@ -4,6 +4,7 @@ use crate::runtime::{
     CONTROL_EVENT_SCHEMA_VERSION, CONTROL_LOG_SCHEMA_VERSION, ControlEvent, ControlEventAction,
     ControlEvents, ControlLogEntry, ControlLogs,
 };
+use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
@@ -550,11 +551,18 @@ fn unix_time_ms() -> u64 {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeEventLayer {
-    events: Arc<RuntimeEventLog>,
+    events: Arc<ArcSwapOption<RuntimeEventLog>>,
 }
 
 impl RuntimeEventLayer {
+    #[cfg(test)]
     pub(crate) fn new(events: Arc<RuntimeEventLog>) -> Self {
+        Self {
+            events: Arc::new(ArcSwapOption::from(Some(events))),
+        }
+    }
+
+    pub(crate) fn from_slot(events: Arc<ArcSwapOption<RuntimeEventLog>>) -> Self {
         Self { events }
     }
 }
@@ -605,12 +613,14 @@ where
         event.record(&mut event_fields);
         fields.extend(event_fields.0);
         let message = fields.remove("message").map(value_text).unwrap_or_default();
-        self.events.publish_log(
-            event.metadata().level().as_str().to_ascii_lowercase(),
-            event.metadata().target().to_string(),
-            truncate(message, MAX_LOG_MESSAGE_BYTES),
-            fields,
-        );
+        if let Some(events) = self.events.load_full() {
+            events.publish_log(
+                event.metadata().level().as_str().to_ascii_lowercase(),
+                event.metadata().target().to_string(),
+                truncate(message, MAX_LOG_MESSAGE_BYTES),
+                fields,
+            );
+        }
     }
 }
 
@@ -890,5 +900,24 @@ mod tests {
         assert_eq!(entry.fields["policy"], "DIRECT");
         assert_eq!(entry.fields["latency_ms"], 7);
         assert_eq!(entry.fields["api_token"], "<redacted>");
+    }
+
+    #[test]
+    fn tracing_layer_can_switch_runtime_journals() {
+        let first = RuntimeEventLog::new(64);
+        let second = RuntimeEventLog::new(64);
+        let slot = Arc::new(ArcSwapOption::from(Some(Arc::clone(&first))));
+        let subscriber =
+            tracing_subscriber::registry().with(RuntimeEventLayer::from_slot(Arc::clone(&slot)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("first runtime");
+            slot.store(Some(Arc::clone(&second)));
+            tracing::info!("second runtime");
+        });
+
+        assert_eq!(first.logs(0, 10).entries.len(), 1);
+        let logs = second.logs(0, 10);
+        assert_eq!(logs.entries.len(), 1);
+        assert!(logs.entries[0].message.contains("second runtime"));
     }
 }

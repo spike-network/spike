@@ -21,12 +21,12 @@ use crate::runtime::{
     RuntimeLimits, TproxyConfig, TproxyMode, TunDevice, TunDeviceConfig,
 };
 use anyhow::{Context, Result, ensure};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -109,6 +109,64 @@ struct DrainStats {
 
 const INTERACTIVE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
+
+struct RuntimeTracing {
+    events: Arc<ArcSwapOption<RuntimeEventLog>>,
+    log_filter: tracing_subscriber::reload::Handle<
+        tracing_subscriber::EnvFilter,
+        tracing_subscriber::Registry,
+    >,
+}
+
+static RUNTIME_TRACING: OnceLock<RuntimeTracing> = OnceLock::new();
+
+fn configure_runtime_tracing(
+    filter: tracing_subscriber::EnvFilter,
+    events: Arc<RuntimeEventLog>,
+    format: LogFormat,
+) -> tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>
+{
+    if let Some(runtime) = RUNTIME_TRACING.get() {
+        runtime.events.store(Some(events));
+        let _ = runtime.log_filter.reload(filter);
+        return runtime.log_filter.clone();
+    }
+
+    let event_slot = Arc::new(ArcSwapOption::from(Some(events)));
+    let (filter, log_filter) = tracing_subscriber::reload::Layer::new(filter);
+    let installed = match format {
+        LogFormat::Text => tracing_subscriber::registry()
+            .with(filter)
+            .with(RuntimeEventLayer::from_slot(Arc::clone(&event_slot)))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_target(false),
+            )
+            .try_init()
+            .is_ok(),
+        LogFormat::Json => tracing_subscriber::registry()
+            .with(filter)
+            .with(RuntimeEventLayer::from_slot(Arc::clone(&event_slot)))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .flatten_event(true)
+                    .with_current_span(true)
+                    .with_span_list(false)
+                    .with_target(false),
+            )
+            .try_init()
+            .is_ok(),
+    };
+    if installed {
+        let _ = RUNTIME_TRACING.set(RuntimeTracing {
+            events: event_slot,
+            log_filter: log_filter.clone(),
+        });
+    }
+    log_filter
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownSignal {
@@ -500,34 +558,7 @@ async fn run_with_shutdown_source(
         },
         |level| tracing_subscriber::EnvFilter::new(level.env_filter()),
     );
-    let (filter, log_filter) = tracing_subscriber::reload::Layer::new(filter);
-    match opts.log_format {
-        LogFormat::Text => {
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(RuntimeEventLayer::new(Arc::clone(&events)))
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_ansi(false)
-                        .with_target(false),
-                )
-                .try_init();
-        }
-        LogFormat::Json => {
-            let _ = tracing_subscriber::registry()
-                .with(filter)
-                .with(RuntimeEventLayer::new(Arc::clone(&events)))
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .json()
-                        .flatten_event(true)
-                        .with_current_span(true)
-                        .with_span_list(false)
-                        .with_target(false),
-                )
-                .try_init();
-        }
-    }
+    let log_filter = configure_runtime_tracing(filter, Arc::clone(&events), opts.log_format);
     crate::runtime::limits::maximize_open_file_limit();
     info!(
         profile_loglevel = ?snap.general.loglevel,
