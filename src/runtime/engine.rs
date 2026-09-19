@@ -632,7 +632,8 @@ async fn run_with_shutdown_source(
 
     // Listen plan from profile
     let plan = listener_security.plan(&snap.profile);
-    let dashboard_assets = dashboard_assets_for_plan(plan.api_web_dashboard, dashboard_assets)?;
+    let dashboard_assets =
+        dashboard_assets_for_plan(plan.api_port, plan.api_web_dashboard, dashboard_assets)?;
     let reload_config = ReloadRuntimeConfig::new(
         &plan,
         &snap.profile,
@@ -1245,9 +1246,11 @@ async fn run_with_shutdown_source(
 }
 
 fn dashboard_assets_for_plan(
+    control_port: Option<u16>,
     web_dashboard: bool,
     dashboard_assets: Option<DashboardAssets>,
 ) -> Result<Option<DashboardAssets>> {
+    let web_dashboard = control_port.is_some() && web_dashboard;
     ensure!(
         !web_dashboard || dashboard_assets.is_some(),
         "http-api-web-dashboard is enabled but no application dashboard assets were provided"
@@ -2309,13 +2312,22 @@ mod tests {
 
     #[test]
     fn dashboard_plan_requires_assets_when_enabled() {
-        let error = dashboard_assets_for_plan(true, None).unwrap_err();
+        let error = dashboard_assets_for_plan(Some(6170), true, None).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("no application dashboard assets were provided")
         );
-        assert!(dashboard_assets_for_plan(false, None).unwrap().is_none());
+        assert!(
+            dashboard_assets_for_plan(Some(6170), false, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            dashboard_assets_for_plan(None, true, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
