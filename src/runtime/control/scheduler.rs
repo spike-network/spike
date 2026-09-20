@@ -1,5 +1,7 @@
 use super::ControlPlane;
-use crate::runtime::provider::refresh::{RULESET_REFRESH_INTERVAL, retry_backoff, scheduled_delay};
+use crate::runtime::provider::refresh::{
+    RULESET_REFRESH_INTERVAL, retry_backoff, scheduled_delay, scheduled_delay_after_success,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -24,23 +26,35 @@ pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
 
 pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
     let mut retry_delay = None;
+    let mut refresh_succeeded = false;
     loop {
         let plan = plane.current().provider_refresh;
         if !plan.enabled() {
             plane.provider_refresh_state.disable(plan);
             plane.provider_refresh_notify.notified().await;
             retry_delay = None;
+            refresh_succeeded = false;
             continue;
         }
 
         let retrying = retry_delay.is_some();
         let (delay, backoff) = match retry_delay.take() {
             Some(delay) => (delay, Some(delay)),
+            None if refresh_succeeded => match scheduled_delay_after_success(plan) {
+                Some(delay) => (delay, None),
+                None => {
+                    plane.provider_refresh_state.disable(plan);
+                    plane.provider_refresh_notify.notified().await;
+                    refresh_succeeded = false;
+                    continue;
+                }
+            },
             None => match scheduled_delay(plan) {
                 Some(delay) => (delay, None),
                 None => {
                     plane.provider_refresh_state.disable(plan);
                     plane.provider_refresh_notify.notified().await;
+                    refresh_succeeded = false;
                     continue;
                 }
             },
@@ -50,6 +64,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             _ = tokio::time::sleep(delay) => {}
             _ = plane.provider_refresh_notify.notified() => {
                 retry_delay = None;
+                refresh_succeeded = false;
                 continue;
             }
         }
@@ -60,6 +75,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             Ok(reload) => {
                 plane.provider_refresh_state.record_success();
                 retry_delay = None;
+                refresh_succeeded = true;
                 plane.events.publish("provider.refresh-succeeded", &reload);
                 info!(
                     revision = reload.revision,
@@ -69,6 +85,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
                 );
             }
             Err(error) => {
+                refresh_succeeded = false;
                 let consecutive_failures = plane.provider_refresh_state.record_failure();
                 let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
                 let backoff = retry_backoff(interval, consecutive_failures);

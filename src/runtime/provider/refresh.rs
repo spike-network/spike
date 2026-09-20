@@ -228,6 +228,16 @@ pub(crate) fn scheduled_delay(plan: ProviderRefreshPlan) -> Option<Duration> {
     Some(add_jitter(remaining, interval))
 }
 
+/// A successful refresh has just revalidated every provider in the active
+/// plan. The snapshot was assembled before its cache generation was published,
+/// so its precomputed `next_refresh_after` may still be zero. Use the interval
+/// as the lower bound until the next scheduled attempt instead of immediately
+/// reloading the same snapshot again.
+pub(crate) fn scheduled_delay_after_success(plan: ProviderRefreshPlan) -> Option<Duration> {
+    let interval = normalize_interval(plan.interval?).min(MAX_REFRESH_SLEEP);
+    Some(add_jitter(interval, interval))
+}
+
 pub(crate) fn retry_backoff(interval: Duration, consecutive_failures: u32) -> Duration {
     let base = normalize_interval(interval).min(INITIAL_RETRY_CEILING);
     let exponent = consecutive_failures.min(16);
@@ -585,6 +595,22 @@ mod tests {
             interval: Some(Duration::from_secs(24 * 60 * 60)),
         };
         assert_eq!(scheduled_delay(plan), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn successful_refresh_waits_for_the_interval_even_if_snapshot_was_due() {
+        let plan = ProviderRefreshPlan {
+            policy_providers: 1,
+            ruleset_providers: 0,
+            geoip_provider: false,
+            next_refresh_after: Some(Duration::ZERO),
+            interval: Some(Duration::from_secs(3_600)),
+        };
+
+        assert_eq!(scheduled_delay(plan), Some(Duration::ZERO));
+        let delay = scheduled_delay_after_success(plan).unwrap();
+        assert!(delay >= Duration::from_secs(3_600));
+        assert!(delay <= Duration::from_secs(3_660));
     }
 
     #[test]

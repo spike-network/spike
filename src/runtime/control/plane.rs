@@ -1828,7 +1828,7 @@ impl ControlPlane {
                 RuntimeStores::open_for_reload(&profile_path, &self.directories.state_dir).await,
             )
         };
-        let snap = load_snapshot_at_revision(
+        let mut snap = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
             revision,
@@ -2042,6 +2042,17 @@ impl ControlPlane {
                     ));
                 }
             };
+            let provider_refresh = ProviderRefreshPlan::from_profile(
+                &snap.profile,
+                snap.engine.table(),
+                &self.directories.cache_dir,
+                snap.general.geoip_maxmind_url.as_deref(),
+                !snap.general.disable_geoip_db_auto_update,
+                snap.geoip.loaded(),
+            );
+            Arc::get_mut(&mut snap)
+                .context("provider refresh candidate snapshot is unexpectedly shared")?
+                .provider_refresh = provider_refresh;
             if self.profile_log_reload
                 && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
                     snap.general.loglevel.env_filter(),

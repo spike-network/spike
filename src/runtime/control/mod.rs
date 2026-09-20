@@ -40,7 +40,8 @@ use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::listen::{ListenPlan, ListenerOverrides, ListenerSecurityConfig};
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::refresh::{
-    ExternalProvider, ProviderRefreshState, find_external_provider, list_external_providers,
+    ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, find_external_provider,
+    list_external_providers,
 };
 use crate::runtime::snapshot::{
     RuntimeSnapshot, RuntimeStores, SnapshotLoadOptions, apply_group_selections,
