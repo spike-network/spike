@@ -592,7 +592,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         }
                         ,
                         subject: Some(if remote {
-                            crate::runtime::provider::remote_cache::redact_remote_url(path)
+                            crate::runtime::provider::remote_cache::display_remote_resource(path)
                         } else {
                             path.clone()
                         }),
@@ -2617,8 +2617,10 @@ enabled = true
             .expect("unmatched include must remain visible in compatibility output");
         assert_eq!(finding.status, CapabilityStatus::Partial);
         assert!(finding.reason.contains("no matching [Proxy] section"));
-        assert!(!finding.reason.contains("provider.example.test"));
-        assert!(!finding.reason.contains("mock-secret"));
+        assert_eq!(
+            finding.subject.as_deref(),
+            Some("https://provider.example.test/private?token=mock-secret")
+        );
     }
 
     #[test]

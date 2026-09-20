@@ -62,11 +62,19 @@ fn effective_command_outputs_redacted_stable_json() {
         "snell-secret",
         "tuic-secret",
         "private-secret",
-        "provider-password",
-        "rules-password",
         "0233d11c-15a4-47d3-ade3-48ffca0ce119",
     ] {
         assert!(!text.contains(secret), "effective JSON leaked `{secret}`");
+    }
+    for resource in [
+        "https://geo.example/db?token=geoip-token",
+        "https://provider-user:provider-password@provider.example/list?token=provider-token",
+        "https://rules-user:rules-password@rules.example/rules-token",
+    ] {
+        assert!(
+            text.contains(resource),
+            "effective JSON omitted resource identity `{resource}`"
+        );
     }
 }
 

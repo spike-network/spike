@@ -2662,23 +2662,9 @@ mod tests {
     }
 
     #[test]
-    fn rules_api_redacts_remote_fields_without_hiding_rule_structure() {
-        let redacted = ControlPlane::redact_control_rule(
-            "RULE-SET,\"https://mock-user:mock-pass@rules.example.test/private,list?token=mock-secret#fragment\",Proxy",
-        );
-
-        assert!(redacted.starts_with("RULE-SET,"));
-        assert!(redacted.ends_with(",Proxy"));
-        assert!(redacted.contains("rules.example.test/REDACTED?REDACTED"));
-        for secret in [
-            "mock-user",
-            "mock-pass",
-            "private,list",
-            "mock-secret",
-            "fragment",
-        ] {
-            assert!(!redacted.contains(secret));
-        }
+    fn rules_api_preserves_remote_resource_fields() {
+        let rule = "RULE-SET,\"https://rules.example.test/private,list?token=resource-identity#fragment\",Proxy";
+        assert_eq!(ControlPlane::display_control_rule(rule), rule);
     }
 
     #[test]
@@ -2713,7 +2699,7 @@ mod tests {
             control_provider(&skipped, 10),
         ];
         let failed_source =
-            crate::runtime::provider::remote_cache::redact_remote_url(&failed.source);
+            crate::runtime::provider::remote_cache::display_remote_resource(&failed.source);
         let error =
             format!("policy-path loading failed: Failed: {failed_source}: connection error");
 

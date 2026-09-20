@@ -135,7 +135,7 @@ impl ModuleCatalog {
         index.modules.retain(|module| module.name != name);
         let installed = InstalledModule {
             name,
-            url: crate::runtime::provider::remote_cache::redact_remote_url(url),
+            url: crate::runtime::provider::remote_cache::display_remote_resource(url),
             file,
             enabled,
         };
@@ -446,7 +446,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(installed.name, "Router");
-        assert!(!installed.url.contains("secret"));
+        assert_eq!(
+            installed.url,
+            "https://modules.example.test/a.sgmodule?token=secret"
+        );
         assert!(installed.enabled);
         assert!(dir.join("modules").join(&installed.file).is_file());
         catalog.set_enabled("Router", false).unwrap();

@@ -316,7 +316,7 @@ fn include_references(profile: &Profile) -> Vec<IncludeReference> {
 }
 
 fn display_url(url: &str) -> String {
-    remote_cache::redact_remote_url(url)
+    remote_cache::display_remote_resource(url)
 }
 
 fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {

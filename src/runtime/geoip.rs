@@ -136,7 +136,7 @@ pub async fn load_geoip(
         match download_db(url, &path, fetch_policy).await {
             Ok(db) => return Ok(db),
             Err(error) => {
-                warn!(%error, url = %crate::runtime::provider::remote_cache::redact_remote_url(url), "geoip download failed");
+                warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "geoip download failed");
                 return Err(error).context("refresh geoip database");
             }
         }
@@ -160,7 +160,7 @@ async fn download_db(
     if let Some(parent) = dest.parent() {
         crate::runtime::directories::ensure_private_directory(parent)?;
     }
-    let safe_url = crate::runtime::provider::remote_cache::redact_remote_url(url);
+    let safe_url = crate::runtime::provider::remote_cache::display_remote_resource(url);
     info!(url = %safe_url, path = %dest.display(), "downloading geoip database");
     const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024; // 100 MiB
     let fetch_options = crate::runtime::provider::remote_cache::RemoteCacheOptions {

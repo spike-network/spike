@@ -290,13 +290,15 @@ fn nested_remote_includes_merge_same_section_and_fall_back_to_stale_cache() {
             .collect();
         assert_eq!(names, ["Remote", "Root"]);
         assert_eq!(json["expanded_includes"].as_array().unwrap().len(), 2);
-        assert_no_secrets(&first, &[ROOT_SECRET, CHILD_SECRET, IGNORED_SECRET]);
+        assert_contains_resource_sources(&first, &[ROOT_SECRET, CHILD_SECRET]);
+        assert_no_secrets(&first, &[IGNORED_SECRET]);
     }
 
     expire_include_cache(root.path());
     let stale = parse(&profile, root.path());
     assert_success(&stale);
-    assert_no_secrets(&stale, &[ROOT_SECRET, CHILD_SECRET, IGNORED_SECRET]);
+    assert_contains_resource_sources(&stale, &[ROOT_SECRET, CHILD_SECRET]);
+    assert_no_secrets(&stale, &[IGNORED_SECRET]);
 }
 
 #[test]
@@ -492,7 +494,7 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
 }
 
 #[test]
-fn remote_include_cycles_are_detected_without_leaking_queries() {
+fn remote_include_cycles_report_complete_resource_sources() {
     const ROOT_SECRET: &str = "cycle-root-secret";
     const CHILD_SECRET: &str = "cycle-child-secret";
     let root = TempRoot::new("cycle");
@@ -523,11 +525,11 @@ fn remote_include_cycles_are_detected_without_leaking_queries() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_no_secrets(&output, &[ROOT_SECRET, CHILD_SECRET]);
+    assert_contains_resource_sources(&output, &[ROOT_SECRET, CHILD_SECRET]);
 }
 
 #[test]
-fn remote_include_rejects_public_http_and_redacts_parse_failures() {
+fn remote_include_errors_report_sources_without_echoing_contents() {
     const URL_SECRET: &str = "public-http-secret";
     const BODY_SECRET: &str = "remote-body-secret";
     let root = TempRoot::new("errors");
@@ -540,7 +542,7 @@ fn remote_include_rejects_public_http_and_redacts_parse_failures() {
     let rejected = parse(&profile, root.path());
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("insecure public HTTP"));
-    assert_no_secrets(&rejected, &[URL_SECRET]);
+    assert_contains_resource_sources(&rejected, &[URL_SECRET]);
 
     let server = IncludeServer::start(&[("/bad.conf", "remote-body-secret\n")]);
     std::fs::write(
@@ -563,13 +565,29 @@ fn remote_include_rejects_public_http_and_redacts_parse_failures() {
         "{}",
         String::from_utf8_lossy(&invalid.stderr)
     );
-    assert_no_secrets(&invalid, &[URL_SECRET, BODY_SECRET]);
+    assert_contains_resource_sources(&invalid, &[URL_SECRET]);
+    assert_no_secrets(&invalid, &[BODY_SECRET]);
 
     server.set_body("/bad.conf", "[Proxy]\nRecovered = http, 127.0.0.1, 8080\n");
     let recovered = parse(&profile, root.path());
     assert_success(&recovered);
     assert!(String::from_utf8_lossy(&recovered.stdout).contains("Recovered"));
-    assert_no_secrets(&recovered, &[URL_SECRET, BODY_SECRET]);
+    assert_contains_resource_sources(&recovered, &[URL_SECRET]);
+    assert_no_secrets(&recovered, &[BODY_SECRET]);
+}
+
+fn assert_contains_resource_sources(output: &Output, identities: &[&str]) {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for identity in identities {
+        assert!(
+            text.contains(identity),
+            "output omitted resource `{identity}`"
+        );
+    }
 }
 
 fn assert_no_secrets(output: &Output, secrets: &[&str]) {

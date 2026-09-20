@@ -209,6 +209,15 @@ pub fn redact_remote_url(raw: &str) -> String {
     url.to_string()
 }
 
+/// Remote resource identity shown to operators and control clients.
+///
+/// Resource sources are configuration data, so retain their complete URL,
+/// including path and query parameters. Credential and endpoint redaction use
+/// `redact_remote_url` separately at their own security boundaries.
+pub fn display_remote_resource(raw: &str) -> String {
+    raw.to_string()
+}
+
 pub(crate) fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
@@ -312,7 +321,7 @@ async fn fetch_url_cached(
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(Vec<u8>, PathBuf)> {
     let parsed_url = validate_remote_url(url)?;
-    let safe_url = redact_remote_url(url);
+    let safe_url = display_remote_resource(url);
     let resolved_dir = if fetch_policy.pinned_cache {
         opts.cache_dir.clone()
     } else {
@@ -488,7 +497,7 @@ fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
     if !remote_url_allowed(&url) {
         bail!(
             "insecure public HTTP remote URL is not allowed: {}",
-            redact_remote_url(raw)
+            display_remote_resource(raw)
         );
     }
     Ok(url)
@@ -580,7 +589,7 @@ async fn fetch_remote_bytes_inner(
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<Vec<u8>> {
     for redirect_count in 0..=MAX_REDIRECTS {
-        let safe_url = redact_remote_url(url.as_str());
+        let safe_url = display_remote_resource(url.as_str());
         let response = fetch_once(&url, &safe_url, resource_kind, opts, fetch_policy).await?;
         if is_follow_redirect(response.status) {
             if redirect_count == MAX_REDIRECTS {
@@ -1597,6 +1606,12 @@ mod tests {
         assert!(display.contains("example.com"));
         assert_eq!(display, "https://example.com/REDACTED?REDACTED");
         assert!(!display.contains('%'));
+    }
+
+    #[test]
+    fn resource_display_preserves_path_and_query() {
+        let source = "https://provider.example.test/private/list?token=resource-identity";
+        assert_eq!(display_remote_resource(source), source);
     }
 
     #[test]

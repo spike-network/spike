@@ -100,12 +100,15 @@ impl MapLocalRules {
             )
             .await
             .with_context(|| {
-                format!("fetch Map Local {}", crate::runtime::redact_remote_url(url))
+                format!(
+                    "fetch Map Local {}",
+                    crate::runtime::display_remote_resource(url)
+                )
             })?;
             if body.len() > MAX_MAP_LOCAL_BYTES {
                 bail!(
                     "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
-                    crate::runtime::redact_remote_url(url)
+                    crate::runtime::display_remote_resource(url)
                 );
             }
             let mime = url_mime(url).unwrap_or("application/octet-stream");
@@ -159,7 +162,7 @@ impl MapLocalRule {
             MapLocalData::RemoteUrl(url) => {
                 bail!(
                     "Map Local remote file {} was not fetched",
-                    crate::runtime::redact_remote_url(url)
+                    crate::runtime::display_remote_resource(url)
                 );
             }
             MapLocalData::Remote { body, mime } => (body.clone(), mime.as_str()),

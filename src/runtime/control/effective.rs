@@ -604,22 +604,11 @@ fn expand_rules(profile: &Profile, path: &Path) -> Result<crate::profile::Expand
             ..Default::default()
         },
     );
-    let remote_redactions: Vec<_> = report
-        .remote_refs
-        .iter()
-        .map(|url| (url.as_str(), redact_url(url)))
-        .collect();
     let errors: Vec<_> = report
         .diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .map(|diagnostic| {
-            let mut message = diagnostic.message.clone();
-            for (raw, redacted) in &remote_redactions {
-                message = message.replace(raw, redacted);
-            }
-            message
-        })
+        .map(|diagnostic| diagnostic.message.clone())
         .collect();
     if !errors.is_empty() {
         bail!("effective rule expansion failed: {}", errors.join("; "));
@@ -670,7 +659,7 @@ fn effective_policy_providers(groups: &HashMap<String, GroupDef>) -> Vec<Effecti
                     "local"
                 }
                 .into(),
-                source: redact_if_url(source),
+                source: display_resource_if_url(source),
                 update_interval_ms: duration_ms(group.policy_path_update_interval),
                 filter: group.policy_regex_filter.clone(),
                 name_prefix: group.external_policy_name_prefix.clone(),
@@ -722,7 +711,7 @@ fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
             providers.push(EffectiveRuleProvider {
                 type_name: rule.rtype.to_ascii_uppercase(),
                 source_kind: source_kind.into(),
-                source: redact_if_url(&source),
+                source: display_resource_if_url(&source),
                 policy: rule.policy.unwrap_or_default(),
                 load: load.into(),
             });
@@ -752,7 +741,7 @@ fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
             providers.push(EffectiveRuleProvider {
                 type_name: format!("HOST-{set_type}"),
                 source_kind: source_kind.into(),
-                source: redact_if_url(source),
+                source: display_resource_if_url(source),
                 policy: String::new(),
                 load: load.into(),
             });
@@ -792,7 +781,10 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         force_http_engine_hosts: host_list_strings(&general.force_http_engine_hosts),
         proxy_test_url: redact_if_url(general.effective_proxy_test_url()),
         test_timeout_ms: duration_ms(general.test_timeout),
-        geoip_database: general.geoip_maxmind_url.as_deref().map(redact_if_url),
+        geoip_database: general
+            .geoip_maxmind_url
+            .as_deref()
+            .map(display_resource_if_url),
         geoip_auto_update: !general.disable_geoip_db_auto_update,
     }
 }
@@ -950,6 +942,12 @@ fn looks_like_uuid(value: &str) -> bool {
 }
 
 fn redact_rule_value(rule_type: &str, value: &str) -> String {
+    if matches!(
+        rule_type.to_ascii_uppercase().as_str(),
+        "RULE-SET" | "DOMAIN-SET"
+    ) {
+        return display_resource_if_url(value);
+    }
     if rule_type.eq_ignore_ascii_case("URL-REGEX")
         || contains_inline_secret(value)
         || looks_like_uuid(value)
@@ -976,6 +974,14 @@ fn redact_if_url(value: &str) -> String {
     }
 }
 
+fn display_resource_if_url(value: &str) -> String {
+    if remote_cache::looks_like_url(value) {
+        remote_cache::display_remote_resource(value)
+    } else {
+        value.to_string()
+    }
+}
+
 fn redact_url(value: &str) -> String {
     remote_cache::redact_remote_url(value)
 }
@@ -983,7 +989,7 @@ fn redact_url(value: &str) -> String {
 fn redact_origin(origin: &str) -> String {
     origin
         .strip_prefix("remote:")
-        .map(|url| format!("remote:{}", redact_url(url)))
+        .map(|url| format!("remote:{}", display_resource_if_url(url)))
         .unwrap_or_else(|| origin.to_string())
 }
 
@@ -1072,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_configuration_matches_redacted_snapshot() {
+    fn effective_configuration_preserves_resources_and_redacts_credentials() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("testdata/fixtures/synthetic/effective-config.conf");
         let profile = parse_file(&fixture, &ParseOptions::default()).unwrap();
@@ -1097,7 +1103,6 @@ mod tests {
             "dns-user",
             "dns-password",
             "dns-token",
-            "geoip-token",
             "positional-secret",
             "ss-secret",
             "snell-secret",
@@ -1105,13 +1110,19 @@ mod tests {
             "private-secret",
             "header-secret",
             "0233d11c-15a4-47d3-ade3-48ffca0ce119",
-            "provider-password",
-            "provider-token",
             "modifier-secret",
-            "rules-password",
-            "rules-token",
         ] {
             assert!(!actual.contains(secret), "effective JSON leaked `{secret}`");
+        }
+        for resource in [
+            "https://geo.example/db?token=geoip-token",
+            "https://provider-user:provider-password@provider.example/list?token=provider-token",
+            "https://rules-user:rules-password@rules.example/rules-token",
+        ] {
+            assert!(
+                actual.contains(resource),
+                "effective JSON omitted resource identity `{resource}`"
+            );
         }
         assert!(actual.contains(REDACTED));
 

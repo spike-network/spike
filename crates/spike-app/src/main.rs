@@ -2533,7 +2533,7 @@ fn display_policy_path(path: &str) -> String {
     if path.to_ascii_lowercase().starts_with("http://")
         || path.to_ascii_lowercase().starts_with("https://")
     {
-        spike_core::runtime::redact_remote_url(path)
+        spike_core::runtime::display_remote_resource(path)
     } else {
         path.to_string()
     }

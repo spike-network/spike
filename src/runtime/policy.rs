@@ -728,7 +728,7 @@ impl PolicyTable {
             let path = gdef.policy_path.clone()?;
             Some(async move {
                 let display_path = if remote_cache::looks_like_url(&path) {
-                    remote_cache::redact_remote_url(&path)
+                    remote_cache::display_remote_resource(&path)
                 } else {
                     path.clone()
                 };

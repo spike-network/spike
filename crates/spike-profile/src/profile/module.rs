@@ -209,7 +209,7 @@ fn resolve_module_path(
             message: format!(
                 "module `{}` uses remote URL {}; install it through the control API first",
                 reference.name,
-                redact_url(&reference.path)
+                display_resource_url(&reference.path)
             ),
         });
     }
@@ -758,15 +758,8 @@ fn looks_like_url(value: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn redact_url(value: &str) -> String {
-    match url::Url::parse(value) {
-        Ok(mut url) => {
-            url.set_query(None);
-            url.set_fragment(None);
-            url.to_string()
-        }
-        Err(_) => "<invalid-url>".to_string(),
-    }
+fn display_resource_url(value: &str) -> String {
+    value.to_string()
 }
 
 #[cfg(test)]

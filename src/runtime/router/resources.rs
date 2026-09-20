@@ -48,7 +48,7 @@ pub(super) async fn load(
         let remote_opts = &remote_opts;
         async move {
             let url = resource.url;
-            let safe_url = remote_cache::redact_remote_url(&url);
+            let safe_url = remote_cache::display_remote_resource(&url);
             let result = remote_cache::load_text_with_policy(
                 &url,
                 base_dir,
@@ -116,7 +116,7 @@ pub(super) async fn load(
         .iter()
         .map(String::as_str)
         .filter(|url| !loaded_urls.contains(*url))
-        .map(remote_cache::redact_remote_url)
+        .map(remote_cache::display_remote_resource)
         .collect();
     if !missing_remote.is_empty() {
         bail!(
@@ -126,11 +126,6 @@ pub(super) async fn load(
         );
     }
 
-    let remote_redactions: Vec<(String, String)> = report
-        .remote_refs
-        .iter()
-        .map(|url| (url.clone(), remote_cache::redact_remote_url(url)))
-        .collect();
     let expansion_errors: Vec<String> = report
         .diagnostics
         .iter()
@@ -142,11 +137,7 @@ pub(super) async fn load(
                 (None, Some(line)) => format!("line {line}: "),
                 (None, None) => String::new(),
             };
-            let mut message = diagnostic.message.clone();
-            for (raw, redacted) in &remote_redactions {
-                message = message.replace(raw, redacted);
-            }
-            format!("{location}{message}")
+            format!("{location}{}", diagnostic.message)
         })
         .collect();
     if !expansion_errors.is_empty() {

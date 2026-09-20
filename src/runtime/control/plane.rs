@@ -1047,7 +1047,7 @@ impl ControlPlane {
                     rules.push(serde_json::json!({
                         "line": line,
                         "file": file.as_ref().map(|path| path.display().to_string()),
-                        "rule": Self::redact_control_rule(value),
+                        "rule": Self::display_control_rule(value),
                     }));
                 }
             }
@@ -1058,7 +1058,7 @@ impl ControlPlane {
         })
     }
 
-    pub(super) fn redact_control_rule(value: &str) -> String {
+    pub(super) fn display_control_rule(value: &str) -> String {
         let Ok(fields) = crate::profile::split_rule_csv(value) else {
             return "<invalid-rule>".to_string();
         };
@@ -1081,10 +1081,12 @@ impl ControlPlane {
                 if !crate::runtime::provider::remote_cache::looks_like_url(candidate) {
                     return field.to_string();
                 }
-                let redacted = crate::runtime::provider::remote_cache::redact_remote_url(candidate);
-                let redacted = prefix.map_or(redacted.clone(), |key| format!("{key}={redacted}"));
-                quote.map_or(redacted.clone(), |quote| {
-                    format!("{quote}{redacted}{quote}")
+                let displayed =
+                    crate::runtime::provider::remote_cache::display_remote_resource(candidate);
+                let displayed =
+                    prefix.map_or(displayed.clone(), |key| format!("{key}={displayed}"));
+                quote.map_or(displayed.clone(), |quote| {
+                    format!("{quote}{displayed}{quote}")
                 })
             })
             .collect::<Vec<_>>()
@@ -1645,7 +1647,7 @@ impl ControlPlane {
                 "force-fetch {} provider {} from {}",
                 provider.type_name,
                 provider.id,
-                crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
+                crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
             )
         })?;
         Ok(())
@@ -2955,7 +2957,7 @@ impl ControlPlane {
         .with_context(|| {
             format!(
                 "fetch module {}",
-                crate::runtime::provider::remote_cache::redact_remote_url(url)
+                crate::runtime::provider::remote_cache::display_remote_resource(url)
             )
         })?;
         Ok(text)

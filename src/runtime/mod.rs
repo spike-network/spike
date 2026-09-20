@@ -160,7 +160,7 @@ pub use limits::{
 pub use listen::ListenPlan;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
-pub use provider::remote_cache::redact_remote_url;
+pub use provider::remote_cache::{display_remote_resource, redact_remote_url};
 pub use provider::remote_include::{
     load_profile, load_profile_with_cache, load_profile_with_modules,
 };

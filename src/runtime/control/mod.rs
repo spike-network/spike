@@ -518,11 +518,7 @@ fn provider_error_mentions(provider: &ExternalProvider, error: &str) -> bool {
     if error.contains(&format!("provider {}", provider.id)) {
         return true;
     }
-    let source = if crate::runtime::provider::remote_cache::looks_like_url(&provider.source) {
-        crate::runtime::provider::remote_cache::redact_remote_url(&provider.source)
-    } else {
-        provider.source.clone()
-    };
+    let source = provider.source.clone();
     match provider.group.as_deref() {
         Some(group) => error.contains(group) && error.contains(&source),
         None => error.to_ascii_lowercase().contains("ruleset") && error.contains(&source),
@@ -556,11 +552,7 @@ fn control_provider_from_external(
 }
 
 fn control_provider_source(source: String) -> String {
-    if crate::runtime::provider::remote_cache::looks_like_url(&source) {
-        crate::runtime::provider::remote_cache::redact_remote_url(&source)
-    } else {
-        source
-    }
+    source
 }
 
 fn readiness_report(
@@ -777,19 +769,9 @@ mod control_provider_source_tests {
     use crate::runtime::{ControlProviderAvailability, ControlProviderFreshness};
 
     #[test]
-    fn remote_source_hides_credentials_path_and_query() {
-        let source = control_provider_source(
-            "https://mock-user:mock-pass@provider.example.test/private/list?token=mock-secret"
-                .into(),
-        );
-
-        assert!(source.starts_with("https://provider.example.test"));
-        for sensitive in ["mock-user", "mock-pass", "private", "token", "mock-secret"] {
-            assert!(
-                !source.contains(sensitive),
-                "source leaked {sensitive}: {source}"
-            );
-        }
+    fn remote_source_preserves_the_complete_resource_identity() {
+        let expected = "https://provider.example.test/private/list?token=resource-identity";
+        assert_eq!(control_provider_source(expected.into()), expected);
     }
 
     #[test]

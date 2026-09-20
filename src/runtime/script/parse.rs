@@ -303,7 +303,7 @@ async fn load_script_source(
         if looks_like_url(path) {
             format!(
                 "load remote script {}",
-                crate::runtime::redact_remote_url(path)
+                crate::runtime::display_remote_resource(path)
             )
         } else {
             format!("load script `{path}`")
@@ -316,7 +316,7 @@ async fn load_script_source(
         ScriptBody::JavaScript {
             source,
             origin: if looks_like_url(path) {
-                crate::runtime::redact_remote_url(path)
+                crate::runtime::display_remote_resource(path)
             } else {
                 resolved.display().to_string()
             },
