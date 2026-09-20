@@ -16,8 +16,9 @@ pub use spike_control_types::{
     CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION, CONTROL_PROVIDERS_SCHEMA_VERSION,
     CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
     CONTROL_RELOAD_SCHEMA_VERSION, CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
-    CONTROL_STATUS_SCHEMA_VERSION, CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION, ControlActiveRetest,
-    ControlApiInfo, ControlClientMetadata, ControlConnection, ControlConnectionDecisionTrace,
+    CONTROL_STATUS_SCHEMA_VERSION, CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION,
+    CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION, ControlActiveRetest, ControlApiInfo,
+    ControlClientMetadata, ControlConnection, ControlConnectionDecisionTrace,
     ControlConnectionDnsDecision, ControlConnectionGroupStep, ControlConnectionKill,
     ControlConnectionMetrics, ControlConnectionRouteDecision, ControlConnections, ControlDevice,
     ControlDevices, ControlDnsFlush, ControlDnsMetrics, ControlDnsQuery, ControlDnsStep,
@@ -38,8 +39,9 @@ pub use spike_control_types::{
     ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatusPayload,
     ControlTailscalePeerStatus, ControlTailscaleStatus, ControlThroughputDirection,
     ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
-    ControlThroughputTestTasks, ControlTrafficMetrics, ControlWireGuardPeerStatus,
-    ControlWireGuardStatus,
+    ControlThroughputTestTasks, ControlTrafficHistoryBucket, ControlTrafficMetrics,
+    ControlTrafficOverview, ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings,
+    ControlTrafficTotals, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 
 /// Legacy runtime client specializes status decoding with the runtime gateway plan.

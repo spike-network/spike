@@ -3,8 +3,10 @@
 use crate::runtime::ControlConnection;
 use crate::runtime::control::events::RuntimeEventLog;
 use anyhow::{Result, bail};
-use std::collections::{HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +37,337 @@ struct TrafficRateWindow {
 
 pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_RATE_WINDOW_MS: u128 = 200;
+const TRAFFIC_HISTORY_SCHEMA_VERSION: u32 = 1;
+const TRAFFIC_HISTORY_BUCKET_SECONDS: u64 = 60;
+const MAX_TRAFFIC_HISTORY_BUCKETS: usize = 24 * 60;
+const MAX_TRAFFIC_RANK_KEYS: usize = 512;
+const MAX_TRAFFIC_RANK_RESULTS: usize = 12;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TrafficRankValue {
+    upload_bytes: u64,
+    download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTrafficHistory {
+    schema_version: u32,
+    day_started_at_unix: u64,
+    month_started_at_unix: u64,
+    today: TrafficRankValue,
+    month: TrafficRankValue,
+    direct: TrafficRankValue,
+    proxied: TrafficRankValue,
+    #[serde(default)]
+    history: VecDeque<crate::runtime::ControlTrafficHistoryBucket>,
+    #[serde(default)]
+    processes: BTreeMap<String, TrafficRankValue>,
+    #[serde(default)]
+    devices: BTreeMap<String, TrafficRankValue>,
+    #[serde(default)]
+    domains: BTreeMap<String, TrafficRankValue>,
+    #[serde(default)]
+    policies: BTreeMap<String, TrafficRankValue>,
+    #[serde(skip)]
+    last_runtime_upload: u64,
+    #[serde(skip)]
+    last_runtime_download: u64,
+}
+
+impl Default for PersistedTrafficHistory {
+    fn default() -> Self {
+        Self {
+            schema_version: TRAFFIC_HISTORY_SCHEMA_VERSION,
+            day_started_at_unix: 0,
+            month_started_at_unix: 0,
+            today: TrafficRankValue::default(),
+            month: TrafficRankValue::default(),
+            direct: TrafficRankValue::default(),
+            proxied: TrafficRankValue::default(),
+            history: VecDeque::new(),
+            processes: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            last_runtime_upload: 0,
+            last_runtime_download: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct TrafficHistory {
+    path: Option<PathBuf>,
+    state: StdMutex<PersistedTrafficHistory>,
+    dirty: AtomicBool,
+}
+
+impl TrafficHistory {
+    async fn open(path: PathBuf) -> Self {
+        let state = match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice::<PersistedTrafficHistory>(&bytes)
+                .ok()
+                .filter(|state| state.schema_version == TRAFFIC_HISTORY_SCHEMA_VERSION)
+                .unwrap_or_default(),
+            Err(_) => PersistedTrafficHistory::default(),
+        };
+        Self {
+            path: Some(path),
+            state: StdMutex::new(state),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    fn observe_totals(&self, snapshot: TrafficMetricsSnapshot) {
+        let now_seconds = snapshot.sampled_at_unix_ms / 1_000;
+        let (day_start, month_start) = traffic_period_starts(now_seconds);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roll_traffic_periods(&mut state, day_start, month_start);
+        let upload = snapshot
+            .upload_bytes_total
+            .saturating_sub(state.last_runtime_upload);
+        let download = snapshot
+            .download_bytes_total
+            .saturating_sub(state.last_runtime_download);
+        state.last_runtime_upload = snapshot.upload_bytes_total;
+        state.last_runtime_download = snapshot.download_bytes_total;
+        if upload == 0 && download == 0 {
+            return;
+        }
+        add_traffic(&mut state.today, upload, download);
+        add_traffic(&mut state.month, upload, download);
+        let bucket_start = now_seconds - (now_seconds % TRAFFIC_HISTORY_BUCKET_SECONDS);
+        if let Some(bucket) = state
+            .history
+            .back_mut()
+            .filter(|bucket| bucket.started_at_unix == bucket_start)
+        {
+            bucket.upload_bytes = bucket.upload_bytes.saturating_add(upload);
+            bucket.download_bytes = bucket.download_bytes.saturating_add(download);
+        } else {
+            state
+                .history
+                .push_back(crate::runtime::ControlTrafficHistoryBucket {
+                    started_at_unix: bucket_start,
+                    upload_bytes: upload,
+                    download_bytes: download,
+                });
+        }
+        while state.history.len() > MAX_TRAFFIC_HISTORY_BUCKETS {
+            state.history.pop_front();
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn record_connection(&self, connection: &ControlConnection) {
+        let upload = connection.upload_bytes;
+        let download = connection.download_bytes;
+        if upload == 0 && download == 0 {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let route = if connection_is_direct(connection) {
+            &mut state.direct
+        } else {
+            &mut state.proxied
+        };
+        add_traffic(route, upload, download);
+        let process = connection
+            .process
+            .as_ref()
+            .and_then(|process| process.name.as_deref().or(process.path.as_deref()))
+            .unwrap_or("Unknown");
+        let device = connection
+            .client
+            .as_ref()
+            .and_then(|client| {
+                client
+                    .device_name
+                    .as_deref()
+                    .or(client.mac_address.as_deref())
+            })
+            .unwrap_or(connection.peer.as_str());
+        let policy = connection
+            .decision_trace
+            .as_ref()
+            .map_or(connection.policy.as_str(), |trace| {
+                trace.rule_policy.as_str()
+            });
+        add_rank(&mut state.processes, process, upload, download);
+        add_rank(&mut state.devices, device, upload, download);
+        add_rank(&mut state.domains, &connection.host, upload, download);
+        add_rank(&mut state.policies, policy, upload, download);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn snapshot(&self, session: TrafficMetricsSnapshot) -> crate::runtime::ControlTrafficOverview {
+        let now_seconds = session.sampled_at_unix_ms / 1_000;
+        let (day_start, month_start) = traffic_period_starts(now_seconds);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roll_traffic_periods(&mut state, day_start, month_start);
+        crate::runtime::ControlTrafficOverview {
+            schema_version: crate::runtime::CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION,
+            ok: true,
+            sampled_at_unix_ms: session.sampled_at_unix_ms,
+            session: control_totals(session.upload_bytes_total, session.download_bytes_total),
+            today: crate::runtime::ControlTrafficPeriod {
+                started_at_unix: state.day_started_at_unix,
+                totals: control_rank_totals(&state.today),
+            },
+            month: crate::runtime::ControlTrafficPeriod {
+                started_at_unix: state.month_started_at_unix,
+                totals: control_rank_totals(&state.month),
+            },
+            direct: control_rank_totals(&state.direct),
+            proxied: control_rank_totals(&state.proxied),
+            history: state.history.iter().cloned().collect(),
+            rankings: crate::runtime::ControlTrafficRankings {
+                processes: top_ranks(&state.processes),
+                devices: top_ranks(&state.devices),
+                domains: top_ranks(&state.domains),
+                policies: top_ranks(&state.policies),
+            },
+        }
+    }
+
+    async fn flush(&self) {
+        let Some(path) = &self.path else { return };
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let bytes = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            serde_json::to_vec(&*state)
+        };
+        let Ok(bytes) = bytes else {
+            self.dirty.store(true, Ordering::Release);
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let temporary = path.with_extension("tmp");
+        if tokio::fs::write(&temporary, bytes).await.is_ok()
+            && tokio::fs::rename(&temporary, path).await.is_ok()
+        {
+            return;
+        }
+        self.dirty.store(true, Ordering::Release);
+        let _ = tokio::fs::remove_file(temporary).await;
+    }
+}
+
+fn traffic_period_starts(now_seconds: u64) -> (u64, u64) {
+    use chrono::{Datelike, TimeZone};
+    let now = chrono::Local
+        .timestamp_opt(i64::try_from(now_seconds).unwrap_or(i64::MAX), 0)
+        .single()
+        .unwrap_or_else(chrono::Local::now);
+    let day = chrono::Local
+        .from_local_datetime(&now.date_naive().and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .unwrap();
+    let month = chrono::Local
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .earliest()
+        .unwrap();
+    (
+        u64::try_from(day.timestamp()).unwrap_or(0),
+        u64::try_from(month.timestamp()).unwrap_or(0),
+    )
+}
+
+fn roll_traffic_periods(state: &mut PersistedTrafficHistory, day_start: u64, month_start: u64) {
+    if state.day_started_at_unix != day_start {
+        state.day_started_at_unix = day_start;
+        state.today = TrafficRankValue::default();
+        state.direct = TrafficRankValue::default();
+        state.proxied = TrafficRankValue::default();
+        state.processes.clear();
+        state.devices.clear();
+        state.domains.clear();
+        state.policies.clear();
+    }
+    if state.month_started_at_unix != month_start {
+        state.month_started_at_unix = month_start;
+        state.month = TrafficRankValue::default();
+    }
+}
+
+fn add_traffic(value: &mut TrafficRankValue, upload: u64, download: u64) {
+    value.upload_bytes = value.upload_bytes.saturating_add(upload);
+    value.download_bytes = value.download_bytes.saturating_add(download);
+}
+
+fn add_rank(
+    ranks: &mut BTreeMap<String, TrafficRankValue>,
+    label: &str,
+    upload: u64,
+    download: u64,
+) {
+    let label = label.trim();
+    let label = if label.is_empty() { "Unknown" } else { label };
+    let key = if ranks.contains_key(label) || ranks.len() < MAX_TRAFFIC_RANK_KEYS {
+        label
+    } else {
+        "Other"
+    };
+    add_traffic(ranks.entry(key.to_string()).or_default(), upload, download);
+}
+
+fn top_ranks(
+    ranks: &BTreeMap<String, TrafficRankValue>,
+) -> Vec<crate::runtime::ControlTrafficRank> {
+    let mut values = ranks
+        .iter()
+        .map(|(label, value)| crate::runtime::ControlTrafficRank {
+            label: label.clone(),
+            upload_bytes: value.upload_bytes,
+            download_bytes: value.download_bytes,
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(|left, right| {
+        right
+            .upload_bytes
+            .saturating_add(right.download_bytes)
+            .cmp(&left.upload_bytes.saturating_add(left.download_bytes))
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    values.truncate(MAX_TRAFFIC_RANK_RESULTS);
+    values
+}
+
+fn control_rank_totals(value: &TrafficRankValue) -> crate::runtime::ControlTrafficTotals {
+    control_totals(value.upload_bytes, value.download_bytes)
+}
+
+fn control_totals(upload_bytes: u64, download_bytes: u64) -> crate::runtime::ControlTrafficTotals {
+    crate::runtime::ControlTrafficTotals {
+        upload_bytes,
+        download_bytes,
+    }
+}
+
+fn connection_is_direct(connection: &ControlConnection) -> bool {
+    connection
+        .decision_trace
+        .as_ref()
+        .and_then(|trace| trace.route.node.as_deref())
+        .unwrap_or(connection.policy.as_str())
+        .eq_ignore_ascii_case("DIRECT")
+}
 
 /// Alternate anyhow form so logs and connection records keep the cause chain.
 pub(crate) fn format_error_chain(error: &anyhow::Error) -> String {
@@ -131,11 +464,19 @@ pub(crate) struct RuntimeMetrics {
     download_bytes_per_second: AtomicU64,
     sampled_at_unix_ms: AtomicU64,
     rate_window: StdMutex<Option<TrafficRateWindow>>,
+    traffic_history: TrafficHistory,
 }
 
 impl RuntimeMetrics {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) async fn new_persistent(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            traffic_history: TrafficHistory::open(path).await,
+            ..Self::default()
+        })
     }
 
     fn add_upload_bytes(&self, bytes: u64) {
@@ -195,6 +536,14 @@ impl RuntimeMetrics {
         }
     }
 
+    pub(crate) fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
+        self.traffic_history.snapshot(self.traffic_snapshot())
+    }
+
+    fn record_finished_connection(&self, connection: &ControlConnection) {
+        self.traffic_history.record_connection(connection);
+    }
+
     pub(crate) fn sample_traffic_rate(&self, now: Instant, sampled_at_unix_ms: u64) {
         let upload_total = self.upload_bytes_total.load(Ordering::Relaxed);
         let download_total = self.download_bytes_total.load(Ordering::Relaxed);
@@ -233,6 +582,7 @@ impl RuntimeMetrics {
             download_total,
             sampled_at: now,
         });
+        self.traffic_history.observe_totals(self.traffic_snapshot());
     }
 
     pub(crate) fn latency_snapshot(&self) -> RuntimeLatencyMetricsSnapshot {
@@ -287,9 +637,15 @@ fn unix_time_millis() -> u64 {
 pub(crate) async fn run_traffic_rate_sampler(metrics: Arc<RuntimeMetrics>) {
     let mut ticker = tokio::time::interval(TRAFFIC_RATE_SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticks = 0_u8;
     loop {
         ticker.tick().await;
         metrics.sample_traffic_rate(Instant::now(), unix_time_millis());
+        ticks = ticks.wrapping_add(1);
+        if ticks >= 30 {
+            metrics.traffic_history.flush().await;
+            ticks = 0;
+        }
     }
 }
 
@@ -861,6 +1217,8 @@ impl ConnectionLog {
             }
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
+            self.runtime_metrics
+                .record_finished_connection(record.as_ref());
             if let Some(events) = &self.events {
                 events.publish("connection.finished", record.as_ref());
             }
@@ -1895,5 +2253,101 @@ mod auth_tests {
                 sampled_at_unix_ms: 3_000,
             }
         );
+    }
+
+    #[test]
+    fn traffic_history_aggregates_periods_routes_and_rankings() {
+        let history = TrafficHistory::default();
+        history.observe_totals(TrafficMetricsSnapshot {
+            upload_bytes_total: 1_000,
+            download_bytes_total: 4_000,
+            sampled_at_unix_ms: 1_700_000_000_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        history.record_connection(&traffic_connection(1, "DIRECT", "direct.example", 400, 600));
+        history.record_connection(&traffic_connection(2, "Proxy", "proxy.example", 100, 300));
+
+        let overview = history.snapshot(TrafficMetricsSnapshot {
+            upload_bytes_total: 1_000,
+            download_bytes_total: 4_000,
+            sampled_at_unix_ms: 1_700_000_000_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.today.totals.upload_bytes, 1_000);
+        assert_eq!(overview.month.totals.download_bytes, 4_000);
+        assert_eq!(overview.direct.download_bytes, 600);
+        assert_eq!(overview.proxied.upload_bytes, 100);
+        assert_eq!(overview.history.len(), 1);
+        assert_eq!(overview.rankings.domains[0].label, "direct.example");
+        assert_eq!(overview.rankings.policies.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn traffic_history_persists_and_restores_bounded_state() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-traffic-history-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("traffic.json");
+        let history = TrafficHistory::open(path.clone()).await;
+        history.observe_totals(TrafficMetricsSnapshot {
+            upload_bytes_total: 25,
+            download_bytes_total: 75,
+            sampled_at_unix_ms: 1_700_000_000_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        history.flush().await;
+
+        let restored = TrafficHistory::open(path).await;
+        let overview = restored.snapshot(TrafficMetricsSnapshot {
+            sampled_at_unix_ms: 1_700_000_001_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.today.totals.upload_bytes, 25);
+        assert_eq!(overview.today.totals.download_bytes, 75);
+        assert_eq!(overview.history.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn traffic_connection(
+        id: u64,
+        policy: &str,
+        host: &str,
+        upload_bytes: u64,
+        download_bytes: u64,
+    ) -> ControlConnection {
+        ControlConnection {
+            id,
+            peer: "127.0.0.1:1234".into(),
+            host: host.into(),
+            port: 443,
+            policy: policy.into(),
+            kind: "tcp".into(),
+            ok: true,
+            error: None,
+            end_reason: None,
+            started_unix_ms: 1,
+            duration_ms: Some(10),
+            kill_requested: false,
+            upload_bytes,
+            download_bytes,
+            process: Some(crate::runtime::ControlProcessMetadata {
+                pid: Some(1),
+                uid: None,
+                name: Some("Browser".into()),
+                path: None,
+                cgroup: None,
+                container: None,
+                lookup: "matched".into(),
+            }),
+            client: Some(crate::runtime::ControlClientMetadata {
+                mac_address: Some("02:00:00:00:00:01".into()),
+                device_name: Some("Laptop".into()),
+                lookup: "matched".into(),
+            }),
+            decision_trace: None,
+        }
     }
 }

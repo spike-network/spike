@@ -544,7 +544,10 @@ async fn run_with_shutdown_source(
         .with_tun(opts.tun.clone())
         .with_outbound_interface(capture_outbound_interface)
     });
-    let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new();
+    let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new_persistent(
+        opts.directories.state_dir.join("traffic-history.json"),
+    )
+    .await;
     let transparent_hijack_port = opts
         .tproxy
         .as_ref()

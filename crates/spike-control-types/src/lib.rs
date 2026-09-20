@@ -101,6 +101,7 @@ pub const CONTROL_DNS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_LOG_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 3;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
@@ -573,6 +574,54 @@ pub struct ControlTrafficMetrics {
     pub download_bytes_per_second: u64,
     #[serde(default)]
     pub sampled_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficTotals {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficPeriod {
+    pub started_at_unix: u64,
+    pub totals: ControlTrafficTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficHistoryBucket {
+    pub started_at_unix: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficRank {
+    pub label: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficRankings {
+    pub processes: Vec<ControlTrafficRank>,
+    pub devices: Vec<ControlTrafficRank>,
+    pub domains: Vec<ControlTrafficRank>,
+    pub policies: Vec<ControlTrafficRank>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlTrafficOverview {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub sampled_at_unix_ms: u64,
+    pub session: ControlTrafficTotals,
+    pub today: ControlTrafficPeriod,
+    pub month: ControlTrafficPeriod,
+    pub direct: ControlTrafficTotals,
+    pub proxied: ControlTrafficTotals,
+    pub history: Vec<ControlTrafficHistoryBucket>,
+    pub rankings: ControlTrafficRankings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

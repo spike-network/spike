@@ -92,6 +92,7 @@ enum RuntimeRequest {
     Status,
     Readiness,
     Metrics,
+    TrafficOverview,
     Groups,
     Profiles,
     Providers,
@@ -297,6 +298,8 @@ impl SpikeRuntime {
                 RuntimeRequest::Metrics => {
                     serde_json::to_value(plane.metrics().await).context("serialize runtime metrics")
                 }
+                RuntimeRequest::TrafficOverview => serde_json::to_value(plane.traffic_overview())
+                    .context("serialize traffic overview"),
                 RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
                     .context("serialize policy groups"),
                 RuntimeRequest::Profiles => Ok(json!({
@@ -723,6 +726,9 @@ mod tests {
         let devices: RuntimeRequest =
             serde_json::from_str(r#"{"command":"devices"}"#).expect("devices parses");
         assert!(matches!(devices, RuntimeRequest::Devices));
+        let overview: RuntimeRequest = serde_json::from_str(r#"{"command":"traffic_overview"}"#)
+            .expect("traffic overview parses");
+        assert!(matches!(overview, RuntimeRequest::TrafficOverview));
 
         let query: RuntimeRequest = serde_json::from_str(
             r#"{"command":"query_dns","name":"example.com","qtype":"AAAA","client_mode":true}"#,

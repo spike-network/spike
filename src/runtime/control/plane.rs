@@ -600,6 +600,10 @@ impl ControlPlane {
         }
     }
 
+    pub fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
+        self.conn_log.runtime_metrics().traffic_overview()
+    }
+
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
         let (sequence, live, recent) = self.conn_log.snapshot().await;
         crate::runtime::ControlConnections {

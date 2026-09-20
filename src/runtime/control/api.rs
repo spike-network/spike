@@ -210,6 +210,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/logs/stream", get(control_log_stream))
         .route("/metrics", get(control_metrics_prometheus))
         .route("/metrics.json", get(control_metrics_json))
+        .route("/traffic-overview", get(control_traffic_overview))
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
         .route("/provider-refreshes", post(control_provider_refresh_start))
@@ -870,6 +871,10 @@ async fn control_outbound_set(State(state): State<ControlApiState>, body: Bytes)
 
 async fn control_metrics_json(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.metrics().await)
+}
+
+async fn control_traffic_overview(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.traffic_overview())
 }
 
 async fn control_metrics_prometheus(State(state): State<ControlApiState>) -> Response {

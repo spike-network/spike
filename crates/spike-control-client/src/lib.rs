@@ -399,6 +399,16 @@ impl<G> ControlApiClientImpl<G> {
         Ok(metrics)
     }
 
+    pub fn traffic_overview(&self) -> Result<ControlTrafficOverview, ControlClientError> {
+        let overview: ControlTrafficOverview = self.get_json("traffic-overview")?;
+        if overview.schema_version != CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION || !overview.ok {
+            return Err(ControlClientError::InvalidStatus(
+                "traffic overview response invariants are invalid".into(),
+            ));
+        }
+        Ok(overview)
+    }
+
     pub fn reload(&self) -> Result<ControlReload, ControlClientError> {
         let reload: ControlReload = self.post_json("reload")?;
         if reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION {
