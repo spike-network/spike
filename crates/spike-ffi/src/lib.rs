@@ -4,9 +4,9 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
-    ControlOutboundRequest, ControlPlane, DirectoryOverrides, GatewayConfig, LogFormat,
-    OutboundMode, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    run_embedded,
+    ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest, ControlThroughputTestRequest,
+    DirectoryOverrides, GatewayConfig, LogFormat, OutboundMode, RunOptions, RuntimeControl,
+    RuntimeDirectories, RuntimeLimits, TunDeviceConfig, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -96,6 +96,7 @@ enum RuntimeRequest {
     Profiles,
     Providers,
     Connections,
+    Devices,
     RecentEvents {
         #[serde(default)]
         after: u64,
@@ -154,6 +155,32 @@ enum RuntimeRequest {
         name: String,
     },
     TerminateConnection {
+        id: u64,
+    },
+    SetDevice {
+        mac_address: String,
+        name: String,
+    },
+    ClearDevice {
+        mac_address: String,
+    },
+    QueryDns {
+        name: String,
+        qtype: String,
+        #[serde(default)]
+        client_mode: bool,
+    },
+    FlushDns,
+    ExplainRoute {
+        request: ControlRouteExplainRequest,
+    },
+    StartThroughputTest {
+        request: ControlThroughputTestRequest,
+    },
+    ThroughputTest {
+        id: u64,
+    },
+    CancelThroughputTest {
         id: u64,
     },
 }
@@ -279,6 +306,9 @@ impl SpikeRuntime {
                     .context("serialize external resources"),
                 RuntimeRequest::Connections => serde_json::to_value(plane.connections().await)
                     .context("serialize runtime connections"),
+                RuntimeRequest::Devices => {
+                    serde_json::to_value(plane.devices()).context("serialize runtime devices")
+                }
                 RuntimeRequest::RecentEvents { after, limit } => {
                     serde_json::to_value(plane.recent_events(after, limit))
                         .context("serialize runtime events")
@@ -361,6 +391,50 @@ impl SpikeRuntime {
                     serde_json::to_value(plane.terminate_connection(id).await?)
                         .context("serialize connection termination")
                 }
+                RuntimeRequest::SetDevice { mac_address, name } => {
+                    serde_json::to_value(plane.set_device(&mac_address, &name).await?)
+                        .context("serialize runtime devices")
+                }
+                RuntimeRequest::ClearDevice { mac_address } => {
+                    serde_json::to_value(plane.clear_device(&mac_address).await?)
+                        .context("serialize runtime devices")
+                }
+                RuntimeRequest::QueryDns {
+                    name,
+                    qtype,
+                    client_mode,
+                } => {
+                    let qtype = match qtype.to_ascii_uppercase().as_str() {
+                        "A" => 1,
+                        "AAAA" => 28,
+                        _ => anyhow::bail!("DNS query type must be A or AAAA"),
+                    };
+                    serde_json::to_value(plane.query_dns(&name, qtype, client_mode).await?)
+                        .context("serialize DNS query")
+                }
+                RuntimeRequest::FlushDns => {
+                    serde_json::to_value(plane.flush_dns().await?).context("serialize DNS flush")
+                }
+                RuntimeRequest::ExplainRoute { request } => {
+                    serde_json::to_value(plane.explain_route(request).await?)
+                        .context("serialize route explanation")
+                }
+                RuntimeRequest::StartThroughputTest { request } => {
+                    serde_json::to_value(plane.start_throughput_test(request)?)
+                        .context("serialize throughput test")
+                }
+                RuntimeRequest::ThroughputTest { id } => serde_json::to_value(
+                    plane
+                        .throughput_test(id)
+                        .with_context(|| format!("unknown throughput test task {id}"))?,
+                )
+                .context("serialize throughput test"),
+                RuntimeRequest::CancelThroughputTest { id } => serde_json::to_value(
+                    plane
+                        .cancel_throughput_test(id)
+                        .with_context(|| format!("unknown throughput test task {id}"))?,
+                )
+                .context("serialize cancelled throughput test"),
             }
         })
     }
@@ -642,6 +716,32 @@ mod tests {
             serde_json::from_str(r#"{"command":"provider_refresh","id":7}"#)
                 .expect("refresh status parses");
         assert!(matches!(status, RuntimeRequest::ProviderRefresh { id: 7 }));
+    }
+
+    #[test]
+    fn request_contract_supports_diagnostics_and_devices() {
+        let devices: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"devices"}"#).expect("devices parses");
+        assert!(matches!(devices, RuntimeRequest::Devices));
+
+        let query: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"query_dns","name":"example.com","qtype":"AAAA","client_mode":true}"#,
+        )
+        .expect("DNS query parses");
+        assert!(matches!(
+            query,
+            RuntimeRequest::QueryDns { name, qtype, client_mode }
+                if name == "example.com" && qtype == "AAAA" && client_mode
+        ));
+
+        let throughput: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"start_throughput_test","request":{"direction":"download","policy":"DIRECT"}}"#,
+        )
+        .expect("throughput request parses");
+        assert!(matches!(
+            throughput,
+            RuntimeRequest::StartThroughputTest { .. }
+        ));
     }
 
     #[test]

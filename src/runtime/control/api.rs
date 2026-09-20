@@ -2362,97 +2362,10 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
         Ok(request) => request,
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid route context JSON"),
     };
-    let host = request
-        .host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 {
-        return control_error(StatusCode::BAD_REQUEST, "host must contain 1 to 253 bytes");
+    match state.plane.explain_route(request).await {
+        Ok(explanation) => control_json(StatusCode::OK, explanation),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
     }
-    if request.port == 0 {
-        return control_error(StatusCode::BAD_REQUEST, "port must be greater than zero");
-    }
-    let protocol = request.protocol.trim().to_ascii_uppercase();
-    if protocol.is_empty()
-        || protocol.len() > 16
-        || !protocol
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "protocol must be a 1 to 16 character alphanumeric tag",
-        );
-    }
-    if request.in_port == Some(0) {
-        return control_error(StatusCode::BAD_REQUEST, "in_port must be greater than zero");
-    }
-    if request.source_port == Some(0) {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "source_port must be greater than zero",
-        );
-    }
-
-    let snap = state.plane.current();
-    let mut meta = crate::runtime::router::RequestMeta {
-        host: host.clone(),
-        port: request.port,
-        ip: request.destination_ip,
-        src_ip: request.source_ip,
-        src_port: request.source_port,
-        in_port: request.in_port,
-        protocol: Some(protocol.clone()),
-        user_agent: request.user_agent.clone(),
-        url: request.url.clone(),
-        process_name: request.process_name.clone(),
-        process_path: request.process_path.clone(),
-        process_cgroup: request.process_cgroup.clone(),
-        ..Default::default()
-    };
-    let detail = snap
-        .router
-        .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
-        .await;
-    let resolution = snap
-        .engine
-        .explain_policy(&detail.policy, &host, &protocol)
-        .await;
-    let matched_rule = crate::runtime::ControlMatchedRule {
-        id: detail.rule_index.map_or_else(
-            || "DEFAULT".into(),
-            |index| format!("{}#{index}", detail.rule_type),
-        ),
-        kind: detail.rule_type,
-        index: detail.rule_index,
-        value: detail.rule_value,
-        resolved_ip: detail.resolved_ip.and_then(|ip| ip.parse().ok()),
-    };
-    let explanation = crate::runtime::ControlRouteExplanation {
-        schema_version: crate::runtime::CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
-        ok: resolution.error.is_none(),
-        revision: snap.revision,
-        context: crate::runtime::ControlRouteContext {
-            host,
-            port: request.port,
-            protocol,
-            source_ip: request.source_ip,
-            source_port: request.source_port,
-            in_port: request.in_port,
-            destination_ip: request.destination_ip,
-            user_agent: request.user_agent,
-            url: request.url,
-            process_name: request.process_name,
-            process_path: request.process_path,
-            process_cgroup: request.process_cgroup,
-        },
-        matched_rule,
-        rule_policy: detail.policy,
-        resolution,
-    };
-    control_json(StatusCode::OK, explanation)
 }
 
 async fn control_not_found() -> Response {

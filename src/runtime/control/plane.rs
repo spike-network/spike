@@ -419,6 +419,97 @@ impl ControlPlane {
         self.throughput_tests.cancel(id)
     }
 
+    pub async fn explain_route(
+        &self,
+        request: crate::runtime::ControlRouteExplainRequest,
+    ) -> Result<crate::runtime::ControlRouteExplanation> {
+        let host = request
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !host.is_empty() && host.len() <= 253,
+            "host must contain 1 to 253 bytes"
+        );
+        anyhow::ensure!(request.port > 0, "port must be greater than zero");
+        let protocol = request.protocol.trim().to_ascii_uppercase();
+        anyhow::ensure!(
+            !protocol.is_empty()
+                && protocol.len() <= 16
+                && protocol
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "protocol must be a 1 to 16 character alphanumeric tag"
+        );
+        anyhow::ensure!(
+            request.in_port != Some(0),
+            "in_port must be greater than zero"
+        );
+        anyhow::ensure!(
+            request.source_port != Some(0),
+            "source_port must be greater than zero"
+        );
+
+        let snap = self.state.load_full();
+        let mut meta = crate::runtime::router::RequestMeta {
+            host: host.clone(),
+            port: request.port,
+            ip: request.destination_ip,
+            src_ip: request.source_ip,
+            src_port: request.source_port,
+            in_port: request.in_port,
+            protocol: Some(protocol.clone()),
+            user_agent: request.user_agent.clone(),
+            url: request.url.clone(),
+            process_name: request.process_name.clone(),
+            process_path: request.process_path.clone(),
+            process_cgroup: request.process_cgroup.clone(),
+            ..Default::default()
+        };
+        let detail = snap
+            .router
+            .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
+            .await;
+        let resolution = snap
+            .engine
+            .explain_policy(&detail.policy, &host, &protocol)
+            .await;
+        let matched_rule = crate::runtime::ControlMatchedRule {
+            id: detail.rule_index.map_or_else(
+                || "DEFAULT".into(),
+                |index| format!("{}#{index}", detail.rule_type),
+            ),
+            kind: detail.rule_type,
+            index: detail.rule_index,
+            value: detail.rule_value,
+            resolved_ip: detail.resolved_ip.and_then(|ip| ip.parse().ok()),
+        };
+        Ok(crate::runtime::ControlRouteExplanation {
+            schema_version: crate::runtime::CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
+            ok: resolution.error.is_none(),
+            revision: snap.revision,
+            context: crate::runtime::ControlRouteContext {
+                host,
+                port: request.port,
+                protocol,
+                source_ip: request.source_ip,
+                source_port: request.source_port,
+                in_port: request.in_port,
+                destination_ip: request.destination_ip,
+                user_agent: request.user_agent,
+                url: request.url,
+                process_name: request.process_name,
+                process_path: request.process_path,
+                process_cgroup: request.process_cgroup,
+            },
+            matched_rule,
+            rule_policy: detail.policy,
+            resolution,
+        })
+    }
+
     pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
         let snap = self.state.load_full();
         let connections = self.conn_log.metrics().await;
