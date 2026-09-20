@@ -41,7 +41,7 @@
       "name": "#!include (remote)",
       "status": "active",
       "reason": "remote include is supported but was preserved because include expansion is disabled",
-      "subject": "https://example.test/REDACTED?REDACTED",
+      "subject": "https://token@example.test/general.conf?secret=value",
       "source": "<string>",
       "line": 3
     },
