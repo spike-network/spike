@@ -1339,6 +1339,7 @@ impl ControlPlane {
                 .force_refresh_providers_request_with_progress(
                     provider_id.as_deref(),
                     Some(&progress),
+                    provider_id.is_none(),
                 )
                 .await;
             plane.finish_provider_refresh_task(id, result, &inventory);
@@ -1437,7 +1438,7 @@ impl ControlPlane {
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
     > {
-        self.force_refresh_providers_request_with_progress(id, None)
+        self.force_refresh_providers_request_with_progress(id, None, false)
             .await
     }
 
@@ -1445,6 +1446,7 @@ impl ControlPlane {
         &self,
         id: Option<&str>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+        commit_partial_batch: bool,
     ) -> std::result::Result<
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
@@ -1506,6 +1508,10 @@ impl ControlPlane {
                     });
                 }
                 result.map_err(ProviderRefreshRequestError::Failed)
+            } else if commit_partial_batch {
+                self.refresh_external_providers_individually(&inventory, progress)
+                    .await
+                    .map_err(ProviderRefreshRequestError::Failed)
             } else {
                 self.refresh_providers(true, progress)
                     .await
@@ -1632,7 +1638,7 @@ impl ControlPlane {
             cache_writes: true,
             ..Default::default()
         };
-        crate::runtime::provider::remote_cache::load_text_with_policy(
+        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
             &provider.source,
             &base_dir,
             namespace,
@@ -1650,7 +1656,57 @@ impl ControlPlane {
                 crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
             )
         })?;
+        if provider.type_name == "policy-group"
+            && crate::runtime::provider::policy_path::policy_list_is_malformed(&text)
+        {
+            anyhow::bail!(
+                "provider {} returned a malformed policy list from {}",
+                provider.id,
+                crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
+            );
+        }
         Ok(())
+    }
+
+    async fn refresh_external_providers_individually(
+        &self,
+        providers: &[ExternalProvider],
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+    ) -> Result<crate::runtime::ControlReload> {
+        let mut last_reload = None;
+        let mut failures = Vec::new();
+
+        for provider in providers {
+            let result = self.activate_provider_caches(provider).await;
+            if let Some(progress) = progress {
+                progress(crate::runtime::ControlProviderRefreshItem {
+                    provider_id: provider.id.clone(),
+                    status: if result.is_ok() {
+                        crate::runtime::ControlProviderRefreshItemStatus::Succeeded
+                    } else {
+                        crate::runtime::ControlProviderRefreshItemStatus::Failed
+                    },
+                    error: result.as_ref().err().map(|error| {
+                        crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
+                            format!("{error:#}"),
+                        )
+                    }),
+                });
+            }
+            match result {
+                Ok(reload) => last_reload = Some(reload),
+                Err(error) => failures.push(format!("{}: {error:#}", provider.id)),
+            }
+        }
+
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "failed to refresh {} external resource(s): {}",
+                failures.len(),
+                failures.join("; ")
+            );
+        }
+        last_reload.context("no external resources were refreshed")
     }
 
     pub(super) async fn refresh_providers(
@@ -1798,7 +1854,7 @@ impl ControlPlane {
                 refresh_geoip: scheduled_provider_refresh && provider.is_none(),
                 cache_generation: Some(&cache_generation),
                 provider_refresh_progress: progress,
-                require_complete_policy_paths: scheduled_provider_refresh,
+                require_complete_policy_paths: scheduled_provider_refresh && provider.is_none(),
                 activate_runtime_state: true,
                 activate_selection_state: false,
                 remote_policy: Some(&current),

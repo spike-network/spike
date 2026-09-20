@@ -820,6 +820,7 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     assert!(completed["completed_at_unix_ms"].as_u64().unwrap() > 0);
     assert_eq!(completed["task_namespace"], task_namespace);
     assert!(completed["revision"].as_u64().unwrap() > initial_revision);
+    let refreshed_revision = completed["revision"].as_u64().unwrap();
     assert!(
         completed["provider_results"]
             .as_array()
@@ -865,8 +866,10 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
         result["provider_id"]
             .as_str()
             .is_some_and(|id| id.starts_with("ruleset-"))
-            && result["status"] == "skipped"
+            && result["status"] == "succeeded"
     }));
+    assert!(runtime.status()["revision"].as_u64().unwrap() > refreshed_revision);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
 
     runtime.restart();
     server.serve_policy("Node-C");
