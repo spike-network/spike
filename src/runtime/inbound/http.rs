@@ -303,6 +303,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .await;
             let cid = connection.id();
             ctx.activity.bind(cid, connection.activity_marker());
+            conn_log
+                .record_http_request(cid, method.clone(), target.clone())
+                .await;
             record_data_plane_request(&conn_log, cid, &route, &host).await;
             if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
                 record_data_plane_fallback_chain(&policy_name);
@@ -459,6 +462,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             .await;
         let cid = connection.id();
         ctx.activity.bind(cid, connection.activity_marker());
+        conn_log
+            .record_http_request(cid, method.clone(), target.clone())
+            .await;
         record_data_plane_request(&conn_log, cid, &route, &host).await;
         if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);

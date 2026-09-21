@@ -1054,6 +1054,7 @@ impl ConnectionLog {
                     download_bytes: 0,
                     process: None,
                     client: None,
+                    http: None,
                     decision_trace: None,
                 }),
                 dial_host: host.clone(),
@@ -1138,6 +1139,15 @@ impl ConnectionLog {
                     serde_json::json!({ "id": id, "client": event_client }),
                 );
             }
+        }
+    }
+
+    pub(crate) async fn record_http_request(&self, id: u64, method: String, url: String) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            Arc::make_mut(&mut connection.view).http =
+                Some(crate::runtime::ControlConnectionHttp { method, url });
+            state.sequence = state.sequence.saturating_add(1);
         }
     }
 
@@ -1985,6 +1995,34 @@ mod auth_tests {
     }
 
     #[tokio::test]
+    async fn http_metadata_survives_connection_completion() {
+        let log = ConnectionLog::new(16);
+        let connection = log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                80,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        let id = connection.id();
+        log.record_http_request(id, "GET".into(), "http://example.test/path".into())
+            .await;
+        assert_eq!(
+            log.snapshot().await.1[0].http.as_ref().unwrap().method,
+            "GET"
+        );
+        log.finish(id, true, None).await;
+        let (_, live, recent) = log.snapshot().await;
+        assert!(live.is_empty());
+        assert_eq!(
+            recent[0].http.as_ref().unwrap().url,
+            "http://example.test/path"
+        );
+    }
+
+    #[tokio::test]
     async fn live_index_preserves_snapshot_order_and_finish_accounting() {
         let log = ConnectionLog::new(16);
         let first = log
@@ -2347,6 +2385,7 @@ mod auth_tests {
                 device_name: Some("Laptop".into()),
                 lookup: "matched".into(),
             }),
+            http: None,
             decision_trace: None,
         }
     }

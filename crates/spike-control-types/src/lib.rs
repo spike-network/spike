@@ -1098,8 +1098,16 @@ pub struct ControlConnection {
     pub process: Option<ControlProcessMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ControlClientMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<ControlConnectionHttp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_trace: Option<ControlConnectionDecisionTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlConnectionHttp {
+    pub method: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
