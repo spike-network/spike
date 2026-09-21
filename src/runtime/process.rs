@@ -621,7 +621,19 @@ fn list_pids() -> Result<Vec<i32>, ()> {
     }
     pids.truncate(count as usize);
     pids.retain(|&pid| pid > 0);
+    if let Ok(current_pid) = i32::try_from(std::process::id()) {
+        prioritize_pid(&mut pids, current_pid);
+    }
     Ok(pids)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
+    let Some(index) = pids.iter().position(|pid| *pid == preferred) else {
+        return;
+    };
+    let pid = pids.remove(index);
+    pids.insert(0, pid);
 }
 
 #[cfg(target_os = "macos")]
@@ -744,6 +756,16 @@ mod tests {
 
     fn temp_root(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("spike-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn prioritizes_a_known_process_without_changing_the_pid_set() {
+        let mut pids = vec![7, 42, 9];
+        prioritize_pid(&mut pids, 42);
+        assert_eq!(pids, vec![42, 7, 9]);
+
+        prioritize_pid(&mut pids, 100);
+        assert_eq!(pids, vec![42, 7, 9]);
     }
 
     #[test]
