@@ -23,6 +23,8 @@ use tokio::sync::Semaphore;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const PROCESS_LOOKUP_RETRY_DELAY: Duration = Duration::from_millis(5);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 
@@ -157,6 +159,15 @@ impl ProcessMetadataResolver {
             };
             let worker = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                let metadata = scan_local_sockets(protocol, source, destination);
+                if metadata.lookup != "not_found" {
+                    return metadata;
+                }
+
+                // A just-accepted socket can briefly lag behind libproc/procfs.
+                // Retry once before persisting an unresolved process for the
+                // lifetime of the connection record.
+                std::thread::sleep(PROCESS_LOOKUP_RETRY_DELAY);
                 scan_local_sockets(protocol, source, destination)
             });
             match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, worker).await {
