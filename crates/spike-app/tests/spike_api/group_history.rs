@@ -313,19 +313,19 @@ fn check_configuration_history(restart: bool) {
         }
         let after = get(&runtime, &client, "/spike/groups");
         assert_eq!(group(&after, "Chosen")["selected"], "Other");
-        assert_eq!(
-            observation(&after, "Untouched"),
-            observation(&before, "Untouched"),
-            "{change}: unrelated observation lost"
-        );
         let compatible = matches!(change, "unchanged" | "hidden");
-        for name in ["Group", "Via"] {
-            if compatible || (change == "underlying" && name == "Group") {
+        for name in ["Group", "Via", "Untouched"] {
+            if restart {
                 assert_eq!(
                     observation(&after, name),
-                    observation(&before, name),
-                    "{change}/{name}"
+                    serde_json::json!([null, null, null]),
+                    "{change}/{name}: displayed result survived restart"
                 );
+            } else if name == "Untouched"
+                || compatible
+                || (change == "underlying" && name == "Group")
+            {
+                assert_eq!(observation(&after, name), observation(&before, name));
             } else {
                 assert_eq!(
                     observation(&after, name),
@@ -384,9 +384,14 @@ fn check_configuration_history(restart: bool) {
                 "probe used wrong endpoint or URL: {new:?}"
             );
         }
+        let displayed = observation(&get(&runtime, &client, "/spike/groups"), "Via")[0].clone();
         assert_eq!(
-            observation(&get(&runtime, &client, "/spike/groups"), "Via")[0],
-            true
+            displayed,
+            if restart && compatible {
+                Value::Null
+            } else {
+                Value::Bool(true)
+            }
         );
         proxies.assert_running();
     }
@@ -611,11 +616,12 @@ fn underlying_switch_rejects_a_late_real_probe_response() {
         }
         let after = get(&runtime, &client, "/spike/groups");
         assert_eq!(group(&after, "Transport")["selected"], "RelayB");
-        assert_eq!(
-            observation(&after, "Via"),
-            observation(&before, "Via"),
-            "unchanged manual transport lost its history: restart={restart}"
-        );
+        let expected = if restart {
+            serde_json::json!([null, null, null])
+        } else {
+            observation(&before, "Via")
+        };
+        assert_eq!(observation(&after, "Via"), expected);
     }
     // Model the two stores being persisted at different times: the manual
     // choice is newer, while the automatic history still belongs to RelayB.
@@ -637,7 +643,10 @@ fn underlying_switch_rejects_a_late_real_probe_response() {
         serde_json::json!([null, null, null])
     );
     for name in ["Group", "Untouched"] {
-        assert_eq!(observation(&after, name), observation(&before, name));
+        assert_eq!(
+            observation(&after, name),
+            serde_json::json!([null, null, null])
+        );
     }
     let status = get(&runtime, &client, "/spike/status");
     let mixed = status["listeners"]

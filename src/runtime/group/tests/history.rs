@@ -147,7 +147,10 @@ async fn automatic_underlying_choice_retains_invalid_candidate_filtering() {
         state.health.insert(
             health_key(&group.name, name),
             MemberHealth {
-                rtt_ms: Some(rtt),
+                decision: DecisionHealth {
+                    rtt_ms: Some(rtt),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
@@ -378,15 +381,24 @@ async fn seeded_routes() -> Arc<PolicyEngine> {
     engine
 }
 
-async fn assert_route_history(engine: &PolicyEngine, name: &str, latency: u64) {
+async fn assert_route_history(engine: &PolicyEngine, name: &str, latency: u64, displayed: bool) {
     let group = engine.table().find_group(name).unwrap();
+    let state = engine.state.read().await;
+    let mut projection = ProbeProjection::new(&engine.probe_projection, &state);
+    let health =
+        contextual_member_probe_health(engine.table(), group, "Inner", &mut projection).unwrap();
+    assert_eq!(health.last_probe.unwrap().latency_ms, Some(latency));
+    assert_eq!(health.last_udp_probe.unwrap().latency_ms, Some(latency + 1));
+    drop(state);
+    let tcp = engine.group_probe_snapshots(group).await;
+    let udp = engine.group_udp_probe_snapshots(group).await;
     assert_eq!(
-        engine.group_probe_snapshots(group).await["Inner"].latency_ms,
-        Some(latency)
+        tcp.get("Inner").and_then(|result| result.latency_ms),
+        displayed.then_some(latency)
     );
     assert_eq!(
-        engine.group_udp_probe_snapshots(group).await["Inner"].latency_ms,
-        Some(latency + 1)
+        udp.get("Inner").and_then(|result| result.latency_ms),
+        displayed.then_some(latency + 1)
     );
     assert!(
         !engine.group_probe_due(group).await,
@@ -428,17 +440,18 @@ async fn route_history_survives_reload_and_real_state_file_reopen() {
         } else {
             next.inherit_compatible_group_state(&previous).await;
         }
-        assert_route_history(&next, "Plain", 10).await;
-        assert_route_history(&next, "ViaA", 20).await;
-        assert_route_history(&next, "ViaB", 30).await;
+        assert_route_history(&next, "Plain", 10, !restore).await;
+        assert_route_history(&next, "ViaA", 20, !restore).await;
+        assert_route_history(&next, "ViaB", 30, !restore).await;
         let grand = next.table().find_group("Grand").unwrap();
+        let displayed = next.group_probe_snapshots(grand).await;
         assert_eq!(
-            next.group_probe_snapshots(grand).await["ViaA"].latency_ms,
-            Some(20)
+            displayed.get("ViaA").and_then(|result| result.latency_ms),
+            (!restore).then_some(20)
         );
         assert_eq!(
-            next.group_probe_snapshots(grand).await["ViaB"].latency_ms,
-            Some(30)
+            displayed.get("ViaB").and_then(|result| result.latency_ms),
+            (!restore).then_some(30)
         );
         assert!(!next.group_probe_due(grand).await);
     }
@@ -457,8 +470,8 @@ async fn changing_one_underlying_invalidates_only_its_route_history() {
         } else {
             next.inherit_compatible_group_state(&previous).await;
         }
-        assert_route_history(&next, "Plain", 10).await;
-        assert_route_history(&next, "ViaB", 30).await;
+        assert_route_history(&next, "Plain", 10, !restore).await;
+        assert_route_history(&next, "ViaB", 30, !restore).await;
         let via_a = next.table().find_group("ViaA").unwrap();
         assert!(next.group_probe_snapshots(via_a).await.is_empty());
         assert!(next.group_udp_probe_snapshots(via_a).await.is_empty());
@@ -491,8 +504,8 @@ async fn missing_or_unproven_routes_do_not_restore_parent_freshness() {
         }
         let next = engine_from_profile(ROUTED_PROFILE);
         next.restore_group_runtime_state(&saved).await;
-        assert_route_history(&next, "Plain", 10).await;
-        assert_route_history(&next, "ViaB", 30).await;
+        assert_route_history(&next, "Plain", 10, false).await;
+        assert_route_history(&next, "ViaB", 30, false).await;
         let via_a = next.table().find_group("ViaA").unwrap();
         assert!(next.group_probe_snapshots(via_a).await.is_empty());
         assert!(next.group_probe_due(via_a).await);
@@ -520,8 +533,8 @@ async fn missing_in_memory_route_invalidates_dependent_evaluations_only() {
         .retain(|route, _| route.underlying_entry.as_deref() != Some("relaya"));
     let next = engine_from_profile(ROUTED_PROFILE);
     next.inherit_compatible_group_state(&previous).await;
-    assert_route_history(&next, "Plain", 10).await;
-    assert_route_history(&next, "ViaB", 30).await;
+    assert_route_history(&next, "Plain", 10, true).await;
+    assert_route_history(&next, "ViaB", 30, true).await;
     for name in ["ViaA", "Grand"] {
         assert!(
             next.group_probe_due(next.table().find_group(name).unwrap())
@@ -648,7 +661,7 @@ async fn manual_underlying_identity_gates_reload_and_persisted_health() {
                 let compatible = name != "ViaA" || choice == Some("RelayA");
                 assert_eq!(
                     !next.group_probe_snapshots(group).await.is_empty(),
-                    compatible,
+                    compatible && !restore,
                     "{name}, {choice:?}, restore={restore}"
                 );
                 assert_eq!(!next.group_probe_due(group).await, compatible);

@@ -424,43 +424,46 @@ impl PolicyEngine {
                 state.health.insert(
                     health_key(&group.name, member),
                     MemberHealth {
-                        rtt_ms: saved_member.rtt_ms,
-                        checked_at,
-                        last_probe: saved_member.last_probe_ok.map(|ok| GroupProbeSnapshot {
-                            ok,
-                            latency_ms: saved_member.last_probe_latency_ms,
-                            checked_at_unix_ms: saved_member
-                                .last_probe_checked_at_unix_ms
-                                .unwrap_or(0),
-                        }),
-                        last_udp_probe: saved_member.last_udp_probe_ok.map(|ok| {
-                            GroupUdpProbeSnapshot {
+                        decision: DecisionHealth {
+                            rtt_ms: saved_member.rtt_ms,
+                            checked_at,
+                            last_probe: saved_member.last_probe_ok.map(|ok| GroupProbeSnapshot {
                                 ok,
-                                latency_ms: saved_member.last_udp_probe_latency_ms,
+                                latency_ms: saved_member.last_probe_latency_ms,
                                 checked_at_unix_ms: saved_member
-                                    .last_udp_probe_checked_at_unix_ms
+                                    .last_probe_checked_at_unix_ms
                                     .unwrap_or(0),
-                            }
-                        }),
-                        last_udp_probe_observed_at: saved_member
-                            .last_udp_probe_checked_at_unix_ms
-                            .and_then(|at| instant_from_unix_ms(at, now, now_unix_ms)),
-                        alive: saved_member.alive,
-                        fail_streak: saved_member.fail_streak,
-                        first_data_delay_ms: saved_member.first_data_delay_ms,
-                        packet_loss_avg: saved_member.packet_loss_avg.clamp(0.0, 1.0),
-                        tcp_retransmission_avg: saved_member
-                            .tcp_retransmission_avg
-                            .map(|ratio| ratio.clamp(0.0, 1.0)),
-                        tcp_retransmission_source: retransmission_source_from_str(
-                            &saved_member.tcp_retransmission_source,
-                        ),
-                        tcp_retransmission_samples: saved_member.tcp_retransmission_samples,
-                        tcp_retransmitted_segments: saved_member.tcp_retransmitted_segments,
-                        tcp_segments_out: saved_member.tcp_segments_out,
-                        handshake_ms: saved_member.handshake_ms,
-                        use_score,
-                        use_score_updated_at: (use_score > 0.0).then_some(now),
+                            }),
+                            last_udp_probe: saved_member.last_udp_probe_ok.map(|ok| {
+                                GroupUdpProbeSnapshot {
+                                    ok,
+                                    latency_ms: saved_member.last_udp_probe_latency_ms,
+                                    checked_at_unix_ms: saved_member
+                                        .last_udp_probe_checked_at_unix_ms
+                                        .unwrap_or(0),
+                                }
+                            }),
+                            last_udp_probe_observed_at: saved_member
+                                .last_udp_probe_checked_at_unix_ms
+                                .and_then(|at| instant_from_unix_ms(at, now, now_unix_ms)),
+                            alive: saved_member.alive,
+                            fail_streak: saved_member.fail_streak,
+                            first_data_delay_ms: saved_member.first_data_delay_ms,
+                            packet_loss_avg: saved_member.packet_loss_avg.clamp(0.0, 1.0),
+                            tcp_retransmission_avg: saved_member
+                                .tcp_retransmission_avg
+                                .map(|ratio| ratio.clamp(0.0, 1.0)),
+                            tcp_retransmission_source: retransmission_source_from_str(
+                                &saved_member.tcp_retransmission_source,
+                            ),
+                            tcp_retransmission_samples: saved_member.tcp_retransmission_samples,
+                            tcp_retransmitted_segments: saved_member.tcp_retransmitted_segments,
+                            tcp_segments_out: saved_member.tcp_segments_out,
+                            handshake_ms: saved_member.handshake_ms,
+                            use_score,
+                            use_score_updated_at: (use_score > 0.0).then_some(now),
+                        },
+                        displayed_test: DisplayedTestResult::default(),
                     },
                 );
             }
@@ -674,7 +677,7 @@ impl PolicyEngine {
             .iter()
             .filter_map(|member| {
                 contextual_member_probe_health(&self.table, group, member, &mut projection)
-                    .and_then(|health| health.last_probe)
+                    .and_then(|health| health.displayed_test.tcp)
                     .map(|snapshot| (member.clone(), snapshot))
             })
             .collect()
@@ -691,7 +694,7 @@ impl PolicyEngine {
             .iter()
             .filter_map(|member| {
                 contextual_member_probe_health(&self.table, group, member, &mut projection)
-                    .and_then(|health| health.last_udp_probe)
+                    .and_then(|health| health.displayed_test.udp)
                     .map(|snapshot| (member.clone(), snapshot))
             })
             .collect()
@@ -2391,6 +2394,7 @@ impl PolicyEngine {
                 if let Some(previous) = state.health.get_mut(&health_key(&group.name, &member)) {
                     previous.last_probe = None;
                     previous.last_udp_probe = None;
+                    previous.displayed_test = DisplayedTestResult::default();
                     previous.rtt_ms = None;
                     previous.checked_at = None;
                 }
@@ -2408,6 +2412,7 @@ impl PolicyEngine {
             );
             member_health.last_probe = health.last_probe;
             member_health.last_udp_probe = health.last_udp_probe;
+            member_health.displayed_test = health.displayed_test;
         }
         self.invalidate_changed_automatic_underlying(
             &group.name,
@@ -5167,17 +5172,16 @@ impl PolicyEngine {
     ) {
         let owners = self.probe_direct_owner_names(&target.member, &target.route);
         let mut state = self.state.write().await;
-        state
-            .probe_health
-            .entry(target.route.clone())
-            .or_default()
-            .last_probe = Some(snapshot.clone());
+        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        sample.last_probe = Some(snapshot.clone());
+        sample.displayed_test.tcp = Some(snapshot.clone());
         for owner in owners {
-            state
+            let health = state
                 .health
                 .entry(health_key(&owner, &target.member))
-                .or_default()
-                .last_probe = Some(snapshot.clone());
+                .or_default();
+            health.last_probe = Some(snapshot.clone());
+            health.displayed_test.tcp = Some(snapshot.clone());
         }
         drop(state);
         self.mark_group_runtime_dirty();
@@ -5227,6 +5231,7 @@ impl PolicyEngine {
         }
         sample.last_udp_probe = Some(snapshot.clone());
         sample.last_udp_probe_observed_at = Some(observed_at);
+        sample.displayed_test.udp = Some(snapshot.clone());
         for owner in owners {
             let health = state
                 .health
@@ -5234,6 +5239,7 @@ impl PolicyEngine {
                 .or_default();
             health.last_udp_probe = Some(snapshot.clone());
             health.last_udp_probe_observed_at = Some(observed_at);
+            health.displayed_test.udp = Some(snapshot.clone());
         }
         drop(state);
         self.mark_group_runtime_dirty();
@@ -5452,6 +5458,7 @@ impl PolicyEngine {
         sample.record_reachability(alive, rtt, observed_at, false);
         sample.rtt_ms = rtt;
         sample.last_probe = Some(snapshot.clone());
+        sample.displayed_test.tcp = Some(snapshot.clone());
         for owner in owners {
             let health = state
                 .health
@@ -5465,6 +5472,7 @@ impl PolicyEngine {
                 changed.push(owner.clone());
             }
             health.last_probe = Some(snapshot.clone());
+            health.displayed_test.tcp = Some(snapshot.clone());
         }
         for (owner, previous) in previous_choices {
             self.invalidate_changed_automatic_underlying(&owner, previous, &mut state);

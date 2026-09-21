@@ -1,7 +1,13 @@
 use super::*;
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct DisplayedTestResult {
+    pub(super) tcp: Option<GroupProbeSnapshot>,
+    pub(super) udp: Option<GroupUdpProbeSnapshot>,
+}
+
 #[derive(Debug, Clone)]
-pub(super) struct MemberHealth {
+pub(super) struct DecisionHealth {
     /// Last successful probe RTT in ms.
     pub(super) rtt_ms: Option<u64>,
     /// Last probe time (success or fail).
@@ -34,7 +40,7 @@ pub(super) struct MemberHealth {
     pub(super) use_score_updated_at: Option<Instant>,
 }
 
-impl Default for MemberHealth {
+impl Default for DecisionHealth {
     fn default() -> Self {
         Self {
             rtt_ms: None,
@@ -58,7 +64,7 @@ impl Default for MemberHealth {
     }
 }
 
-impl MemberHealth {
+impl DecisionHealth {
     pub(super) fn persist_probe_route(
         &self,
         route: &ProbeRouteIdentity,
@@ -183,6 +189,41 @@ impl MemberHealth {
 
     pub(super) fn score_loss_ratio(&self) -> f64 {
         (self.packet_loss_avg + self.tcp_retransmission_avg.unwrap_or(0.0)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct MemberHealth {
+    pub(super) decision: DecisionHealth,
+    /// Presentation-only probe results. This layer is copied during a compatible
+    /// in-process reload, but it is never serialized or restored from disk.
+    pub(super) displayed_test: DisplayedTestResult,
+}
+
+impl std::ops::Deref for MemberHealth {
+    type Target = DecisionHealth;
+
+    fn deref(&self) -> &Self::Target {
+        &self.decision
+    }
+}
+
+impl std::ops::DerefMut for MemberHealth {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.decision
+    }
+}
+
+impl MemberHealth {
+    pub(super) fn restore_probe_route(
+        saved: &PersistedProbeRouteState,
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> Self {
+        Self {
+            decision: DecisionHealth::restore_probe_route(saved, now, now_unix_ms),
+            displayed_test: DisplayedTestResult::default(),
+        }
     }
 }
 

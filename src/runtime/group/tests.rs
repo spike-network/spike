@@ -272,6 +272,7 @@ async fn automatic_group_runtime_state_survives_process_restart() {
     assert!(report.members[0].first_data_delay_ms.is_some());
     assert!(report.members[0].use_score > 0.0);
     assert!(current.state.read().await.last_eval.contains_key("Smart"));
+    assert!(current.group_probe_snapshots(&group).await.is_empty());
 }
 
 #[tokio::test]
@@ -2185,8 +2186,11 @@ Balance = load-balance, A, B
 #[test]
 fn smart_score_combines_first_data_loss_and_priority() {
     let health = MemberHealth {
-        first_data_delay_ms: Some(100.0),
-        packet_loss_avg: 0.1,
+        decision: DecisionHealth {
+            first_data_delay_ms: Some(100.0),
+            packet_loss_avg: 0.1,
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert_eq!(health.smart_score(1.0), Some(600.0));
@@ -2222,9 +2226,12 @@ fn sticky_affinity_evicts_only_the_least_recent_entry() {
 #[test]
 fn smart_score_penalizes_tcp_retransmissions_like_surge() {
     let health = MemberHealth {
-        first_data_delay_ms: Some(100.0),
-        tcp_retransmission_avg: Some(0.01),
-        tcp_retransmission_source: TcpRetransmissionSource::LinuxTcpInfo,
+        decision: DecisionHealth {
+            first_data_delay_ms: Some(100.0),
+            tcp_retransmission_avg: Some(0.01),
+            tcp_retransmission_source: TcpRetransmissionSource::LinuxTcpInfo,
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert_eq!(health.smart_score(1.0), Some(150.0));

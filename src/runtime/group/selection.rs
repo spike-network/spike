@@ -334,7 +334,10 @@ mod tests {
                 state.health.insert(
                     health_key(&group.name, member),
                     MemberHealth {
-                        rtt_ms: Some((index * 37 % 127 + 1) as u64),
+                        decision: DecisionHealth {
+                            rtt_ms: Some((index * 37 % 127 + 1) as u64),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 );
@@ -379,16 +382,22 @@ mod tests {
         let mut states = vec![None, Some(MemberHealth::default())];
         for rtt in [0, 10, 11, 20, u64::MAX] {
             states.push(Some(MemberHealth {
-                rtt_ms: Some(rtt),
+                decision: DecisionHealth {
+                    rtt_ms: Some(rtt),
+                    ..Default::default()
+                },
                 ..Default::default()
             }));
         }
         for rtt_ms in [None, Some(1)] {
             states.push(Some(MemberHealth {
-                alive: false,
-                rtt_ms,
-                checked_at: Some(Instant::now()),
-                fail_streak: 4,
+                decision: DecisionHealth {
+                    alive: false,
+                    rtt_ms,
+                    checked_at: Some(Instant::now()),
+                    fail_streak: 4,
+                    ..Default::default()
+                },
                 ..Default::default()
             }));
         }
@@ -453,7 +462,10 @@ mod tests {
             state.health.insert(
                 health_key(&group.name, member),
                 MemberHealth {
-                    rtt_ms: Some(10),
+                    decision: DecisionHealth {
+                        rtt_ms: Some(10),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             );

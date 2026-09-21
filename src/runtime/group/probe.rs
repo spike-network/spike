@@ -74,6 +74,7 @@ pub(super) struct EffectiveGroupProbeHealth {
     pub(super) checked_at: Option<Instant>,
     pub(super) last_probe: Option<GroupProbeSnapshot>,
     pub(super) last_udp_probe: Option<GroupUdpProbeSnapshot>,
+    pub(super) displayed_test: DisplayedTestResult,
 }
 
 pub(super) fn probe_route_identity(
@@ -116,8 +117,9 @@ pub(super) fn contextual_member_probe_health(
         alive: health.alive,
         rtt_ms: health.rtt_ms,
         checked_at: health.checked_at,
-        last_probe: health.last_probe,
-        last_udp_probe: health.last_udp_probe,
+        last_probe: health.last_probe.clone(),
+        last_udp_probe: health.last_udp_probe.clone(),
+        displayed_test: health.displayed_test,
     })
 }
 
@@ -187,12 +189,15 @@ fn contextual_member_health(
     }
     visiting.pop();
     let health = effective_group_probe_health(nested, &projection).map(|health| MemberHealth {
-        alive: health.alive,
-        rtt_ms: health.rtt_ms,
-        checked_at: health.checked_at,
-        last_probe: health.last_probe,
-        last_udp_probe: health.last_udp_probe,
-        ..MemberHealth::default()
+        decision: DecisionHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe,
+            last_udp_probe: health.last_udp_probe,
+            ..DecisionHealth::default()
+        },
+        displayed_test: health.displayed_test,
     });
     if let Some(key) = key {
         cache.insert(key, health.clone());
@@ -213,6 +218,7 @@ pub(super) fn effective_group_probe_health(
             checked_at: health.checked_at,
             last_probe: health.last_probe.clone(),
             last_udp_probe: health.last_udp_probe.clone(),
+            displayed_test: health.displayed_test.clone(),
         });
     }
     if group.kind != GroupKind::LoadBalance {
@@ -224,6 +230,7 @@ pub(super) fn effective_group_probe_health(
             checked_at: health.checked_at,
             last_probe: health.last_probe.clone(),
             last_udp_probe: health.last_udp_probe.clone(),
+            displayed_test: health.displayed_test.clone(),
         });
     }
 
@@ -269,6 +276,13 @@ pub(super) fn effective_group_probe_health(
         let total = udp_rtts.iter().map(|rtt| u128::from(*rtt)).sum::<u128>();
         u64::try_from(total / udp_rtts.len() as u128).unwrap_or(u64::MAX)
     });
+    let displayed_test = aggregate_displayed_tests(
+        group
+            .members
+            .iter()
+            .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+            .map(|health| &health.displayed_test),
+    );
     Some(EffectiveGroupProbeHealth {
         alive: !available.is_empty(),
         rtt_ms,
@@ -283,6 +297,67 @@ pub(super) fn effective_group_probe_health(
             latency_ms: udp_latency_ms,
             checked_at_unix_ms,
         }),
+        displayed_test,
+    })
+}
+
+fn aggregate_displayed_tests<'a>(
+    tests: impl Iterator<Item = &'a DisplayedTestResult>,
+) -> DisplayedTestResult {
+    let tests = tests.collect::<Vec<_>>();
+    DisplayedTestResult {
+        tcp: aggregate_tcp_snapshots(tests.iter().filter_map(|test| test.tcp.as_ref())),
+        udp: aggregate_udp_snapshots(tests.iter().filter_map(|test| test.udp.as_ref())),
+    }
+}
+
+fn aggregate_tcp_snapshots<'a>(
+    snapshots: impl Iterator<Item = &'a GroupProbeSnapshot>,
+) -> Option<GroupProbeSnapshot> {
+    let snapshots = snapshots.collect::<Vec<_>>();
+    let checked_at_unix_ms = snapshots
+        .iter()
+        .map(|snapshot| snapshot.checked_at_unix_ms)
+        .max()?;
+    let successful = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.ok)
+        .filter_map(|snapshot| snapshot.latency_ms)
+        .collect::<Vec<_>>();
+    Some(GroupProbeSnapshot {
+        ok: snapshots.iter().any(|snapshot| snapshot.ok),
+        latency_ms: average_latency(&successful),
+        checked_at_unix_ms,
+    })
+}
+
+fn aggregate_udp_snapshots<'a>(
+    snapshots: impl Iterator<Item = &'a GroupUdpProbeSnapshot>,
+) -> Option<GroupUdpProbeSnapshot> {
+    let snapshots = snapshots.collect::<Vec<_>>();
+    let checked_at_unix_ms = snapshots
+        .iter()
+        .map(|snapshot| snapshot.checked_at_unix_ms)
+        .max()?;
+    let successful = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.ok)
+        .filter_map(|snapshot| snapshot.latency_ms)
+        .collect::<Vec<_>>();
+    Some(GroupUdpProbeSnapshot {
+        ok: snapshots.iter().any(|snapshot| snapshot.ok),
+        latency_ms: average_latency(&successful),
+        checked_at_unix_ms,
+    })
+}
+
+fn average_latency(samples: &[u64]) -> Option<u64> {
+    (!samples.is_empty()).then(|| {
+        let total = samples
+            .iter()
+            .map(|sample| u128::from(*sample))
+            .sum::<u128>();
+        u64::try_from(total / samples.len() as u128).unwrap_or(u64::MAX)
     })
 }
 

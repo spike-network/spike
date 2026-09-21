@@ -288,14 +288,14 @@ async fn assert_probe_history_roundtrip(source: &str, engine: &PolicyEngine) {
         let restored_group = next.table().find_group(&group.name).unwrap();
         assert_eq!(
             next.group_probe_snapshots(restored_group).await,
-            engine.group_probe_snapshots(group).await,
-            "{} changed after store reopen",
+            HashMap::new(),
+            "{} restored UI-facing TCP results",
             group.name,
         );
         assert_eq!(
             next.group_udp_probe_snapshots(restored_group).await,
-            engine.group_udp_probe_snapshots(group).await,
-            "{} UDP changed after store reopen",
+            HashMap::new(),
+            "{} restored UI-facing UDP results",
             group.name,
         );
     }

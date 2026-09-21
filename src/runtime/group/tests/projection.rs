@@ -47,6 +47,7 @@ async fn seeded_projection_engine(source: &str) -> Arc<PolicyEngine> {
                     latency_ms: Some(17),
                     checked_at_unix_ms: 1,
                 });
+                health.displayed_test.tcp = health.last_probe.clone();
             }
         }
     }
@@ -145,20 +146,34 @@ async fn cached_projection_keeps_distinct_inherited_tcp_udp_samples() {
             state.probe_health.insert(
                 route,
                 MemberHealth {
-                    alive: true,
-                    rtt_ms: Some(rtt),
-                    checked_at: Some(now),
-                    last_probe: Some(GroupProbeSnapshot {
-                        ok: true,
-                        latency_ms: Some(rtt),
-                        checked_at_unix_ms: 1,
-                    }),
-                    last_udp_probe: Some(GroupUdpProbeSnapshot {
-                        ok: true,
-                        latency_ms: Some(rtt + 5),
-                        checked_at_unix_ms: 1,
-                    }),
-                    ..MemberHealth::default()
+                    decision: DecisionHealth {
+                        alive: true,
+                        rtt_ms: Some(rtt),
+                        checked_at: Some(now),
+                        last_probe: Some(GroupProbeSnapshot {
+                            ok: true,
+                            latency_ms: Some(rtt),
+                            checked_at_unix_ms: 1,
+                        }),
+                        last_udp_probe: Some(GroupUdpProbeSnapshot {
+                            ok: true,
+                            latency_ms: Some(rtt + 5),
+                            checked_at_unix_ms: 1,
+                        }),
+                        ..DecisionHealth::default()
+                    },
+                    displayed_test: DisplayedTestResult {
+                        tcp: Some(GroupProbeSnapshot {
+                            ok: true,
+                            latency_ms: Some(rtt),
+                            checked_at_unix_ms: 1,
+                        }),
+                        udp: Some(GroupUdpProbeSnapshot {
+                            ok: true,
+                            latency_ms: Some(rtt + 5),
+                            checked_at_unix_ms: 1,
+                        }),
+                    },
                 },
             );
         }
@@ -198,14 +213,11 @@ async fn cached_projection_does_not_cross_hop_limits_or_state_reads() {
         assert!(contextual_member_probe_health(engine.table(), long, "N0", &mut cache).is_none());
     }
     engine.select_member("Tail", "Other").await.unwrap();
-    engine
-        .state
-        .write()
-        .await
-        .health
-        .get_mut(&health_key("Tail", "Other"))
-        .unwrap()
-        .last_probe = None;
+    let mut state = engine.state.write().await;
+    let health = state.health.get_mut(&health_key("Tail", "Other")).unwrap();
+    health.last_probe = None;
+    health.displayed_test.tcp = None;
+    drop(state);
     let result = engine.group_probe_snapshots(short).await;
     assert!(
         result.is_empty(),
