@@ -60,6 +60,8 @@ pub struct RunOptions {
     pub disable_control_listener: bool,
     /// Keep the JSON control API but suppress profile-configured web assets.
     pub disable_control_web_dashboard: bool,
+    /// Keep the control API on plain HTTP even when the profile enables TLS.
+    pub disable_control_tls: bool,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
     pub wifi_socks_port: Option<u16>,
@@ -523,6 +525,7 @@ async fn run_with_shutdown_source(
             api_token: opts.api_token.clone(),
             disable_control_listener: opts.disable_control_listener,
             disable_control_web_dashboard: opts.disable_control_web_dashboard,
+            disable_control_tls: opts.disable_control_tls,
             wifi_access: opts.wifi_access,
             wifi_http_port: opts.wifi_http_port,
             wifi_socks_port: opts.wifi_socks_port,
@@ -653,6 +656,7 @@ async fn run_with_shutdown_source(
             api_token: opts.api_token.clone(),
             disable_control_listener: opts.disable_control_listener,
             disable_control_web_dashboard: opts.disable_control_web_dashboard,
+            disable_control_tls: opts.disable_control_tls,
             wifi_access: opts.wifi_access,
             wifi_http_port: opts.wifi_http_port,
             wifi_socks_port: opts.wifi_socks_port,

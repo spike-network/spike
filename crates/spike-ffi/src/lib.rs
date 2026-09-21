@@ -75,6 +75,7 @@ impl EmbeddedConfig {
             api_token: dashboard_api.map(|(_, token)| token),
             disable_control_listener: !dashboard_enabled,
             disable_control_web_dashboard: true,
+            disable_control_tls: true,
             wifi_access: None,
             wifi_http_port: self.wifi_http_port,
             wifi_socks_port: self.wifi_socks_port,
@@ -716,6 +717,7 @@ mod tests {
         assert_eq!(config.api_listen.as_deref(), Some("127.0.0.1"));
         assert_eq!(config.api_token.as_deref(), Some("secret"));
         assert!(config.disable_control_web_dashboard);
+        assert!(config.disable_control_tls);
     }
 
     #[test]

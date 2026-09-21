@@ -212,6 +212,7 @@ impl ReloadRuntimeConfig {
                 api_token: effective.api_token.clone(),
                 disable_control_listener: effective.disable_control_listener,
                 disable_control_web_dashboard: effective.disable_control_web_dashboard,
+                disable_control_tls: effective.disable_control_tls,
                 wifi_access: effective.wifi_access,
                 wifi_http_port: effective.wifi_http_port,
                 wifi_socks_port: effective.wifi_socks_port,

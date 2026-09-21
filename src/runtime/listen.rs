@@ -53,6 +53,7 @@ pub(crate) struct ListenerOverrides {
     pub api_token: Option<String>,
     pub disable_control_listener: bool,
     pub disable_control_web_dashboard: bool,
+    pub disable_control_tls: bool,
     pub wifi_access: Option<bool>,
     pub wifi_http_port: Option<u16>,
     pub wifi_socks_port: Option<u16>,
@@ -298,7 +299,7 @@ impl ListenPlan {
             api_host,
             api_port,
             api_password,
-            api_tls: general.http_api_tls,
+            api_tls: general.http_api_tls && !overrides.disable_control_tls,
             api_web_dashboard: general.http_api_web_dashboard
                 && !overrides.disable_control_web_dashboard,
             wifi_http_port,
