@@ -32,6 +32,8 @@ struct EmbeddedConfig {
     wifi_http_port: Option<u16>,
     wifi_socks_port: Option<u16>,
     mtproto_port: Option<u16>,
+    dashboard_api_port: Option<u16>,
+    dashboard_api_token: Option<String>,
     packet_tunnel_socket: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
@@ -48,6 +50,14 @@ fn loopback() -> String {
 
 impl EmbeddedConfig {
     fn into_options(self) -> Result<RunOptions> {
+        let dashboard_api = match (self.dashboard_api_port, self.dashboard_api_token) {
+            (Some(port), Some(token)) if !token.is_empty() => Some((port, token)),
+            (None, None) => None,
+            _ => {
+                anyhow::bail!("dashboard API port and non-empty token must be configured together")
+            }
+        };
+        let dashboard_enabled = dashboard_api.is_some();
         let directories = RuntimeDirectories::resolve(DirectoryOverrides {
             cache_dir: self.cache_dir,
             state_dir: self.state_dir,
@@ -60,10 +70,10 @@ impl EmbeddedConfig {
             mixed_port: self.mixed_port,
             http_port: self.http_port,
             socks_port: self.socks_port,
-            api_port: None,
-            api_listen: None,
-            api_token: None,
-            disable_control_listener: true,
+            api_port: dashboard_api.as_ref().map(|(port, _)| *port),
+            api_listen: dashboard_api.as_ref().map(|_| loopback()),
+            api_token: dashboard_api.map(|(_, token)| token),
+            disable_control_listener: !dashboard_enabled,
             wifi_access: None,
             wifi_http_port: self.wifi_http_port,
             wifi_socks_port: self.wifi_socks_port,
@@ -682,6 +692,28 @@ mod tests {
         )
         .expect_err("unknown fields must fail");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn dashboard_control_endpoint_requires_port_and_token_together() {
+        let missing_token = serde_json::from_str::<EmbeddedConfig>(
+            r#"{"profile_path":"/tmp/default.conf","dashboard_api_port":6177}"#,
+        )
+        .unwrap()
+        .into_options()
+        .err()
+        .expect("dashboard API without token must fail");
+        assert!(missing_token.to_string().contains("configured together"));
+
+        let config = serde_json::from_str::<EmbeddedConfig>(
+            r#"{"profile_path":"/tmp/default.conf","dashboard_api_port":6177,"dashboard_api_token":"secret"}"#,
+        )
+        .unwrap()
+        .into_options()
+        .unwrap();
+        assert_eq!(config.api_port, Some(6177));
+        assert_eq!(config.api_listen.as_deref(), Some("127.0.0.1"));
+        assert_eq!(config.api_token.as_deref(), Some("secret"));
     }
 
     #[test]
