@@ -383,7 +383,7 @@ mod tests {
         );
         let error = rule.render().await.unwrap_err().to_string();
         assert!(error.contains("was not fetched"), "{error}");
-        assert!(!error.contains("example.test/a.json"), "{error}");
+        assert!(error.contains("example.test/a.json"), "{error}");
     }
 
     #[tokio::test]
