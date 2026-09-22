@@ -193,6 +193,125 @@ impl Drop for ProviderServer {
     }
 }
 
+struct ConcurrentProviderServer {
+    address: SocketAddr,
+    active: Arc<AtomicU64>,
+    peak: Arc<AtomicU64>,
+    requests: Arc<AtomicU64>,
+    blocked: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConcurrentProviderServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let requests = Arc::new(AtomicU64::new(0));
+        let blocked = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_active = Arc::clone(&active);
+        let thread_peak = Arc::clone(&peak);
+        let thread_requests = Arc::clone(&requests);
+        let thread_blocked = Arc::clone(&blocked);
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let active = Arc::clone(&thread_active);
+                        let peak = Arc::clone(&thread_peak);
+                        let requests = Arc::clone(&thread_requests);
+                        let blocked = Arc::clone(&thread_blocked);
+                        let stop = Arc::clone(&thread_stop);
+                        std::thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(2)))
+                                .unwrap();
+                            let mut bytes = Vec::new();
+                            let mut buffer = [0_u8; 1024];
+                            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                                match stream.read(&mut buffer) {
+                                    Ok(0) => break,
+                                    Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                                    Err(_) => break,
+                                }
+                            }
+                            requests.fetch_add(1, Ordering::Relaxed);
+                            let current = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            peak.fetch_max(current, Ordering::Relaxed);
+                            while blocked.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            let body = b"DOMAIN,parallel.example\n";
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            let _ = stream.write_all(body);
+                            active.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("concurrent provider server accept failed: {error}"),
+                }
+            }
+        });
+        Self {
+            address,
+            active,
+            peak,
+            requests,
+            blocked,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, index: usize) -> String {
+        format!("http://{}/rules/{index}", self.address)
+    }
+
+    fn begin_measurement(&self) {
+        self.active.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+        self.requests.store(0, Ordering::Relaxed);
+        self.blocked.store(true, Ordering::Relaxed);
+    }
+
+    fn wait_for_requests(&self, expected: u64) {
+        for _ in 0..240 {
+            if self.requests.load(Ordering::Relaxed) >= expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {expected} concurrent provider requests");
+    }
+
+    fn release(&self) {
+        self.blocked.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ConcurrentProviderServer {
+    fn drop(&mut self) {
+        self.blocked.store(false, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.address);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
 fn policy_body(name: &str) -> String {
     format!("{name} = http, 127.0.0.1, 8080\n")
 }
@@ -210,6 +329,19 @@ impl RunningSpike {
     }
 
     fn start_with_interval(server: &ProviderServer, update_interval: u64) -> Self {
+        Self::start_with_profile(format!(
+            "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
+                 Ops = select, DIRECT, REJECT\n\
+                 [Host]\nRULE-SET:{} = 192.0.2.44\n\
+                 [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nFINAL,Remote\n",
+            server.url("/policies"),
+            server.url("/rules"),
+            server.url("/rules")
+        ))
+    }
+
+    fn start_with_profile(profile_contents: String) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let root = std::env::temp_dir().join(format!(
             "spike-provider-refresh-{}-{}",
@@ -221,20 +353,7 @@ impl RunningSpike {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let profile = root.join("profile.conf");
-        std::fs::write(
-            &profile,
-            format!(
-                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 [Proxy Group]\nRemote = select, policy-path={}, update-interval={update_interval}\n\
-                 Ops = select, DIRECT, REJECT\n\
-                 [Host]\nRULE-SET:{} = 192.0.2.44\n\
-                 [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nFINAL,Remote\n",
-                server.url("/policies"),
-                server.url("/rules"),
-                server.url("/rules")
-            ),
-        )
-        .unwrap();
+        std::fs::write(&profile, profile_contents).unwrap();
 
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
@@ -960,6 +1079,47 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
         logs.contains("provider refresh failed; keeping active snapshot"),
         "{logs}"
     );
+}
+
+#[test]
+fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ConcurrentProviderServer::start();
+    let mut profile =
+        format!("[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n[Rule]\n");
+    for index in 0..11 {
+        profile.push_str(&format!(
+            "RULE-SET,{},DIRECT,update-interval=60\n",
+            server.url(index)
+        ));
+    }
+    profile.push_str("FINAL,DIRECT\n");
+    let runtime = RunningSpike::start_with_profile(profile);
+
+    server.begin_measurement();
+    let started = runtime.start_refresh_task();
+    assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
+    let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
+    let task_id = started["id"].as_u64().unwrap();
+
+    server.wait_for_requests(10);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.requests.load(Ordering::Relaxed), 10);
+    assert_eq!(server.peak.load(Ordering::Relaxed), 10);
+
+    server.release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let task = runtime.refresh_task(task_id);
+        if task["status"] == "succeeded" {
+            break;
+        }
+        assert_eq!(task["status"], "running", "{task}");
+        assert!(Instant::now() < deadline, "provider refresh task timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(server.requests.load(Ordering::Relaxed), 11);
+    assert_eq!(server.peak.load(Ordering::Relaxed), 10);
 }
 
 #[test]

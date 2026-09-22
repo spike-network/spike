@@ -80,6 +80,7 @@ use tracing::{info, warn};
 
 const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const POLICY_STATUS_CONCURRENCY: usize = 4;
+const PROVIDER_REFRESH_CONCURRENCY: usize = 10;
 const MAX_PROVIDER_REFRESH_TASKS: usize = 32;
 
 fn unix_time_millis() -> u64 {

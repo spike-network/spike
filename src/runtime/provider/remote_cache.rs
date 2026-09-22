@@ -1486,6 +1486,21 @@ pub(crate) fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
+pub(crate) async fn write_staged_cache_entry(
+    generation: &Arc<CacheGeneration>,
+    cache_dir: &Path,
+    namespace: &str,
+    url: &str,
+    contents: &[u8],
+) -> Result<()> {
+    let path = cache_file(cache_dir, namespace, url);
+    let parent = path.parent().context("staged cache path has no parent")?;
+    ensure_cache_directory(parent, Some(Arc::clone(generation))).await?;
+    write_cache_atomic_async(&path, contents, Some(Arc::clone(generation)))
+        .await
+        .with_context(|| format!("write staged remote cache {}", path.display()))
+}
+
 async fn write_cache_atomic_async(
     path: &Path,
     contents: &[u8],
