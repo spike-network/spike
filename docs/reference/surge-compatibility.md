@@ -69,7 +69,7 @@ spike effective -f profile.conf --select PROXY=HK
 | `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
 | `[Body Rewrite]` | 🟡 部分生效 | 当前范围 | UTF-8 regex 与 jq 请求/响应改写在 HTTP 引擎路径生效，上限 1 MiB，跳过 chunked / Expect: 100-continue / 压缩体；非法 JSON 或空 jq 输出保留原文 |
 | `[Map Local]` | 🟡 部分生效 | 当前范围 | 支持 text / tiny-gif / base64 / 本地 file / 远程 HTTP(S) `data=`，1 MiB 上限；相对路径相对 Profile 目录。远程文件在 snapshot 加载时按 policy 拉取并缓存，失败 fail closed |
-| `[MITM]` 的 HTTPS 解密语义 | 🟡 部分生效 | 当前范围 | `hostname` 命中的 HTTP CONNECT、SOCKS 域名 CONNECT、以及 SOCKS IP / TUN / TPROXY 在有界 ClientHello SNI 或 HTTP Host peek 后的流量会用配置 CA 签发站点证书并按 HTTP/1.1 解密；`auto-quic-block`（默认 true）会丢弃命中 hostname 的透明/SOCKS QUIC。请求捕获未实现。无 `hostname` 时 CA 仍只供 Control API TLS 使用 |
+| `[MITM]` 的 HTTPS 解密语义 | 🟡 部分生效 | 当前范围 | `hostname` 命中的 HTTP CONNECT、SOCKS 域名 CONNECT、以及 SOCKS IP / TUN / TPROXY 在有界 ClientHello SNI 或 HTTP Host peek 后的流量会用配置 CA 签发站点证书并解密 HTTP/1.1 或 HTTP/2；`auto-quic-block`（默认 true）会丢弃命中 hostname 的透明/SOCKS QUIC。进程内 HTTP capture 会话可记录显式 HTTP 与已解密 HTTPS 的请求/响应头和有界正文，并可用临时 MITM 主机列表扩展捕获范围；无 `hostname` 时 CA 仍只供 Control API TLS 使用 |
 | `[Script]` 的完整 JavaScript runtime | 🟡 部分生效 | 当前范围 | QuickJS-NG 执行 rule / http-request / http-response / dns / cron / event / generic；`requires-body` 会把请求/响应体交给脚本。`$environment` / `$script` / `$network` / `$argument` / `$intent` / `$done` / `$httpClient`（含 `policy-descriptor`）/ `$httpAPI`（进程内 Surge 兼容面，支持 `/v1/*` 与无版本路径，不走网络鉴权）/ `$persistentStore` / `$notification` / `$utils`（含 `ungzip`）/ `$surge` 已提供。`POST /v1/scripting/evaluate` 可求值有界 `script_text`（`mock_type` 默认 cron，`$trigger=http-api`）。`POST /v1/scripting/cron/evaluate` 按名立即执行已配置 cron 脚本。`engine=jsc/webview` 仍是单一引擎；Mac-only 的 Enhanced/Cellular 开关返回 false |
 | `[SSID Setting]` | 🟠 仅解析 | 范围延期 | Linux 可用部分需要独立的网络变化 override 设计；蜂窝、计费网络和 App suspend 子语义属于平台边界 |
 | `[Testing]` throughput 参数 | 🟢 生效 | 当前范围 | 支持手工 download/upload、按 policy 出站、并发/时长/body 上限、取消以及 API/SSE 进度；不自动后台消耗流量 |
@@ -94,7 +94,7 @@ spike effective -f profile.conf --select PROXY=HK
 | rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 旧 fake-IP 路由 modifier 不属于当前官方行为 |
 | rule `extended-routing` | 🟠 仅解析 | 未知扩展 | 非现行 modifier，仅保留解析数据 |
 | rule `notification-text` / `notification-interval` | ❌ 不支持 | 产品形态不适用 | 不复制客户端通知；匹配结果通过日志、events 与 metrics 观察 |
-| rule `always-capture` | ❌ 不支持 | 范围延期 | 依赖当前未排期的 HTTP capture pipeline |
+| rule `always-capture=<session-name>` | 🟢 生效 | 当前范围 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
 除非表格明确写明，本文的“生效”承诺 Linux 上现有的显式 HTTP / SOCKS5 / mixed 入站；`run --tun` 与 `run --tproxy-port` 可把捕获的 IPv4/IPv6 TCP/UDP 接入相同规则与出站路径，并按 `hijack-dns` 截获匹配的 UDP/TCP 查询。`--tun-auto-route` 可托管分族 TUN policy route；TPROXY 支持外部 owner 的 manual 双栈模式和 Spike owner 的 managed 双栈 nft/rule/route。两种路径都用有效 UID 排除自身出站；`--gateway-interface` 与可选 `--gateway-client-cidr` 可显式开放 IPv4/IPv6 forwarded client，并在启动/reload 时按地址族检查内核 forwarding。
 
@@ -294,7 +294,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | 规则或参数 | 状态 | 差异归因与当前行为 |
 |------------|------|--------------------|
 | `notification-text`, `notification-interval` | ❌ 不支持 | **产品形态不适用**：不发客户端通知；使用日志、events 与 metrics 观察命中 |
-| `always-capture` | ❌ 不支持 | **范围延期**：依赖未排期的 HTTP capture pipeline |
+| `always-capture=<session-name>` | ✅ 生效 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
 规则字段支持双引号和单引号保护逗号；双引号内的 `\"` 与 `\\` 按 Profile 转义规则还原，因此带逗号的 `URL-REGEX`、policy 名和 `key=value` 参数不会改变字段边界。未闭合引号在 check/启动阶段报错，不会静默编译成另一条规则。
 

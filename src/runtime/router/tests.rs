@@ -2442,3 +2442,28 @@ fn subnet_rule_uses_network_expression_semantics() {
         "DIRECT"
     );
 }
+
+#[test]
+fn always_capture_session_is_attached_to_the_matching_rule_detail() {
+    let router = router(
+        "[Rule]\nDOMAIN,debug.example.test,Proxy,always-capture=diagnostics\nFINAL,DIRECT\n",
+    );
+    let captured = router.match_detail(
+        &RequestMeta {
+            host: "debug.example.test".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(captured.policy, "Proxy");
+    assert_eq!(captured.always_capture.as_deref(), Some("diagnostics"));
+
+    let ordinary = router.match_detail(
+        &RequestMeta {
+            host: "ordinary.example.test".into(),
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(ordinary.always_capture, None);
+}

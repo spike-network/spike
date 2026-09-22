@@ -14,6 +14,7 @@ mod general;
 mod geoip;
 mod group;
 mod group_test_tasks;
+mod http_capture;
 mod http_inspect;
 mod inbound;
 mod limits;
@@ -94,8 +95,8 @@ pub use control::client::{
     CONTROL_API_INFO_SCHEMA_VERSION, CONTROL_API_MIN_VERSION, CONTROL_API_VERSION,
     CONTROL_API_VERSION_HEADER, CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DEVICE_SCHEMA_VERSION,
     CONTROL_DNS_SCHEMA_VERSION, CONTROL_EVENT_SCHEMA_VERSION, CONTROL_GROUP_SCHEMA_VERSION,
-    CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, CONTROL_LOG_SCHEMA_VERSION,
-    CONTROL_METRICS_SCHEMA_VERSION, CONTROL_OUTBOUND_SCHEMA_VERSION,
+    CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, CONTROL_HTTP_CAPTURE_SCHEMA_VERSION,
+    CONTROL_LOG_SCHEMA_VERSION, CONTROL_METRICS_SCHEMA_VERSION, CONTROL_OUTBOUND_SCHEMA_VERSION,
     CONTROL_POLICIES_SCHEMA_VERSION, CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
     CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION, CONTROL_PROVIDERS_SCHEMA_VERSION,
     CONTROL_READINESS_SCHEMA_VERSION, CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
@@ -109,23 +110,26 @@ pub use control::client::{
     ControlDnsQuery, ControlDnsStep, ControlEvent, ControlEventAction, ControlEventMetrics,
     ControlEvents, ControlFailureKind, ControlGroup, ControlGroupMemberInfo, ControlGroupSelection,
     ControlGroupTest, ControlGroupTestResult, ControlGroupTestTask, ControlGroupTestTaskMetrics,
-    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlLatencyBucket,
-    ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlNetworkChange, ControlOutbound,
-    ControlOutboundRequest, ControlPolicies, ControlPolicy, ControlProcessMetadata,
-    ControlProvider, ControlProviderAvailability, ControlProviderFreshness, ControlProviderRefresh,
-    ControlProviderRefreshItem, ControlProviderRefreshItemStatus, ControlProviderRefreshRequest,
-    ControlProviderRefreshResult, ControlProviderRefreshTask, ControlProviderRefreshTaskStatus,
-    ControlProviders, ControlReadiness, ControlReadinessCheck, ControlReadinessStatus,
-    ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
-    ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
-    ControlRouteGroupStep, ControlRouteResolution, ControlSessionPoolMetrics, ControlSmartGroup,
-    ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatus,
-    ControlTailscalePeerStatus, ControlTailscaleStatus, ControlThroughputDirection,
-    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
-    ControlThroughputTestTasks, ControlTrafficHistoryBucket, ControlTrafficMetrics,
-    ControlTrafficOverview, ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings,
-    ControlTrafficTotals, ControlWireGuardPeerStatus, ControlWireGuardStatus,
+    ControlGroupTestTaskStatus, ControlGroupTestTasks, ControlGroups, ControlHttpCaptureFilter,
+    ControlHttpCaptureFilterMode, ControlHttpCaptureHeader, ControlHttpCaptureRecord,
+    ControlHttpCaptureRecords, ControlHttpCaptureSettings, ControlHttpCaptureStatus,
+    ControlLatencyBucket, ControlLatencyHistogram, ControlLatencyMetrics, ControlListener,
+    ControlLogEntry, ControlLogs, ControlMatchedRule, ControlMetrics, ControlNetworkChange,
+    ControlOutbound, ControlOutboundRequest, ControlPolicies, ControlPolicy,
+    ControlProcessMetadata, ControlProvider, ControlProviderAvailability, ControlProviderFreshness,
+    ControlProviderRefresh, ControlProviderRefreshItem, ControlProviderRefreshItemStatus,
+    ControlProviderRefreshRequest, ControlProviderRefreshResult, ControlProviderRefreshTask,
+    ControlProviderRefreshTaskStatus, ControlProviders, ControlReadiness, ControlReadinessCheck,
+    ControlReadinessStatus, ControlReload, ControlReloadChange, ControlReloadClassification,
+    ControlReloadIssue, ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest,
+    ControlRouteExplanation, ControlRouteGroupStep, ControlRouteResolution,
+    ControlSessionPoolMetrics, ControlSmartGroup, ControlSmartMember,
+    ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTailscalePeerStatus,
+    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
+    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
+    ControlTrafficHistoryBucket, ControlTrafficMetrics, ControlTrafficOverview,
+    ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings, ControlTrafficTotals,
+    ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 pub use control::compat::{
     COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,

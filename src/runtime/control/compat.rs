@@ -902,9 +902,15 @@ fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Cl
         );
     }
     if name == "always-capture" {
+        if value.trim().is_empty() {
+            return classified(
+                CapabilityStatus::Unsupported,
+                "always-capture requires a non-empty session name",
+            );
+        }
         return classified(
-            CapabilityStatus::Unsupported,
-            "forced HTTP capture requires an inspection pipeline outside the current runtime scope",
+            CapabilityStatus::Active,
+            "matched HTTP requests are captured under the named session even when global capture is disabled",
         );
     }
     classified(

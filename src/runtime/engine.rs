@@ -690,7 +690,12 @@ async fn run_with_shutdown_source(
         expected_capture_tasks,
     );
     let systemd = crate::runtime::systemd::SystemdNotifier::from_env();
-    let conn_log = ConnectionLog::new_with_events(200, Arc::clone(&events), runtime_metrics);
+    let conn_log = ConnectionLog::new_with_events(
+        200,
+        Arc::clone(&events),
+        runtime_metrics,
+        opts.directories.cache_dir.join("http-capture"),
+    );
     // Enable Surge-style mismatch kills when group decisions change.
     snap.engine.attach_connection_log(Arc::clone(&conn_log));
     let state = Arc::new(ArcSwap::from(snap));
@@ -1838,13 +1843,22 @@ where
         activity: activity.clone(),
         udp_session_idle_timeout: Duration::ZERO,
         http_inspect,
+        http_capture: conn_log.http_capture(),
         process,
     };
     let result = connection
         .run(async {
-            let named =
+            let capture_auto_mitm = ctx.http_capture.auto_mitm_enabled_for(&host).await;
+            let mut named =
                 ctx.http_inspect
                     .named_action(&ctx.general, source.ip(), &host, destination.port());
+            if capture_auto_mitm
+                && matches!(named, crate::runtime::http_inspect::InspectAction::None)
+            {
+                named = ctx
+                    .http_inspect
+                    .automatic_capture_action(&host, destination.port(), None);
+            }
             if !matches!(named, crate::runtime::http_inspect::InspectAction::None) {
                 info!(
                     peer = %source,
@@ -1855,7 +1869,7 @@ where
                     "transparent TCP MITM"
                 );
                 return inbound::enforce_idle_timeout(
-                    inbound::run_inspect_session(
+                    Box::pin(inbound::run_inspect_session(
                         &ctx,
                         &engine,
                         inbound::ActivityStream::new(client, activity.clone()),
@@ -1863,7 +1877,7 @@ where
                         source,
                         named,
                         destination.port(),
-                    ),
+                    )),
                     activity_receiver,
                     tcp_idle_timeout,
                 )
@@ -1874,16 +1888,26 @@ where
                 if ctx
                     .http_inspect
                     .may_need_peek(&ctx.general, &host, destination.port())
+                    || (capture_auto_mitm && host.parse::<std::net::IpAddr>().is_ok())
                 {
                     let mut client = client;
                     let hint = crate::runtime::http_inspect::peek_inspect_hint(&mut client).await;
-                    let action = ctx.http_inspect.peeked_action(
+                    let mut action = ctx.http_inspect.peeked_action(
                         &ctx.general,
                         source.ip(),
                         &host,
                         destination.port(),
                         &hint,
                     );
+                    if capture_auto_mitm
+                        && matches!(action, crate::runtime::http_inspect::InspectAction::None)
+                    {
+                        action = ctx.http_inspect.automatic_capture_action(
+                            &host,
+                            destination.port(),
+                            Some(&hint),
+                        );
+                    }
                     if !matches!(action, crate::runtime::http_inspect::InspectAction::None) {
                         info!(
                             peer = %source,
@@ -1894,7 +1918,7 @@ where
                             "transparent TCP MITM"
                         );
                         return inbound::enforce_idle_timeout(
-                            inbound::run_inspect_session(
+                            Box::pin(inbound::run_inspect_session(
                                 &ctx,
                                 &engine,
                                 inbound::ActivityStream::new(client, activity.clone()),
@@ -1902,7 +1926,7 @@ where
                                 source,
                                 action,
                                 destination.port(),
-                            ),
+                            )),
                             activity_receiver,
                             tcp_idle_timeout,
                         )

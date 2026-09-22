@@ -121,6 +121,7 @@ async fn chunked_request_buffering_counts_client_bytes_once() {
         headers.body,
         false,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1283,4 +1284,30 @@ async fn cancelling_relay_closes_both_streams() {
         .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn generated_error_response_reports_the_exact_captured_payload() {
+    let mut wire = Vec::new();
+    let response = write_error_response(
+        &mut wire,
+        502,
+        "Bad Gateway",
+        true,
+        "example.test",
+        "Proxy",
+        "origin reset",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.status, 502);
+    assert!(response.body.starts_with(b"<!DOCTYPE html>"));
+    assert!(response.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("content-length")
+            && header.value == response.body.len().to_string()
+    }));
+    let wire = String::from_utf8(wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+    assert!(wire.ends_with(std::str::from_utf8(&response.body).unwrap()));
 }

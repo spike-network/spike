@@ -241,6 +241,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             && let Err(error) = apply_plaintext_rewrites(&ctx, &mut target, &mut headers)
         {
             if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                capture_early_response(
+                    &ctx.http_capture,
+                    &method,
+                    &target,
+                    &headers,
+                    None,
+                    response,
+                )
+                .await;
                 client.write_all(&response.bytes()).await?;
                 return Ok(());
             }
@@ -259,12 +268,30 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .await
             {
                 Ok(Some(mapped)) => {
+                    capture_mock_response(
+                        &ctx.http_capture,
+                        &method,
+                        &target,
+                        &headers,
+                        request_body.as_deref(),
+                        &mapped,
+                    )
+                    .await;
                     client.write_all(&mock_http_bytes(&mapped)).await?;
                     return Ok(());
                 }
                 Ok(None) => {}
                 Err(error) => {
                     if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                        capture_early_response(
+                            &ctx.http_capture,
+                            &method,
+                            &target,
+                            &headers,
+                            request_body.as_deref(),
+                            response,
+                        )
+                        .await;
                         client.write_all(&response.bytes()).await?;
                         return Ok(());
                     }
@@ -320,7 +347,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 .http_inspect
                 .mitm
                 .as_ref()
-                .is_some_and(|mitm| mitm.should_intercept(peer.ip(), &host, port));
+                .is_some_and(|mitm| mitm.should_intercept(peer.ip(), &host, port))
+                || (ctx.http_inspect.mitm.is_some()
+                    && ctx.http_capture.auto_mitm_enabled_for(&host).await);
             if intercept {
                 info!(%peer, %host, port, id = cid, "HTTP CONNECT MITM");
                 let result = connection
@@ -432,7 +461,20 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 return Ok(());
             }
         };
-        if write_map_local_response(&ctx, &mut client, &headers, &target).await? {
+        if write_map_local_response(
+            &ctx,
+            &mut client,
+            &method,
+            &headers,
+            &target,
+            MapLocalRequestBody {
+                original: original_request_body,
+                original_consumed: original_request_body_consumed,
+                rewritten: request_body.as_deref(),
+            },
+        )
+        .await?
+        {
             return Ok(());
         }
         let mut meta = base_meta(
@@ -465,11 +507,30 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
         conn_log
             .record_http_request(cid, method.clone(), target.clone())
             .await;
+        let capture_store = conn_log.http_capture();
+        let capture_id = capture_store
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: route.always_capture.clone(),
+                connection_id: Some(cid),
+                method: method.clone(),
+                url: target.clone(),
+                request_headers: capture_headers(&headers.fields),
+                policy: Some(policy_name.clone()),
+                process: route.process.clone(),
+                client: route.client.clone(),
+            })
+            .await;
         record_data_plane_request(&conn_log, cid, &route, &host).await;
         if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
             record_data_plane_fallback_chain(&policy_name);
             info!(%peer, %method, %host, port, id = cid, "HTTP request");
-            finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
+            if let Some(response) =
+                finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?
+            {
+                complete_generated_capture(capture_id, &capture_store, &response).await;
+            } else if let Some(id) = capture_id {
+                capture_store.fail(id, "dropped by policy").await;
+            }
             conn_log
                 .finish(cid, false, Some(format!("rejected by {policy}")))
                 .await;
@@ -528,6 +589,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             original_request_body,
                             original_request_body_consumed,
                             request_body.as_deref(),
+                            capture_id.map(|id| (Arc::clone(&capture_store), id)),
                         )
                         .await?;
                         forward_http_response(
@@ -540,6 +602,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                                 request_url: Some(target.as_str()),
                                 ctx: Some(&ctx),
                                 preserve_origin: false,
+                                capture: capture_id.map(|id| (Arc::clone(&capture_store), id)),
                             },
                         )
                         .await
@@ -571,6 +634,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     }
                     Err(error) => {
                         let _ = remote.shutdown().await;
+                        if let Some(id) = capture_id {
+                            capture_store.fail(id, format_error_chain(&error)).await;
+                        }
                         let killed = connection.kill_requested();
                         conn_log
                             .finish(cid, false, Some(format_error_chain(&error)))
@@ -584,6 +650,9 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             }
             Err(error) if connection.kill_requested() => {
                 record_data_plane_fallback_chain(&policy_name);
+                if let Some(id) = capture_id {
+                    capture_store.fail(id, format_error_chain(&error)).await;
+                }
                 conn_log
                     .finish(cid, false, Some(format_error_chain(&error)))
                     .await;
@@ -592,7 +661,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
             Err(error) => {
                 record_data_plane_fallback_chain(&policy_name);
                 if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
-                    finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?;
+                    if let Some(response) =
+                        finish_http_reject(&mut client, &ctx, &host, &policy_name, policy).await?
+                    {
+                        complete_generated_capture(capture_id, &capture_store, &response).await;
+                    } else if let Some(id) = capture_id {
+                        capture_store.fail(id, format_error_chain(&error)).await;
+                    }
                     conn_log
                         .finish(cid, false, Some(format_error_chain(&error)))
                         .await;
@@ -600,7 +675,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 }
                 let detail = format_error_chain(&error);
                 warn!(error = %detail, %policy_name, id = cid, "HTTP dial failed");
-                write_error_response(
+                let response = write_error_response(
                     &mut client,
                     502,
                     "Bad Gateway",
@@ -610,6 +685,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     &detail,
                 )
                 .await?;
+                complete_generated_capture(capture_id, &capture_store, &response).await;
                 conn_log.finish(cid, false, Some(detail)).await;
                 return Ok(());
             }
@@ -625,6 +701,16 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
 struct HeaderField {
     name: String,
     value: String,
+}
+
+fn capture_headers(fields: &[HeaderField]) -> Vec<crate::runtime::ControlHttpCaptureHeader> {
+    fields
+        .iter()
+        .map(|field| crate::runtime::ControlHttpCaptureHeader {
+            name: field.name.clone(),
+            value: field.value.clone(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,11 +763,12 @@ enum HttpResponseOutcome {
     Upgrade,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ForwardResponseOptions<'a> {
     request_url: Option<&'a str>,
     ctx: Option<&'a InboundCtx>,
     preserve_origin: bool,
+    capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
 }
 
 impl ParsedRequestHeaders {
@@ -1028,6 +1115,7 @@ where
                 request_allows_persistence(request_version, request_headers) && self_delimited;
             let origin_keep_alive =
                 options.preserve_origin && self_delimited && response_allows_persistence(&response);
+            complete_captured_response(options.capture.as_ref(), &response).await;
             client
                 .write_all(
                     build_downstream_response_head(&response, Some(downstream_keep_alive))
@@ -1035,6 +1123,18 @@ where
                 )
                 .await?;
             client.write_all(&rewritten).await?;
+            if let Some((capture, id)) = options.capture.as_ref() {
+                let budget = capture.body_budget().await;
+                let stored = rewritten.len().min(budget);
+                capture
+                    .record_response_body(
+                        *id,
+                        &rewritten[..stored],
+                        rewritten.len() as u64,
+                        stored < rewritten.len(),
+                    )
+                    .await;
+            }
             return Ok(HttpResponseOutcome::Complete {
                 downstream_keep_alive,
                 origin_keep_alive,
@@ -1042,6 +1142,7 @@ where
         }
         if response.status == 101 {
             validate_upgrade_response(&response, request_headers)?;
+            complete_captured_response(options.capture.as_ref(), &response).await;
             client
                 .write_all(build_downstream_upgrade_head(&response).as_bytes())
                 .await?;
@@ -1053,28 +1154,70 @@ where
             request_allows_persistence(request_version, request_headers) && self_delimited;
         let origin_keep_alive =
             options.preserve_origin && self_delimited && response_allows_persistence(&response);
+        complete_captured_response(options.capture.as_ref(), &response).await;
         client
             .write_all(
                 build_downstream_response_head(&response, Some(downstream_keep_alive)).as_bytes(),
             )
             .await?;
+        let mut captured = match options.capture.as_ref() {
+            Some((capture, id)) => capture.body_writer(*id, false).await,
+            None => None,
+        };
         match response.body {
             ResponseBodyKind::None => {}
             ResponseBodyKind::ContentLength(length) => {
-                let copied = tokio::io::copy(&mut (&mut *remote).take(length), client).await?;
-                if copied != length {
-                    bail!("remote closed before response Content-Length body completed");
+                if let Some(captured) = captured.as_mut() {
+                    forward_content_length_captured(remote, client, length, captured)
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "remote closed before response Content-Length body completed: {error:#}"
+                            )
+                        })?;
+                } else {
+                    let copied = tokio::io::copy(&mut (&mut *remote).take(length), client).await?;
+                    if copied != length {
+                        bail!("remote closed before response Content-Length body completed");
+                    }
                 }
             }
-            ResponseBodyKind::Chunked => forward_chunked_body(remote, client).await?,
+            ResponseBodyKind::Chunked => {
+                forward_chunked_body_captured(remote, client, captured.as_mut()).await?
+            }
             ResponseBodyKind::UntilEof => {
-                tokio::io::copy(remote, client).await?;
+                if let Some(captured) = captured.as_mut() {
+                    forward_until_eof_captured(remote, client, captured).await?;
+                } else {
+                    tokio::io::copy(remote, client).await?;
+                }
             }
         }
+        record_captured_response_body(options.capture.clone(), captured).await;
         return Ok(HttpResponseOutcome::Complete {
             downstream_keep_alive,
             origin_keep_alive,
         });
+    }
+}
+
+async fn complete_captured_response(
+    capture: Option<&(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
+    response: &ParsedResponseHead,
+) {
+    if let Some((store, id)) = capture {
+        store
+            .complete(*id, response.status, capture_headers(&response.fields))
+            .await;
+    }
+}
+
+async fn record_captured_response_body(
+    _capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
+    captured: Option<crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) {
+    if let Some(captured) = captured {
+        captured.finish().await;
     }
 }
 
@@ -1431,7 +1574,64 @@ where
     Ok(())
 }
 
+async fn forward_content_length_captured<R, W>(
+    client: &mut R,
+    remote: &mut W,
+    length: u64,
+    capture: &mut crate::runtime::http_capture::HttpCaptureBodyWriter,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut remaining = length;
+    let mut buffer = [0_u8; 16 * 1024];
+    while remaining > 0 {
+        let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = client.read(&mut buffer[..wanted]).await?;
+        if read == 0 {
+            bail!("client closed before Content-Length body completed");
+        }
+        remote.write_all(&buffer[..read]).await?;
+        capture.observe(&buffer[..read]).await;
+        remaining = remaining.saturating_sub(read as u64);
+    }
+    Ok(())
+}
+
+async fn forward_until_eof_captured<R, W>(
+    source: &mut R,
+    destination: &mut W,
+    capture: &mut crate::runtime::http_capture::HttpCaptureBodyWriter,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = source.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        destination.write_all(&buffer[..read]).await?;
+        capture.observe(&buffer[..read]).await;
+    }
+}
+
 async fn forward_chunked_body<S, W>(client: &mut BufferedStream<S>, remote: &mut W) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    forward_chunked_body_captured(client, remote, None).await
+}
+
+async fn forward_chunked_body_captured<S, W>(
+    client: &mut BufferedStream<S>,
+    remote: &mut W,
+    mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) -> Result<()>
 where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1488,9 +1688,20 @@ where
             }
         }
 
-        let copied = tokio::io::copy(&mut (&mut *client).take(size), remote).await?;
-        if copied != size {
-            bail!("client closed before chunk completed");
+        let mut remaining = size;
+        let mut buffer = [0_u8; 16 * 1024];
+        while remaining > 0 {
+            let wanted =
+                usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            let read = client.read(&mut buffer[..wanted]).await?;
+            if read == 0 {
+                bail!("client closed before chunk completed");
+            }
+            remote.write_all(&buffer[..read]).await?;
+            if let Some(capture) = capture.as_deref_mut() {
+                capture.observe(&buffer[..read]).await;
+            }
+            remaining = remaining.saturating_sub(read as u64);
         }
         let mut terminator = [0u8; 2];
         client.read_exact(&mut terminator).await?;
@@ -1539,26 +1750,34 @@ async fn finish_http_reject<S>(
     host: &str,
     policy_name: &str,
     policy: RejectPolicy,
-) -> Result<()>
+) -> Result<Option<GeneratedHttpResponse>>
 where
     S: AsyncWrite + Unpin,
 {
     match ctx.general.reject_tracker.decide(policy, host) {
         RejectDecision::Drop => {
             crate::runtime::reject::hold_drop().await;
-            Ok(())
+            Ok(None)
         }
         RejectDecision::Respond(RejectPolicy::TinyGif | RejectPolicy::Image) => {
-            write_content_response(client, "image/gif", TINY_TRANSPARENT_GIF).await
+            write_content_response(client, "image/gif", TINY_TRANSPARENT_GIF)
+                .await
+                .map(Some)
         }
         RejectDecision::Respond(RejectPolicy::Dictionary) => {
-            write_content_response(client, "application/json", b"{}").await
+            write_content_response(client, "application/json", b"{}")
+                .await
+                .map(Some)
         }
         RejectDecision::Respond(RejectPolicy::Array) => {
-            write_content_response(client, "application/json", b"[]").await
+            write_content_response(client, "application/json", b"[]")
+                .await
+                .map(Some)
         }
         RejectDecision::Respond(RejectPolicy::Video | RejectPolicy::NoVideo) => {
-            write_content_response(client, "video/mp4", &[]).await
+            write_content_response(client, "video/mp4", &[])
+                .await
+                .map(Some)
         }
         RejectDecision::Respond(RejectPolicy::Reject | RejectPolicy::NoDrop) => {
             write_error_response(
@@ -1571,6 +1790,7 @@ where
                 "rejected by policy",
             )
             .await
+            .map(Some)
         }
         RejectDecision::Respond(RejectPolicy::Drop) => unreachable!("DROP never responds"),
     }
@@ -1578,7 +1798,17 @@ where
 
 const TINY_TRANSPARENT_GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
-async fn write_content_response<S>(client: &mut S, content_type: &str, body: &[u8]) -> Result<()>
+struct GeneratedHttpResponse {
+    status: u16,
+    headers: Vec<crate::runtime::ControlHttpCaptureHeader>,
+    body: Vec<u8>,
+}
+
+async fn write_content_response<S>(
+    client: &mut S,
+    content_type: &str,
+    body: &[u8],
+) -> Result<GeneratedHttpResponse>
 where
     S: AsyncWrite + Unpin,
 {
@@ -1588,7 +1818,20 @@ where
     );
     client.write_all(head.as_bytes()).await?;
     client.write_all(body).await?;
-    Ok(())
+    Ok(GeneratedHttpResponse {
+        status: 200,
+        headers: vec![
+            crate::runtime::ControlHttpCaptureHeader {
+                name: "Content-Type".into(),
+                value: content_type.into(),
+            },
+            crate::runtime::ControlHttpCaptureHeader {
+                name: "Content-Length".into(),
+                value: body.len().to_string(),
+            },
+        ],
+        body: body.to_vec(),
+    })
 }
 
 fn proxy_basic_ok(headers: &[HeaderField], auth: &ProxyAuth) -> bool {
@@ -1645,11 +1888,11 @@ async fn write_error_response<S>(
     host: &str,
     policy: &str,
     detail: &str,
-) -> Result<()>
+) -> Result<GeneratedHttpResponse>
 where
     S: AsyncWrite + Unpin,
 {
-    if show_page {
+    let (content_type, body) = if show_page {
         let title = if status == 403 {
             "Request rejected"
         } else {
@@ -1672,12 +1915,54 @@ where
             body
         );
         client.write_all(resp.as_bytes()).await?;
+        (Some("text/html; charset=utf-8"), body.into_bytes())
     } else {
         let resp =
             format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         client.write_all(resp.as_bytes()).await?;
+        (None, Vec::new())
+    };
+    let mut headers = vec![crate::runtime::ControlHttpCaptureHeader {
+        name: "Content-Length".into(),
+        value: body.len().to_string(),
+    }];
+    if let Some(content_type) = content_type {
+        headers.insert(
+            0,
+            crate::runtime::ControlHttpCaptureHeader {
+                name: "Content-Type".into(),
+                value: content_type.into(),
+            },
+        );
     }
-    Ok(())
+    Ok(GeneratedHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn complete_generated_capture(
+    id: Option<u64>,
+    store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    response: &GeneratedHttpResponse,
+) {
+    let Some(id) = id else { return };
+    store
+        .complete(id, response.status, response.headers.clone())
+        .await;
+    if !response.body.is_empty() {
+        let budget = store.body_budget().await;
+        let stored = response.body.len().min(budget);
+        store
+            .record_response_body(
+                id,
+                &response.body[..stored],
+                response.body.len() as u64,
+                stored < response.body.len(),
+            )
+            .await;
+    }
 }
 
 fn escape_html(value: &str) -> String {
@@ -2155,6 +2440,123 @@ impl std::fmt::Display for EarlyHttpResponse {
 
 impl std::error::Error for EarlyHttpResponse {}
 
+async fn capture_early_response(
+    store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    method: &str,
+    url: &str,
+    headers: &ParsedRequestHeaders,
+    request_body: Option<&[u8]>,
+    response: &EarlyHttpResponse,
+) {
+    let mut response_headers = vec![crate::runtime::ControlHttpCaptureHeader {
+        name: "Content-Length".into(),
+        value: "0".into(),
+    }];
+    if let Some(location) = &response.location {
+        response_headers.push(crate::runtime::ControlHttpCaptureHeader {
+            name: "Location".into(),
+            value: location.clone(),
+        });
+    }
+    capture_synthetic_response(
+        store,
+        method,
+        url,
+        headers,
+        request_body,
+        response.status,
+        response_headers,
+        &[],
+    )
+    .await;
+}
+
+async fn capture_mock_response(
+    store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    method: &str,
+    url: &str,
+    headers: &ParsedRequestHeaders,
+    request_body: Option<&[u8]>,
+    response: &crate::runtime::script::MockHttpResponse,
+) {
+    let mut response_headers = response
+        .headers
+        .iter()
+        .map(|(name, value)| crate::runtime::ControlHttpCaptureHeader {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect::<Vec<_>>();
+    if !response_headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("content-length"))
+    {
+        response_headers.push(crate::runtime::ControlHttpCaptureHeader {
+            name: "Content-Length".into(),
+            value: response.body.len().to_string(),
+        });
+    }
+    capture_synthetic_response(
+        store,
+        method,
+        url,
+        headers,
+        request_body,
+        response.status,
+        response_headers,
+        &response.body,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_synthetic_response(
+    store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    method: &str,
+    url: &str,
+    headers: &ParsedRequestHeaders,
+    request_body: Option<&[u8]>,
+    status: u16,
+    response_headers: Vec<crate::runtime::ControlHttpCaptureHeader>,
+    response_body: &[u8],
+) {
+    let Some(id) = store
+        .begin(crate::runtime::http_capture::HttpCaptureBegin {
+            capture_session: None,
+            connection_id: None,
+            method: method.to_string(),
+            url: url.to_string(),
+            request_headers: capture_headers(&headers.fields),
+            policy: None,
+            process: None,
+            client: None,
+        })
+        .await
+    else {
+        return;
+    };
+    if let Some(body) = request_body {
+        let budget = store.body_budget().await;
+        let stored = body.len().min(budget);
+        store
+            .record_request_body(id, &body[..stored], body.len() as u64, stored < body.len())
+            .await;
+    }
+    store.complete(id, status, response_headers).await;
+    if !response_body.is_empty() {
+        let budget = store.body_budget().await;
+        let stored = response_body.len().min(budget);
+        store
+            .record_response_body(
+                id,
+                &response_body[..stored],
+                response_body.len() as u64,
+                stored < response_body.len(),
+            )
+            .await;
+    }
+}
+
 fn mock_http_bytes(mapped: &crate::runtime::script::MockHttpResponse) -> Vec<u8> {
     let mut response = format!("HTTP/1.1 {} \r\n", mapped.status);
     let mut has_length = false;
@@ -2184,11 +2586,20 @@ fn has_non_identity_content_encoding(fields: &[HeaderField]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+struct MapLocalRequestBody<'a> {
+    original: RequestBodyKind,
+    original_consumed: bool,
+    rewritten: Option<&'a [u8]>,
+}
+
 async fn write_map_local_response<S>(
     ctx: &InboundCtx,
     client: &mut BufferedStream<S>,
+    method: &str,
     headers: &ParsedRequestHeaders,
     url: &str,
+    body: MapLocalRequestBody<'_>,
 ) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2196,19 +2607,61 @@ where
     let Some(mapped) = ctx.http_inspect.map_local.resolve(url).await? else {
         return Ok(false);
     };
-    discard_request_body(client, headers).await?;
+    let capture_id = ctx
+        .http_capture
+        .begin(crate::runtime::http_capture::HttpCaptureBegin {
+            capture_session: None,
+            connection_id: None,
+            method: method.to_string(),
+            url: url.to_string(),
+            request_headers: capture_headers(&headers.fields),
+            policy: None,
+            process: None,
+            client: None,
+        })
+        .await;
+    write_or_forward_request_body(
+        client,
+        &mut tokio::io::sink(),
+        headers,
+        body.original,
+        body.original_consumed,
+        body.rewritten,
+        capture_id.map(|id| (Arc::clone(&ctx.http_capture), id)),
+    )
+    .await?;
+    if let Some(id) = capture_id {
+        let mut fields = mapped
+            .headers
+            .iter()
+            .map(|(name, value)| crate::runtime::ControlHttpCaptureHeader {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>();
+        if !fields
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("content-length"))
+        {
+            fields.push(crate::runtime::ControlHttpCaptureHeader {
+                name: "Content-Length".into(),
+                value: mapped.body.len().to_string(),
+            });
+        }
+        ctx.http_capture.complete(id, mapped.status, fields).await;
+        let budget = ctx.http_capture.body_budget().await;
+        let stored = mapped.body.len().min(budget);
+        ctx.http_capture
+            .record_response_body(
+                id,
+                &mapped.body[..stored],
+                mapped.body.len() as u64,
+                stored < mapped.body.len(),
+            )
+            .await;
+    }
     client.write_all(&mapped.bytes()).await?;
     Ok(true)
-}
-
-async fn discard_request_body<S>(
-    client: &mut BufferedStream<S>,
-    headers: &ParsedRequestHeaders,
-) -> Result<()>
-where
-    S: AsyncRead + Unpin,
-{
-    discard_request_body_kind(client, headers.body).await
 }
 
 async fn discard_request_body_kind<S>(
@@ -2303,33 +2756,56 @@ where
 
 async fn write_or_forward_request_body<R, S>(
     client: &mut BufferedStream<S>,
-    remote: &mut BufferedStream<R>,
+    remote: &mut R,
     headers: &ParsedRequestHeaders,
     original_body: RequestBodyKind,
     original_body_consumed: bool,
     rewritten: Option<&[u8]>,
+    capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
 ) -> Result<()>
 where
     R: AsyncWrite + Unpin,
     S: AsyncRead + Unpin,
 {
+    let mut captured = match capture.as_ref() {
+        Some((store, id)) => store.body_writer(*id, true).await,
+        None => None,
+    };
     if let Some(body) = rewritten {
         if !original_body_consumed {
             discard_request_body_kind(client, original_body).await?;
         }
         remote.write_all(body).await?;
+        if let Some(captured) = captured.as_mut() {
+            captured.observe(body).await;
+        }
+        record_captured_request_body(capture, captured).await;
         return Ok(());
     }
     match headers.body {
         RequestBodyKind::None => {}
         RequestBodyKind::ContentLength(length) => {
-            forward_content_length(client, remote, length).await?;
+            if let Some(captured) = captured.as_mut() {
+                forward_content_length_captured(client, remote, length, captured).await?;
+            } else {
+                forward_content_length(client, remote, length).await?;
+            }
         }
         RequestBodyKind::Chunked => {
-            forward_chunked_body(client, remote).await?;
+            forward_chunked_body_captured(client, remote, captured.as_mut()).await?;
         }
     }
+    record_captured_request_body(capture, captured).await;
     Ok(())
+}
+
+async fn record_captured_request_body(
+    _capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
+    captured: Option<crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) {
+    if let Some(captured) = captured {
+        captured.finish().await;
+    }
 }
 
 async fn take_rewritten_response_body<R>(
@@ -2733,6 +3209,15 @@ async fn handle_h2_stream(
     );
     if let Err(error) = apply_plaintext_rewrites(ctx, &mut request_url, &mut headers) {
         if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+            capture_early_response(
+                &ctx.http_capture,
+                &method,
+                &request_url,
+                &headers,
+                None,
+                response,
+            )
+            .await;
             send_h2_early(&mut respond, response).await?;
             return Ok(());
         }
@@ -2785,6 +3270,15 @@ async fn handle_h2_stream(
     .await
     {
         Ok(Some(mapped)) => {
+            capture_mock_response(
+                &ctx.http_capture,
+                &method,
+                &request_url,
+                &headers,
+                request_body.as_deref(),
+                &mapped,
+            )
+            .await;
             send_h2_response(
                 &mut respond,
                 mapped.status,
@@ -2804,6 +3298,15 @@ async fn handle_h2_stream(
         Ok(None) => {}
         Err(error) => {
             if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                capture_early_response(
+                    &ctx.http_capture,
+                    &method,
+                    &request_url,
+                    &headers,
+                    request_body.as_deref(),
+                    response,
+                )
+                .await;
                 send_h2_early(&mut respond, response).await?;
                 return Ok(());
             }
@@ -2811,8 +3314,66 @@ async fn handle_h2_stream(
         }
     }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
-        if request_body.is_none() {
-            let _ = discard_h2_body(&mut recv_body).await;
+        let capture_id = ctx
+            .http_capture
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: None,
+                connection_id: None,
+                method: method.clone(),
+                url: request_url.clone(),
+                request_headers: capture_headers(&headers.fields),
+                policy: None,
+                process: None,
+                client: None,
+            })
+            .await;
+        if let Some(id) = capture_id {
+            if let Some(body) = request_body.as_deref() {
+                let budget = ctx.http_capture.body_budget().await;
+                let stored = body.len().min(budget);
+                ctx.http_capture
+                    .record_request_body(
+                        id,
+                        &body[..stored],
+                        body.len() as u64,
+                        stored < body.len(),
+                    )
+                    .await;
+            } else {
+                capture_discarded_h2_body(&ctx.http_capture, id, &mut recv_body).await?;
+            }
+            let mut response_headers = mapped
+                .headers
+                .iter()
+                .map(|(name, value)| crate::runtime::ControlHttpCaptureHeader {
+                    name: name.clone(),
+                    value: value.clone(),
+                })
+                .collect::<Vec<_>>();
+            if !response_headers
+                .iter()
+                .any(|header| header.name.eq_ignore_ascii_case("content-length"))
+            {
+                response_headers.push(crate::runtime::ControlHttpCaptureHeader {
+                    name: "Content-Length".into(),
+                    value: mapped.body.len().to_string(),
+                });
+            }
+            ctx.http_capture
+                .complete(id, mapped.status, response_headers)
+                .await;
+            let budget = ctx.http_capture.body_budget().await;
+            let stored = mapped.body.len().min(budget);
+            ctx.http_capture
+                .record_response_body(
+                    id,
+                    &mapped.body[..stored],
+                    mapped.body.len() as u64,
+                    stored < mapped.body.len(),
+                )
+                .await;
+        } else if request_body.is_none() {
+            discard_h2_body(&mut recv_body).await?;
         }
         send_h2_mapped(&mut respond, &mapped).await?;
         return Ok(());
@@ -2820,10 +3381,6 @@ async fn handle_h2_stream(
     if let Some(body) = request_body.as_ref() {
         headers.set_content_length(body.len() as u64);
     }
-    let body = match request_body.take() {
-        Some(body) => full_origin_body(body),
-        None => streaming_origin_body(recv_body),
-    };
     let (dest_host, dest_port, path) = parse_absolute_url(&request_url, headers.upgrade_requested)?;
     let mut meta = base_meta(peer, ctx.in_port, &dest_host, dest_port, "HTTPS");
     meta.url = Some(request_url.clone());
@@ -2833,6 +3390,37 @@ async fn handle_h2_stream(
         .and_then(|value| split_host_port(value, dest_port).ok())
         .map(|(host, _)| host);
     let route = ctx.resolve_policy(meta).await;
+    let capture_id = ctx
+        .http_capture
+        .begin(crate::runtime::http_capture::HttpCaptureBegin {
+            capture_session: route.always_capture.clone(),
+            connection_id: None,
+            method: method.clone(),
+            url: request_url.clone(),
+            request_headers: capture_headers(&headers.fields),
+            policy: Some(route.policy.clone()),
+            process: route.process.clone(),
+            client: route.client.clone(),
+        })
+        .await;
+    let captured_request_body = request_body.clone();
+    let body = match request_body.take() {
+        Some(body) => full_origin_body(body),
+        None => {
+            streaming_origin_body(
+                recv_body,
+                capture_id.map(|id| (Arc::clone(&ctx.http_capture), id)),
+            )
+            .await
+        }
+    };
+    if let (Some(id), Some(body)) = (capture_id, captured_request_body.as_deref()) {
+        let budget = ctx.http_capture.body_budget().await;
+        let stored = body.len().min(budget);
+        ctx.http_capture
+            .record_request_body(id, &body[..stored], body.len() as u64, stored < body.len())
+            .await;
+    }
     let skip = ctx
         .http_inspect
         .mitm
@@ -2849,9 +3437,18 @@ async fn handle_h2_stream(
     };
     let request =
         build_hyper_origin_request(&method, &dest_host, dest_port, &path, &headers, body, true)?;
-    let origin_response = origin_pool
+    let origin_response = match origin_pool
         .send(ctx, engine, origin_key, route.resolved_addresses, request)
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(id) = capture_id {
+                ctx.http_capture.fail(id, format_error_chain(&error)).await;
+            }
+            return Err(error);
+        }
+    };
     let (parts, mut origin_body) = origin_response.into_parts();
     let status = parts.status.as_u16();
     let fields = response_fields(&parts.headers);
@@ -2889,6 +3486,16 @@ async fn handle_h2_stream(
         && let Some(body) =
             apply_response_script_optional(Some(ctx), &request_url, &mut response, None).await?
     {
+        if let Some(id) = capture_id {
+            ctx.http_capture
+                .complete(id, response.status, capture_headers(&response.fields))
+                .await;
+            let budget = ctx.http_capture.body_budget().await;
+            let stored = body.len().min(budget);
+            ctx.http_capture
+                .record_response_body(id, &body[..stored], body.len() as u64, stored < body.len())
+                .await;
+        }
         return send_h2_response(&mut respond, response.status, &response.fields, body).await;
     }
 
@@ -2915,26 +3522,53 @@ async fn handle_h2_stream(
                 } else {
                     response.set_content_length(body.len() as u64);
                 }
+                if let Some(id) = capture_id {
+                    ctx.http_capture
+                        .complete(id, response.status, capture_headers(&response.fields))
+                        .await;
+                    let budget = ctx.http_capture.body_budget().await;
+                    let stored = body.len().min(budget);
+                    ctx.http_capture
+                        .record_response_body(
+                            id,
+                            &body[..stored],
+                            body.len() as u64,
+                            stored < body.len(),
+                        )
+                        .await;
+                }
                 send_h2_response(&mut respond, response.status, &response.fields, body).await
             }
             LimitedBody::Overflow(prefix) => {
+                if let Some(id) = capture_id {
+                    ctx.http_capture
+                        .complete(id, response.status, capture_headers(&response.fields))
+                        .await;
+                }
                 send_h2_streaming_response(
                     &mut respond,
                     response.status,
                     &response.fields,
                     prefix,
                     &mut origin_body,
+                    capture_id.map(|id| (Arc::clone(&ctx.http_capture), id)),
                 )
                 .await
             }
         }
     } else {
+        if let Some(id) = capture_id {
+            ctx.http_capture
+                .complete(id, response.status, capture_headers(&response.fields))
+                .await;
+        }
         send_h2_streaming_response(
             &mut respond,
             response.status,
             &response.fields,
             Vec::new(),
             &mut origin_body,
+            capture_id.map(|id| (Arc::clone(&ctx.http_capture), id)),
         )
         .await
     }
@@ -2954,16 +3588,30 @@ fn full_origin_body(body: Vec<u8>) -> OriginRequestBody {
         .boxed_unsync()
 }
 
-fn streaming_origin_body(recv: h2::RecvStream) -> OriginRequestBody {
-    let body = stream::try_unfold(recv, |mut recv| async move {
-        let Some(chunk) = recv.data().await.transpose().map_err(io::Error::other)? else {
-            return Ok(None);
-        };
-        recv.flow_control()
-            .release_capacity(chunk.len())
-            .map_err(io::Error::other)?;
-        Ok::<_, io::Error>(Some((Frame::data(chunk), recv)))
-    });
+async fn streaming_origin_body(
+    recv: h2::RecvStream,
+    capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
+) -> OriginRequestBody {
+    let captured = match capture.as_ref() {
+        Some((store, id)) => store.body_writer(*id, true).await,
+        None => None,
+    };
+    let body = stream::try_unfold(
+        (recv, capture, captured),
+        |(mut recv, capture, mut captured)| async move {
+            let Some(chunk) = recv.data().await.transpose().map_err(io::Error::other)? else {
+                record_captured_request_body(capture, captured).await;
+                return Ok(None);
+            };
+            recv.flow_control()
+                .release_capacity(chunk.len())
+                .map_err(io::Error::other)?;
+            if let Some(captured) = captured.as_mut() {
+                captured.observe(&chunk).await;
+            }
+            Ok::<_, io::Error>(Some((Frame::data(chunk), (recv, capture, captured))))
+        },
+    );
     StreamBody::new(body).boxed_unsync()
 }
 
@@ -3129,6 +3777,25 @@ async fn discard_h2_body(recv: &mut h2::RecvStream) -> Result<()> {
     Ok(())
 }
 
+async fn capture_discarded_h2_body(
+    store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    id: u64,
+    recv: &mut h2::RecvStream,
+) -> Result<()> {
+    let Some(mut captured) = store.body_writer(id, true).await else {
+        return discard_h2_body(recv).await;
+    };
+    while let Some(chunk) = recv.data().await {
+        let chunk = chunk.context("MITM HTTP/2 request body")?;
+        captured.observe(&chunk).await;
+        recv.flow_control()
+            .release_capacity(chunk.len())
+            .context("release MITM HTTP/2 request capacity")?;
+    }
+    captured.finish().await;
+    Ok(())
+}
+
 async fn send_h2_early(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     response: &EarlyHttpResponse,
@@ -3202,22 +3869,36 @@ async fn send_h2_streaming_response(
     fields: &[HeaderField],
     prefix: Vec<u8>,
     body: &mut hyper::body::Incoming,
+    capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
 ) -> Result<()> {
+    let mut captured = match capture.as_ref() {
+        Some((store, id)) => store.body_writer(*id, false).await,
+        None => None,
+    };
     let mut send = start_h2_response(respond, status, fields, false)?;
     if !prefix.is_empty() {
+        if let Some(captured) = captured.as_mut() {
+            captured.observe(&prefix).await;
+        }
         send_h2_bytes(&mut send, Bytes::from(prefix), false).await?;
     }
     while let Some(frame) = body.frame().await {
         let frame = frame.context("MITM origin response body")?;
         if let Some(data) = frame.data_ref() {
+            if let Some(captured) = captured.as_mut() {
+                captured.observe(data).await;
+            }
             send_h2_bytes(&mut send, data.clone(), false).await?;
         } else if let Some(trailers) = frame.trailers_ref() {
             send.send_trailers(trailers.clone())
                 .context("MITM HTTP/2 send trailers")?;
+            record_captured_response_body(capture, captured).await;
             return Ok(());
         }
     }
-    send_h2_bytes(&mut send, Bytes::new(), true).await
+    send_h2_bytes(&mut send, Bytes::new(), true).await?;
+    record_captured_response_body(capture, captured).await;
+    Ok(())
 }
 
 async fn send_h2_bytes(
@@ -3331,6 +4012,15 @@ where
         };
         if let Err(error) = apply_plaintext_rewrites(ctx, &mut request_url, &mut headers) {
             if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                capture_early_response(
+                    &ctx.http_capture,
+                    &method,
+                    &request_url,
+                    &headers,
+                    None,
+                    response,
+                )
+                .await;
                 client.write_all(&response.bytes()).await?;
                 return Ok(());
             }
@@ -3351,19 +4041,50 @@ where
         .await
         {
             Ok(Some(mapped)) => {
+                capture_mock_response(
+                    &ctx.http_capture,
+                    &method,
+                    &request_url,
+                    &headers,
+                    request_body.as_deref(),
+                    &mapped,
+                )
+                .await;
                 client.write_all(&mock_http_bytes(&mapped)).await?;
                 return Ok(());
             }
             Ok(None) => {}
             Err(error) => {
                 if let Some(response) = error.downcast_ref::<EarlyHttpResponse>() {
+                    capture_early_response(
+                        &ctx.http_capture,
+                        &method,
+                        &request_url,
+                        &headers,
+                        request_body.as_deref(),
+                        response,
+                    )
+                    .await;
                     client.write_all(&response.bytes()).await?;
                     return Ok(());
                 }
                 return Err(error);
             }
         }
-        if write_map_local_response(ctx, &mut client, &headers, &request_url).await? {
+        if write_map_local_response(
+            ctx,
+            &mut client,
+            &method,
+            &headers,
+            &request_url,
+            MapLocalRequestBody {
+                original: original_request_body,
+                original_consumed: original_request_body_consumed,
+                rewritten: request_body.as_deref(),
+            },
+        )
+        .await?
+        {
             return Ok(());
         }
         let (dest_host, dest_port, path) =
@@ -3376,6 +4097,20 @@ where
             .and_then(|value| split_host_port(value, dest_port).ok())
             .map(|(host, _)| host);
         let route = ctx.resolve_policy(meta).await;
+        let capture_id = ctx
+            .http_capture
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: route.always_capture.clone(),
+                connection_id: None,
+                method: method.clone(),
+                url: request_url.clone(),
+                request_headers: capture_headers(&headers.fields),
+                policy: Some(route.policy.clone()),
+                process: route.process.clone(),
+                client: route.client.clone(),
+            })
+            .await;
+        let capture = capture_id.map(|id| (Arc::clone(&ctx.http_capture), id));
         let origin_key = InspectOriginKey {
             host: dest_host.clone(),
             port: dest_port,
@@ -3387,8 +4122,8 @@ where
             tls: origin_tls,
             skip_cert_verify: skip,
         };
-        let mut remote = match reusable_origin.take() {
-            Some((existing_key, remote)) if existing_key == origin_key => remote,
+        let remote_result: Result<InspectOriginStream> = match reusable_origin.take() {
+            Some((existing_key, remote)) if existing_key == origin_key => Ok(remote),
             Some((_, mut remote)) => {
                 let _ = remote.shutdown().await;
                 dial_inspect_origin(
@@ -3398,7 +4133,7 @@ where
                     route.resolved_addresses,
                     route.proxy_target,
                 )
-                .await?
+                .await
             }
             None => {
                 dial_inspect_origin(
@@ -3408,23 +4143,44 @@ where
                     route.resolved_addresses,
                     route.proxy_target,
                 )
-                .await?
+                .await
+            }
+        };
+        let mut remote = match remote_result {
+            Ok(remote) => remote,
+            Err(error) => {
+                if let Some(id) = capture_id {
+                    ctx.http_capture.fail(id, format_error_chain(&error)).await;
+                }
+                return Err(error);
             }
         };
         let out = build_origin_request_head(
             &method, &path, &version, &dest_host, dest_port, &headers, true,
         );
-        remote.write_all(out.as_bytes()).await?;
-        write_or_forward_request_body(
+        if let Err(error) = remote.write_all(out.as_bytes()).await {
+            if let Some(id) = capture_id {
+                ctx.http_capture.fail(id, error.to_string()).await;
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = write_or_forward_request_body(
             &mut client,
             &mut remote,
             &headers,
             original_request_body,
             original_request_body_consumed,
             request_body.as_deref(),
+            capture.clone(),
         )
-        .await?;
-        match forward_http_response(
+        .await
+        {
+            if let Some(id) = capture_id {
+                ctx.http_capture.fail(id, format_error_chain(&error)).await;
+            }
+            return Err(error);
+        }
+        let response = forward_http_response(
             &mut remote,
             &mut client,
             &method,
@@ -3434,10 +4190,20 @@ where
                 request_url: Some(request_url.as_str()),
                 ctx: Some(ctx),
                 preserve_origin: true,
+                capture,
             },
         )
-        .await?
-        {
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(id) = capture_id {
+                    ctx.http_capture.fail(id, format_error_chain(&error)).await;
+                }
+                return Err(error);
+            }
+        };
+        match response {
             HttpResponseOutcome::Upgrade => {
                 tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
                 return Ok(());

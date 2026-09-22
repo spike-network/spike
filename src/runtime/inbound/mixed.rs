@@ -118,6 +118,7 @@ async fn handle_connection_inner(
         activity,
         udp_session_idle_timeout,
         http_inspect,
+        http_capture: conn_log.http_capture(),
         process,
     };
 
@@ -128,7 +129,15 @@ async fn handle_connection_inner(
         }
         InboundProtocol::Http => {
             debug!(listener = listener_kind, "inbound: HTTP");
-            http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
+            Box::pin(http::handle_http(
+                client,
+                peer,
+                &first[..n],
+                ctx,
+                engine,
+                conn_log,
+            ))
+            .await
         }
     }
 }

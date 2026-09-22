@@ -13,6 +13,7 @@ pub const CONTROL_GROUP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +132,7 @@ impl ControlApiInfo {
                 ("local_client_config".into(), 1),
                 ("runtime_precondition".into(), 1),
                 ("connection_decision_trace".into(), 1),
+                ("http_capture".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 3),
                 ("module_update_tasks".into(), 1),
@@ -1108,6 +1110,167 @@ pub struct ControlConnection {
 pub struct ControlConnectionHttp {
     pub method: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureSettings {
+    pub enabled: bool,
+    pub capture_bodies: bool,
+    pub auto_mitm: bool,
+    pub time_limit_seconds: u64,
+    pub size_limit_bytes: u64,
+    pub request_limit: usize,
+    pub memory_summary_limit: usize,
+    #[serde(default)]
+    pub memory_filter: ControlHttpCaptureFilter,
+    #[serde(default)]
+    pub capture_filter: ControlHttpCaptureFilter,
+    #[serde(default = "default_capture_mitm_hostnames")]
+    pub auto_mitm_hostnames: Vec<String>,
+    #[serde(default = "default_true")]
+    pub merge_system_processes: bool,
+    #[serde(default = "default_true")]
+    pub merge_application_processes: bool,
+}
+
+impl Default for ControlHttpCaptureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_bodies: true,
+            auto_mitm: true,
+            time_limit_seconds: 10 * 60,
+            size_limit_bytes: 500 * 1024 * 1024,
+            request_limit: 500,
+            memory_summary_limit: 50,
+            memory_filter: ControlHttpCaptureFilter::default(),
+            capture_filter: ControlHttpCaptureFilter::default(),
+            auto_mitm_hostnames: default_capture_mitm_hostnames(),
+            merge_system_processes: true,
+            merge_application_processes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlHttpCaptureFilterMode {
+    #[default]
+    None,
+    Wildcard,
+    Include,
+    Exclude,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureFilter {
+    #[serde(default = "default_true")]
+    pub hide_crash_reporters: bool,
+    #[serde(default)]
+    pub hide_udp: bool,
+    #[serde(default)]
+    pub only_http: bool,
+    #[serde(default)]
+    pub hide_apple: bool,
+    #[serde(default)]
+    pub mode: ControlHttpCaptureFilterMode,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+impl Default for ControlHttpCaptureFilter {
+    fn default() -> Self {
+        Self {
+            hide_crash_reporters: true,
+            hide_udp: false,
+            only_http: false,
+            hide_apple: false,
+            mode: ControlHttpCaptureFilterMode::None,
+            keywords: Vec::new(),
+        }
+    }
+}
+
+fn default_capture_mitm_hostnames() -> Vec<String> {
+    [
+        "-*icloud*",
+        "-*.mzstatic.com",
+        "-*.facebook.com",
+        "-*.instagram.com",
+        "-*.twitter.com",
+        "-*dropbox*",
+        "-*apple*",
+        "-<ip-address>",
+        "*",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureRecord {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<u64>,
+    pub started_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_unix_ms: Option<u64>,
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub request_headers: Vec<ControlHttpCaptureHeader>,
+    pub response_headers: Vec<ControlHttpCaptureHeader>,
+    pub request_body_bytes: u64,
+    pub response_body_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_base64: Option<String>,
+    pub request_body_truncated: bool,
+    pub response_body_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ControlProcessMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ControlClientMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureStatus {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub settings: ControlHttpCaptureSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub captured_requests: usize,
+    pub captured_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpCaptureRecords {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub sequence: u64,
+    pub records: Vec<ControlHttpCaptureRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

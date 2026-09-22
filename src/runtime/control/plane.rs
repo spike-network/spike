@@ -615,7 +615,11 @@ impl ControlPlane {
     }
 
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
-        let (sequence, live, recent) = self.conn_log.snapshot().await;
+        let (sequence, mut live, mut recent) = self.conn_log.snapshot().await;
+        self.conn_log
+            .http_capture()
+            .filter_memory_connections(&mut live, &mut recent)
+            .await;
         crate::runtime::ControlConnections {
             schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
             ok: true,
@@ -623,6 +627,32 @@ impl ControlPlane {
             live,
             recent,
         }
+    }
+
+    pub async fn http_capture_status(&self) -> crate::runtime::ControlHttpCaptureStatus {
+        self.conn_log.http_capture().status().await
+    }
+
+    pub async fn http_capture_records(&self) -> crate::runtime::ControlHttpCaptureRecords {
+        self.conn_log.http_capture().records().await
+    }
+
+    pub async fn http_capture_record(
+        &self,
+        id: u64,
+    ) -> Option<crate::runtime::ControlHttpCaptureRecord> {
+        self.conn_log.http_capture().record(id).await
+    }
+
+    pub async fn configure_http_capture(
+        &self,
+        settings: crate::runtime::ControlHttpCaptureSettings,
+    ) -> Result<crate::runtime::ControlHttpCaptureStatus> {
+        self.conn_log.http_capture().configure(settings).await
+    }
+
+    pub async fn clear_http_capture(&self) -> crate::runtime::ControlHttpCaptureStatus {
+        self.conn_log.http_capture().clear().await
     }
 
     pub fn recent_events(&self, after: u64, limit: usize) -> crate::runtime::ControlEvents {

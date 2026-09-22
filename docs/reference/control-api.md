@@ -37,6 +37,43 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## HTTP capture sessions
+
+`features.http_capture = 1` advertises the process-local HTTP capture pipeline.
+Capture is disabled by default and does not resume after a Core restart. Clients
+control one bounded session through these authenticated routes:
+
+- `GET /spike/http-capture` returns settings, counters, stop reason, and the
+  private temporary storage path.
+- `PUT /spike/http-capture` replaces the complete settings object. Time, payload
+  bytes, and request count are hard session limits; reaching one disables new
+  captures while already accepted requests finish recording within the size
+  budget.
+- `DELETE /spike/http-capture` removes the current records and body files.
+- `GET /spike/http-capture/records` returns only the configured number of recent
+  summaries and never embeds request or response bodies.
+- `GET /spike/http-capture/records/{id}` returns one authorized detail record,
+  loading captured bodies from disk and encoding them as base64.
+
+Each record may contain `capture_session` when a matching rule supplied
+`always-capture=<session-name>`, and `error` when processing terminated without
+an HTTP response. Both are absent for ordinary successful captures.
+
+Capture covers explicit HTTP and decrypted HTTP/1.1 or HTTP/2 traffic. With a
+configured MITM CA, the optional ordered hostname override can temporarily add
+HTTPS hosts without changing the Profile's saved MITM list. A leading `-` denies
+a wildcard before the later positive patterns are considered. Request filters
+support no filter, ordered wildcard, keyword allowlist, and keyword denylist
+modes, plus the crash reporter, UDP, HTTP-only, and Apple visibility switches.
+`always-capture=<session-name>` bypasses the global capture switch and capture
+filter for the matched HTTP request while leaving the global session disabled.
+
+Body bytes stream directly to temporary files rather than accumulating against
+the disk quota in memory. Body files and metadata use the runtime's private cache directory and mode
+`0600` on Unix. Core deletes stale capture data during startup. Capture records
+may contain credentials and personal content; they are deliberately not redacted
+and are available only through the normal authenticated Control API boundary.
+
 ## Local supervisor connections
 
 The local client file contains plaintext authentication and must not be served by

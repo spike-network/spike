@@ -39,6 +39,7 @@ pub(crate) async fn handle_connection(
     let route = match config.policy.as_deref() {
         Some(policy) => ResolvedPolicy {
             policy: policy.to_string(),
+            always_capture: None,
             rule: "PORT-FORWARD".into(),
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(&dns)),

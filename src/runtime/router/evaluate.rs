@@ -1117,6 +1117,7 @@ impl Router {
         let policy = rule_policy(rule)?.to_owned();
         Some(MatchDetail {
             policy,
+            always_capture: compiled.always_capture.clone(),
             rule_index: Some(idx),
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
@@ -1128,6 +1129,7 @@ impl Router {
     fn default_detail(ip: Option<IpAddr>, resolved_addresses: ResolvedAddresses) -> MatchDetail {
         MatchDetail {
             policy: "DIRECT".into(),
+            always_capture: None,
             rule_index: None,
             rule_type: "DEFAULT".into(),
             rule_value: None,

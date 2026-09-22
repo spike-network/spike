@@ -166,6 +166,17 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/connections", get(control_connections))
         .route("/connections/{id}", delete(control_connection_kill))
+        .route(
+            "/http-capture",
+            get(control_http_capture_status)
+                .put(control_http_capture_configure)
+                .delete(control_http_capture_clear),
+        )
+        .route("/http-capture/records", get(control_http_capture_records))
+        .route(
+            "/http-capture/records/{id}",
+            get(control_http_capture_record),
+        )
         .route("/devices", get(control_devices))
         .route(
             "/devices/{mac}",
@@ -1184,6 +1195,48 @@ fn append_prometheus_histogram(
 
 async fn control_connections(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.connections().await)
+}
+
+async fn control_http_capture_status(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.http_capture_status().await)
+}
+
+async fn control_http_capture_records(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.http_capture_records().await)
+}
+
+async fn control_http_capture_record(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<u64>,
+) -> Response {
+    match state.plane.http_capture_record(id).await {
+        Some(record) => control_json(StatusCode::OK, record),
+        None => control_error(StatusCode::NOT_FOUND, "HTTP capture record not found"),
+    }
+}
+
+async fn control_http_capture_configure(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let settings = match serde_json::from_slice::<crate::runtime::ControlHttpCaptureSettings>(&body)
+    {
+        Ok(settings) => settings,
+        Err(_) => {
+            return control_error(
+                StatusCode::BAD_REQUEST,
+                "invalid HTTP capture settings JSON",
+            );
+        }
+    };
+    match state.plane.configure_http_capture(settings).await {
+        Ok(status) => control_json(StatusCode::OK, status),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_http_capture_clear(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.clear_http_capture().await)
 }
 
 async fn control_events(

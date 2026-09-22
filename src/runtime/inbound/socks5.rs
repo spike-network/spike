@@ -89,15 +89,28 @@ where
                 return Ok(());
             }
 
-            let named = ctx
+            let capture_auto_mitm = ctx.http_capture.auto_mitm_enabled_for(&host).await;
+            let mut named = ctx
                 .http_inspect
                 .named_action(&ctx.general, peer.ip(), &host, port);
+            if capture_auto_mitm && matches!(named, InspectAction::None) {
+                named = ctx.http_inspect.automatic_capture_action(&host, port, None);
+            }
             if !matches!(named, InspectAction::None) {
                 info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT MITM");
                 let result = connection
                     .run(async {
                         socks_reply(&mut client, 0x00).await?;
-                        run_inspect_session(&ctx, &engine, client, &[], peer, named, port).await
+                        Box::pin(run_inspect_session(
+                            &ctx,
+                            &engine,
+                            client,
+                            &[],
+                            peer,
+                            named,
+                            port,
+                        ))
+                        .await
                     })
                     .await;
                 let killed = connection.kill_requested();
@@ -114,21 +127,28 @@ where
                 return Ok(());
             }
 
-            if ctx.http_inspect.may_need_peek(&ctx.general, &host, port) {
+            if ctx.http_inspect.may_need_peek(&ctx.general, &host, port)
+                || (capture_auto_mitm && host.parse::<std::net::IpAddr>().is_ok())
+            {
                 let result = connection
                     .run(async {
                         socks_reply(&mut client, 0x00).await?;
                         let hint = peek_inspect_hint(&mut client).await;
-                        let action = ctx.http_inspect.peeked_action(
+                        let mut action = ctx.http_inspect.peeked_action(
                             &ctx.general,
                             peer.ip(),
                             &host,
                             port,
                             &hint,
                         );
+                        if capture_auto_mitm && matches!(action, InspectAction::None) {
+                            action =
+                                ctx.http_inspect
+                                    .automatic_capture_action(&host, port, Some(&hint));
+                        }
                         if !matches!(action, InspectAction::None) {
                             info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT MITM");
-                            return run_inspect_session(
+                            return Box::pin(run_inspect_session(
                                 &ctx,
                                 &engine,
                                 client,
@@ -136,7 +156,7 @@ where
                                 peer,
                                 action,
                                 port,
-                            )
+                            ))
                             .await;
                         }
                         let remote = engine

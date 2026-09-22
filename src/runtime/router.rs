@@ -100,6 +100,8 @@ pub struct RequestMeta {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MatchDetail {
     pub policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always_capture: Option<String>,
     pub rule_index: Option<usize>,
     pub rule_type: String,
     pub rule_value: Option<String>,
@@ -246,6 +248,7 @@ impl Router {
         let policy = self.dynamic_policy(host, ip)?;
         Some(MatchDetail {
             policy,
+            always_capture: None,
             rule_index: None,
             rule_type: "DYNAMIC-POLICY".into(),
             rule_value: None,
@@ -333,6 +336,7 @@ impl Router {
         };
         Some(MatchDetail {
             policy,
+            always_capture: None,
             rule_index: None,
             rule_type: "OUTBOUND-MODE".into(),
             rule_value: Some(state.mode.as_str().into()),

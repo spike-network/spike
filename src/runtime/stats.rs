@@ -976,6 +976,7 @@ pub struct ConnectionLog {
     max_recent: usize,
     events: Option<Arc<RuntimeEventLog>>,
     runtime_metrics: Arc<RuntimeMetrics>,
+    http_capture: Arc<crate::runtime::http_capture::HttpCaptureStore>,
 }
 
 impl ConnectionLog {
@@ -988,14 +989,30 @@ impl ConnectionLog {
         max_recent: usize,
         events: Arc<RuntimeEventLog>,
         runtime_metrics: Arc<RuntimeMetrics>,
+        capture_path: PathBuf,
     ) -> Arc<Self> {
-        Self::new_inner(max_recent, Some(events), runtime_metrics)
+        Self::new_inner_with_capture(max_recent, Some(events), runtime_metrics, capture_path)
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     fn new_inner(
         max_recent: usize,
         events: Option<Arc<RuntimeEventLog>>,
         runtime_metrics: Arc<RuntimeMetrics>,
+    ) -> Arc<Self> {
+        Self::new_inner_with_capture(
+            max_recent,
+            events,
+            runtime_metrics,
+            std::env::temp_dir().join("spike-http-capture-test"),
+        )
+    }
+
+    fn new_inner_with_capture(
+        max_recent: usize,
+        events: Option<Arc<RuntimeEventLog>>,
+        runtime_metrics: Arc<RuntimeMetrics>,
+        capture_path: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -1009,7 +1026,14 @@ impl ConnectionLog {
             max_recent: max_recent.max(16),
             events,
             runtime_metrics,
+            http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+                capture_path,
+            )),
         })
+    }
+
+    pub(crate) fn http_capture(&self) -> Arc<crate::runtime::http_capture::HttpCaptureStore> {
+        Arc::clone(&self.http_capture)
     }
 
     pub(crate) fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {

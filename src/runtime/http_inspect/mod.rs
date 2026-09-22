@@ -170,6 +170,33 @@ impl HttpInspectConfig {
             .is_some_and(|mitm| mitm.should_block_quic(client, host, port))
     }
 
+    pub(crate) fn automatic_capture_action(
+        &self,
+        dest_host: &str,
+        dest_port: u16,
+        hint: Option<&InspectHint>,
+    ) -> InspectAction {
+        if self.mitm.is_none() {
+            return InspectAction::None;
+        }
+        let (host, tls) = match hint {
+            Some(InspectHint::Tls { sni: Some(sni), .. }) => (sni.clone(), true),
+            Some(InspectHint::Http {
+                host: Some(host), ..
+            }) => (host.clone(), false),
+            Some(InspectHint::Unknown { .. })
+            | Some(InspectHint::Tls { sni: None, .. })
+            | Some(InspectHint::Http { host: None, .. }) => return InspectAction::None,
+            None if dest_host.parse::<IpAddr>().is_ok() => return InspectAction::None,
+            None => (dest_host.to_string(), dest_port != 80),
+        };
+        if tls {
+            InspectAction::MitmTls { host }
+        } else {
+            InspectAction::InspectHttp { host }
+        }
+    }
+
     pub(crate) fn should_drop_quic(
         &self,
         client: IpAddr,

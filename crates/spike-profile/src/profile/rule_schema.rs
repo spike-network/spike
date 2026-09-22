@@ -749,6 +749,14 @@ fn validate_parsed_rule(
                 file: file.clone(),
                 section: Some("Rule".into()),
             });
+        } else if key.eq_ignore_ascii_case("always-capture") && value.trim().is_empty() {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: "always-capture requires a non-empty session name".into(),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
         }
     }
 

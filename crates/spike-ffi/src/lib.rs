@@ -4,9 +4,9 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
-    ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest, ControlThroughputTestRequest,
-    DirectoryOverrides, GatewayConfig, LogFormat, OutboundMode, RunOptions, RuntimeControl,
-    RuntimeDirectories, RuntimeLimits, TunDeviceConfig, run_embedded,
+    ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
+    ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LogFormat, OutboundMode,
+    RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -110,6 +110,15 @@ enum RuntimeRequest {
     Profiles,
     Providers,
     Connections,
+    HttpCaptureStatus,
+    HttpCaptureRecords,
+    HttpCaptureRecord {
+        id: u64,
+    },
+    ConfigureHttpCapture {
+        settings: ControlHttpCaptureSettings,
+    },
+    ClearHttpCapture,
     Devices,
     RecentEvents {
         #[serde(default)]
@@ -325,6 +334,29 @@ impl SpikeRuntime {
                     .context("serialize external resources"),
                 RuntimeRequest::Connections => serde_json::to_value(plane.connections().await)
                     .context("serialize runtime connections"),
+                RuntimeRequest::HttpCaptureStatus => {
+                    serde_json::to_value(plane.http_capture_status().await)
+                        .context("serialize HTTP capture status")
+                }
+                RuntimeRequest::HttpCaptureRecords => {
+                    serde_json::to_value(plane.http_capture_records().await)
+                        .context("serialize HTTP capture records")
+                }
+                RuntimeRequest::HttpCaptureRecord { id } => {
+                    let record = plane
+                        .http_capture_record(id)
+                        .await
+                        .context("HTTP capture record not found")?;
+                    serde_json::to_value(record).context("serialize HTTP capture record")
+                }
+                RuntimeRequest::ConfigureHttpCapture { settings } => {
+                    serde_json::to_value(plane.configure_http_capture(settings).await?)
+                        .context("serialize HTTP capture status")
+                }
+                RuntimeRequest::ClearHttpCapture => {
+                    serde_json::to_value(plane.clear_http_capture().await)
+                        .context("serialize cleared HTTP capture status")
+                }
                 RuntimeRequest::Devices => {
                     serde_json::to_value(plane.devices()).context("serialize runtime devices")
                 }

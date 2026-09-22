@@ -37,6 +37,7 @@ use tokio::time::Instant;
 /// Resolve policy with full request context.
 pub(crate) struct ResolvedPolicy {
     pub policy: String,
+    pub always_capture: Option<String>,
     pub rule: String,
     pub pre_matching_reject: bool,
     /// Complete resolution state from rule matching. `Resolved([])` means the
@@ -72,6 +73,7 @@ fn resolved_policy_from_detail(
         resolved_addresses,
         pre_matching_reject: pre_matching,
         policy: detail.policy,
+        always_capture: detail.always_capture,
         proxy_target,
         process,
         client,
@@ -106,6 +108,7 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
     {
         return ResolvedPolicy {
             policy: "DIRECT".into(),
+            always_capture: None,
             rule: "SKIP-PROXY".into(),
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
@@ -274,6 +277,7 @@ pub(crate) struct InboundCtx {
     pub activity: ConnectionActivity,
     pub udp_session_idle_timeout: Duration,
     pub http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    pub http_capture: Arc<crate::runtime::http_capture::HttpCaptureStore>,
     pub process: ProcessMetadata,
 }
 
