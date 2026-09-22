@@ -290,6 +290,7 @@ impl MitmRuntime {
         let mut hostname = None;
         let mut hostname_disabled = None;
         let mut client_source = None;
+        let mut enabled = true;
         let mut skip_server_cert_verify = false;
         let mut h2 = false;
         let mut auto_quic_block = true;
@@ -298,6 +299,7 @@ impl MitmRuntime {
                 continue;
             };
             match key.to_ascii_lowercase().as_str() {
+                "enabled" => enabled = parse_bool(value).unwrap_or(true),
                 "hostname" => hostname = Some(MitmHostList::parse(value)),
                 "hostname-disabled" => hostname_disabled = Some(MitmHostList::parse(value)),
                 "client-source-address" => client_source = Some(ClientSourceList::parse(value)?),
@@ -308,6 +310,9 @@ impl MitmRuntime {
                 "auto-quic-block" => auto_quic_block = parse_bool(value).unwrap_or(true),
                 _ => {}
             }
+        }
+        if !enabled {
+            return Ok(None);
         }
         let hostname = hostname.unwrap_or_default();
         if hostname.is_empty() {
@@ -653,5 +658,16 @@ mod tests {
         assert!(!enabled.should_block_quic(loopback, "blocked.example.test", 8443));
         let disabled = sample_runtime("blocked.example.test", false);
         assert!(!disabled.should_block_quic(loopback, "blocked.example.test", 443));
+    }
+
+    #[test]
+    fn disabled_section_preserves_configuration_without_loading_the_ca() {
+        let profile = crate::profile::parse_str(
+            "[MITM]\nenabled = false\nhostname = *.example.test\nca-p12 = invalid-but-preserved\nca-passphrase = secret\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+
+        assert!(MitmRuntime::from_profile(&profile).unwrap().is_none());
     }
 }
