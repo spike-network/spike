@@ -776,7 +776,11 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         proxy_restricted_to_lan: general.proxy_restricted_to_lan,
         gateway_restricted_to_lan: general.gateway_restricted_to_lan,
         exclude_simple_hostnames: general.exclude_simple_hostnames,
-        skip_proxy: general.skip_proxy.iter().map(skip_pattern_string).collect(),
+        skip_proxy: general
+            .skip_proxy
+            .iter()
+            .map(SkipPattern::to_config_string)
+            .collect(),
         show_error_page: general.show_error_page,
         show_error_page_for_reject: general.show_error_page_for_reject,
         full_header_mode: general.full_header_mode,
@@ -818,7 +822,7 @@ fn host_list_strings(list: &HostList) -> Vec<String> {
     list.entries
         .iter()
         .map(|entry| {
-            let mut value = skip_pattern_string(&entry.pattern);
+            let mut value = entry.pattern.to_config_string();
             if entry.exclude {
                 value.insert(0, '-');
             }
@@ -832,15 +836,6 @@ fn host_list_strings(list: &HostList) -> Vec<String> {
             value
         })
         .collect()
-}
-
-fn skip_pattern_string(pattern: &SkipPattern) -> String {
-    match pattern {
-        SkipPattern::Exact(value) => value.clone(),
-        SkipPattern::DomainSuffix(value) => format!("*.{value}"),
-        SkipPattern::Cidr { addr, prefix } => format!("{addr}/{prefix}"),
-        SkipPattern::Ip(value) => value.to_string(),
-    }
 }
 
 pub(crate) fn redact_profile_text(text: &str) -> String {

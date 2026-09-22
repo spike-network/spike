@@ -265,6 +265,16 @@ impl ControlPlane {
         }
     }
 
+    /// Effective `[General] skip-proxy` entries from the active runtime snapshot.
+    pub fn system_proxy_bypass_domains(&self) -> Vec<String> {
+        self.current()
+            .general
+            .skip_proxy
+            .iter()
+            .map(crate::runtime::general::SkipPattern::to_config_string)
+            .collect()
+    }
+
     /// Active explicit proxy and TCP forwarding listeners for `/status`.
     pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
         let snap = self.state.load();

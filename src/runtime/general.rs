@@ -148,6 +148,16 @@ impl SkipPattern {
                 .unwrap_or(false),
         }
     }
+
+    /// Canonical spelling used when exposing the effective profile back to hosts.
+    pub fn to_config_string(&self) -> String {
+        match self {
+            Self::Exact(value) => value.clone(),
+            Self::DomainSuffix(value) => format!("*.{value}"),
+            Self::Cidr { addr, prefix } => format!("{addr}/{prefix}"),
+            Self::Ip(value) => value.to_string(),
+        }
+    }
 }
 
 fn ip_in_cidr(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
