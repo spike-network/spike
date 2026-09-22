@@ -150,6 +150,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("force-http-engine-hosts", CapabilityStatus::Partial),
     registered("always-raw-tcp-hosts", CapabilityStatus::Partial),
     registered("always-raw-tcp-keywords", CapabilityStatus::Partial),
+    registered("http-rewrite-enabled", CapabilityStatus::Active),
     registered("internet-test-url", CapabilityStatus::Active),
     registered("proxy-test-url", CapabilityStatus::Active),
     registered("test-timeout", CapabilityStatus::Active),
@@ -1194,6 +1195,10 @@ fn general_key_classification(name: &str) -> Classification {
         "force-http-engine-hosts" => classified(
             CapabilityStatus::Partial,
             "forces matching cleartext TCP through the HTTP engine on explicit HTTP, SOCKS, and transparent peek; never decrypts TLS",
+        ),
+        "http-rewrite-enabled" => classified(
+            CapabilityStatus::Active,
+            "enables or disables URL, header, body, and Map Local processing without changing MITM decryption",
         ),
         "bypass-tun" | "tun-excluded-routes" | "tun-included-routes" => classified(
             CapabilityStatus::Partial,

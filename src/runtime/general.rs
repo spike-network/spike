@@ -500,6 +500,9 @@ pub struct GeneralSettings {
     pub use_local_host_item_for_proxy: bool,
     /// When true, keep hop-by-hop headers on absolute-form HTTP forwards.
     pub full_header_mode: bool,
+    /// Global runtime switch for URL/header/body rewrites and Map Local.
+    /// MITM decryption remains independently controlled by `[MITM] enabled`.
+    pub http_rewrite_enabled: bool,
     /// Disable protocol sniffing / force raw TCP for matching hosts (host list).
     pub always_raw_tcp_hosts: HostList,
     /// Substring keywords that force raw TCP (Mac).
@@ -565,6 +568,7 @@ impl Default for GeneralSettings {
             read_etc_hosts: true, // Surge Mac default is true
             use_local_host_item_for_proxy: false,
             full_header_mode: false,
+            http_rewrite_enabled: true,
             always_raw_tcp_hosts: HostList::default(),
             always_raw_tcp_keywords: Vec::new(),
             force_http_engine_hosts: HostList::default(),
@@ -669,6 +673,11 @@ impl GeneralSettings {
                 "show-error-page" => {
                     if let Some(b) = parse_bool(v) {
                         s.show_error_page = b;
+                    }
+                }
+                "http-rewrite-enabled" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.http_rewrite_enabled = b;
                     }
                 }
                 "ipv6" => {

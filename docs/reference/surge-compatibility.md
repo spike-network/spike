@@ -205,6 +205,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | ✅ 生效 | `gateway-restricted-to-lan` | 只控制透明 gateway 在已显式允许 interface、但未传 `--gateway-client-cidr` 时的默认来源：`true`（默认）使用 LAN CIDR，`false` 使用 `0.0.0.0/0`；不再影响显式 HTTP/SOCKS5/mixed listener |
 | 🟡 部分生效 | `full-header-mode` | 只影响明文 absolute-form HTTP 转发；不解密 CONNECT 内的 HTTPS |
 | 🟡 部分生效 | `always-raw-tcp-hosts`, `always-raw-tcp-keywords`, `force-http-engine-hosts` | `always-raw-tcp` 会跳过 MITM/HTTP 引擎（含 SOCKS 与透明 peek）；`force-http-engine-hosts` 会把匹配的明文 HTTP（显式 HTTP、SOCKS、TUN/TPROXY peek）送进 HTTP 引擎，从不解密 TLS |
+| ✅ 生效 | `http-rewrite-enabled` | Spike 扩展；默认 `true`。设为 `false` 时停用 URL/Header/Body Rewrite 与 Map Local，但不改变 `[MITM] enabled` 的独立解密状态 |
 | 🟡 部分生效 | `bypass-tun`, `tun-excluded-routes`, `tun-included-routes` | 由 `capture-plan`/`tproxy-plan`/`doctor --gateway` 规范化和校验；在 `--tun-auto-route` 下成为分族的 IPv4/IPv6 policy rule，在 TPROXY plan 中成为 `inet` nft capture/return rule 与分族 local route/rule；两者均支持按 interface 与同族 client CIDR 限定 gateway，并排除 Spike 有效 UID；同 UID 的其他进程也绕过 capture |
 | ✅ 生效 | `block-quic` | `per-policy`、`all-proxy`、`all`、`always-allow` 会在 Linux TUN/TPROXY 透明 UDP 路径对识别出的 QUIC 流量执行；普通 UDP/STUN 不受影响。显式 HTTP/SOCKS 入站无法观察原始 UDP，因此不参与此项 |
 | ✅ 生效 | `proxy-test-udp` | 接受 `hostname@IPv4`，经每个目标 policy 向该地址的 53/UDP 发起 DNS A 查询；结果与 TCP 延迟、可用性和自动组选择分开记录，并由 Control API/CLI 返回 |

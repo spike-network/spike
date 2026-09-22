@@ -43,10 +43,23 @@ impl HttpInspectConfig {
         cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
         fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
     ) -> Result<Arc<Self>> {
+        let rewrite_enabled = GeneralSettings::from_profile(profile).http_rewrite_enabled;
         let mut config = Self {
-            rewrite: RewriteRules::from_profile(profile)?,
-            body: BodyRewriteRules::from_profile(profile)?,
-            map_local: MapLocalRules::from_profile(profile, base_dir)?,
+            rewrite: if rewrite_enabled {
+                RewriteRules::from_profile(profile)?
+            } else {
+                RewriteRules::default()
+            },
+            body: if rewrite_enabled {
+                BodyRewriteRules::from_profile(profile)?
+            } else {
+                BodyRewriteRules::default()
+            },
+            map_local: if rewrite_enabled {
+                MapLocalRules::from_profile(profile, base_dir)?
+            } else {
+                MapLocalRules::default()
+            },
             mitm: MitmRuntime::from_profile(profile)?,
         };
         config
@@ -262,5 +275,37 @@ mod tests {
             ),
             InspectAction::None
         );
+    }
+
+    #[tokio::test]
+    async fn global_rewrite_switch_disables_rewrites_without_affecting_mitm_control() {
+        let profile = crate::profile::parse_str(
+            "[General]\nhttp-rewrite-enabled = false\n\
+             [URL Rewrite]\n^http://a.example/ http://b.example/ 302\n\
+             [Header Rewrite]\n^http://a.example/ header-add X-Spike enabled\n\
+             [Body Rewrite]\nhttp-response ^http://a.example/ before after\n\
+             [Map Local]\n^http://a.example/ data-type=text data=mocked\n\
+             [MITM]\nenabled = false\n\
+             [Rule]\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = HttpInspectConfig::from_profile(
+            &profile,
+            Path::new("."),
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions::default(),
+            &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(config.rewrite.url.is_empty());
+        assert!(config.rewrite.headers.is_empty());
+        assert!(config.body.is_empty());
+        assert!(config.map_local.is_empty());
+        assert!(config.mitm.is_none());
     }
 }

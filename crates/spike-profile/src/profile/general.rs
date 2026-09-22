@@ -151,6 +151,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         kind: GeneralValueKind::String,
         platform: GeneralPlatform::Mac,
     },
+    GeneralKeySpec {
+        name: "http-rewrite-enabled",
+        kind: GeneralValueKind::Bool,
+        platform: GeneralPlatform::All,
+    },
     // --- Testing ---
     GeneralKeySpec {
         name: "internet-test-url",
