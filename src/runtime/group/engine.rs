@@ -5291,7 +5291,7 @@ impl PolicyEngine {
                 Ok(rtt)
             }
             Err(e) => {
-                warn!(group = %group.name, %member, error = %e, "probe failed");
+                debug!(group = %group.name, %member, error = %e, "probe failed");
                 Err(e)
             }
         }
