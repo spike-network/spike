@@ -429,6 +429,52 @@ impl ControlPlane {
         self.throughput_tests.cancel(id)
     }
 
+    pub(super) fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
+        self.state.load().router.temporary_rules()
+    }
+
+    pub(super) async fn change_temporary_rules(
+        &self,
+        change: TemporaryRuleChange,
+    ) -> Result<Vec<crate::runtime::router::TemporaryRuleEntry>> {
+        let _guard = self.reload_lock.lock().await;
+        let snapshot = self.state.load_full();
+        let mut entries = snapshot.router.temporary_rules();
+        let mut last_id = snapshot.router.last_temporary_rule_id();
+        match change {
+            TemporaryRuleChange::Add(rule) => {
+                ensure!(last_id < u64::MAX, "temporary rule ID space exhausted");
+                last_id += 1;
+                entries.push(crate::runtime::router::TemporaryRuleEntry { id: last_id, rule });
+            }
+            TemporaryRuleChange::Replace(id, rule) => {
+                let entry = entries
+                    .iter_mut()
+                    .find(|entry| entry.id == id)
+                    .context("temporary rule not found")?;
+                entry.rule = rule;
+            }
+            TemporaryRuleChange::Remove(id) => {
+                let before = entries.len();
+                entries.retain(|entry| entry.id != id);
+                ensure!(entries.len() != before, "temporary rule not found");
+            }
+            TemporaryRuleChange::Clear => entries.clear(),
+        }
+        for entry in &entries {
+            ensure!(
+                !entry.rule.is_empty()
+                    && entry.rule.len() <= 4096
+                    && !entry.rule.contains(['\n', '\r']),
+                "temporary rule must be a single line of at most 4096 bytes"
+            );
+        }
+        snapshot
+            .router
+            .replace_temporary_rules(entries.clone(), last_id, &snapshot.profile)?;
+        Ok(entries)
+    }
+
     pub async fn explain_route(
         &self,
         request: crate::runtime::ControlRouteExplainRequest,
@@ -487,12 +533,17 @@ impl ControlPlane {
             .explain_policy(&detail.policy, &host, &protocol)
             .await;
         let matched_rule = crate::runtime::ControlMatchedRule {
-            id: detail.rule_index.map_or_else(
-                || "DEFAULT".into(),
-                |index| format!("{}#{index}", detail.rule_type),
-            ),
+            id: if let Some(id) = detail.temporary_rule_id {
+                format!("{}#{id}", detail.rule_type)
+            } else {
+                detail.rule_index.map_or_else(
+                    || "DEFAULT".into(),
+                    |index| format!("{}#{index}", detail.rule_type),
+                )
+            },
             kind: detail.rule_type,
             index: detail.rule_index,
+            temporary_rule_id: detail.temporary_rule_id,
             value: detail.rule_value,
             resolved_ip: detail.resolved_ip.and_then(|ip| ip.parse().ok()),
         };
@@ -2300,6 +2351,12 @@ impl ControlPlane {
                 );
             }
             fake_activation.commit();
+            if let Err(error) = snap
+                .router
+                .inherit_temporary_rules(&current.router, &snap.profile)
+            {
+                warn!(%error, "discarding temporary rules incompatible with reloaded profile");
+            }
             let previous = self.state.swap(snap);
             self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));

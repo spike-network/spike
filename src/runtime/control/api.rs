@@ -231,6 +231,16 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
+        .route(
+            "/rules/temp",
+            get(control_temporary_rules)
+                .post(control_temporary_rule_add)
+                .delete(control_temporary_rules_clear),
+        )
+        .route(
+            "/rules/temp/{id}",
+            put(control_temporary_rule_replace).delete(control_temporary_rule_remove),
+        )
         .route("/scripts", get(control_scripts))
         .route("/scripts/evaluate", post(control_script_evaluate))
         .route("/scripts/cron/evaluate", post(control_script_cron_evaluate))
@@ -2436,6 +2446,93 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
     };
     match state.plane.explain_route(request).await {
         Ok(explanation) => control_json(StatusCode::OK, explanation),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
+}
+
+async fn control_temporary_rules(State(state): State<ControlApiState>) -> Response {
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({"schema_version": 1, "ok": true, "rules": state.plane.temporary_rules()}),
+    )
+}
+
+fn temporary_rule_from_body(body: &[u8]) -> std::result::Result<String, String> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| "invalid temporary rule JSON")?;
+    value
+        .get("rule")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "temporary rule JSON requires a rule string".into())
+}
+
+async fn control_temporary_rule_add(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let rule = match temporary_rule_from_body(&body) {
+        Ok(rule) => rule,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    match state
+        .plane
+        .change_temporary_rules(TemporaryRuleChange::Add(rule))
+        .await
+    {
+        Ok(rules) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"schema_version": 1, "ok": true, "rules": rules}),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
+}
+
+async fn control_temporary_rule_replace(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<u64>,
+    body: Bytes,
+) -> Response {
+    let rule = match temporary_rule_from_body(&body) {
+        Ok(rule) => rule,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    match state
+        .plane
+        .change_temporary_rules(TemporaryRuleChange::Replace(id, rule))
+        .await
+    {
+        Ok(rules) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"schema_version": 1, "ok": true, "rules": rules}),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
+}
+
+async fn control_temporary_rule_remove(
+    State(state): State<ControlApiState>,
+    AxumPath(id): AxumPath<u64>,
+) -> Response {
+    match state
+        .plane
+        .change_temporary_rules(TemporaryRuleChange::Remove(id))
+        .await
+    {
+        Ok(rules) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"schema_version": 1, "ok": true, "rules": rules}),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
+}
+
+async fn control_temporary_rules_clear(State(state): State<ControlApiState>) -> Response {
+    match state
+        .plane
+        .change_temporary_rules(TemporaryRuleChange::Clear)
+        .await
+    {
+        Ok(rules) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"schema_version": 1, "ok": true, "rules": rules}),
+        ),
         Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
     }
 }

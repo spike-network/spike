@@ -4,7 +4,7 @@ use super::compiled::{
     CompiledMatchRule, MatchCond, MatchRule, rule_depends_on_destination_ip, rule_policy,
     rule_type_name,
 };
-use super::{MatchDetail, OutboundMode, RequestMeta, Router};
+use super::{MatchDetail, OutboundMode, RequestMeta, Router, TemporaryRuleState};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::network::NetworkExpression;
@@ -678,6 +678,11 @@ impl Router {
         if self.outbound_mode().0 != OutboundMode::Rule {
             return None;
         }
+        if let Some((temporary, rules)) = self.temporary_matcher()
+            && let Some(detail) = temporary.match_pre_matching(meta, geoip)
+        {
+            return Some(Self::temporary_detail(detail, &rules));
+        }
         let host = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host.parse().ok());
         let resolved_addresses = ip.map_or_else(
@@ -726,6 +731,15 @@ impl Router {
         };
         if let Some(detail) = self.outbound_override(meta.ip, resolved_addresses.clone()) {
             return detail;
+        }
+        if let Some((temporary, rules)) = self.temporary_matcher() {
+            let mut candidate = meta.clone();
+            let detail = Box::pin(temporary.match_detail_async(&mut candidate, dns, geoip)).await;
+            *meta = candidate;
+            if detail.rule_index.is_some() {
+                return Self::temporary_detail(detail, &rules);
+            }
+            resolved_addresses = detail.resolved_addresses;
         }
         if let Some(detail) = self.dynamic_override(&host_cmp, meta.ip, resolved_addresses.clone())
         {
@@ -1018,6 +1032,16 @@ impl Router {
         if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
             return detail;
         }
+        if let Some((temporary, rules)) = self.temporary_matcher() {
+            let detail = temporary.match_meta_with_resolved_addresses(
+                meta,
+                geoip,
+                resolved_addresses.clone(),
+            );
+            if detail.rule_index.is_some() {
+                return Self::temporary_detail(detail, &rules);
+            }
+        }
         if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
             return detail;
         }
@@ -1052,6 +1076,12 @@ impl Router {
         };
         if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
             return detail;
+        }
+        if let Some((temporary, rules)) = self.temporary_matcher() {
+            let detail = temporary.match_detail(meta, geoip);
+            if detail.rule_index.is_some() {
+                return Self::temporary_detail(detail, &rules);
+            }
         }
         if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
             return detail;
@@ -1119,6 +1149,7 @@ impl Router {
             policy,
             always_capture: compiled.always_capture.clone(),
             rule_index: Some(idx),
+            temporary_rule_id: None,
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
             resolved_ip: ctx.ip.map(|i| i.to_string()),
@@ -1131,11 +1162,28 @@ impl Router {
             policy: "DIRECT".into(),
             always_capture: None,
             rule_index: None,
+            temporary_rule_id: None,
             rule_type: "DEFAULT".into(),
             rule_value: None,
             resolved_ip: ip.map(|i| i.to_string()),
             resolved_addresses,
         }
+    }
+
+    fn temporary_detail(mut detail: MatchDetail, rules: &TemporaryRuleState) -> MatchDetail {
+        detail.temporary_rule_id = detail
+            .rule_index
+            .and_then(|index| rules.entries.get(index).map(|entry| entry.id));
+        detail.rule_type = format!("TEMP-{}", detail.rule_type);
+        if let Some(first) = detail
+            .resolved_addresses
+            .addresses()
+            .and_then(|addresses| addresses.first())
+            .copied()
+        {
+            detail.resolved_addresses = ResolvedAddresses::resolved([first]);
+        }
+        detail
     }
 
     pub(super) fn retain_compatible_addresses(

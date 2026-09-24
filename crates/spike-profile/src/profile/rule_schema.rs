@@ -439,6 +439,32 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
     })
 }
 
+/// Validate one runtime-supplied rule against the active policy inventory.
+pub fn validate_rule_line(raw: &str, policies: &BTreeSet<String>) -> Result<ParsedRule, String> {
+    let rule = parse_rule_line(raw)?;
+    let mut diagnostics = Vec::new();
+    validate_parsed_rule(
+        &rule,
+        0,
+        &None,
+        policies,
+        true,
+        true,
+        true,
+        &mut diagnostics,
+    );
+    let errors = diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.message)
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(rule)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
     policies.iter().any(|p| p.eq_ignore_ascii_case(name))
 }

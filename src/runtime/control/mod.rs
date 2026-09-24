@@ -312,6 +312,13 @@ pub struct ControlPlane {
     managed_notify: tokio::sync::Notify,
 }
 
+pub(super) enum TemporaryRuleChange {
+    Add(String),
+    Replace(u64, String),
+    Remove(u64),
+    Clear,
+}
+
 fn control_wireguard_status(
     status: crate::runtime::outbound::wireguard::WireGuardRuntimeStatus,
 ) -> crate::runtime::ControlWireGuardStatus {

@@ -8,11 +8,13 @@ mod evaluate;
 mod resources;
 
 use crate::profile::Profile;
+use crate::profile::{ExpandedRule, validate_rule_line};
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::provider::refresh::ProviderRefreshProgress;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
-use compiled::CompiledRules;
+use arc_swap::ArcSwap;
+use compiled::{CompiledRules, MatchRule};
 #[cfg(test)]
 use evaluate::MatchCtx;
 pub(crate) use evaluate::classify_udp_protocol;
@@ -33,6 +35,20 @@ pub struct Router {
     script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
+    temporary_rules: Arc<ArcSwap<TemporaryRuleState>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct TemporaryRuleEntry {
+    pub id: u64,
+    pub rule: String,
+}
+
+#[derive(Debug, Default)]
+struct TemporaryRuleState {
+    entries: Vec<TemporaryRuleEntry>,
+    next_id: u64,
+    matcher: Option<Arc<Router>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,6 +119,8 @@ pub struct MatchDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub always_capture: Option<String>,
     pub rule_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temporary_rule_id: Option<u64>,
     pub rule_type: String,
     pub rule_value: Option<String>,
     pub resolved_ip: Option<String>,
@@ -174,7 +192,86 @@ impl Router {
             script_runtime: Arc::new(RwLock::new(None)),
             outbound: Arc::new(RwLock::new(OutboundState::default())),
             dynamic_routes: Arc::new(RwLock::new(BTreeMap::new())),
+            temporary_rules: Arc::new(ArcSwap::from_pointee(TemporaryRuleState::default())),
         }
+    }
+
+    pub(crate) fn temporary_rules(&self) -> Vec<TemporaryRuleEntry> {
+        self.temporary_rules.load().entries.clone()
+    }
+
+    pub(crate) fn inherit_temporary_rules(
+        &self,
+        previous: &Router,
+        profile: &Profile,
+    ) -> Result<()> {
+        let previous = previous.temporary_rules.load();
+        self.replace_temporary_rules(previous.entries.clone(), previous.next_id, profile)
+    }
+
+    pub(crate) fn replace_temporary_rules(
+        &self,
+        entries: Vec<TemporaryRuleEntry>,
+        next_id: u64,
+        profile: &Profile,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            entries.len() <= 256,
+            "at most 256 temporary rules are supported"
+        );
+        let policies = profile.all_policy_names();
+        let expanded = entries
+            .iter()
+            .map(|entry| {
+                let parsed = validate_rule_line(&entry.rule, &policies)
+                    .map_err(|error| anyhow::anyhow!("temporary rule {}: {error}", entry.id))?;
+                anyhow::ensure!(
+                    !matches!(
+                        parsed.rtype.to_ascii_uppercase().as_str(),
+                        "DOMAIN-SET" | "RULE-SET"
+                    ),
+                    "temporary set-reference rules are not supported"
+                );
+                Ok(ExpandedRule {
+                    rule: parsed,
+                    origin: format!("temporary rule {}", entry.id),
+                    line: None,
+                    file: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let matcher = if expanded.is_empty() {
+            None
+        } else {
+            let compiled =
+                CompiledRules::from_expanded_rules(expanded, self.compiled.scripts.clone());
+            anyhow::ensure!(
+                compiled
+                    .rules
+                    .iter()
+                    .all(|rule| !matches!(rule.matcher, MatchRule::Skip)),
+                "temporary rule could not be compiled into a matcher"
+            );
+            let mut router = Router::from_compiled(compiled);
+            router.script_runtime = Arc::clone(&self.script_runtime);
+            Some(Arc::new(router))
+        };
+        self.temporary_rules.store(Arc::new(TemporaryRuleState {
+            entries,
+            next_id,
+            matcher,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn last_temporary_rule_id(&self) -> u64 {
+        self.temporary_rules.load().next_id
+    }
+
+    fn temporary_matcher(&self) -> Option<(Arc<Router>, Arc<TemporaryRuleState>)> {
+        let state = self.temporary_rules.load_full();
+        let matcher = state.matcher.as_ref().cloned()?;
+        Some((matcher, state))
     }
 
     pub fn rule_count(&self) -> usize {
@@ -250,6 +347,7 @@ impl Router {
             policy,
             always_capture: None,
             rule_index: None,
+            temporary_rule_id: None,
             rule_type: "DYNAMIC-POLICY".into(),
             rule_value: None,
             resolved_ip: ip.map(|address| address.to_string()),
@@ -338,6 +436,7 @@ impl Router {
             policy,
             always_capture: None,
             rule_index: None,
+            temporary_rule_id: None,
             rule_type: "OUTBOUND-MODE".into(),
             rule_value: Some(state.mode.as_str().into()),
             resolved_ip: ip.map(|address| address.to_string()),

@@ -3,6 +3,76 @@ use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 
+#[tokio::test]
+async fn temporary_rules_precede_profile_rules_and_survive_router_replacement() {
+    let profile = parse_str(
+        "[Rule]\nDOMAIN,example.test,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let first = Router::from_profile(&profile, PathBuf::from("."));
+    let request = RequestMeta {
+        host: "example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+    assert_eq!(first.match_detail(&request, None).policy, "REJECT");
+    first
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 1,
+                rule: "DOMAIN,example.test,DIRECT".into(),
+            }],
+            1,
+            &profile,
+        )
+        .unwrap();
+    let detail = first.match_detail(&request, None);
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_type, "TEMP-DOMAIN");
+    let mut async_request = request.clone();
+    let detail = first
+        .match_detail_async(&mut async_request, None, None)
+        .await;
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_type, "TEMP-DOMAIN");
+
+    let second = Router::from_profile(&profile, PathBuf::from("."));
+    second.inherit_temporary_rules(&first, &profile).unwrap();
+    assert_eq!(second.match_detail(&request, None).policy, "DIRECT");
+    assert_eq!(second.temporary_rules()[0].id, 1);
+    second.replace_temporary_rules(vec![], 1, &profile).unwrap();
+    assert_eq!(second.match_detail(&request, None).policy, "REJECT");
+    assert_eq!(first.match_detail(&request, None).policy, "DIRECT");
+}
+
+#[test]
+fn temporary_rules_reject_undefined_policies_and_unexpanded_sets() {
+    let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    for rule in [
+        "DOMAIN,example.test,Missing",
+        "RULE-SET,missing.list,DIRECT",
+        "DOMAIN-SET,missing.list,DIRECT",
+        "URL-REGEX,(,DIRECT",
+    ] {
+        assert!(
+            router
+                .replace_temporary_rules(
+                    vec![TemporaryRuleEntry {
+                        id: 1,
+                        rule: rule.into(),
+                    }],
+                    1,
+                    &profile,
+                )
+                .is_err(),
+            "{rule}"
+        );
+    }
+    assert!(router.temporary_rules().is_empty());
+}
+
 #[test]
 fn compilation_preserves_expanded_indices_without_runtime_services() {
     use crate::profile::{ExpandedRule, parse_rule_line};

@@ -1508,6 +1508,8 @@ pub struct ControlMatchedRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_rule_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_ip: Option<IpAddr>,

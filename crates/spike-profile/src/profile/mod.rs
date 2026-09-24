@@ -53,7 +53,8 @@ pub use proxy_schema::{
 pub use rule_schema::validate_expanded_pre_matching_rule;
 pub use rule_schema::{
     FLAG_MODIFIERS, ParsedRule, RULE_TYPES, RuleArity, RuleTypeSchema, collect_rules,
-    lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rules,
+    lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rule_line,
+    validate_rules,
 };
 pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
