@@ -18,7 +18,7 @@ pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
             _ = tokio::time::sleep(managed.interval.saturating_add(jitter)) => {}
             _ = plane.managed_notify.notified() => continue,
         }
-        if let Err(error) = plane.refresh_managed_profile().await {
+        if let Err(error) = plane.refresh_managed_profile(false).await {
             tracing::warn!(error = %error, "managed profile refresh failed");
         }
     }

@@ -190,6 +190,34 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
 }
 
 #[test]
+fn managed_profile_update_uses_authenticated_control_request() {
+    let api = MockApi::start(vec![r#"{"updated":true,"revision":4}"#.into()]);
+    let output = run(&[
+        "managed-profile",
+        "update",
+        "--url",
+        &api.url,
+        "--bearer",
+        "secret",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "managed profile updated (revision 4)"
+    );
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/managed-profile/update HTTP/1.1"));
+    assert!(
+        request.contains("authorization: Bearer secret")
+            || request.contains("Authorization: Bearer secret")
+    );
+}
+
+#[test]
 fn resource_update_can_return_a_valid_running_task_without_waiting() {
     let api = MockApi::start(vec![
         r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"running","provider_id":"source-a","started_at_unix_ms":1}"#.into(),

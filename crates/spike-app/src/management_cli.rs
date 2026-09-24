@@ -46,6 +46,26 @@ pub(super) enum ProfileCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub(super) enum ManagedProfileCmd {
+    /// Force an update of the active managed profile
+    Update(QueryArgs),
+}
+
+pub(super) fn run_managed_profile(
+    command: ManagedProfileCmd,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
+    match command {
+        ManagedProfileCmd::Update(query) => run_value(
+            query,
+            runtime_dir,
+            |client| client.post_json("managed-profile/update"),
+            |value| format!("managed profile updated (revision {})", value["revision"]),
+        ),
+    }
+}
+
+#[derive(Subcommand, Debug)]
 pub(super) enum ModuleCmd {
     /// List available and enabled modules
     List(QueryArgs),

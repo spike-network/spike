@@ -663,10 +663,10 @@ fn component_readiness_check(
 }
 
 impl ControlPlane {
-    pub(crate) async fn refresh_managed_profile(&self) -> Result<()> {
+    pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
         let snap = self.state.load_full();
         let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
-            return Ok(());
+            return Ok(false);
         };
         let source_revision = snap.revision;
         let dest = snap.profile_path.clone();
@@ -687,15 +687,17 @@ impl ControlPlane {
             managed.interval,
             &crate::runtime::provider::remote_cache::RemoteCacheOptions {
                 cache_writes: true,
-                allow_stale_on_error: !managed.strict,
+                force_refresh: force,
+                allow_stale_on_error: !force && !managed.strict,
                 ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
             },
             &fetch_policy,
         )
         .await?;
         if !crate::profile::ManagedConfig::validate_downloaded_text(&text)? {
+            ensure!(!force, "managed profile download lost #!MANAGED-CONFIG");
             tracing::warn!("managed profile download lost #!MANAGED-CONFIG; ignoring update");
-            return Ok(());
+            return Ok(false);
         }
 
         let _reload_guard = self.reload_lock.lock().await;
@@ -755,7 +757,7 @@ impl ControlPlane {
         self.provider_refresh_notify.notify_one();
         self.events.publish("runtime.reloaded", &reload);
         self.managed_notify.notify_one();
-        Ok(())
+        Ok(true)
     }
 }
 

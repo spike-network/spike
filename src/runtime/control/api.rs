@@ -218,6 +218,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/profiles/current", get(control_profiles_current))
         .route("/profiles/check", post(control_profiles_check))
         .route("/profiles/switch", post(control_profiles_switch))
+        .route(
+            "/managed-profile/update",
+            post(control_managed_profile_update),
+        )
         .route("/reload/preview", post(control_reload_preview))
         .route("/select", post(control_select).delete(control_clear_select))
         .route("/logs", get(control_logs))
@@ -1663,6 +1667,22 @@ async fn control_profiles_switch(State(state): State<ControlApiState>, body: Byt
     }
 }
 
+async fn control_managed_profile_update(State(state): State<ControlApiState>) -> Response {
+    let result = state.plane.refresh_managed_profile(true).await;
+    managed_profile_update_response(result, state.plane.current().revision)
+}
+
+fn managed_profile_update_response(result: Result<bool>, revision: u64) -> Response {
+    match result {
+        Ok(true) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"updated": true, "revision": revision}),
+        ),
+        Ok(false) => control_error(StatusCode::BAD_REQUEST, "active profile is not managed"),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
 async fn control_dns_cache(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.surge_dns_cache().await)
 }
@@ -2607,6 +2627,22 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_profile_update_reports_updated_not_configured_and_failure() {
+        assert_eq!(
+            managed_profile_update_response(Ok(true), 4).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            managed_profile_update_response(Ok(false), 4).status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            managed_profile_update_response(Err(anyhow::anyhow!("download failed")), 4).status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     #[test]
     fn event_cursor_header_keeps_namespace_and_sequence_together() {
         let mut query = ControlEventQuery::parse(Some("after=99&namespace=old"));

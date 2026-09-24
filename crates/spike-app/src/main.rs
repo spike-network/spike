@@ -333,6 +333,11 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::ProfileCmd,
     },
+    /// Force an update of the active managed profile
+    ManagedProfile {
+        #[command(subcommand)]
+        command: management_cli::ManagedProfileCmd,
+    },
     /// List or toggle active modules
     Module {
         #[command(subcommand)]
@@ -1800,6 +1805,9 @@ fn run() -> Result<ExitCode> {
         Commands::Throughput { command } => run_throughput_command(command, &directories),
         Commands::Profile { command } => {
             management_cli::run_profile(command, &directories.runtime_dir)
+        }
+        Commands::ManagedProfile { command } => {
+            management_cli::run_managed_profile(command, &directories.runtime_dir)
         }
         Commands::Module { command } => {
             management_cli::run_module(command, &directories.runtime_dir)
