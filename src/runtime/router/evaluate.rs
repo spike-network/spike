@@ -1063,7 +1063,7 @@ impl Router {
         self.retain_compatible_addresses(meta, geoip, &host_cmp, 0, detail, resolved_addresses)
     }
 
-    pub(super) fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
+    pub(crate) fn match_detail(&self, meta: &RequestMeta, geoip: Option<&GeoDb>) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
         let resolved_addresses = if meta.dns_failed {

@@ -1660,6 +1660,32 @@ pub struct ControlRuleUsage {
     pub rules: Vec<ControlRuleUsageEntry>,
 }
 
+/// A bounded benchmark of the active rule matcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleMatchingBenchmarkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub port: u16,
+    pub iterations: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleMatchingBenchmark {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub port: u16,
+    pub requested_iterations: u32,
+    pub iterations: u32,
+    pub elapsed_ns: u64,
+    pub average_ns: u64,
+    pub minimum_ns: u64,
+    pub maximum_ns: u64,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlVirtualIpLookupRequest {
     pub query: String,

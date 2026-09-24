@@ -338,6 +338,11 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::ManagedProfileCmd,
     },
+    /// Run bounded runtime benchmarks
+    Benchmark {
+        #[command(subcommand)]
+        command: management_cli::BenchmarkCmd,
+    },
     /// List or toggle active modules
     Module {
         #[command(subcommand)]
@@ -1808,6 +1813,9 @@ fn run() -> Result<ExitCode> {
         }
         Commands::ManagedProfile { command } => {
             management_cli::run_managed_profile(command, &directories.runtime_dir)
+        }
+        Commands::Benchmark { command } => {
+            management_cli::run_benchmark(command, &directories.runtime_dir)
         }
         Commands::Module { command } => {
             management_cli::run_module(command, &directories.runtime_dir)

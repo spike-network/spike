@@ -6,8 +6,8 @@ use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
     ControlApiInfo, ControlHttpProbeRequest, ControlLogs, ControlModuleUpdateRequest,
     ControlModuleUpdateStatus, ControlModuleUpdateTask, ControlModuleUpdateTasks,
-    ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus, ControlStatus,
-    ControlTrafficOverview,
+    ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus,
+    ControlRuleMatchingBenchmarkRequest, ControlStatus, ControlTrafficOverview,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -49,6 +49,62 @@ pub(super) enum ProfileCmd {
 pub(super) enum ManagedProfileCmd {
     /// Force an update of the active managed profile
     Update(QueryArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum BenchmarkCmd {
+    /// Measure bounded matching latency for the active rules (including scripts)
+    RuleMatching {
+        /// Use a fixed hostname instead of random hostnames
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long, default_value_t = 1_000)]
+        iterations: u32,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+}
+
+pub(super) fn run_benchmark(command: BenchmarkCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    match command {
+        BenchmarkCmd::RuleMatching {
+            host,
+            port,
+            iterations,
+            query,
+        } => run_value(
+            query,
+            runtime_dir,
+            |client| {
+                client.post_json_body(
+                    "benchmarks/rule-matching",
+                    &ControlRuleMatchingBenchmarkRequest {
+                        host,
+                        port,
+                        iterations,
+                    },
+                )
+            },
+            |value| {
+                let count = value["iterations"].as_u64().unwrap_or(0);
+                let requested = value["requested_iterations"].as_u64().unwrap_or(0);
+                let target = value["host"].as_str().unwrap_or("random hosts");
+                format!(
+                    "rule matching ({target}): {count}/{requested} samples, average {} ns, min {} ns, max {} ns{}",
+                    value["average_ns"],
+                    value["minimum_ns"],
+                    value["maximum_ns"],
+                    if value["truncated"].as_bool().unwrap_or(false) {
+                        " (time limit reached)"
+                    } else {
+                        ""
+                    }
+                )
+            },
+        ),
+    }
 }
 
 pub(super) fn run_managed_profile(

@@ -218,6 +218,49 @@ fn managed_profile_update_uses_authenticated_control_request() {
 }
 
 #[test]
+fn rule_matching_benchmark_sends_bounded_request() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
+    ]);
+    let output = run(&[
+        "benchmark",
+        "rule-matching",
+        "--host",
+        "example.test",
+        "--iterations",
+        "20",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("20/20 samples"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/benchmarks/rule-matching HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["host"], "example.test");
+    assert_eq!(body["port"], 443);
+    assert_eq!(body["iterations"], 20);
+}
+
+#[test]
+fn rule_matching_benchmark_defaults_to_random_hosts() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"port":443,"requested_iterations":1000,"iterations":1000,"elapsed_ns":100000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
+    ]);
+    let output = run(&["benchmark", "rule-matching", "--url", &api.url]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("random hosts"));
+    let request = api.finish().remove(0);
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body.get("host").is_none());
+    assert_eq!(body["iterations"], 1000);
+}
+
+#[test]
 fn resource_update_can_return_a_valid_running_task_without_waiting() {
     let api = MockApi::start(vec![
         r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"running","provider_id":"source-a","started_at_unix_ms":1}"#.into(),

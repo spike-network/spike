@@ -241,6 +241,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/rules/explain", post(control_route_explain))
         .route("/rules/usage", get(control_rule_usage))
         .route(
+            "/benchmarks/rule-matching",
+            post(control_rule_matching_benchmark),
+        )
+        .route(
             "/rules/temp",
             get(control_temporary_rules)
                 .post(control_temporary_rule_add)
@@ -2500,6 +2504,109 @@ async fn control_rule_match(
     control_json(StatusCode::OK, detail)
 }
 
+static RULE_BENCHMARK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn control_rule_matching_benchmark(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request = match serde_json::from_slice::<
+        spike_control_types::ControlRuleMatchingBenchmarkRequest,
+    >(&body)
+    {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid rule benchmark JSON"),
+    };
+    if request.host.as_deref().is_some_and(|host| {
+        let host = host.trim();
+        host.is_empty() || host.len() > 253 || host.contains(char::is_whitespace)
+    }) {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "host must be a nonempty hostname or IP",
+        );
+    }
+    if request.port == 0 || !(1..=10_000).contains(&request.iterations) {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "port must be nonzero and iterations must be 1..10000",
+        );
+    }
+    let Ok(permit) = RULE_BENCHMARK_GATE.try_acquire() else {
+        return control_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rule benchmark already running",
+        );
+    };
+    let snap = state.plane.current();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run_rule_matching_benchmark(&snap.router, Some(&snap.geoip), snap.revision, request)
+    })
+    .await
+    {
+        Ok(result) => control_json(StatusCode::OK, result),
+        Err(error) => control_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("rule benchmark failed: {error}"),
+        ),
+    }
+}
+
+fn run_rule_matching_benchmark(
+    router: &crate::runtime::router::Router,
+    geoip: Option<&crate::runtime::geoip::GeoDb>,
+    revision: u64,
+    request: spike_control_types::ControlRuleMatchingBenchmarkRequest,
+) -> spike_control_types::ControlRuleMatchingBenchmark {
+    let fixed_host = request.host.as_deref().map(str::trim).map(str::to_owned);
+    let mut seed = rand::random::<u64>().max(1);
+    let mut meta = crate::runtime::router::RequestMeta {
+        host: String::new(),
+        port: request.port,
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut iterations = 0_u32;
+    let mut elapsed_ns = 0_u64;
+    let mut minimum_ns = u64::MAX;
+    let mut maximum_ns = 0_u64;
+    while iterations < request.iterations
+        && (iterations == 0 || std::time::Instant::now() < deadline)
+    {
+        if let Some(host) = &fixed_host {
+            meta.host.clone_from(host);
+        } else {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            meta.host = format!("bench-{seed:016x}.invalid");
+        }
+        let started = std::time::Instant::now();
+        std::hint::black_box(router.match_detail(&meta, geoip));
+        let nanos = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        elapsed_ns = elapsed_ns.saturating_add(nanos);
+        minimum_ns = minimum_ns.min(nanos);
+        maximum_ns = maximum_ns.max(nanos);
+        iterations += 1;
+    }
+    spike_control_types::ControlRuleMatchingBenchmark {
+        schema_version: 1,
+        ok: true,
+        revision,
+        host: fixed_host,
+        port: meta.port,
+        requested_iterations: request.iterations,
+        iterations,
+        elapsed_ns,
+        average_ns: elapsed_ns / u64::from(iterations.max(1)),
+        minimum_ns: if iterations == 0 { 0 } else { minimum_ns },
+        maximum_ns,
+        truncated: iterations < request.iterations,
+    }
+}
+
 async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes) -> Response {
     let request = match serde_json::from_slice::<crate::runtime::ControlRouteExplainRequest>(&body)
     {
@@ -2627,6 +2734,45 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rule_matching_benchmark_is_bounded_and_does_not_record_rule_usage() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\nDOMAIN,example.test,REJECT\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let router = crate::runtime::router::Router::from_profile(&profile, PathBuf::from("."));
+        let result = run_rule_matching_benchmark(
+            &router,
+            None,
+            7,
+            spike_control_types::ControlRuleMatchingBenchmarkRequest {
+                host: Some("example.test".into()),
+                port: 443,
+                iterations: 20,
+            },
+        );
+        assert_eq!(result.revision, 7);
+        assert_eq!(result.iterations, 20);
+        assert!(!result.truncated);
+        assert!(result.minimum_ns <= result.average_ns);
+        assert!(result.average_ns <= result.maximum_ns);
+        assert!(router.rule_usage().iter().all(|entry| entry.hits == 0));
+        let random = run_rule_matching_benchmark(
+            &router,
+            None,
+            7,
+            spike_control_types::ControlRuleMatchingBenchmarkRequest {
+                host: None,
+                port: 443,
+                iterations: 20,
+            },
+        );
+        assert_eq!(random.host, None);
+        assert_eq!(random.iterations, 20);
+        assert!(router.rule_usage().iter().all(|entry| entry.hits == 0));
+    }
+
     #[test]
     fn managed_profile_update_reports_updated_not_configured_and_failure() {
         assert_eq!(
