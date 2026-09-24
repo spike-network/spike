@@ -200,6 +200,9 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43
   "tokio",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4.3"
+
 [dev-dependencies]
 criterion = "0.8"
 spike-snell = { path = "crates/spike-snell", features = ["test-support"] }

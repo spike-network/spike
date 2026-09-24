@@ -15,6 +15,7 @@ pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -739,6 +740,20 @@ pub struct ControlMetrics {
     pub provider_refresh: ControlProviderRefresh,
     #[serde(default)]
     pub session_pools: Vec<ControlSessionPoolMetrics>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPerformance {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub uptime_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+    pub active_connections: usize,
+    pub dns_cache_entries: usize,
+    pub virtual_ip_entries: usize,
+    pub temporary_rule_entries: usize,
 }
 
 /// Stable successful `/reload` response consumed by `spike reload`.

@@ -671,6 +671,23 @@ impl ControlPlane {
         self.conn_log.runtime_metrics().traffic_overview()
     }
 
+    pub async fn performance(&self) -> crate::runtime::ControlPerformance {
+        let snap = self.state.load_full();
+        let connections = self.conn_log.metrics().await;
+        let dns = snap.dns.metrics().await;
+        crate::runtime::ControlPerformance {
+            schema_version: crate::runtime::CONTROL_PERFORMANCE_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            resident_bytes: performance::resident_bytes(),
+            active_connections: connections.live,
+            dns_cache_entries: dns.cache_entries,
+            virtual_ip_entries: dns.fake_ip_entries,
+            temporary_rule_entries: snap.router.temporary_rule_count(),
+        }
+    }
+
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
         let (sequence, mut live, mut recent) = self.conn_log.snapshot().await;
         self.conn_log

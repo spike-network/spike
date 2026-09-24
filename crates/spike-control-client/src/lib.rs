@@ -456,6 +456,16 @@ impl<G> ControlApiClientImpl<G> {
         Ok(metrics)
     }
 
+    pub fn performance(&self) -> Result<ControlPerformance, ControlClientError> {
+        let performance: ControlPerformance = self.get_json("performance")?;
+        if performance.schema_version != CONTROL_PERFORMANCE_SCHEMA_VERSION || !performance.ok {
+            return Err(ControlClientError::InvalidStatus(
+                "performance response schema/ok is invalid".into(),
+            ));
+        }
+        Ok(performance)
+    }
+
     pub fn traffic_overview(&self) -> Result<ControlTrafficOverview, ControlClientError> {
         let overview: ControlTrafficOverview = self.get_json("traffic-overview")?;
         if overview.schema_version != CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION || !overview.ok {

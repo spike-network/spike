@@ -200,6 +200,10 @@ impl Router {
         self.temporary_rules.load().entries.clone()
     }
 
+    pub(crate) fn temporary_rule_count(&self) -> usize {
+        self.temporary_rules.load().entries.len()
+    }
+
     pub(crate) fn inherit_temporary_rules(
         &self,
         previous: &Router,
