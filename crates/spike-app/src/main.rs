@@ -360,6 +360,11 @@ enum Commands {
     },
     /// Query the active GeoIP and ASN database for an IP address
     Geoip(management_cli::GeoIpArgs),
+    /// Inspect passive runtime state
+    Dump {
+        #[command(subcommand)]
+        command: management_cli::DumpCmd,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1803,6 +1808,7 @@ fn run() -> Result<ExitCode> {
         Commands::Log { command } => management_cli::run_log(command, &directories.runtime_dir),
         Commands::Watch { command } => management_cli::run_watch(command, &directories.runtime_dir),
         Commands::Geoip(args) => management_cli::run_geoip(args, &directories.runtime_dir),
+        Commands::Dump { command } => management_cli::run_dump(command, &directories.runtime_dir),
     }
 }
 

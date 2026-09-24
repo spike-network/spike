@@ -143,6 +143,47 @@ pub(super) enum WatchCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub(super) enum DumpCmd {
+    /// Show process memory, uptime, active connections, and cache sizes
+    Performance(QueryArgs),
+}
+
+pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    match command {
+        DumpCmd::Performance(query) => {
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let performance = match client.performance() {
+                Ok(performance) => performance,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if query.json {
+                println!("{}", serde_json::to_string_pretty(&performance)?);
+            } else {
+                println!("revision: {}", performance.revision);
+                println!("uptime_seconds: {}", performance.uptime_seconds);
+                println!(
+                    "process_resident_bytes: {}",
+                    performance
+                        .resident_bytes
+                        .map_or_else(|| "unavailable".into(), |bytes| bytes.to_string())
+                );
+                println!("active_connections: {}", performance.active_connections);
+                println!("dns_cache_entries: {}", performance.dns_cache_entries);
+                println!("virtual_ip_entries: {}", performance.virtual_ip_entries);
+                println!(
+                    "temporary_rule_entries: {}",
+                    performance.temporary_rule_entries
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub(super) struct GeoIpArgs {
     ip: std::net::IpAddr,

@@ -380,3 +380,22 @@ fn version_command_uses_running_core_and_controller_versions() {
     assert!(requests[0].starts_with("GET /spike/status HTTP/1.1"));
     assert!(requests[1].starts_with("GET /spike/api HTTP/1.1"));
 }
+
+#[test]
+fn dump_performance_reports_runtime_counters_without_guessing_missing_memory() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"uptime_seconds":10,"active_connections":2,"dns_cache_entries":4,"virtual_ip_entries":5,"temporary_rule_entries":1}"#.into(),
+    ]);
+    let output = run(&["dump", "performance", "--json", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let performance: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(performance["active_connections"], 2);
+    assert_eq!(performance["temporary_rule_entries"], 1);
+    assert!(performance.get("resident_bytes").is_none());
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("GET /spike/performance HTTP/1.1"));
+}

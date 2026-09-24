@@ -255,6 +255,27 @@ fn temporary_rule_cli_changes_live_route_and_survives_reload() {
     let added: Value = serde_json::from_slice(&add.stdout).unwrap();
     assert_eq!(added["rules"][0]["id"], 1);
 
+    let performance = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "dump",
+            "performance",
+            "--json",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(performance.status.success(), "{}", stderr(&performance));
+    let performance: Value = serde_json::from_slice(&performance.stdout).unwrap();
+    assert_eq!(performance["temporary_rule_entries"], 1);
+    assert!(
+        performance["resident_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
+
     let matched = runtime.rule(&["match", "rejected.test", "--json"], true);
     assert!(matched.status.success(), "{}", stderr(&matched));
     let matched: Value = serde_json::from_slice(&matched.stdout).unwrap();
