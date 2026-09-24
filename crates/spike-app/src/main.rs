@@ -1255,6 +1255,11 @@ enum RuleCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Manage process-local rules that precede profile rules
+    Temp {
+        #[command(subcommand)]
+        command: management_cli::TemporaryRuleCmd,
+    },
 }
 
 fn main() -> ExitCode {
@@ -2253,6 +2258,9 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 }
                 Err(error) => Ok(report_control_error(error)),
             }
+        }
+        RuleCmd::Temp { command } => {
+            management_cli::run_temporary_rule(command, &directories.runtime_dir)
         }
     }
 }

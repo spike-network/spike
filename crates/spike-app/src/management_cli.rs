@@ -143,6 +143,74 @@ pub(super) enum WatchCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub(super) enum TemporaryRuleCmd {
+    /// List active temporary rules
+    List(QueryArgs),
+    /// Prepend a runtime rule ahead of profile rules
+    Add {
+        rule: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Replace a temporary rule without changing its position
+    Modify {
+        id: u64,
+        rule: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Remove a temporary rule by ID
+    Remove {
+        id: u64,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Remove all temporary rules
+    Clear(QueryArgs),
+}
+
+pub(super) fn run_temporary_rule(
+    command: TemporaryRuleCmd,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
+    let (query, request): (
+        QueryArgs,
+        Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>>,
+    ) = match command {
+        TemporaryRuleCmd::List(query) => (query, Box::new(|client| client.get_json("rules/temp"))),
+        TemporaryRuleCmd::Add { rule, query } => (
+            query,
+            Box::new(move |client| client.post_json_body("rules/temp", &json!({"rule": rule}))),
+        ),
+        TemporaryRuleCmd::Modify { id, rule, query } => (
+            query,
+            Box::new(move |client| {
+                client.put_json_body(&format!("rules/temp/{id}"), &json!({"rule": rule}))
+            }),
+        ),
+        TemporaryRuleCmd::Remove { id, query } => (
+            query,
+            Box::new(move |client| client.delete_json(&format!("rules/temp/{id}"))),
+        ),
+        TemporaryRuleCmd::Clear(query) => {
+            (query, Box::new(|client| client.delete_json("rules/temp")))
+        }
+    };
+    run_value(query, runtime_dir, request, |value| {
+        value["rules"].as_array().map_or_else(
+            || value.to_string(),
+            |rules| {
+                rules
+                    .iter()
+                    .map(|rule| format!("{}\t{}", rule["id"], rule["rule"].as_str().unwrap_or("?")))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+        )
+    })
+}
+
 fn run_value(
     query: QueryArgs,
     runtime_dir: &Path,

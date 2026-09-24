@@ -1,6 +1,7 @@
 //! End-to-end contract for versioned, read-only runtime route explanations.
 
 use serde_json::Value;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -13,6 +14,7 @@ struct RunningSpike {
     profile: PathBuf,
     writable_root: PathBuf,
     base_url: String,
+    mixed_address: SocketAddr,
 }
 
 impl RunningSpike {
@@ -48,7 +50,8 @@ impl RunningSpike {
                  [Proxy Group]\nNested = select, Exit\n\
                  [Rule]\nSRC-IP,192.0.2.0/24,Nested\n\
                  DOMAIN,rejected.test,REJECT\n\
-                 DOMAIN,missing.test,Missing\n"
+                 DOMAIN,missing.test,Missing\n\
+                 DOMAIN,127.0.0.1,REJECT\n"
             ),
         )
         .unwrap();
@@ -83,6 +86,7 @@ impl RunningSpike {
             profile,
             writable_root,
             base_url: format!("http://{api_address}"),
+            mixed_address,
         };
         for _ in 0..200 {
             if TcpStream::connect(api_address).is_ok() {
@@ -121,6 +125,21 @@ impl Drop for RunningSpike {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn connect_response(runtime: &RunningSpike, target_port: u16) -> String {
+    let mut stream = TcpStream::connect(runtime.mixed_address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        stream,
+        "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = [0u8; 512];
+    let size = stream.read(&mut response).unwrap_or(0);
+    String::from_utf8_lossy(&response[..size]).into_owned()
 }
 
 #[test]
@@ -223,4 +242,91 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
         "{}",
         stderr(&unauthorized)
     );
+}
+
+#[test]
+fn temporary_rule_cli_changes_live_route_and_survives_reload() {
+    let runtime = RunningSpike::start();
+    let add = runtime.rule(
+        &["temp", "add", "DOMAIN,rejected.test,DIRECT", "--json"],
+        true,
+    );
+    assert!(add.status.success(), "{}", stderr(&add));
+    let added: Value = serde_json::from_slice(&add.stdout).unwrap();
+    assert_eq!(added["rules"][0]["id"], 1);
+
+    let matched = runtime.rule(&["match", "rejected.test", "--json"], true);
+    assert!(matched.status.success(), "{}", stderr(&matched));
+    let matched: Value = serde_json::from_slice(&matched.stdout).unwrap();
+    assert_eq!(matched["matched_rule"]["id"], "TEMP-DOMAIN#1");
+    assert_eq!(matched["matched_rule"]["temporary_rule_id"], 1);
+    assert_eq!(matched["rule_policy"], "DIRECT");
+
+    let reload = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "reload",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(reload.status.success(), "{}", stderr(&reload));
+    let matched = runtime.rule(&["match", "rejected.test", "--json"], true);
+    assert!(matched.status.success(), "{}", stderr(&matched));
+    let matched: Value = serde_json::from_slice(&matched.stdout).unwrap();
+    assert_eq!(matched["matched_rule"]["id"], "TEMP-DOMAIN#1");
+
+    let remove = runtime.rule(&["temp", "remove", "1", "--json"], true);
+    assert!(remove.status.success(), "{}", stderr(&remove));
+    let matched = runtime.rule(&["match", "rejected.test", "--json"], true);
+    assert!(matched.status.success(), "{}", stderr(&matched));
+    let matched: Value = serde_json::from_slice(&matched.stdout).unwrap();
+    assert_eq!(matched["matched_rule"]["id"], "DOMAIN#1");
+
+    let invalid = runtime.rule(&["temp", "add", "DOMAIN,rejected.test,UnknownPolicy"], true);
+    assert!(!invalid.status.success());
+    let listed = runtime.rule(&["temp", "list", "--json"], true);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["rules"].as_array().unwrap().len(), 0);
+
+    let add = runtime.rule(
+        &["temp", "add", "DOMAIN,unmatched.test,REJECT", "--json"],
+        true,
+    );
+    assert!(add.status.success(), "{}", stderr(&add));
+    let added: Value = serde_json::from_slice(&add.stdout).unwrap();
+    assert_eq!(added["rules"][0]["id"], 2);
+    let modify = runtime.rule(
+        &[
+            "temp",
+            "modify",
+            "2",
+            "DOMAIN,rejected.test,DIRECT",
+            "--json",
+        ],
+        true,
+    );
+    assert!(modify.status.success(), "{}", stderr(&modify));
+    let modified: Value = serde_json::from_slice(&modify.stdout).unwrap();
+    assert_eq!(modified["rules"][0]["rule"], "DOMAIN,rejected.test,DIRECT");
+    let clear = runtime.rule(&["temp", "clear", "--json"], true);
+    assert!(clear.status.success(), "{}", stderr(&clear));
+    let cleared: Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(cleared["rules"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn temporary_rule_controls_real_mixed_proxy_connections() {
+    let runtime = RunningSpike::start();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = target.local_addr().unwrap().port();
+    assert!(!connect_response(&runtime, port).starts_with("HTTP/1.1 200"));
+
+    let add = runtime.rule(&["temp", "add", "DOMAIN,127.0.0.1,DIRECT"], true);
+    assert!(add.status.success(), "{}", stderr(&add));
+    let response = connect_response(&runtime, port);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
 }
