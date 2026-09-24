@@ -29,6 +29,11 @@ impl GeoDb {
         self.reader.is_some()
     }
 
+    pub fn database_info(&self) -> Option<(String, u64)> {
+        let metadata = self.reader.as_ref()?.metadata();
+        Some((metadata.database_type.clone(), metadata.build_epoch))
+    }
+
     /// Load from path if present.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let data = std::fs::read(path).with_context(|| format!("read geoip {}", path.display()))?;

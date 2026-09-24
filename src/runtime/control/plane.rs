@@ -246,6 +246,12 @@ impl ControlPlane {
             revision: Some(snap.revision),
             profile: snap.profile_path.display().to_string(),
             loaded_at_unix: snap.loaded_at_unix,
+            uptime_seconds: Some(self.started_at.elapsed().as_secs()),
+            core_version: Some(env!("CARGO_PKG_VERSION").into()),
+            core_commit: option_env!("SPIKE_CORE_COMMIT").map(str::to_owned),
+            app_version: option_env!("SPIKE_MAC_VERSION").map(str::to_owned),
+            platform_os: Some(std::env::consts::OS.into()),
+            platform_arch: Some(std::env::consts::ARCH.into()),
             groups: snap.engine.table().groups.len(),
             leaves: snap.engine.table().leaves.len(),
             rules: snap.router.rule_count(),
@@ -2875,6 +2881,22 @@ impl ControlPlane {
             addresses,
             steps: diagnostic.steps,
         })
+    }
+
+    pub fn geoip_lookup(&self, ip: std::net::IpAddr) -> crate::runtime::ControlGeoIpLookup {
+        let snap = self.state.load();
+        let database = snap.geoip.database_info();
+        crate::runtime::ControlGeoIpLookup {
+            schema_version: crate::runtime::CONTROL_GEOIP_SCHEMA_VERSION,
+            ok: true,
+            ip,
+            database_loaded: database.is_some(),
+            database_type: database.as_ref().map(|(name, _)| name.clone()),
+            database_build_unix: database.map(|(_, build)| build),
+            country_code: snap.geoip.country_code(ip),
+            asn: snap.geoip.asn(ip),
+            organization: snap.geoip.aso(ip),
+        }
     }
 
     pub async fn flush_dns(&self) -> Result<crate::runtime::ControlDnsFlush> {

@@ -285,6 +285,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show application, Core, CLI, and controller protocol versions
+    Version {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Transactionally reload a running Spike instance
     Reload {
         #[command(flatten)]
@@ -351,6 +358,8 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::WatchCmd,
     },
+    /// Query the active GeoIP and ASN database for an IP address
+    Geoip(management_cli::GeoIpArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1715,6 +1724,9 @@ fn run() -> Result<ExitCode> {
                 Err(error) => Ok(report_control_error(error)),
             }
         }
+        Commands::Version { client, json } => {
+            management_cli::run_version(client, json, &directories.runtime_dir)
+        }
         Commands::Reload {
             client,
             json,
@@ -1790,6 +1802,7 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Log { command } => management_cli::run_log(command, &directories.runtime_dir),
         Commands::Watch { command } => management_cli::run_watch(command, &directories.runtime_dir),
+        Commands::Geoip(args) => management_cli::run_geoip(args, &directories.runtime_dir),
     }
 }
 
@@ -2811,6 +2824,12 @@ fn print_control_status(status: &ControlStatus) {
     }
     println!("profile: {}", status.profile);
     println!("loaded_at_unix: {}", status.loaded_at_unix);
+    if let Some(uptime) = status.uptime_seconds {
+        println!("uptime_seconds: {uptime}");
+    }
+    if let Some(version) = &status.core_version {
+        println!("core_version: {version}");
+    }
     println!("groups: {}", status.groups);
     println!("leaves: {}", status.leaves);
     println!("rules: {}", status.rules);

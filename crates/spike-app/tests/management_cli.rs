@@ -340,3 +340,43 @@ fn speed_watch_computes_rates_from_session_counter_deltas() {
             .all(|request| request.starts_with("GET /spike/traffic-overview HTTP/1.1"))
     );
 }
+
+#[test]
+fn geoip_command_queries_the_active_runtime_database() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"ip":"203.0.113.7","database_loaded":false,"country_code":null,"asn":null,"organization":null}"#.into(),
+    ]);
+    let output = run(&["geoip", "203.0.113.7", "--json", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lookup: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(lookup["ip"], "203.0.113.7");
+    assert_eq!(lookup["database_loaded"], false);
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/geoip/lookup HTTP/1.1"));
+    assert!(request.contains(r#""ip":"203.0.113.7""#));
+}
+
+#[test]
+fn version_command_uses_running_core_and_controller_versions() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"profile":"Default.conf","loaded_at_unix":1,"groups":0,"leaves":0,"rules":1,"geoip_loaded":false,"dns_servers":[],"core_version":"0.1.0-beta.3","core_commit":"abc123","app_version":"0.1.0","platform_os":"macos","platform_arch":"aarch64"}"#.into(),
+        r#"{"schema_version":1,"ok":true,"api_version":1,"minimum_supported_api_version":1,"features":{}}"#.into(),
+    ]);
+    let output = run(&["version", "--json", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(version["app_version"], "0.1.0");
+    assert_eq!(version["core_commit"], "abc123");
+    assert_eq!(version["controller_api_version"], 1);
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/status HTTP/1.1"));
+    assert!(requests[1].starts_with("GET /spike/api HTTP/1.1"));
+}

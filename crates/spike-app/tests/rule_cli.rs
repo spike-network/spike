@@ -330,3 +330,42 @@ fn temporary_rule_controls_real_mixed_proxy_connections() {
     let response = connect_response(&runtime, port);
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
 }
+
+#[test]
+fn geoip_command_uses_the_running_cores_database() {
+    let runtime = RunningSpike::start();
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "geoip",
+            "127.0.0.1",
+            "--json",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lookup: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(lookup["ok"], true);
+    assert_eq!(lookup["ip"], "127.0.0.1");
+    assert_eq!(lookup["country_code"], Value::Null);
+
+    let version = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "version",
+            "--json",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(version.status.success(), "{}", stderr(&version));
+    let version: Value = serde_json::from_slice(&version.stdout).unwrap();
+    assert_eq!(version["core_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(version["controller_api_version"], 1);
+    assert_eq!(version["platform_os"], std::env::consts::OS);
+}

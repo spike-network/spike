@@ -210,6 +210,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/dns/flush", post(control_dns_flush))
         .route("/dns/cache", get(control_dns_cache))
         .route("/dns/delay", post(control_dns_delay))
+        .route("/geoip/lookup", post(control_geoip_lookup))
         .route("/reload", post(control_reload).put(control_reload))
         .route("/profiles", get(control_profiles))
         .route("/profiles/current", get(control_profiles_current))
@@ -1568,6 +1569,14 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
         Ok(query) => control_json(StatusCode::OK, query),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
+}
+
+async fn control_geoip_lookup(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<crate::runtime::ControlGeoIpLookupRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid GeoIP lookup JSON"),
+    };
+    control_json(StatusCode::OK, state.plane.geoip_lookup(request.ip))
 }
 
 async fn control_profiles(State(state): State<ControlApiState>) -> Response {

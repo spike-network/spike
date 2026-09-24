@@ -14,6 +14,7 @@ pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +197,18 @@ pub struct ControlStatusPayload<G> {
     pub revision: Option<u64>,
     pub profile: String,
     pub loaded_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_arch: Option<String>,
     pub groups: usize,
     pub leaves: usize,
     pub rules: usize,
@@ -1445,6 +1458,29 @@ pub struct ControlDnsFlush {
     pub fake_ip_entries_removed: usize,
     #[serde(default)]
     pub real_ip_mappings_removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGeoIpLookupRequest {
+    pub ip: IpAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGeoIpLookup {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub ip: IpAddr,
+    pub database_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_build_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
 }
 
 /// Input accepted by the versioned runtime route explanation endpoint.

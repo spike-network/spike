@@ -4,9 +4,9 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
-    ControlLogs, ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
-    ControlModuleUpdateTasks, ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus,
-    ControlTrafficOverview,
+    ControlApiInfo, ControlLogs, ControlModuleUpdateRequest, ControlModuleUpdateStatus,
+    ControlModuleUpdateTask, ControlModuleUpdateTasks, ControlProviderRefreshRequest,
+    ControlProviderRefreshTaskStatus, ControlStatus, ControlTrafficOverview,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -143,6 +143,46 @@ pub(super) enum WatchCmd {
     },
 }
 
+#[derive(Args, Debug)]
+pub(super) struct GeoIpArgs {
+    ip: std::net::IpAddr,
+    #[command(flatten)]
+    query: QueryArgs,
+}
+
+pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    let client = match args.query.client.into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let lookup = match client.geoip_lookup(args.ip) {
+        Ok(lookup) => lookup,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    if args.query.json {
+        println!("{}", serde_json::to_string_pretty(&lookup)?);
+    } else {
+        println!("ip: {}", lookup.ip);
+        println!(
+            "database: {}",
+            lookup.database_type.as_deref().unwrap_or("unavailable")
+        );
+        if let Some(build) = lookup.database_build_unix {
+            println!("database_build_unix: {build}");
+        }
+        println!("country: {}", lookup.country_code.as_deref().unwrap_or("-"));
+        println!(
+            "asn: {}",
+            lookup.asn.map_or_else(|| "-".into(), |asn| asn.to_string())
+        );
+        println!(
+            "organization: {}",
+            lookup.organization.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[derive(Subcommand, Debug)]
 pub(super) enum TemporaryRuleCmd {
     /// List active temporary rules
@@ -232,6 +272,62 @@ fn run_value(
         }
         Err(error) => Ok(report_control_error(error)),
     }
+}
+
+pub(super) fn run_version(
+    client_args: ControlClientArgs,
+    json_output: bool,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
+    let client = match client_args.into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let status: ControlStatus = match client.status() {
+        Ok(status) => status,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let api: ControlApiInfo = match client.get_json("api") {
+        Ok(api) => api,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    if !api.ok || api.api_version < api.minimum_supported_api_version {
+        eprintln!("controller version response is invalid");
+        return Ok(ExitCode::from(1));
+    }
+    let version = json!({
+        "app_version": status.app_version,
+        "core_version": status.core_version,
+        "core_commit": status.core_commit,
+        "cli_version": env!("CARGO_PKG_VERSION"),
+        "cli_commit": env!("SPIKE_BUILD_GIT_REVISION"),
+        "controller_api_version": api.api_version,
+        "minimum_controller_api_version": api.minimum_supported_api_version,
+        "platform_os": status.platform_os,
+        "platform_arch": status.platform_arch,
+    });
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&version)?);
+    } else {
+        for (label, key) in [
+            ("Mac app", "app_version"),
+            ("Core", "core_version"),
+            ("Core commit", "core_commit"),
+            ("CLI", "cli_version"),
+            ("CLI commit", "cli_commit"),
+            ("Controller API", "controller_api_version"),
+            ("OS", "platform_os"),
+            ("Architecture", "platform_arch"),
+        ] {
+            let value = version[key]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| version[key].as_u64().map(|value| value.to_string()))
+                .unwrap_or_else(|| "unavailable".into());
+            println!("{label}: {value}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(super) fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<ExitCode> {

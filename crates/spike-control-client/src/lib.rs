@@ -124,6 +124,8 @@ pub enum ControlClientError {
     InvalidDevice(String),
     #[error("control API returned an incompatible DNS payload: {0}")]
     InvalidDns(String),
+    #[error("control API returned an incompatible GeoIP payload: {0}")]
+    InvalidGeoIp(String),
     #[error("control API returned an incompatible route explanation: {0}")]
     InvalidRoute(String),
     #[error("control API returned an incompatible throughput test payload: {0}")]
@@ -145,6 +147,7 @@ impl ControlClientError {
             | Self::InvalidConnection(_)
             | Self::InvalidDevice(_)
             | Self::InvalidDns(_)
+            | Self::InvalidGeoIp(_)
             | Self::InvalidRoute(_)
             | Self::InvalidThroughput(_) => ControlFailureKind::Error,
         }
@@ -946,6 +949,17 @@ impl<G> ControlApiClientImpl<G> {
         Ok(flushed)
     }
 
+    pub fn geoip_lookup(&self, ip: IpAddr) -> Result<ControlGeoIpLookup, ControlClientError> {
+        let lookup: ControlGeoIpLookup =
+            self.post_json_body("geoip/lookup", &ControlGeoIpLookupRequest { ip })?;
+        if lookup.schema_version != CONTROL_GEOIP_SCHEMA_VERSION || !lookup.ok || lookup.ip != ip {
+            return Err(ControlClientError::InvalidGeoIp(
+                "GeoIP lookup response invariants are invalid".into(),
+            ));
+        }
+        Ok(lookup)
+    }
+
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
         self.request_json(Method::GET, path)
     }
@@ -1538,6 +1552,12 @@ mod tests {
             revision: Some(7),
             profile: "profile.conf".into(),
             loaded_at_unix: 123,
+            uptime_seconds: None,
+            core_version: None,
+            core_commit: None,
+            app_version: None,
+            platform_os: None,
+            platform_arch: None,
             groups: 2,
             leaves: 3,
             rules: 4,
