@@ -124,6 +124,67 @@ fn pool() -> &'static StdMutex<V6ReusePool> {
     SESSION_POOL.get_or_init(|| StdMutex::new(V6ReusePool::default()))
 }
 
+#[cfg(test)]
+pub(crate) fn pool_is_locked() -> bool {
+    pool().try_lock().is_err()
+}
+
+#[cfg(test)]
+pub(crate) async fn park_ready_session_for_test(
+    client: &SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+    transport: AnyStream,
+) {
+    let key = pool_key(
+        client,
+        scope,
+        server,
+        server_port,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
+    let route_chain = transport
+        .outbound_route()
+        .map(|route| route.policy_chain().to_vec())
+        .unwrap_or_default();
+    let (read, write) = split(transport);
+    let session = Arc::new(V6ReuseSession::new(
+        client.clone(),
+        read,
+        write,
+        route_chain,
+    ));
+    assert!(
+        session.mark_ready(),
+        "fresh session must enter the READY pool"
+    );
+    pool()
+        .lock()
+        .unwrap()
+        .sessions
+        .entry(key)
+        .or_default()
+        .push(session);
+}
+
+#[cfg(test)]
+pub(crate) fn invalidate_ready_sessions_for_test(
+    client: &SnellV6Client,
+    scope: &str,
+    server: &str,
+    server_port: u16,
+) {
+    let key = pool_key(
+        client,
+        scope,
+        server,
+        server_port,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
+    invalidate_ready_sessions(&key);
+}
+
 fn pool_key(
     client: &SnellV6Client,
     scope: &str,
@@ -176,20 +237,27 @@ fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> 
 /// pool stale. ACTIVE sessions have already been removed by `take_session`, so
 /// concurrent logical connections are never interrupted. Removing the entry
 /// makes concurrent invalidations idempotent.
+///
+/// The removed sessions are closed under the lock but dropped only after it is
+/// released. Their physical transport may itself be a `V6ReuseConn`, whose
+/// `Drop` calls `release_session` and locks this same non-reentrant mutex.
 fn invalidate_ready_sessions(key: &V6PoolKey) {
-    let mut pool = pool().lock().unwrap();
-    if let Some(sessions) = pool.sessions.remove(key) {
-        if !sessions.is_empty() {
+    let victims = {
+        let mut pool = pool().lock().unwrap();
+        let victims = pool.sessions.remove(key).unwrap_or_default();
+        if !victims.is_empty() {
             crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_rebuild();
             crate::runtime::outbound::pool_metrics::telemetry("snell-v6")
                 .record_failure(crate::runtime::outbound::pool_metrics::PoolFailure::Stale);
         }
-        for session in sessions {
+        for session in &victims {
             session.close();
         }
-    }
-    pool.cleanup_scope_epoch(&key.scope);
-    sync_pool_metrics(&pool);
+        pool.cleanup_scope_epoch(&key.scope);
+        sync_pool_metrics(&pool);
+        victims
+    };
+    drop(victims);
 }
 
 fn sync_pool_metrics(pool: &V6ReusePool) {
@@ -234,66 +302,81 @@ fn release_session(
     mut lease: V6ScopeLease,
     clean: bool,
 ) {
-    let mut pool = pool().lock().unwrap();
-    let scope_is_current = pool.finish_lease(&mut lease);
-    if clean && scope_is_current && session.mark_ready() {
-        if !pool.sessions.contains_key(&key)
-            && pool.sessions.len() >= MAX_POOL_KEYS
-            && let Some(evicted) = pool.sessions.keys().next().cloned()
-            && let Some(sessions) = pool.sessions.remove(&evicted)
-        {
-            for session in sessions {
-                session.close();
+    // Evicted sessions can own another `V6ReuseConn`. Dropping them while this
+    // guard is alive re-enters `pool()` on the same thread and deadlocks.
+    let mut evicted = Vec::new();
+    {
+        let mut pool = pool().lock().unwrap();
+        let scope_is_current = pool.finish_lease(&mut lease);
+        if clean && scope_is_current && session.mark_ready() {
+            if !pool.sessions.contains_key(&key)
+                && pool.sessions.len() >= MAX_POOL_KEYS
+                && let Some(evicted_key) = pool.sessions.keys().next().cloned()
+                && let Some(sessions) = pool.sessions.remove(&evicted_key)
+            {
+                for session in &sessions {
+                    session.close();
+                }
+                evicted.extend(sessions);
+                crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
             }
-            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
+            let list = pool.sessions.entry(key).or_default();
+            if list.len() >= POOL_SIZE_PER_KEY {
+                let removed = list.remove(0);
+                removed.close();
+                evicted.push(removed);
+                crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
+            }
+            list.push(Arc::clone(session));
+        } else {
+            session.close();
         }
-        let list = pool.sessions.entry(key).or_default();
-        if list.len() >= POOL_SIZE_PER_KEY {
-            list.remove(0).close();
-            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
-        }
-        list.push(Arc::clone(session));
-    } else {
-        session.close();
+        sync_pool_metrics(&pool);
     }
-    sync_pool_metrics(&pool);
+    drop(evicted);
 }
 
 /// Drop all pooled sessions whose transport scope starts with `prefix`
 /// (policy reload/select). Callers pass an engine-scoped prefix, so this
 /// must match scope prefixes like the other protocol session caches.
 pub(crate) fn clear_scope(prefix: &str) {
-    let mut pool = pool().lock().unwrap();
-    for (scope, epoch) in &mut pool.scope_epochs {
-        if scope.starts_with(prefix) {
-            *epoch = epoch.wrapping_add(1);
+    let victims = {
+        let mut pool = pool().lock().unwrap();
+        for (scope, epoch) in &mut pool.scope_epochs {
+            if scope.starts_with(prefix) {
+                *epoch = epoch.wrapping_add(1);
+            }
         }
-    }
-    let keys: Vec<V6PoolKey> = pool
-        .sessions
-        .keys()
-        .filter(|key| key.scope.starts_with(prefix))
-        .cloned()
-        .collect();
-    for key in keys {
-        let list = pool.sessions.get_mut(&key).unwrap();
-        for session in list.drain(..) {
-            session.close();
+        let keys: Vec<V6PoolKey> = pool
+            .sessions
+            .keys()
+            .filter(|key| key.scope.starts_with(prefix))
+            .cloned()
+            .collect();
+        let mut victims = Vec::new();
+        for key in keys {
+            let list = pool.sessions.get_mut(&key).unwrap();
+            for session in list.drain(..) {
+                session.close();
+                victims.push(session);
+            }
+            pool.sessions.remove(&key);
         }
-        pool.sessions.remove(&key);
-    }
-    let inactive_scopes = pool
-        .scope_epochs
-        .keys()
-        .filter(|scope| {
-            scope.starts_with(prefix) && !pool.active_leases.contains_key(scope.as_str())
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    for scope in inactive_scopes {
-        pool.cleanup_scope_epoch(&scope);
-    }
-    sync_pool_metrics(&pool);
+        let inactive_scopes = pool
+            .scope_epochs
+            .keys()
+            .filter(|scope| {
+                scope.starts_with(prefix) && !pool.active_leases.contains_key(scope.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for scope in inactive_scopes {
+            pool.cleanup_scope_epoch(&scope);
+        }
+        sync_pool_metrics(&pool);
+        victims
+    };
+    drop(victims);
 }
 
 // ---------------------------------------------------------------------------
@@ -949,6 +1032,225 @@ mod tests {
         );
         assert!(!pool.active_leases.contains_key(scope));
         assert!(!pool.scope_epochs.contains_key(scope));
+    }
+
+    fn test_client(tag: &str) -> SnellV6Client {
+        SnellV6Client::new(tag.as_bytes().to_vec(), Vec::new(), Mode::UnsafeRaw)
+    }
+
+    fn test_key(client: &SnellV6Client, scope: &str, port: u16) -> V6PoolKey {
+        pool_key(
+            client,
+            scope,
+            "snell-v6.example.test",
+            port,
+            crate::runtime::outbound::DialOptions::default().physical_identity(),
+        )
+    }
+
+    /// Physical transport whose drop tries the pool lock again.
+    ///
+    /// `try_lock` fails while the outer critical section still owns the mutex,
+    /// which is exactly the same-thread re-entry that wedged the embedded runtime.
+    struct ReentrantProbe {
+        reentered_while_locked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsyncRead for ReentrantProbe {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ReentrantProbe {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Drop for ReentrantProbe {
+        fn drop(&mut self) {
+            let locked = pool().try_lock().is_err();
+            self.reentered_while_locked
+                .store(locked, Ordering::Release);
+        }
+    }
+
+    fn pooled_probe_session(
+        client: SnellV6Client,
+        reentered_while_locked: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Arc<V6ReuseSession> {
+        let (read, write) = split(AnyStream::new(ReentrantProbe {
+            reentered_while_locked: Arc::clone(reentered_while_locked),
+        }));
+        Arc::new(V6ReuseSession::new(client, read, write, Vec::new()))
+    }
+
+    #[test]
+    fn invalidate_drops_sibling_after_releasing_pool_lock() {
+        let scope = "snell-v6-invalidate-reentry";
+        clear_scope(scope);
+        let client = test_client(scope);
+        let key = test_key(&client, scope, 4401);
+        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling = pooled_probe_session(client, &reentered);
+        pool()
+            .lock()
+            .unwrap()
+            .sessions
+            .entry(key.clone())
+            .or_default()
+            .push(Arc::clone(&sibling));
+        drop(sibling);
+
+        invalidate_ready_sessions(&key);
+
+        assert!(
+            !reentered.load(Ordering::Acquire),
+            "dropping the sibling session re-entered SESSION_POOL"
+        );
+        assert!(pool().lock().unwrap().sessions.get(&key).is_none());
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn capacity_eviction_drops_sessions_after_releasing_pool_lock() {
+        let scope = "snell-v6-capacity-reentry";
+        clear_scope(scope);
+        let client = test_client(scope);
+        let kept = test_key(&client, scope, 20_000);
+        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut pool = pool().lock().unwrap();
+            let occupied = pool.sessions.len();
+            assert!(
+                occupied < MAX_POOL_KEYS,
+                "pre-existing pool keys leave no room for the eviction fixture"
+            );
+            for index in 0..(MAX_POOL_KEYS - occupied) {
+                let key = test_key(&client, scope, index as u16);
+                let session = pooled_probe_session(client.clone(), &reentered);
+                pool.sessions.insert(key, vec![session]);
+            }
+        }
+        let returning = pooled_probe_session(client.clone(), &reentered);
+        let lease = begin_scope_lease(scope);
+        release_session(kept.clone(), &returning, lease, true);
+        drop(returning);
+
+        assert!(
+            !reentered.load(Ordering::Acquire),
+            "capacity eviction re-entered SESSION_POOL while dropping a session"
+        );
+        let pool = pool().lock().unwrap();
+        assert_eq!(pool.sessions.len(), MAX_POOL_KEYS);
+        assert_eq!(pool.sessions.get(&kept).map(Vec::len), Some(1));
+        let evicted_one_of_ours = (0..MAX_POOL_KEYS).any(|index| {
+            pool.sessions
+                .get(&test_key(&client, scope, index as u16))
+                .is_none()
+        });
+        assert!(evicted_one_of_ours);
+        drop(pool);
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn per_key_eviction_drops_session_after_releasing_pool_lock() {
+        let scope = "snell-v6-per-key-reentry";
+        clear_scope(scope);
+        let client = test_client(scope);
+        let key = test_key(&client, scope, 4402);
+        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut pool = pool().lock().unwrap();
+            let list = pool.sessions.entry(key.clone()).or_default();
+            for _ in 0..POOL_SIZE_PER_KEY {
+                list.push(pooled_probe_session(client.clone(), &reentered));
+            }
+        }
+        let returning = pooled_probe_session(client, &reentered);
+        let lease = begin_scope_lease(scope);
+        release_session(key.clone(), &returning, lease, true);
+        drop(returning);
+
+        assert!(
+            !reentered.load(Ordering::Acquire),
+            "per-key eviction re-entered SESSION_POOL while dropping a session"
+        );
+        assert_eq!(
+            pool().lock().unwrap().sessions.get(&key).map(Vec::len),
+            Some(POOL_SIZE_PER_KEY)
+        );
+        clear_scope(scope);
+    }
+
+    #[test]
+    fn clear_scope_drops_sessions_after_releasing_pool_lock() {
+        let prefix = "snell-v6-clear-reentry:";
+        let scope = "snell-v6-clear-reentry:policy";
+        clear_scope(prefix);
+        let client = test_client(scope);
+        let key = test_key(&client, scope, 4403);
+        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = pooled_probe_session(client, &reentered);
+        pool()
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(key, vec![session]);
+
+        clear_scope(prefix);
+
+        assert!(
+            !reentered.load(Ordering::Acquire),
+            "clear_scope re-entered SESSION_POOL while dropping a session"
+        );
+    }
+
+    #[test]
+    fn clear_scope_rejects_old_lease_but_accepts_a_new_one() {
+        let prefix = "snell-v6-clear-lease:";
+        let scope = "snell-v6-clear-lease:policy";
+        clear_scope(prefix);
+        let client = test_client(scope);
+        let key = test_key(&client, scope, 4404);
+        let old_session = pooled_probe_session(client.clone(), &Arc::new(Default::default()));
+        let old_lease = begin_scope_lease(scope);
+
+        clear_scope(prefix);
+        release_session(key.clone(), &old_session, old_lease, true);
+
+        assert!(
+            pool().lock().unwrap().sessions.get(&key).is_none(),
+            "a lease active during clear_scope must not return its session"
+        );
+
+        let fresh = pooled_probe_session(client, &Arc::new(Default::default()));
+        let fresh_lease = begin_scope_lease(scope);
+        release_session(key.clone(), &fresh, fresh_lease, true);
+        assert_eq!(
+            pool().lock().unwrap().sessions.get(&key).map(Vec::len),
+            Some(1),
+            "a lease begun after clear_scope must be able to return"
+        );
+        clear_scope(prefix);
     }
 }
 
