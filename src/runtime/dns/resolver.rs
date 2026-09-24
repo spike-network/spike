@@ -560,6 +560,51 @@ impl DnsResolver {
             .map(|s| s.to_string())
     }
 
+    /// Inspect active leases without allocating, renewing, or expiring them.
+    pub(crate) async fn virtual_ip_entries(
+        &self,
+        query: &str,
+    ) -> Result<(String, bool, Vec<ControlVirtualIpEntry>)> {
+        let query = validate_query_name(query)?;
+        let now = Instant::now();
+        let pool = self.fake.read().await;
+        let mut entries = Vec::new();
+        if let Ok(address) = query.parse::<IpAddr>() {
+            if let Some(domain) = pool.by_ip.get(&address) {
+                let key = (domain.clone(), FakeIpFamily::from_address(address));
+                if pool.by_name.get(&key) == Some(&address)
+                    && let Some(remaining) = pool
+                        .expires
+                        .get(&key)
+                        .and_then(|expires| expires.checked_duration_since(now))
+                {
+                    entries.push(ControlVirtualIpEntry {
+                        domain: domain.clone(),
+                        address,
+                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+            }
+        } else {
+            for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
+                let key = (query.clone(), family);
+                if let Some(address) = pool.by_name.get(&key)
+                    && let Some(remaining) = pool
+                        .expires
+                        .get(&key)
+                        .and_then(|expires| expires.checked_duration_since(now))
+                {
+                    entries.push(ControlVirtualIpEntry {
+                        domain: query.clone(),
+                        address: *address,
+                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+            }
+        }
+        Ok((query, self.cfg.fake_ip_enabled, entries))
+    }
+
     /// Recover the domain associated with a transparent destination.
     /// Fake addresses suppress the synthetic destination IP; redir-host
     /// mappings retain the real IP so ordered IP rules can still evaluate it.

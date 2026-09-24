@@ -156,6 +156,12 @@ pub(super) enum DumpCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Inspect an active virtual IP lease by address or domain
+    VirtualIp {
+        target: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
 }
 
 pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
@@ -208,6 +214,33 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                 println!("hits\tid\trule");
                 for rule in usage.rules {
                     println!("{}\t{}\t{}", rule.hits, rule.id, rule.rule);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DumpCmd::VirtualIp { target, query } => {
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let result = match client.virtual_ip_lookup(&target) {
+                Ok(result) => result,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if query.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("query: {}", result.query);
+                println!("fake_ip_enabled: {}", result.enabled);
+                if result.entries.is_empty() {
+                    println!("no active virtual IP mapping");
+                } else {
+                    for entry in result.entries {
+                        println!(
+                            "{} -> {} ({} ms remaining)",
+                            entry.domain, entry.address, entry.expires_in_ms
+                        );
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)

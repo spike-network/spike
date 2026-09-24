@@ -482,6 +482,64 @@ fn temporary_rule_controls_real_mixed_proxy_connections() {
 }
 
 #[test]
+fn virtual_ip_cli_reports_absent_mapping_without_allocating_one() {
+    let runtime = RunningSpike::start();
+    let lookup = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "dump",
+            "virtual-ip",
+            "Missing.Example.Test.",
+            "--json",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(lookup.status.success(), "{}", stderr(&lookup));
+    let result: Value = serde_json::from_slice(&lookup.stdout).unwrap();
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(result["revision"], 1);
+    assert_eq!(result["query"], "missing.example.test");
+    assert_eq!(result["enabled"], false);
+    assert!(result["entries"].as_array().unwrap().is_empty());
+
+    let ip_lookup = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "dump",
+            "virtual-ip",
+            "127.0.0.1",
+            "--json",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(ip_lookup.status.success(), "{}", stderr(&ip_lookup));
+    let ip_result: Value = serde_json::from_slice(&ip_lookup.stdout).unwrap();
+    assert_eq!(ip_result["query"], "127.0.0.1");
+    assert!(ip_result["entries"].as_array().unwrap().is_empty());
+
+    let invalid = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "dump",
+            "virtual-ip",
+            "bad name",
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+        ])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(stderr(&invalid).contains("unsupported characters"));
+}
+
+#[test]
 fn geoip_command_uses_the_running_cores_database() {
     let runtime = RunningSpike::start();
     let output = Command::new(env!("CARGO_BIN_EXE_spike"))

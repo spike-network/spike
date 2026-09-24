@@ -3013,6 +3013,22 @@ impl ControlPlane {
         }
     }
 
+    pub async fn virtual_ip_lookup(
+        &self,
+        query: &str,
+    ) -> Result<crate::runtime::ControlVirtualIpLookup> {
+        let snap = self.state.load_full();
+        let (query, enabled, entries) = snap.dns.virtual_ip_entries(query).await?;
+        Ok(crate::runtime::ControlVirtualIpLookup {
+            schema_version: crate::runtime::CONTROL_VIRTUAL_IP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            query,
+            enabled,
+            entries,
+        })
+    }
+
     pub async fn flush_dns(&self) -> Result<crate::runtime::ControlDnsFlush> {
         let snap = self.state.load_full();
         let result = snap.dns.flush().await?;

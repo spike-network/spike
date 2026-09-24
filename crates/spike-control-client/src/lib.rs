@@ -130,6 +130,8 @@ pub enum ControlClientError {
     InvalidHttpProbe(String),
     #[error("control API returned an incompatible rule usage payload: {0}")]
     InvalidRuleUsage(String),
+    #[error("control API returned an incompatible virtual IP payload: {0}")]
+    InvalidVirtualIp(String),
     #[error("control API returned an incompatible route explanation: {0}")]
     InvalidRoute(String),
     #[error("control API returned an incompatible throughput test payload: {0}")]
@@ -154,6 +156,7 @@ impl ControlClientError {
             | Self::InvalidGeoIp(_)
             | Self::InvalidHttpProbe(_)
             | Self::InvalidRuleUsage(_)
+            | Self::InvalidVirtualIp(_)
             | Self::InvalidRoute(_)
             | Self::InvalidThroughput(_) => ControlFailureKind::Error,
         }
@@ -971,6 +974,24 @@ impl<G> ControlApiClientImpl<G> {
         if lookup.schema_version != CONTROL_GEOIP_SCHEMA_VERSION || !lookup.ok || lookup.ip != ip {
             return Err(ControlClientError::InvalidGeoIp(
                 "GeoIP lookup response invariants are invalid".into(),
+            ));
+        }
+        Ok(lookup)
+    }
+
+    pub fn virtual_ip_lookup(
+        &self,
+        query: &str,
+    ) -> Result<ControlVirtualIpLookup, ControlClientError> {
+        let lookup: ControlVirtualIpLookup = self.post_json_body(
+            "dns/virtual-ip/lookup",
+            &ControlVirtualIpLookupRequest {
+                query: query.to_string(),
+            },
+        )?;
+        if lookup.schema_version != CONTROL_VIRTUAL_IP_SCHEMA_VERSION || !lookup.ok {
+            return Err(ControlClientError::InvalidVirtualIp(
+                "virtual IP response schema/ok is invalid".into(),
             ));
         }
         Ok(lookup)

@@ -61,6 +61,59 @@ async fn allocate(resolver: &DnsResolver, name: &str) -> [IpAddr; 2] {
     ]
 }
 
+#[tokio::test]
+async fn virtual_ip_lookup_is_bidirectional_and_does_not_renew_leases() {
+    let dns = DnsResolver::new(DnsConfig {
+        ipv6: true,
+        fake_ip_enabled: true,
+        ..Default::default()
+    });
+    let addresses = allocate(&dns, "virtual.example.test").await;
+    let key = ("virtual.example.test".to_string(), FakeIpFamily::Ipv4);
+    let original_expiry = dns.fake.read().await.expires[&key];
+
+    let (query, enabled, by_domain) = dns
+        .virtual_ip_entries("VIRTUAL.EXAMPLE.TEST.")
+        .await
+        .unwrap();
+    assert_eq!(query, "virtual.example.test");
+    assert!(enabled);
+    assert_eq!(by_domain.len(), 2);
+    assert_eq!(by_domain[0].address, addresses[0]);
+    assert_eq!(by_domain[1].address, addresses[1]);
+    assert!(by_domain.iter().all(|entry| entry.expires_in_ms > 0));
+
+    let (_, _, by_address) = dns
+        .virtual_ip_entries(&addresses[0].to_string())
+        .await
+        .unwrap();
+    assert_eq!(by_address.len(), 1);
+    assert_eq!(by_address[0].domain, "virtual.example.test");
+    assert_eq!(dns.fake.read().await.expires[&key], original_expiry);
+
+    dns.fake
+        .write()
+        .await
+        .expires
+        .insert(key, Instant::now() - Duration::from_secs(1));
+    assert!(
+        dns.virtual_ip_entries(&addresses[0].to_string())
+            .await
+            .unwrap()
+            .2
+            .is_empty()
+    );
+    assert_eq!(
+        dns.virtual_ip_entries("virtual.example.test")
+            .await
+            .unwrap()
+            .2
+            .len(),
+        1
+    );
+    assert!(dns.virtual_ip_entries("bad name").await.is_err());
+}
+
 async fn finish_store(store: &Arc<FakeIpStore>) {
     store.flush().await.unwrap();
     store.prepare_retirement().await.commit();

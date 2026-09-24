@@ -17,6 +17,7 @@ pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_PROBE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RULE_USAGE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_VIRTUAL_IP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1657,6 +1658,28 @@ pub struct ControlRuleUsage {
     pub offset: usize,
     pub total: usize,
     pub rules: Vec<ControlRuleUsageEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlVirtualIpLookupRequest {
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlVirtualIpEntry {
+    pub domain: String,
+    pub address: IpAddr,
+    pub expires_in_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlVirtualIpLookup {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub query: String,
+    pub enabled: bool,
+    pub entries: Vec<ControlVirtualIpEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

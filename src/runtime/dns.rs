@@ -45,7 +45,7 @@ use crate::runtime::capture::tproxy::TproxyUdpReplyPool;
 use crate::runtime::capture::tproxy::{
     recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option,
 };
-use crate::runtime::control::client::ControlDnsStep;
+use crate::runtime::control::client::{ControlDnsStep, ControlVirtualIpEntry};
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::{GeneralSettings, HostList};
 use crate::runtime::geoip::GeoDb;
