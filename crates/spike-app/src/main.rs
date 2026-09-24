@@ -562,6 +562,10 @@ struct ControlClientArgs {
     /// Read endpoint, credentials and runtime identity from a private local client file
     #[arg(long, value_name = "PATH", conflicts_with_all = ["url", "socket", "bearer", "basic"])]
     client_config: Option<PathBuf>,
+    /// Use the private connection published by Spike for Mac
+    #[cfg(target_os = "macos")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["client_config", "url", "socket", "bearer", "basic"])]
+    app_connection: Option<PathBuf>,
     /// Require this supervisor startup generation in the private client file
     #[arg(long, requires = "client_config")]
     client_generation: Option<String>,
@@ -601,6 +605,33 @@ impl ControlClientArgs {
                 "local control client configuration is not supported on this platform: {}",
                 path.display()
             )));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let app_connection = self.app_connection.or_else(|| {
+                let executable = std::env::current_exe().ok()?;
+                let bundled_cli = executable
+                    .file_name()
+                    .is_some_and(|name| name == "spike-cli");
+                if !bundled_cli
+                    || self.url.is_some()
+                    || self.socket.is_some()
+                    || self.bearer.is_some()
+                    || self.basic.is_some()
+                {
+                    return None;
+                }
+                std::env::var_os("HOME").map(|home| {
+                    PathBuf::from(home)
+                        .join("Library/Application Support/Spike/Dashboard/connection.json")
+                })
+            });
+            if let Some(path) = app_connection {
+                return ControlApiClient::from_mac_app_connection(
+                    &path,
+                    Duration::from_secs(self.timeout),
+                );
+            }
         }
         let auth = match (self.bearer, self.basic) {
             (Some(token), None) => Some(ControlAuth::bearer(token.0)),

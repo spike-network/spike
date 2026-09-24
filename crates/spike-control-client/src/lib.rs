@@ -248,6 +248,60 @@ impl<G> ControlApiClientImpl<G> {
         Ok(client)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn from_mac_app_connection(
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, ControlClientError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        #[derive(serde::Deserialize)]
+        struct Connection {
+            port: u16,
+            token: String,
+        }
+
+        let invalid =
+            || ControlClientError::Configuration("invalid private Mac app connection file".into());
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| invalid())?;
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.uid() != uid
+        {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?;
+        if bytes.len() > 4096 {
+            return Err(invalid());
+        }
+        let connection: Connection = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if connection.port == 0
+            || connection.token.len() != 64
+            || !connection
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        Self::new(
+            &format!("http://127.0.0.1:{}", connection.port),
+            Some(ControlAuth::bearer(connection.token)),
+            timeout,
+        )
+        .map_err(|_| invalid())
+    }
+
     fn build(
         base_url: &str,
         auth: Option<ControlAuth>,

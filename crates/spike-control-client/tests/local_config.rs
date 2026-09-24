@@ -77,3 +77,37 @@ fn private_client_reader_rejects_untrusted_files_and_never_reports_credentials()
     std::fs::write(&path, "mock-secret".repeat(65537)).unwrap();
     assert!(!read().err().unwrap().to_string().contains("mock-secret"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_app_connection_reader_requires_private_regular_file() {
+    let root = Root::new();
+    let path = root.0.join("connection.json");
+    let token = "a".repeat(64);
+    let write = || {
+        std::fs::write(&path, format!(r#"{{"port":6153,"token":"{token}"}}"#)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let read = || ControlApiClient::from_mac_app_connection(&path, Duration::from_secs(1));
+
+    write();
+    assert_eq!(
+        read().unwrap().base_url().as_str(),
+        "http://127.0.0.1:6153/"
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read().is_err());
+    write();
+    let linked = root.0.join("linked.json");
+    std::fs::hard_link(&path, &linked).unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(linked).unwrap();
+    let target = root.0.join("target.json");
+    std::fs::rename(&path, &target).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, format!(r#"{{"port":0,"token":"{token}"}}"#)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!read().err().unwrap().to_string().contains(&token));
+}
