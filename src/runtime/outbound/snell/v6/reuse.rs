@@ -1125,7 +1125,7 @@ mod tests {
             !reentered.load(Ordering::Acquire),
             "dropping the sibling session re-entered SESSION_POOL"
         );
-        assert!(pool().lock().unwrap().sessions.get(&key).is_none());
+        assert!(!pool().lock().unwrap().sessions.contains_key(&key));
         clear_scope(scope);
     }
 
@@ -1162,9 +1162,9 @@ mod tests {
         assert_eq!(pool.sessions.len(), MAX_POOL_KEYS);
         assert_eq!(pool.sessions.get(&kept).map(Vec::len), Some(1));
         let evicted_one_of_ours = (0..MAX_POOL_KEYS).any(|index| {
-            pool.sessions
-                .get(&test_key(&client, scope, index as u16))
-                .is_none()
+            !pool
+                .sessions
+                .contains_key(&test_key(&client, scope, index as u16))
         });
         assert!(evicted_one_of_ours);
         drop(pool);
@@ -1238,7 +1238,7 @@ mod tests {
         release_session(key.clone(), &old_session, old_lease, true);
 
         assert!(
-            pool().lock().unwrap().sessions.get(&key).is_none(),
+            !pool().lock().unwrap().sessions.contains_key(&key),
             "a lease active during clear_scope must not return its session"
         );
 
