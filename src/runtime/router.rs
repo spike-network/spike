@@ -25,6 +25,7 @@ pub use spike_control_types::OutboundMode;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Router {
     compiled: CompiledRules,
+    rule_hits: Arc<Vec<AtomicU64>>,
     script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
@@ -48,7 +50,9 @@ pub(crate) struct TemporaryRuleEntry {
 struct TemporaryRuleState {
     entries: Vec<TemporaryRuleEntry>,
     next_id: u64,
+    generation: u64,
     matcher: Option<Arc<Router>>,
+    hits: BTreeMap<u64, Arc<AtomicU64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,6 +125,8 @@ pub struct MatchDetail {
     pub rule_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temporary_rule_id: Option<u64>,
+    #[serde(skip)]
+    pub(crate) temporary_rule_hits: Option<Arc<AtomicU64>>,
     pub rule_type: String,
     pub rule_value: Option<String>,
     pub resolved_ip: Option<String>,
@@ -187,8 +193,14 @@ impl Router {
     }
 
     fn from_compiled(compiled: CompiledRules) -> Self {
+        let rule_hits = Arc::new(
+            (0..compiled.rules.len())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
         Self {
             compiled,
+            rule_hits,
             script_runtime: Arc::new(RwLock::new(None)),
             outbound: Arc::new(RwLock::new(OutboundState::default())),
             dynamic_routes: Arc::new(RwLock::new(BTreeMap::new())),
@@ -202,6 +214,66 @@ impl Router {
 
     pub(crate) fn temporary_rule_count(&self) -> usize {
         self.temporary_rules.load().entries.len()
+    }
+
+    pub(crate) fn record_rule_use(&self, detail: &MatchDetail) {
+        if let Some(hits) = &detail.temporary_rule_hits {
+            hits.fetch_add(1, Ordering::Relaxed);
+        } else if detail.temporary_rule_id.is_none()
+            && let Some(index) = detail.rule_index
+            && let Some(hits) = self.rule_hits.get(index)
+        {
+            hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn rule_usage_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, u64, Vec<crate::runtime::ControlRuleUsageEntry>) {
+        let temporary = self.temporary_rules.load();
+        let temporary_count = temporary.entries.len();
+        let total = temporary_count + self.compiled.rules.len();
+        let end = offset.saturating_add(limit).min(total);
+        let mut usage = Vec::with_capacity(end.saturating_sub(offset));
+        for position in offset..end {
+            if position < temporary_count {
+                let entry = &temporary.entries[position];
+                let compiled = &temporary
+                    .matcher
+                    .as_ref()
+                    .expect("temporary matcher")
+                    .compiled
+                    .rules[position];
+                usage.push(crate::runtime::ControlRuleUsageEntry {
+                    id: format!("TEMP-{}#{}", compiled.rule_type, entry.id),
+                    rule: entry.rule.clone(),
+                    hits: temporary
+                        .hits
+                        .get(&entry.id)
+                        .map_or(0, |counter| counter.load(Ordering::Relaxed)),
+                    origin: None,
+                    temporary_rule_id: Some(entry.id),
+                });
+            } else {
+                let index = position - temporary_count;
+                let compiled = &self.compiled.rules[index];
+                usage.push(crate::runtime::ControlRuleUsageEntry {
+                    id: format!("{}#{index}", compiled.rule_type),
+                    rule: compiled.raw.clone(),
+                    hits: self.rule_hits[index].load(Ordering::Relaxed),
+                    origin: Some(compiled.origin.clone()),
+                    temporary_rule_id: None,
+                });
+            }
+        }
+        (total, temporary.generation, usage)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rule_usage(&self) -> Vec<crate::runtime::ControlRuleUsageEntry> {
+        self.rule_usage_page(0, usize::MAX).2
     }
 
     pub(crate) fn inherit_temporary_rules(
@@ -260,10 +332,27 @@ impl Router {
             router.script_runtime = Arc::clone(&self.script_runtime);
             Some(Arc::new(router))
         };
+        let previous = self.temporary_rules.load();
+        let hits = entries
+            .iter()
+            .map(|entry| {
+                let retained = previous
+                    .entries
+                    .iter()
+                    .any(|old| old.id == entry.id && old.rule == entry.rule);
+                let counter = retained
+                    .then(|| previous.hits.get(&entry.id).cloned())
+                    .flatten()
+                    .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+                (entry.id, counter)
+            })
+            .collect();
         self.temporary_rules.store(Arc::new(TemporaryRuleState {
             entries,
             next_id,
+            generation: previous.generation.saturating_add(1),
             matcher,
+            hits,
         }));
         Ok(())
     }
@@ -352,6 +441,7 @@ impl Router {
             always_capture: None,
             rule_index: None,
             temporary_rule_id: None,
+            temporary_rule_hits: None,
             rule_type: "DYNAMIC-POLICY".into(),
             rule_value: None,
             resolved_ip: ip.map(|address| address.to_string()),
@@ -441,6 +531,7 @@ impl Router {
             always_capture: None,
             rule_index: None,
             temporary_rule_id: None,
+            temporary_rule_hits: None,
             rule_type: "OUTBOUND-MODE".into(),
             rule_value: Some(state.mode.as_str().into()),
             resolved_ip: ip.map(|address| address.to_string()),

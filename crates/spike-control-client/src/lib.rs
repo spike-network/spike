@@ -128,6 +128,8 @@ pub enum ControlClientError {
     InvalidGeoIp(String),
     #[error("control API returned an incompatible HTTP probe payload: {0}")]
     InvalidHttpProbe(String),
+    #[error("control API returned an incompatible rule usage payload: {0}")]
+    InvalidRuleUsage(String),
     #[error("control API returned an incompatible route explanation: {0}")]
     InvalidRoute(String),
     #[error("control API returned an incompatible throughput test payload: {0}")]
@@ -151,6 +153,7 @@ impl ControlClientError {
             | Self::InvalidDns(_)
             | Self::InvalidGeoIp(_)
             | Self::InvalidHttpProbe(_)
+            | Self::InvalidRuleUsage(_)
             | Self::InvalidRoute(_)
             | Self::InvalidThroughput(_) => ControlFailureKind::Error,
         }
@@ -986,6 +989,46 @@ impl<G> ControlApiClientImpl<G> {
         Ok(probe)
     }
 
+    pub fn rule_usage(&self) -> Result<ControlRuleUsage, ControlClientError> {
+        const PAGE_SIZE: usize = 256;
+        const MAX_RULES: usize = 1_000_000;
+        let invalid = |message: &str| ControlClientError::InvalidRuleUsage(message.into());
+        let mut result: Option<ControlRuleUsage> = None;
+        let mut offset = 0;
+        loop {
+            let page: ControlRuleUsage =
+                self.get_json(&format!("rules/usage?offset={offset}&limit={PAGE_SIZE}"))?;
+            if page.schema_version != CONTROL_RULE_USAGE_SCHEMA_VERSION
+                || !page.ok
+                || page.offset != offset
+                || page.total > MAX_RULES
+                || page.rules.len() > PAGE_SIZE
+                || offset.saturating_add(page.rules.len()) > page.total
+            {
+                return Err(invalid("rule usage page invariants are invalid"));
+            }
+            if page.rules.is_empty() && offset < page.total {
+                return Err(invalid("rule usage page made no progress"));
+            }
+            if let Some(result) = &mut result {
+                if result.revision != page.revision
+                    || result.temporary_generation != page.temporary_generation
+                    || result.total != page.total
+                {
+                    return Err(invalid("rule usage changed while reading pages"));
+                }
+                result.rules.extend(page.rules);
+            } else {
+                result = Some(page);
+            }
+            let usage = result.as_ref().expect("first rule usage page");
+            offset = usage.rules.len();
+            if offset == usage.total {
+                return Ok(result.expect("complete rule usage"));
+            }
+        }
+    }
+
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {
         self.request_json(Method::GET, path)
     }
@@ -1677,6 +1720,51 @@ mod tests {
             .expect("mock server did not receive a request");
         handle.join().unwrap();
         request
+    }
+
+    #[test]
+    fn rule_usage_fetches_and_validates_multiple_pages() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, requests) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            for offset in 0..2 {
+                let (stream, _) = accept_with_deadline(|| listener.accept());
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let page = ControlRuleUsage {
+                    schema_version: CONTROL_RULE_USAGE_SCHEMA_VERSION,
+                    ok: true,
+                    revision: 7,
+                    temporary_generation: 3,
+                    offset,
+                    total: 2,
+                    rules: vec![ControlRuleUsageEntry {
+                        id: format!("DOMAIN#{offset}"),
+                        rule: format!("DOMAIN,host{offset}.test,DIRECT"),
+                        hits: offset as u64,
+                        origin: None,
+                        temporary_rule_id: None,
+                    }],
+                };
+                let body = serde_json::to_vec(&page).unwrap();
+                serve_response(stream, 200, body.clone(), Some(body.len()), vec![], &sender);
+            }
+        });
+        let client =
+            ControlApiClient::new(&format!("http://{address}"), None, Duration::from_secs(2))
+                .unwrap();
+        let usage = client.rule_usage().unwrap();
+        assert_eq!(usage.total, 2);
+        assert_eq!(usage.rules.len(), 2);
+        assert_eq!(usage.rules[1].hits, 1);
+        let first = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("offset=0&limit=256"));
+        assert!(String::from_utf8_lossy(&second).contains("offset=1&limit=256"));
+        handle.join().unwrap();
     }
 
     #[test]

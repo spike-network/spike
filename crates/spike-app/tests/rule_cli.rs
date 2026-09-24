@@ -1,6 +1,8 @@
 //! End-to-end contract for versioned, read-only runtime route explanations.
 
 use serde_json::Value;
+use spike_control_client::{ControlApiClient, ControlAuth};
+use spike_control_types::ControlRuleUsage;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -126,6 +128,20 @@ impl RunningSpike {
             .args(command_args)
             .output()
             .unwrap()
+    }
+
+    fn rule_usage(&self, unused: bool) -> Value {
+        let mut args = vec!["dump", "rule-usage", "--json"];
+        if unused {
+            args.push("--unused");
+        }
+        args.extend_from_slice(&["--url", &self.base_url, "--bearer", CONTROL_PASSWORD]);
+        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 }
 
@@ -428,12 +444,41 @@ fn temporary_rule_controls_real_mixed_proxy_connections() {
     let runtime = RunningSpike::start();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = target.local_addr().unwrap().port();
+    let rule = runtime.rule(&["match", "127.0.0.1", "--json"], true);
+    assert!(rule.status.success(), "{}", stderr(&rule));
+    let before = runtime.rule_usage(false);
+    assert_eq!(before["rules"][3]["id"], "DOMAIN#3");
+    assert_eq!(before["rules"][3]["hits"], 0);
+    let client = ControlApiClient::new(
+        &runtime.base_url,
+        Some(ControlAuth::bearer(CONTROL_PASSWORD)),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let page: ControlRuleUsage = client.get_json("rules/usage?offset=1&limit=1").unwrap();
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.total, 4);
+    assert_eq!(page.rules.len(), 1);
+    assert_eq!(page.rules[0].id, "DOMAIN#1");
     assert!(!connect_response(&runtime, port).starts_with("HTTP/1.1 200"));
+    let after_reject = runtime.rule_usage(false);
+    assert_eq!(after_reject["rules"][3]["hits"], 1);
 
     let add = runtime.rule(&["temp", "add", "DOMAIN,127.0.0.1,DIRECT"], true);
     assert!(add.status.success(), "{}", stderr(&add));
     let response = connect_response(&runtime, port);
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    let after_direct = runtime.rule_usage(false);
+    assert_eq!(after_direct["rules"][0]["id"], "TEMP-DOMAIN#1");
+    assert_eq!(after_direct["rules"][0]["hits"], 1);
+    assert_eq!(after_direct["rules"][4]["hits"], 1);
+    assert!(
+        runtime.rule_usage(true)["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["hits"] == 0)
+    );
 }
 
 #[test]

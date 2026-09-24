@@ -148,6 +148,14 @@ pub(super) enum WatchCmd {
 pub(super) enum DumpCmd {
     /// Show process memory, uptime, active connections, and cache sizes
     Performance(QueryArgs),
+    /// Show data-plane match counts for every configured rule
+    RuleUsage {
+        /// Only include rules that have not matched
+        #[arg(long)]
+        unused: bool,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
 }
 
 pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
@@ -179,6 +187,28 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                     "temporary_rule_entries: {}",
                     performance.temporary_rule_entries
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DumpCmd::RuleUsage { unused, query } => {
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let mut usage = match client.rule_usage() {
+                Ok(usage) => usage,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if unused {
+                usage.rules.retain(|rule| rule.hits == 0);
+            }
+            if query.json {
+                println!("{}", serde_json::to_string_pretty(&usage)?);
+            } else {
+                println!("hits\tid\trule");
+                for rule in usage.rules {
+                    println!("{}\t{}\t{}", rule.hits, rule.id, rule.rule);
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

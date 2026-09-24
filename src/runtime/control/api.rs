@@ -234,6 +234,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/rules/match", get(control_rule_match))
         .route("/rules/explain", post(control_route_explain))
+        .route("/rules/usage", get(control_rule_usage))
         .route(
             "/rules/temp",
             get(control_temporary_rules)
@@ -2474,6 +2475,24 @@ async fn control_route_explain(State(state): State<ControlApiState>, body: Bytes
         Ok(explanation) => control_json(StatusCode::OK, explanation),
         Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
     }
+}
+
+async fn control_rule_usage(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let offset = match query.get("offset").map(|value| value.parse::<usize>()) {
+        None => 0,
+        Some(Ok(offset)) => offset,
+        Some(Err(_)) => return control_error(StatusCode::BAD_REQUEST, "invalid rule usage offset"),
+    };
+    let limit = match query.get("limit").map(|value| value.parse::<usize>()) {
+        None => 256,
+        Some(Ok(limit)) if (1..=512).contains(&limit) => limit,
+        _ => return control_error(StatusCode::BAD_REQUEST, "rule usage limit must be 1..512"),
+    };
+    control_json(StatusCode::OK, state.plane.rule_usage(offset, limit))
 }
 
 async fn control_temporary_rules(State(state): State<ControlApiState>) -> Response {

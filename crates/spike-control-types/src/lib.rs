@@ -16,6 +16,7 @@ pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_PROBE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RULE_USAGE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1634,6 +1635,28 @@ pub struct ControlHttpProbe {
     pub headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleUsageEntry {
+    pub id: String,
+    pub rule: String,
+    pub hits: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_rule_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleUsage {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub temporary_generation: u64,
+    pub offset: usize,
+    pub total: usize,
+    pub rules: Vec<ControlRuleUsageEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

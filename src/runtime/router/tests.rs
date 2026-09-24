@@ -47,6 +47,59 @@ async fn temporary_rules_precede_profile_rules_and_survive_router_replacement() 
 }
 
 #[test]
+fn rule_usage_counts_only_recorded_decisions_and_tracks_temporary_rule_identity() {
+    let profile = parse_str(
+        "[Rule]\nDOMAIN,example.test,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let request = RequestMeta {
+        host: "example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+    let detail = router.match_detail(&request, None);
+    assert_eq!(router.rule_usage()[0].hits, 0);
+    router.record_rule_use(&detail);
+    assert_eq!(router.rule_usage()[0].id, "DOMAIN#0");
+    assert_eq!(router.rule_usage()[0].hits, 1);
+    assert_eq!(router.rule_usage()[1].hits, 0);
+
+    let temporary = vec![TemporaryRuleEntry {
+        id: 7,
+        rule: "DOMAIN,example.test,DIRECT".into(),
+    }];
+    router
+        .replace_temporary_rules(temporary.clone(), 7, &profile)
+        .unwrap();
+    let detail = router.match_detail(&request, None);
+    router.record_rule_use(&detail);
+    router
+        .replace_temporary_rules(temporary, 7, &profile)
+        .unwrap();
+    let usage = router.rule_usage();
+    assert_eq!(usage[0].id, "TEMP-DOMAIN#7");
+    assert_eq!(usage[0].temporary_rule_id, Some(7));
+    assert_eq!(usage[0].hits, 1);
+    assert_eq!(usage[1].hits, 1);
+
+    let in_flight = router.match_detail(&request, None);
+    router
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 7,
+                rule: "DOMAIN,other.test,DIRECT".into(),
+            }],
+            7,
+            &profile,
+        )
+        .unwrap();
+    router.record_rule_use(&in_flight);
+    assert_eq!(router.rule_usage()[0].hits, 0);
+}
+
+#[test]
 fn temporary_rules_reject_undefined_policies_and_unexpanded_sets() {
     let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
     let router = Router::from_profile(&profile, PathBuf::from("."));

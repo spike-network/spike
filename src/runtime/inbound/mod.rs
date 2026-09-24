@@ -122,9 +122,11 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
         .then(|| dns.local_proxy_target(&meta.host))
         .flatten();
     if let Some(detail) = router.match_pre_matching(&meta, Some(geoip)) {
+        router.record_rule_use(&detail);
         return resolved_policy_from_detail(detail, dns, true, proxy_target, process, client);
     }
     let detail = router.match_meta_async(meta, Some(dns), Some(geoip)).await;
+    router.record_rule_use(&detail);
     resolved_policy_from_detail(detail, dns, false, proxy_target, process, client)
 }
 

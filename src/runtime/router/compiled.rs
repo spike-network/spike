@@ -44,23 +44,29 @@ impl CompiledRules {
         let rules: Vec<_> = expanded
             .into_iter()
             .enumerate()
-            .map(|(idx, ExpandedRule { rule, .. })| CompiledMatchRule {
-                value: rule.value.clone(),
-                pre_matching: has_flag(&rule.flags, "pre-matching"),
-                always_capture: rule
-                    .params
-                    .iter()
-                    .find(|(name, value)| {
-                        name.eq_ignore_ascii_case("always-capture") && !value.trim().is_empty()
-                    })
-                    .map(|(_, value)| value.trim().to_string()),
-                matcher: if rule.rtype.eq_ignore_ascii_case("FINAL") && Some(idx) != effective_final
-                {
-                    MatchRule::Skip
-                } else {
-                    compile_rule(&rule)
+            .map(
+                |(idx, ExpandedRule { rule, origin, .. })| CompiledMatchRule {
+                    rule_type: rule.rtype.clone(),
+                    raw: rule.raw.clone(),
+                    origin,
+                    value: rule.value.clone(),
+                    pre_matching: has_flag(&rule.flags, "pre-matching"),
+                    always_capture: rule
+                        .params
+                        .iter()
+                        .find(|(name, value)| {
+                            name.eq_ignore_ascii_case("always-capture") && !value.trim().is_empty()
+                        })
+                        .map(|(_, value)| value.trim().to_string()),
+                    matcher: if rule.rtype.eq_ignore_ascii_case("FINAL")
+                        && Some(idx) != effective_final
+                    {
+                        MatchRule::Skip
+                    } else {
+                        compile_rule(&rule)
+                    },
                 },
-            })
+            )
             .collect();
         let pre_matching_rules = rules
             .iter()
@@ -287,6 +293,9 @@ fn mask_ipv6(address: Ipv6Addr, prefix: u8) -> u128 {
 #[derive(Debug, Clone)]
 pub(super) struct CompiledMatchRule {
     pub(super) matcher: MatchRule,
+    pub(super) rule_type: String,
+    pub(super) raw: String,
+    pub(super) origin: String,
     pub(super) value: Option<String>,
     pub(super) pre_matching: bool,
     pub(super) always_capture: Option<String>,

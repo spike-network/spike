@@ -771,6 +771,20 @@ impl ControlPlane {
         }
     }
 
+    pub fn rule_usage(&self, offset: usize, limit: usize) -> crate::runtime::ControlRuleUsage {
+        let snap = self.state.load();
+        let (total, temporary_generation, rules) = snap.router.rule_usage_page(offset, limit);
+        crate::runtime::ControlRuleUsage {
+            schema_version: crate::runtime::CONTROL_RULE_USAGE_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            temporary_generation,
+            offset,
+            total,
+            rules,
+        }
+    }
+
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
         let (sequence, mut live, mut recent) = self.conn_log.snapshot().await;
         self.conn_log

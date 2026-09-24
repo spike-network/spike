@@ -1150,6 +1150,7 @@ impl Router {
             always_capture: compiled.always_capture.clone(),
             rule_index: Some(idx),
             temporary_rule_id: None,
+            temporary_rule_hits: None,
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
             resolved_ip: ctx.ip.map(|i| i.to_string()),
@@ -1163,6 +1164,7 @@ impl Router {
             always_capture: None,
             rule_index: None,
             temporary_rule_id: None,
+            temporary_rule_hits: None,
             rule_type: "DEFAULT".into(),
             rule_value: None,
             resolved_ip: ip.map(|i| i.to_string()),
@@ -1174,6 +1176,9 @@ impl Router {
         detail.temporary_rule_id = detail
             .rule_index
             .and_then(|index| rules.entries.get(index).map(|entry| entry.id));
+        detail.temporary_rule_hits = detail
+            .temporary_rule_id
+            .and_then(|id| rules.hits.get(&id).cloned());
         detail.rule_type = format!("TEMP-{}", detail.rule_type);
         if let Some(first) = detail
             .resolved_addresses
