@@ -14,6 +14,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+type JsonRequest = Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>>;
+
 #[derive(Args, Debug)]
 pub(super) struct QueryArgs {
     #[command(flatten)]
@@ -380,10 +382,7 @@ pub(super) fn run_temporary_rule(
     command: TemporaryRuleCmd,
     runtime_dir: &Path,
 ) -> Result<ExitCode> {
-    let (query, request): (
-        QueryArgs,
-        Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>>,
-    ) = match command {
+    let (query, request): (QueryArgs, JsonRequest) = match command {
         TemporaryRuleCmd::List(query) => (query, Box::new(|client| client.get_json("rules/temp"))),
         TemporaryRuleCmd::Add { rule, query } => (
             query,
@@ -938,16 +937,14 @@ pub(super) fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCod
                     .session
                     .download_bytes
                     .saturating_sub(previous.session.download_bytes);
-                let up_rate = if elapsed_ms == 0 {
-                    0
-                } else {
-                    up.saturating_mul(1_000) / elapsed_ms
-                };
-                let down_rate = if elapsed_ms == 0 {
-                    0
-                } else {
-                    down.saturating_mul(1_000) / elapsed_ms
-                };
+                let up_rate = up
+                    .saturating_mul(1_000)
+                    .checked_div(elapsed_ms)
+                    .unwrap_or(0);
+                let down_rate = down
+                    .saturating_mul(1_000)
+                    .checked_div(elapsed_ms)
+                    .unwrap_or(0);
                 if json {
                     println!(
                         "{}",

@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+type DynamicResponse = Box<dyn Fn(&str) -> String + Send>;
+
 struct MockApi {
     url: String,
     requests: Receiver<String>,
@@ -18,14 +20,12 @@ impl MockApi {
         Self::start_dynamic(
             responses
                 .into_iter()
-                .map(|response| {
-                    Box::new(move |_: &str| response.clone()) as Box<dyn Fn(&str) -> String + Send>
-                })
+                .map(|response| Box::new(move |_: &str| response.clone()) as DynamicResponse)
                 .collect(),
         )
     }
 
-    fn start_dynamic(responses: Vec<Box<dyn Fn(&str) -> String + Send>>) -> Self {
+    fn start_dynamic(responses: Vec<DynamicResponse>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
