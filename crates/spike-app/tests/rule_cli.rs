@@ -165,6 +165,26 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
     assert_eq!(proxied["resolution"]["final_node"], "Exit");
     assert_eq!(proxied["resolution"]["outbound_type"], "http");
 
+    let explained = runtime.rule(
+        &[
+            "explain",
+            "service.test",
+            "--process-name",
+            "curl",
+            "--process-path",
+            "/usr/bin/curl",
+            "--process-cgroup",
+            "/user.slice",
+            "--json",
+        ],
+        true,
+    );
+    assert!(explained.status.success(), "{}", stderr(&explained));
+    let explained: Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(explained["context"]["process_name"], "curl");
+    assert_eq!(explained["context"]["process_path"], "/usr/bin/curl");
+    assert_eq!(explained["context"]["process_cgroup"], "/user.slice");
+
     let rejected = runtime.rule(&["match", "rejected.test", "--json"], true);
     assert!(rejected.status.success(), "{}", stderr(&rejected));
     let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();

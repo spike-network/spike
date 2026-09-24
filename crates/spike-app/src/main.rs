@@ -32,6 +32,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 mod embedded;
+mod management_cli;
 
 const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
@@ -319,6 +320,36 @@ enum Commands {
     Throughput {
         #[command(subcommand)]
         command: ThroughputCmd,
+    },
+    /// Inspect, validate, or switch profiles in the running instance
+    Profile {
+        #[command(subcommand)]
+        command: management_cli::ProfileCmd,
+    },
+    /// List or toggle active modules
+    Module {
+        #[command(subcommand)]
+        command: management_cli::ModuleCmd,
+    },
+    /// Inspect or refresh external resources
+    Resource {
+        #[command(subcommand)]
+        command: management_cli::ResourceCmd,
+    },
+    /// List or run configured scripts
+    Script {
+        #[command(subcommand)]
+        command: management_cli::ScriptCmd,
+    },
+    /// Read or follow runtime logs
+    Log {
+        #[command(subcommand)]
+        command: management_cli::LogCmd,
+    },
+    /// Follow live runtime measurements
+    Watch {
+        #[command(subcommand)]
+        command: management_cli::WatchCmd,
     },
 }
 
@@ -1181,6 +1212,7 @@ enum DnsCmd {
 #[derive(Subcommand, Debug)]
 enum RuleCmd {
     /// Explain the current rule, group, and underlying-proxy route
+    #[command(visible_alias = "explain")]
     Match {
         #[arg(value_name = "HOST")]
         host: String,
@@ -1208,6 +1240,15 @@ enum RuleCmd {
         /// Full request URL used by URL-REGEX rules
         #[arg(long = "request-url", value_name = "URL")]
         request_url: Option<String>,
+        /// Originating executable name used by process rules
+        #[arg(long, value_name = "NAME")]
+        process_name: Option<String>,
+        /// Originating executable path used by process rules
+        #[arg(long, value_name = "PATH")]
+        process_path: Option<String>,
+        /// Originating Linux cgroup path used by process rules
+        #[arg(long, value_name = "PATH")]
+        process_cgroup: Option<String>,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable route explanation as JSON
@@ -1730,6 +1771,20 @@ fn run() -> Result<ExitCode> {
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
+        Commands::Profile { command } => {
+            management_cli::run_profile(command, &directories.runtime_dir)
+        }
+        Commands::Module { command } => {
+            management_cli::run_module(command, &directories.runtime_dir)
+        }
+        Commands::Resource { command } => {
+            management_cli::run_resource(command, &directories.runtime_dir)
+        }
+        Commands::Script { command } => {
+            management_cli::run_script(command, &directories.runtime_dir)
+        }
+        Commands::Log { command } => management_cli::run_log(command, &directories.runtime_dir),
+        Commands::Watch { command } => management_cli::run_watch(command, &directories.runtime_dir),
     }
 }
 
@@ -2160,6 +2215,9 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
             destination_ip,
             user_agent,
             request_url,
+            process_name,
+            process_path,
+            process_cgroup,
             client,
             json,
         } => {
@@ -2173,9 +2231,9 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 destination_ip,
                 user_agent,
                 url: request_url,
-                process_name: None,
-                process_path: None,
-                process_cgroup: None,
+                process_name,
+                process_path,
+                process_cgroup,
             };
             match client
                 .into_client(&directories.runtime_dir)

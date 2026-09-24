@@ -1,0 +1,342 @@
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+struct MockApi {
+    url: String,
+    requests: Receiver<String>,
+    worker: JoinHandle<()>,
+    count: usize,
+}
+
+impl MockApi {
+    fn start(responses: Vec<String>) -> Self {
+        Self::start_dynamic(
+            responses
+                .into_iter()
+                .map(|response| {
+                    Box::new(move |_: &str| response.clone()) as Box<dyn Fn(&str) -> String + Send>
+                })
+                .collect(),
+        )
+    }
+
+    fn start_dynamic(responses: Vec<Box<dyn Fn(&str) -> String + Send>>) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let count = responses.len();
+        let (sender, requests) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for response_for_request in responses {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "CLI did not make a request");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut header_end = None;
+                loop {
+                    let mut chunk = [0u8; 2048];
+                    let size = stream.read(&mut chunk).unwrap();
+                    assert!(size > 0, "client closed before sending the request");
+                    bytes.extend_from_slice(&chunk[..size]);
+                    if header_end.is_none() {
+                        header_end = bytes
+                            .windows(4)
+                            .position(|part| part == b"\r\n\r\n")
+                            .map(|index| index + 4);
+                    }
+                    if let Some(end) = header_end {
+                        let headers = String::from_utf8_lossy(&bytes[..end]);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + length {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                let response_body = response_for_request(&request);
+                sender.send(request).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        Self {
+            url,
+            requests,
+            worker,
+            count,
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        let requests = (0..self.count)
+            .map(|_| self.requests.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        self.worker.join().unwrap();
+        requests
+    }
+}
+
+#[test]
+fn module_enable_uses_a_namespaced_task_and_boolean_changes() {
+    let api = MockApi::start_dynamic(vec![
+        Box::new(|_| r#"{"schema_version":1,"task_namespace":"runtime-one","tasks":[]}"#.into()),
+        Box::new(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["task_namespace"], "runtime-one");
+            assert_eq!(body["changes"]["Ads"], true);
+            serde_json::json!({
+                "schema_version": 1,
+                "id": body["id"],
+                "task_namespace": "runtime-one",
+                "status": "running",
+                "started_at_unix_ms": 1
+            })
+            .to_string()
+        }),
+    ]);
+    let output = run(&[
+        "module",
+        "enable",
+        "Ads",
+        "--no-follow",
+        "--url",
+        &api.url,
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let task: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(task["status"], "running");
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/module-updates HTTP/1.1"));
+    assert!(requests[1].starts_with("POST /spike/module-updates HTTP/1.1"));
+}
+
+fn run(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn profile_switch_and_script_run_use_authenticated_control_requests() {
+    let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
+    let output = run(&[
+        "profile",
+        "switch",
+        "Work",
+        "--url",
+        &profile.url,
+        "--bearer",
+        "secret",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("active profile: Work"));
+    let request = profile.finish().remove(0);
+    assert!(request.starts_with("POST /spike/profiles/switch HTTP/1.1"));
+    assert!(
+        request.contains("authorization: Bearer secret")
+            || request.contains("Authorization: Bearer secret")
+    );
+    assert!(request.contains(r#""name":"Work""#));
+
+    let script = MockApi::start(vec![r#"{"ok":true,"result":"done"}"#.into()]);
+    let output = run(&["script", "run", "Refresh", "--url", &script.url, "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"], "done");
+    let request = script.finish().remove(0);
+    assert!(request.starts_with("POST /spike/scripts/cron/evaluate HTTP/1.1"));
+    assert!(request.contains(r#""script_name":"Refresh""#));
+}
+
+#[test]
+fn resource_update_can_return_a_valid_running_task_without_waiting() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"running","provider_id":"source-a","started_at_unix_ms":1}"#.into(),
+    ]);
+    let output = run(&[
+        "resource",
+        "update",
+        "source-a",
+        "--no-follow",
+        "--url",
+        &api.url,
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let task: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(task["id"], 7);
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/provider-refreshes HTTP/1.1"));
+    assert!(request.contains(r#""id":"source-a""#));
+}
+
+#[test]
+fn task_queries_check_runtime_namespace_and_report_failures() {
+    let module = MockApi::start(vec![
+        r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),
+    ]);
+    let output = run(&[
+        "module",
+        "task",
+        "task-1",
+        "--namespace",
+        "runtime-one",
+        "--url",
+        &module.url,
+    ]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Succeeded"));
+    let request = module.finish().remove(0);
+    assert!(request.starts_with("GET /spike/module-updates/task-1 HTTP/1.1"));
+
+    let resource = MockApi::start(vec![
+        r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"failed","started_at_unix_ms":1,"completed_at_unix_ms":2,"error":"download failed"}"#.into(),
+    ]);
+    let output = run(&[
+        "resource",
+        "task",
+        "7",
+        "--namespace",
+        "runtime-one",
+        "--url",
+        &resource.url,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("download failed"));
+    let request = resource.finish().remove(0);
+    assert!(request.starts_with("GET /spike/provider-refreshes/7 HTTP/1.1"));
+
+    let restarted = MockApi::start(vec![
+        r#"{"schema_version":3,"id":7,"task_namespace":"runtime-two","status":"succeeded","started_at_unix_ms":1,"completed_at_unix_ms":2,"revision":3}"#.into(),
+    ]);
+    let output = run(&[
+        "resource",
+        "task",
+        "7",
+        "--namespace",
+        "runtime-one",
+        "--url",
+        &restarted.url,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different runtime namespace"));
+    restarted.finish();
+}
+
+#[test]
+fn log_watch_uses_the_server_cursor_and_namespace() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"event_namespace":"runtime-one","sequence":42,"next_sequence":42,"entries":[]}"#.into(),
+        r#"{"schema_version":1,"ok":true,"event_namespace":"runtime-one","sequence":43,"next_sequence":43,"entries":[{"event_namespace":"runtime-one","sequence":43,"occurred_at_unix_ms":1,"level":"INFO","target":"test","message":"next","fields":{}}]}"#.into(),
+    ]);
+    let output = run(&[
+        "log",
+        "watch",
+        "--count",
+        "2",
+        "--interval",
+        "100",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("INFO\ttest\tnext"));
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/logs?after=0&limit=500 HTTP/1.1"));
+    assert!(
+        requests[1]
+            .starts_with("GET /spike/logs?after=42&namespace=runtime-one&limit=500 HTTP/1.1")
+    );
+}
+
+#[test]
+fn speed_watch_computes_rates_from_session_counter_deltas() {
+    let response = |timestamp, upload, download| {
+        serde_json::json!({
+            "schema_version": 1, "ok": true, "sampled_at_unix_ms": timestamp,
+            "session": {"upload_bytes": upload, "download_bytes": download},
+            "today": {"started_at_unix": 1, "totals": {"upload_bytes": 0, "download_bytes": 0}},
+            "month": {"started_at_unix": 1, "totals": {"upload_bytes": 0, "download_bytes": 0}},
+            "direct": {"upload_bytes": 0, "download_bytes": 0},
+            "proxied": {"upload_bytes": 0, "download_bytes": 0},
+            "history": [],
+            "rankings": {"processes": [], "devices": [], "domains": [], "policies": []}
+        })
+        .to_string()
+    };
+    let api = MockApi::start(vec![response(1000, 100, 200), response(2000, 1100, 2200)]);
+    let output = run(&[
+        "watch",
+        "speed",
+        "--count",
+        "1",
+        "--interval",
+        "100",
+        "--json",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sample: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(sample["upload_bytes_per_second"], 1000);
+    assert_eq!(sample["download_bytes_per_second"], 2000);
+    let requests = api.finish();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.starts_with("GET /spike/traffic-overview HTTP/1.1"))
+    );
+}
