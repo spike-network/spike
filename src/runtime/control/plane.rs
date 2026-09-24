@@ -637,6 +637,17 @@ impl ControlPlane {
         self.conn_log.http_capture().records().await
     }
 
+    pub async fn http_capture_records_after(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> crate::runtime::ControlHttpCaptureRecords {
+        self.conn_log
+            .http_capture()
+            .records_after(after, limit)
+            .await
+    }
+
     pub async fn http_capture_record(
         &self,
         id: u64,

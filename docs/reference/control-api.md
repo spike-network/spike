@@ -52,6 +52,12 @@ control one bounded session through these authenticated routes:
 - `DELETE /spike/http-capture` removes the current records and body files.
 - `GET /spike/http-capture/records` returns only the configured number of recent
   summaries and never embeds request or response bodies.
+- `GET /spike/http-capture/records?after=<id>&limit=<n>` pages forward through
+  all summaries in the current process-local session. `after=0` starts at the
+  oldest record; each response contains IDs greater than the cursor, in ID
+  order. The default page size is 200 and the maximum is 500. Clients can use
+  the last returned ID as the next cursor. Bodies remain available only through
+  the detail route.
 - `GET /spike/http-capture/records/{id}` returns one authorized detail record,
   loading captured bodies from disk and encoding them as base64.
 

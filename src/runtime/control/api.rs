@@ -1201,8 +1201,22 @@ async fn control_http_capture_status(State(state): State<ControlApiState>) -> Re
     control_json(StatusCode::OK, state.plane.http_capture_status().await)
 }
 
-async fn control_http_capture_records(State(state): State<ControlApiState>) -> Response {
-    control_json(StatusCode::OK, state.plane.http_capture_records().await)
+async fn control_http_capture_records(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = query.as_deref().unwrap_or_default();
+    if let Some(after) = query_param(query, "after").and_then(|value| value.parse::<u64>().ok()) {
+        let limit = query_param(query, "limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(200);
+        control_json(
+            StatusCode::OK,
+            state.plane.http_capture_records_after(after, limit).await,
+        )
+    } else {
+        control_json(StatusCode::OK, state.plane.http_capture_records().await)
+    }
 }
 
 async fn control_http_capture_record(

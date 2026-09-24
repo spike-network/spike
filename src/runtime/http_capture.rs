@@ -226,6 +226,26 @@ impl HttpCaptureStore {
         }
     }
 
+    pub(crate) async fn records_after(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> ControlHttpCaptureRecords {
+        let state = self.state.read().await;
+        ControlHttpCaptureRecords {
+            schema_version: CONTROL_HTTP_CAPTURE_SCHEMA_VERSION,
+            ok: true,
+            sequence: state.sequence,
+            records: state
+                .records
+                .iter()
+                .filter(|record| record.id > after)
+                .take(limit.clamp(1, 500))
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub(crate) async fn record(&self, id: u64) -> Option<ControlHttpCaptureRecord> {
         let mut record = {
             let state = self.state.read().await;
@@ -877,6 +897,44 @@ mod tests {
             process: None,
             client: None,
         }
+    }
+
+    #[tokio::test]
+    async fn paged_records_include_items_outside_memory_summary_limit() {
+        let store = store("pages");
+        store
+            .configure(ControlHttpCaptureSettings {
+                enabled: true,
+                memory_summary_limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for index in 0..5 {
+            store
+                .begin(begin(&format!("http://example.test/{index}")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.records().await.records.len(), 2);
+        let first = store.records_after(0, 3).await;
+        assert_eq!(
+            first
+                .records
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let second = store.records_after(3, 3).await;
+        assert_eq!(
+            second
+                .records
+                .iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
     }
 
     #[tokio::test]
