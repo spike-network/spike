@@ -112,6 +112,21 @@ impl RunningSpike {
             .output()
             .unwrap()
     }
+
+    fn http(&self, args: &[&str]) -> Output {
+        let mut command_args = vec!["http", "probe"];
+        command_args.extend_from_slice(args);
+        command_args.extend_from_slice(&[
+            "--url",
+            self.base_url.as_str(),
+            "--bearer",
+            CONTROL_PASSWORD,
+        ]);
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(command_args)
+            .output()
+            .unwrap()
+    }
 }
 
 impl Drop for RunningSpike {
@@ -140,6 +155,75 @@ fn connect_response(runtime: &RunningSpike, target_port: u16) -> String {
     let mut response = [0u8; 512];
     let size = stream.read(&mut response).unwrap_or(0);
     String::from_utf8_lossy(&response[..size]).into_owned()
+}
+
+#[test]
+fn http_probe_uses_explicit_policy_and_active_temporary_rule() {
+    let runtime = RunningSpike::start();
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = format!(
+        "http://127.0.0.1:{}/check?x=1",
+        origin.local_addr().unwrap().port()
+    );
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = origin.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 512];
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("HEAD /check?x=1 HTTP/1.1\r\n"));
+            assert!(request.contains("\r\nUser-Agent: Spike/"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nX-Probe: yes\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        }
+    });
+
+    let explicit = runtime.http(&[&target, "--policy", "DIRECT", "--json"]);
+    assert!(explicit.status.success(), "{}", stderr(&explicit));
+    let explicit: Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(explicit["status"], 204);
+    assert_eq!(explicit["policy"], "DIRECT");
+    assert!(explicit["matched_rule"].is_null());
+    assert!(explicit["latency_ms"].as_u64().unwrap() >= 1);
+    assert!(
+        explicit["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|header| { header[0] == "X-Probe" && header[1] == "yes" })
+    );
+
+    let rejected = runtime.http(&[&target, "--json"]);
+    assert_eq!(rejected.status.code(), Some(1), "{}", stderr(&rejected));
+    let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["policy"], "REJECT");
+    assert_eq!(rejected["matched_rule"]["kind"], "DOMAIN");
+    assert!(rejected["error"].is_string());
+    assert!(rejected["status"].is_null());
+
+    let added = runtime.rule(&["temp", "add", "DOMAIN,127.0.0.1,DIRECT"], true);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let routed = runtime.http(&[&target, "--json"]);
+    assert!(routed.status.success(), "{}", stderr(&routed));
+    let routed: Value = serde_json::from_slice(&routed.stdout).unwrap();
+    assert_eq!(routed["status"], 204);
+    assert_eq!(routed["policy"], "DIRECT");
+    assert_eq!(routed["matched_rule"]["kind"], "TEMP-DOMAIN");
+    assert!(routed["matched_rule"]["temporary_rule_id"].is_number());
+    server.join().unwrap();
 }
 
 #[test]

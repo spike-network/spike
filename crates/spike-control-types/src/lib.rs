@@ -15,6 +15,7 @@ pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_HTTP_PROBE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1606,6 +1607,33 @@ pub struct ControlRouteExplanation {
     pub matched_rule: ControlMatchedRule,
     pub rule_policy: String,
     pub resolution: ControlRouteResolution,
+}
+
+/// A single HTTP HEAD through a named policy or the active rule system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpProbeRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHttpProbe {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub url: String,
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule: Option<ControlMatchedRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

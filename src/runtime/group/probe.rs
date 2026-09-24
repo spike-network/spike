@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const HTTP_PROBE_USER_AGENT: &str = concat!("Spike/", env!("CARGO_PKG_VERSION"));
+
 mod admission;
 mod targets;
 pub(super) use admission::{
@@ -805,6 +807,60 @@ pub(super) async fn probe_policy_without_group(
     .await
 }
 
+pub(crate) async fn http_probe_once(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    url: &str,
+    resolver: Arc<DnsResolver>,
+) -> Result<(u16, u64, Vec<(String, String)>)> {
+    let ProbeUrl {
+        host,
+        port,
+        path,
+        authority,
+        absolute,
+        https,
+    } = ProbeUrl::parse(url)?;
+    let started = Instant::now();
+    let addresses = ResolvedAddresses::deferred(resolver.clone());
+    let (stream, forward) = if https {
+        let stream = engine
+            .dial_with_resolution(policy, &host, port, addresses, Some(resolver), None)
+            .await?;
+        (stream, None)
+    } else {
+        let dial = engine
+            .dial_http_with_resolution(policy, &host, port, addresses, Some(resolver), None)
+            .await?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { &absolute } else { &path };
+    let request = build_probe_request_with_user_agent(
+        target,
+        &authority,
+        forward.as_ref(),
+        HTTP_PROBE_USER_AGENT,
+    );
+    let mut stream = prepare_probe_stream(stream, &host, https).await?;
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let raw_headers = read_http_response_headers(&mut stream).await?;
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    let mut lines = raw_headers.lines();
+    let status_line = lines.next().context("probe response missing status line")?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .context("probe response missing status")?
+        .parse()?;
+    let headers = lines
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
+        .map(|(name, value)| (name.to_string(), value.trim_start().to_string()))
+        .collect();
+    Ok((status, latency_ms, headers))
+}
+
 pub(super) async fn probe_policy(
     engine: &Arc<PolicyEngine>,
     target: &ProbeTarget,
@@ -1048,6 +1104,15 @@ pub(super) fn build_probe_request(
     host: &str,
     forward: Option<&HttpForwardMetadata>,
 ) -> String {
+    build_probe_request_with_user_agent(target, host, forward, "Surge iOS/3020")
+}
+
+fn build_probe_request_with_user_agent(
+    target: &str,
+    host: &str,
+    forward: Option<&HttpForwardMetadata>,
+    user_agent: &str,
+) -> String {
     let configured_headers = forward.map_or(&[][..], |forward| forward.headers.as_slice());
     let replaces = |name: &str| {
         configured_headers
@@ -1062,7 +1127,7 @@ pub(super) fn build_probe_request(
     }
     if !replaces("user-agent") {
         // Keep a short UA; Surge uses CFNetwork on Apple platforms.
-        req.push_str("User-Agent: Surge iOS/3020\r\n");
+        req.push_str(&format!("User-Agent: {user_agent}\r\n"));
     }
     if !replaces("accept") {
         req.push_str("Accept: */*\r\n");

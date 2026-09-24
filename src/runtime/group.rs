@@ -32,7 +32,9 @@ use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwapOption;
 use dial::*;
+pub(crate) use probe::HTTP_PROBE_USER_AGENT;
 pub(crate) use probe::ProbeTarget;
+pub(crate) use probe::http_probe_once;
 pub(crate) use probe::probe_leaves_pooled;
 pub(crate) use probe::validate_probe_url;
 use probe::{

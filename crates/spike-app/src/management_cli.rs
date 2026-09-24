@@ -4,9 +4,10 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
-    ControlApiInfo, ControlLogs, ControlModuleUpdateRequest, ControlModuleUpdateStatus,
-    ControlModuleUpdateTask, ControlModuleUpdateTasks, ControlProviderRefreshRequest,
-    ControlProviderRefreshTaskStatus, ControlStatus, ControlTrafficOverview,
+    ControlApiInfo, ControlHttpProbeRequest, ControlLogs, ControlModuleUpdateRequest,
+    ControlModuleUpdateStatus, ControlModuleUpdateTask, ControlModuleUpdateTasks,
+    ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus, ControlStatus,
+    ControlTrafficOverview,
 };
 use std::path::Path;
 use std::process::ExitCode;
@@ -222,6 +223,67 @@ pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode>
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum HttpCmd {
+    /// Send one HTTP HEAD through a policy or the active rules
+    Probe {
+        target: String,
+        #[arg(long)]
+        policy: Option<String>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+}
+
+pub(super) fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    match command {
+        HttpCmd::Probe {
+            target,
+            policy,
+            query,
+        } => {
+            let timeout_seconds = query.client.timeout.saturating_sub(1).clamp(1, 30);
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let result = match client.http_probe(&ControlHttpProbeRequest {
+                url: target,
+                policy,
+                timeout_seconds: Some(timeout_seconds),
+            }) {
+                Ok(result) => result,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if query.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("policy: {}", result.policy);
+                if let Some(rule) = &result.matched_rule {
+                    println!("matched_rule: {}", rule.id);
+                }
+                if let Some(status) = result.status {
+                    println!("status: {status}");
+                }
+                if let Some(latency_ms) = result.latency_ms {
+                    println!("latency_ms: {latency_ms}");
+                }
+                for (name, value) in &result.headers {
+                    println!("{name}: {value}");
+                }
+                if let Some(error) = &result.error {
+                    eprintln!("probe failed: {error}");
+                }
+            }
+            Ok(if result.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

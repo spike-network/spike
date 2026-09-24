@@ -126,6 +126,8 @@ pub enum ControlClientError {
     InvalidDns(String),
     #[error("control API returned an incompatible GeoIP payload: {0}")]
     InvalidGeoIp(String),
+    #[error("control API returned an incompatible HTTP probe payload: {0}")]
+    InvalidHttpProbe(String),
     #[error("control API returned an incompatible route explanation: {0}")]
     InvalidRoute(String),
     #[error("control API returned an incompatible throughput test payload: {0}")]
@@ -148,6 +150,7 @@ impl ControlClientError {
             | Self::InvalidDevice(_)
             | Self::InvalidDns(_)
             | Self::InvalidGeoIp(_)
+            | Self::InvalidHttpProbe(_)
             | Self::InvalidRoute(_)
             | Self::InvalidThroughput(_) => ControlFailureKind::Error,
         }
@@ -968,6 +971,19 @@ impl<G> ControlApiClientImpl<G> {
             ));
         }
         Ok(lookup)
+    }
+
+    pub fn http_probe(
+        &self,
+        request: &ControlHttpProbeRequest,
+    ) -> Result<ControlHttpProbe, ControlClientError> {
+        let probe: ControlHttpProbe = self.post_json_body("http/probe", request)?;
+        if probe.schema_version != CONTROL_HTTP_PROBE_SCHEMA_VERSION || probe.url != request.url {
+            return Err(ControlClientError::InvalidHttpProbe(
+                "HTTP probe response schema/URL is invalid".into(),
+            ));
+        }
+        Ok(probe)
     }
 
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ControlClientError> {

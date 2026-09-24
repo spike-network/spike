@@ -577,6 +577,89 @@ impl ControlPlane {
         })
     }
 
+    pub async fn http_probe(
+        &self,
+        request: crate::runtime::ControlHttpProbeRequest,
+    ) -> Result<crate::runtime::ControlHttpProbe> {
+        anyhow::ensure!(request.url.len() <= 4096, "probe URL is too long");
+        crate::runtime::group::validate_probe_url(&request.url)?;
+        let url = reqwest::Url::parse(&request.url)?;
+        let host = url.host_str().context("probe URL has no host")?;
+        let port = url
+            .port_or_known_default()
+            .context("probe URL has no port")?;
+        let timeout_seconds = request.timeout_seconds.unwrap_or(4);
+        anyhow::ensure!(
+            (1..=30).contains(&timeout_seconds),
+            "probe timeout must be between 1 and 30 seconds"
+        );
+        let snap = self.state.load_full();
+        let (policy, matched_rule) = if let Some(policy) = request.policy {
+            anyhow::ensure!(
+                !policy.trim().is_empty() && policy.len() <= 256,
+                "probe policy must contain 1 to 256 bytes"
+            );
+            let resolution = snap.engine.explain_policy(&policy, host, "TCP").await;
+            anyhow::ensure!(
+                resolution.error.is_none(),
+                "{}",
+                resolution.error.unwrap_or_default()
+            );
+            (policy, None)
+        } else {
+            let explanation = self
+                .explain_route(crate::runtime::ControlRouteExplainRequest {
+                    host: host.to_string(),
+                    port,
+                    protocol: "TCP".into(),
+                    source_ip: None,
+                    source_port: None,
+                    in_port: None,
+                    destination_ip: None,
+                    user_agent: Some(crate::runtime::group::HTTP_PROBE_USER_AGENT.into()),
+                    url: Some(request.url.clone()),
+                    process_name: None,
+                    process_path: None,
+                    process_cgroup: None,
+                })
+                .await?;
+            anyhow::ensure!(
+                explanation.resolution.error.is_none(),
+                "{}",
+                explanation.resolution.error.unwrap_or_default()
+            );
+            (explanation.rule_policy, Some(explanation.matched_rule))
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(timeout_seconds),
+            crate::runtime::group::http_probe_once(
+                &snap.engine,
+                &policy,
+                &request.url,
+                Arc::clone(&snap.dns),
+            ),
+        )
+        .await;
+        let (status, latency_ms, headers, error) = match result {
+            Ok(Ok((status, latency_ms, headers))) => {
+                (Some(status), Some(latency_ms), headers, None)
+            }
+            Ok(Err(error)) => (None, None, Vec::new(), Some(format!("{error:#}"))),
+            Err(_) => (None, None, Vec::new(), Some("probe timed out".into())),
+        };
+        Ok(crate::runtime::ControlHttpProbe {
+            schema_version: crate::runtime::CONTROL_HTTP_PROBE_SCHEMA_VERSION,
+            ok: error.is_none(),
+            url: request.url,
+            policy,
+            matched_rule,
+            status,
+            latency_ms,
+            headers,
+            error,
+        })
+    }
+
     pub async fn metrics(&self) -> crate::runtime::ControlMetrics {
         let snap = self.state.load_full();
         let connections = self.conn_log.metrics().await;
