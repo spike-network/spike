@@ -65,6 +65,13 @@ pub(super) enum BenchmarkCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Measure local SHA-256 throughput on the running device
+    Encryption {
+        #[arg(long, default_value_t = 1_000)]
+        iterations: u32,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
 }
 
 pub(super) fn run_benchmark(command: BenchmarkCmd, runtime_dir: &Path) -> Result<ExitCode> {
@@ -101,6 +108,25 @@ pub(super) fn run_benchmark(command: BenchmarkCmd, runtime_dir: &Path) -> Result
                     } else {
                         ""
                     }
+                )
+            },
+        ),
+        BenchmarkCmd::Encryption { iterations, query } => run_value(
+            query,
+            runtime_dir,
+            |client| {
+                client.post_json_body(
+                    "benchmarks/encryption",
+                    &json!({ "iterations": iterations }),
+                )
+            },
+            |value| {
+                format!(
+                    "{}: {} iterations, {} ns/hash, verified {}",
+                    value["algorithm"].as_str().unwrap_or("hash"),
+                    value["iterations"],
+                    value["hash_ns"],
+                    value["verified"]
                 )
             },
         ),

@@ -233,6 +233,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/summary", get(control_network_summary))
         .route("/profiles/diff", get(control_profile_diff))
         .route("/script-log", get(control_script_log))
+        .route("/benchmarks/encryption", post(control_encryption_benchmark))
         .route("/traffic-overview", get(control_traffic_overview))
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
@@ -831,6 +832,18 @@ async fn control_script_log(
         .and_then(|value| value.parse().ok())
         .unwrap_or(100);
     control_json(StatusCode::OK, state.plane.script_records(script, limit))
+}
+
+async fn control_encryption_benchmark(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let iterations = parse_json_value(&body)
+        .ok()
+        .and_then(|value| value.get("iterations").and_then(Value::as_u64))
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(1_000);
+    control_json(StatusCode::OK, state.plane.encryption_benchmark(iterations))
 }
 
 async fn control_devices(State(state): State<ControlApiState>) -> Response {

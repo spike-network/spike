@@ -218,6 +218,10 @@ enum RuntimeRequest {
         #[serde(default = "default_log_limit")]
         limit: usize,
     },
+    EncryptionBenchmark {
+        #[serde(default = "default_benchmark_iterations")]
+        iterations: u32,
+    },
 }
 
 fn default_event_limit() -> usize {
@@ -230,6 +234,10 @@ fn default_log_limit() -> usize {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_benchmark_iterations() -> u32 {
+    1_000
 }
 
 #[derive(Serialize)]
@@ -515,6 +523,9 @@ impl SpikeRuntime {
                 RuntimeRequest::ScriptLog { script, limit } => {
                     serde_json::to_value(plane.script_records(script.as_deref(), limit))
                         .context("serialize script records")
+                }
+                RuntimeRequest::EncryptionBenchmark { iterations } => {
+                    Ok(plane.encryption_benchmark(iterations))
                 }
             }
         })
