@@ -385,6 +385,8 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::FeatureCmd,
     },
+    /// Show the passive network environment
+    Summary(management_cli::QueryArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1839,6 +1841,7 @@ fn run() -> Result<ExitCode> {
         Commands::Feature { command } => {
             management_cli::run_feature(command, &directories.runtime_dir)
         }
+        Commands::Summary(query) => management_cli::run_summary(query, &directories.runtime_dir),
     }
 }
 

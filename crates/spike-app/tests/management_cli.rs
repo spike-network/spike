@@ -250,6 +250,23 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     assert!(request.contains(r#""name":"rewrite""#));
     assert!(request.contains(r#""enabled":false"#));
 
+    let summary = MockApi::start(vec![
+        r#"{"ok":true,"interfaces":["en0"],"routers":["192.0.2.1"],"dns_servers":["1.1.1.1:53"],"warnings":[]}"#.into(),
+    ]);
+    let output = run(&["summary", "--url", &summary.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("interfaces: en0"));
+    assert!(
+        summary
+            .finish()
+            .remove(0)
+            .starts_with("GET /spike/summary HTTP/1.1")
+    );
+
 #[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![

@@ -413,6 +413,36 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
         }
     }
 }
+
+pub(super) fn run_summary(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_value(
+        query,
+        runtime_dir,
+        |client| client.get_json("summary"),
+        |value| {
+            format!(
+                "interfaces: {}\nrouters: {}\ndns: {}\nwarnings: {}",
+                join_strings(&value["interfaces"]),
+                join_strings(&value["routers"]),
+                join_strings(&value["dns_servers"]),
+                join_strings(&value["warnings"]),
+            )
+        },
+    )
+}
+fn join_strings(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "-".into())
+}
 pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode> {
     let client = match args.query.client.into_client(runtime_dir) {
         Ok(client) => client,

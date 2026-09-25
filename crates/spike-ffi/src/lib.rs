@@ -211,6 +211,7 @@ enum RuntimeRequest {
         name: String,
         enabled: bool,
     },
+    NetworkSummary,
 }
 
 fn default_event_limit() -> usize {
@@ -502,6 +503,8 @@ impl SpikeRuntime {
                     "enabled": plane.set_feature_enabled(&name, enabled).await?,
                 }))
                 .context("serialize feature update"),
+                RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
+                    .context("serialize network summary"),
             }
         })
     }
