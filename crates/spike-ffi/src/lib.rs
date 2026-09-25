@@ -213,6 +213,11 @@ enum RuntimeRequest {
     },
     NetworkSummary,
     ProfileDiff,
+    ScriptLog {
+        script: Option<String>,
+        #[serde(default = "default_log_limit")]
+        limit: usize,
+    },
 }
 
 fn default_event_limit() -> usize {
@@ -507,6 +512,10 @@ impl SpikeRuntime {
                 RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
                     .context("serialize network summary"),
                 RuntimeRequest::ProfileDiff => plane.profile_diff().await,
+                RuntimeRequest::ScriptLog { script, limit } => {
+                    serde_json::to_value(plane.script_records(script.as_deref(), limit))
+                        .context("serialize script records")
+                }
             }
         })
     }
@@ -823,6 +832,15 @@ mod tests {
             feature,
             RuntimeRequest::SetFeature { name, enabled: false } if name == "mitm"
         ));
+        let records: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"script_log","script":"Refresh","limit":20}"#)
+                .expect("script log parses");
+        assert!(matches!(
+            records,
+            RuntimeRequest::ScriptLog { script: Some(script), limit: 20 } if script == "Refresh"
+        ));
+    }
+
     #[test]
     fn request_contract_supports_diagnostics_and_devices() {
         let devices: RuntimeRequest =

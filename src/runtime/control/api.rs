@@ -232,6 +232,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/features", get(control_features).post(control_feature_set))
         .route("/summary", get(control_network_summary))
         .route("/profiles/diff", get(control_profile_diff))
+        .route("/script-log", get(control_script_log))
         .route("/traffic-overview", get(control_traffic_overview))
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
@@ -818,6 +819,20 @@ async fn control_profile_diff(State(state): State<ControlApiState>) -> Response 
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
+
+async fn control_script_log(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let script = query.get("script").map(String::as_str);
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
+    control_json(StatusCode::OK, state.plane.script_records(script, limit))
+}
+
 async fn control_devices(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.devices())
 }

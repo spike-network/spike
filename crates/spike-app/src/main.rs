@@ -390,6 +390,8 @@ enum Commands {
     /// Compare the original profile with the effective profile
     #[command(name = "profile-diff")]
     ProfileDiff(management_cli::QueryArgs),
+    /// Read structured script log records
+    ScriptLog(management_cli::ScriptLogArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1848,6 +1850,7 @@ fn run() -> Result<ExitCode> {
         Commands::ProfileDiff(query) => {
             management_cli::run_profile_diff(query, &directories.runtime_dir)
         }
+        Commands::ScriptLog(args) => management_cli::run_script_log(args, &directories.runtime_dir),
     }
 }
 

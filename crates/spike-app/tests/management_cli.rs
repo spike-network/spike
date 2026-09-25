@@ -267,6 +267,25 @@ fn feature_summary_and_script_log_use_native_control_routes() {
             .starts_with("GET /spike/summary HTTP/1.1")
     );
 
+    let records = MockApi::start(vec![
+        r#"{"ok":true,"events":[{"kind":"script.log","data":{"script":"Refresh","content":"done"}}]}"#
+            .into(),
+    ]);
+    let output = run(&["script-log", "--script", "Refresh", "--url", &records.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("script.log\tRefresh\tdone"));
+    assert!(
+        records
+            .finish()
+            .remove(0)
+            .starts_with("GET /spike/script-log?limit=100&script=Refresh HTTP/1.1")
+    );
+}
+
 #[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![

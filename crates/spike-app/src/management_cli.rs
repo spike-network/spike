@@ -346,6 +346,18 @@ pub(super) enum FeatureCmd {
         query: QueryArgs,
     },
 }
+
+#[derive(Args, Debug)]
+pub(super) struct ScriptLogArgs {
+    /// Restrict records to one script name
+    #[arg(long)]
+    script: Option<String>,
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    #[command(flatten)]
+    query: QueryArgs,
+}
+
 pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         FeatureCmd::List(query) => run_value(
@@ -460,6 +472,47 @@ pub(super) fn run_profile_diff(query: QueryArgs, runtime_dir: &Path) -> Result<E
         },
     )
 }
+
+pub(super) fn run_script_log(args: ScriptLogArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    let script = args.script.clone();
+    let limit = args.limit;
+    run_value(
+        args.query,
+        runtime_dir,
+        |client| {
+            let mut path = format!("script-log?limit={limit}");
+            if let Some(script) = script {
+                path.push_str("&script=");
+                path.push_str(&urlencoding_query(&script));
+            }
+            client.get_json(&path)
+        },
+        |value| {
+            value["events"].as_array().map_or_else(
+                || "no script records".into(),
+                |events| {
+                    if events.is_empty() {
+                        "no script records".into()
+                    } else {
+                        events
+                            .iter()
+                            .map(|event| {
+                                format!(
+                                    "{}\t{}\t{}",
+                                    event["kind"].as_str().unwrap_or("?"),
+                                    event["data"]["script"].as_str().unwrap_or("-"),
+                                    event["data"]["content"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                },
+            )
+        },
+    )
+}
+
 fn join_strings(value: &Value) -> String {
     value
         .as_array()
@@ -473,6 +526,19 @@ fn join_strings(value: &Value) -> String {
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "-".into())
 }
+
+fn urlencoding_query(value: &str) -> String {
+    value
+        .bytes()
+        .flat_map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![byte as char]
+            }
+            _ => format!("%{byte:02X}").chars().collect(),
+        })
+        .collect()
+}
+
 pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode> {
     let client = match args.query.client.into_client(runtime_dir) {
         Ok(client) => client,
