@@ -246,6 +246,39 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// One runtime feature exposed by `spike feature`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFeature {
+    pub name: String,
+    pub label: String,
+    pub enabled: bool,
+    pub mutable: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFeatures {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub features: Vec<ControlFeature>,
+}
+
+/// Passive network environment used by `spike summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNetworkSummary {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub interfaces: Vec<String>,
+    pub addresses: Vec<String>,
+    pub routers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Stable policy inventory and protocol-specific runtime diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlPolicies {

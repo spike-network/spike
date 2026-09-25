@@ -195,6 +195,7 @@ pub(crate) struct ScriptRuntime {
     http_permits: Arc<Semaphore>,
     rewrite_enabled: Arc<AtomicBool>,
     capture_enabled: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
     generation: u64,
 }
 
@@ -222,6 +223,7 @@ impl ScriptRuntime {
             http_permits: Arc::new(Semaphore::new(MAX_HTTP_IN_FLIGHT)),
             rewrite_enabled: Arc::new(AtomicBool::new(true)),
             capture_enabled: Arc::new(AtomicBool::new(false)),
+            enabled: Arc::new(AtomicBool::new(true)),
             generation,
         }
     }
@@ -260,6 +262,26 @@ impl ScriptRuntime {
         self.rewrite_enabled.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn set_rewrite_enabled(&self, enabled: bool) {
+        self.rewrite_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn capture_enabled(&self) -> bool {
+        self.capture_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_capture_enabled(&self, enabled: bool) {
+        self.capture_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     pub(crate) fn find(&self, name: &str) -> Option<&ScriptDefinition> {
         self.scripts
             .iter()
@@ -267,12 +289,18 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn first_matching(&self, kind: ScriptKind, url: &str) -> Option<&ScriptDefinition> {
+        if !self.enabled() {
+            return None;
+        }
         self.scripts
             .iter()
             .find(|script| script.kind == kind && script.matches_url(url))
     }
 
     pub(crate) fn evaluate_rule_blocking(&self, name: &str, meta: &RequestMeta) -> Option<bool> {
+        if !self.enabled() {
+            return None;
+        }
         let script = self.find(name)?;
         match &script.body {
             ScriptBody::Constant(value) => Some(*value),
@@ -304,6 +332,9 @@ impl ScriptRuntime {
         script: &ScriptDefinition,
         input: ScriptInput,
     ) -> Result<ScriptOutput> {
+        if !self.enabled() {
+            bail!("scripting is disabled");
+        }
         let timeout = script.timeout;
         let permit =
             match tokio::time::timeout(timeout, Arc::clone(&self.permits).acquire_owned()).await {

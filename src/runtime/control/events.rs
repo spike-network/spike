@@ -491,6 +491,11 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
             "LAN device override changed",
             Some(("connections", "Open connections")),
         ),
+        "feature.changed" => (
+            "Runtime feature changed",
+            Some(("overview", "Open overview")),
+        ),
+        "script.log" | "script.logbook" => ("Script log entry", Some(("logs", "Open logs"))),
         _ => ("Runtime event", None),
     };
     EventMetadata {

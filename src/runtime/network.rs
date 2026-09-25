@@ -113,6 +113,25 @@ impl NetworkExpression {
 type NetworkCache = OnceLock<Mutex<Option<(Instant, NetworkSnapshot)>>>;
 static NETWORK_CACHE: NetworkCache = OnceLock::new();
 
+pub(crate) fn diagnostic_snapshot() -> (Vec<String>, Option<String>, Option<String>, Vec<IpAddr>) {
+    let snapshot = current();
+    let (routers, interface) = default_routes();
+    (
+        interface.into_iter().collect(),
+        snapshot.network_type.map(|kind| match kind {
+            NetworkType::Wifi => "wifi".into(),
+            NetworkType::Wired => "wired".into(),
+            NetworkType::Cellular => "cellular".into(),
+        }),
+        snapshot.ssid,
+        if routers.is_empty() {
+            snapshot.routers
+        } else {
+            routers
+        },
+    )
+}
+
 pub(crate) fn current() -> NetworkSnapshot {
     let cache = NETWORK_CACHE.get_or_init(|| Mutex::new(None));
     let mut cache = cache

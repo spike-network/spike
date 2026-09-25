@@ -13,6 +13,7 @@ use anyhow::Result;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
@@ -27,6 +28,7 @@ pub(crate) struct HttpInspectConfig {
     pub body: BodyRewriteRules,
     pub map_local: MapLocalRules,
     pub mitm: Option<Arc<MitmRuntime>>,
+    mitm_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,12 +63,29 @@ impl HttpInspectConfig {
                 MapLocalRules::default()
             },
             mitm: MitmRuntime::from_profile(profile)?,
+            mitm_enabled: Arc::new(AtomicBool::new(true)),
         };
         config
             .map_local
             .fetch_remote_files(cache_opts, fetch_policy)
             .await?;
         Ok(Arc::new(config))
+    }
+
+    pub(crate) fn mitm_available(&self) -> bool {
+        self.mitm.is_some()
+    }
+
+    pub(crate) fn mitm_enabled(&self) -> bool {
+        self.mitm_enabled.load(Ordering::Relaxed) && self.mitm.is_some()
+    }
+
+    pub(crate) fn set_mitm_enabled(&self, enabled: bool) -> bool {
+        if self.mitm.is_none() {
+            return false;
+        }
+        self.mitm_enabled.store(enabled, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -87,7 +106,8 @@ impl HttpInspectConfig {
         if general.is_always_raw_tcp(host, port) {
             return InspectAction::None;
         }
-        if let Some(mitm) = &self.mitm
+        if self.mitm_enabled()
+            && let Some(mitm) = &self.mitm
             && mitm.should_intercept(client, host, port)
         {
             return if port == 80 {
@@ -119,6 +139,9 @@ impl HttpInspectConfig {
         if general.is_always_raw_tcp(sni, dest_port) {
             return InspectAction::None;
         }
+        if !self.mitm_enabled() {
+            return InspectAction::None;
+        }
         let Some(mitm) = &self.mitm else {
             return InspectAction::None;
         };
@@ -134,7 +157,7 @@ impl HttpInspectConfig {
     pub(crate) fn may_need_peek(&self, general: &GeneralSettings, host: &str, port: u16) -> bool {
         host.parse::<IpAddr>().is_ok()
             && !general.is_always_raw_tcp(host, port)
-            && (self.mitm.is_some() || !general.force_http_engine_hosts.is_empty())
+            && (self.mitm_enabled() || !general.force_http_engine_hosts.is_empty())
     }
 
     pub(crate) fn peeked_action(

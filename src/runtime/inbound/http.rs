@@ -343,13 +343,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     .await;
                 return Ok(());
             }
-            let intercept = ctx
-                .http_inspect
-                .mitm
-                .as_ref()
-                .is_some_and(|mitm| mitm.should_intercept(peer.ip(), &host, port))
-                || (ctx.http_inspect.mitm.is_some()
-                    && ctx.http_capture.auto_mitm_enabled_for(&host).await);
+            let intercept = ctx.http_inspect.mitm_enabled()
+                && (ctx
+                    .http_inspect
+                    .mitm
+                    .as_ref()
+                    .is_some_and(|mitm| mitm.should_intercept(peer.ip(), &host, port))
+                    || ctx.http_capture.auto_mitm_enabled_for(&host).await);
             if intercept {
                 info!(%peer, %host, port, id = cid, "HTTP CONNECT MITM");
                 let result = connection

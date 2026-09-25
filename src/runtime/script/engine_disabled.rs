@@ -35,6 +35,7 @@ pub(crate) struct ScriptOutput {
 #[derive(Clone)]
 pub(crate) struct ScriptRuntime {
     scripts: Arc<Vec<ScriptDefinition>>,
+    enabled: Arc<AtomicBool>,
     generation: u64,
 }
 
@@ -56,6 +57,7 @@ impl ScriptRuntime {
     ) -> Self {
         Self {
             scripts: Arc::new(scripts),
+            enabled: Arc::new(AtomicBool::new(true)),
             generation,
         }
     }
@@ -80,6 +82,22 @@ impl ScriptRuntime {
         true
     }
 
+    pub(crate) fn set_rewrite_enabled(&self, _enabled: bool) {}
+
+    pub(crate) fn capture_enabled(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn set_capture_enabled(&self, _enabled: bool) {}
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     pub(crate) fn find(&self, name: &str) -> Option<&ScriptDefinition> {
         self.scripts
             .iter()
@@ -87,6 +105,9 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn first_matching(&self, kind: ScriptKind, url: &str) -> Option<&ScriptDefinition> {
+        if !self.enabled() {
+            return None;
+        }
         self.scripts
             .iter()
             .find(|script| script.kind == kind && script.matches_url(url))
