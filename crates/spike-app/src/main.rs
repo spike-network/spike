@@ -387,6 +387,9 @@ enum Commands {
     },
     /// Show the passive network environment
     Summary(management_cli::QueryArgs),
+    /// Compare the original profile with the effective profile
+    #[command(name = "profile-diff")]
+    ProfileDiff(management_cli::QueryArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1842,6 +1845,9 @@ fn run() -> Result<ExitCode> {
             management_cli::run_feature(command, &directories.runtime_dir)
         }
         Commands::Summary(query) => management_cli::run_summary(query, &directories.runtime_dir),
+        Commands::ProfileDiff(query) => {
+            management_cli::run_profile_diff(query, &directories.runtime_dir)
+        }
     }
 }
 

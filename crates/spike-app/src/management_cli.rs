@@ -430,6 +430,36 @@ pub(super) fn run_summary(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCo
         },
     )
 }
+
+pub(super) fn run_profile_diff(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_value(
+        query,
+        runtime_dir,
+        |client| client.get_json("profiles/diff"),
+        |value| {
+            value["changes"].as_array().map_or_else(
+                || "no profile changes".into(),
+                |changes| {
+                    if changes.is_empty() {
+                        "no profile changes".into()
+                    } else {
+                        changes
+                            .iter()
+                            .map(|change| {
+                                format!(
+                                    "{} {}",
+                                    change["op"].as_str().unwrap_or("?"),
+                                    change["text"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                },
+            )
+        },
+    )
+}
 fn join_strings(value: &Value) -> String {
     value
         .as_array()

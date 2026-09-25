@@ -212,6 +212,7 @@ enum RuntimeRequest {
         enabled: bool,
     },
     NetworkSummary,
+    ProfileDiff,
 }
 
 fn default_event_limit() -> usize {
@@ -505,6 +506,7 @@ impl SpikeRuntime {
                 .context("serialize feature update"),
                 RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
                     .context("serialize network summary"),
+                RuntimeRequest::ProfileDiff => plane.profile_diff().await,
             }
         })
     }
