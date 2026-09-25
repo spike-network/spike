@@ -1048,12 +1048,27 @@ mod tests {
         )
     }
 
+    #[derive(Default)]
+    struct DropProbeState {
+        drops: std::sync::atomic::AtomicUsize,
+        reentered_while_locked: std::sync::atomic::AtomicBool,
+    }
+
+    impl DropProbeState {
+        fn assert_dropped(&self, expected: usize) {
+            assert_eq!(self.drops.load(Ordering::Acquire), expected);
+            assert!(
+                !self.reentered_while_locked.load(Ordering::Acquire),
+                "a transport was dropped while SESSION_POOL was locked"
+            );
+        }
+    }
+
     /// Physical transport whose drop tries the pool lock again.
-    ///
-    /// `try_lock` fails while the outer critical section still owns the mutex,
-    /// which is exactly the same-thread re-entry that wedged the embedded runtime.
+    /// These regressions run in isolated processes, so another test cannot
+    /// turn ordinary contention into a false same-thread re-entry report.
     struct ReentrantProbe {
-        reentered_while_locked: Arc<std::sync::atomic::AtomicBool>,
+        state: Arc<DropProbeState>,
     }
 
     impl AsyncRead for ReentrantProbe {
@@ -1087,29 +1102,38 @@ mod tests {
     impl Drop for ReentrantProbe {
         fn drop(&mut self) {
             let locked = pool().try_lock().is_err();
-            self.reentered_while_locked
-                .store(locked, Ordering::Release);
+            self.state
+                .reentered_while_locked
+                .fetch_or(locked, Ordering::AcqRel);
+            self.state.drops.fetch_add(1, Ordering::Release);
         }
     }
 
     fn pooled_probe_session(
         client: SnellV6Client,
-        reentered_while_locked: &Arc<std::sync::atomic::AtomicBool>,
+        state: &Arc<DropProbeState>,
     ) -> Arc<V6ReuseSession> {
         let (read, write) = split(AnyStream::new(ReentrantProbe {
-            reentered_while_locked: Arc::clone(reentered_while_locked),
+            state: Arc::clone(state),
         }));
         Arc::new(V6ReuseSession::new(client, read, write, Vec::new()))
     }
 
     #[test]
     fn invalidate_drops_sibling_after_releasing_pool_lock() {
+        if !reuse_test_support::in_isolated_process(
+            module_path!(),
+            "invalidate_drops_sibling_after_releasing_pool_lock",
+        ) {
+            return;
+        }
         let scope = "snell-v6-invalidate-reentry";
         clear_scope(scope);
         let client = test_client(scope);
         let key = test_key(&client, scope, 4401);
-        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sibling = pooled_probe_session(client, &reentered);
+        let probe = Arc::new(DropProbeState::default());
+        let sibling = pooled_probe_session(client, &probe);
+        assert!(sibling.mark_ready());
         pool()
             .lock()
             .unwrap()
@@ -1121,107 +1145,119 @@ mod tests {
 
         invalidate_ready_sessions(&key);
 
-        assert!(
-            !reentered.load(Ordering::Acquire),
-            "dropping the sibling session re-entered SESSION_POOL"
-        );
+        probe.assert_dropped(1);
         assert!(!pool().lock().unwrap().sessions.contains_key(&key));
+        invalidate_ready_sessions(&key);
+        probe.assert_dropped(1);
         clear_scope(scope);
     }
 
     #[test]
     fn capacity_eviction_drops_sessions_after_releasing_pool_lock() {
+        if !reuse_test_support::in_isolated_process(
+            module_path!(),
+            "capacity_eviction_drops_sessions_after_releasing_pool_lock",
+        ) {
+            return;
+        }
         let scope = "snell-v6-capacity-reentry";
         clear_scope(scope);
         let client = test_client(scope);
         let kept = test_key(&client, scope, 20_000);
-        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Arc::new(DropProbeState::default());
+        let inserted = (0..MAX_POOL_KEYS)
+            .map(|index| test_key(&client, scope, index as u16))
+            .collect::<Vec<_>>();
         {
             let mut pool = pool().lock().unwrap();
-            let occupied = pool.sessions.len();
-            assert!(
-                occupied < MAX_POOL_KEYS,
-                "pre-existing pool keys leave no room for the eviction fixture"
-            );
-            for index in 0..(MAX_POOL_KEYS - occupied) {
-                let key = test_key(&client, scope, index as u16);
-                let session = pooled_probe_session(client.clone(), &reentered);
-                pool.sessions.insert(key, vec![session]);
+            assert!(pool.sessions.is_empty(), "isolated pool must start empty");
+            for key in &inserted {
+                let session = pooled_probe_session(client.clone(), &probe);
+                assert!(session.mark_ready());
+                pool.sessions.insert(key.clone(), vec![session]);
             }
         }
-        let returning = pooled_probe_session(client.clone(), &reentered);
+        let returning = pooled_probe_session(client, &probe);
         let lease = begin_scope_lease(scope);
         release_session(kept.clone(), &returning, lease, true);
         drop(returning);
 
-        assert!(
-            !reentered.load(Ordering::Acquire),
-            "capacity eviction re-entered SESSION_POOL while dropping a session"
-        );
+        probe.assert_dropped(1);
         let pool = pool().lock().unwrap();
         assert_eq!(pool.sessions.len(), MAX_POOL_KEYS);
         assert_eq!(pool.sessions.get(&kept).map(Vec::len), Some(1));
-        let evicted_one_of_ours = (0..MAX_POOL_KEYS).any(|index| {
-            !pool
-                .sessions
-                .contains_key(&test_key(&client, scope, index as u16))
-        });
-        assert!(evicted_one_of_ours);
+        assert_eq!(
+            inserted
+                .iter()
+                .filter(|key| !pool.sessions.contains_key(*key))
+                .count(),
+            1,
+            "exactly one key from the fixture must be evicted"
+        );
         drop(pool);
         clear_scope(scope);
+        probe.assert_dropped(MAX_POOL_KEYS + 1);
     }
 
     #[test]
     fn per_key_eviction_drops_session_after_releasing_pool_lock() {
+        if !reuse_test_support::in_isolated_process(
+            module_path!(),
+            "per_key_eviction_drops_session_after_releasing_pool_lock",
+        ) {
+            return;
+        }
         let scope = "snell-v6-per-key-reentry";
         clear_scope(scope);
         let client = test_client(scope);
         let key = test_key(&client, scope, 4402);
-        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Arc::new(DropProbeState::default());
         {
             let mut pool = pool().lock().unwrap();
             let list = pool.sessions.entry(key.clone()).or_default();
             for _ in 0..POOL_SIZE_PER_KEY {
-                list.push(pooled_probe_session(client.clone(), &reentered));
+                let session = pooled_probe_session(client.clone(), &probe);
+                assert!(session.mark_ready());
+                list.push(session);
             }
         }
-        let returning = pooled_probe_session(client, &reentered);
+        let returning = pooled_probe_session(client, &probe);
         let lease = begin_scope_lease(scope);
         release_session(key.clone(), &returning, lease, true);
         drop(returning);
 
-        assert!(
-            !reentered.load(Ordering::Acquire),
-            "per-key eviction re-entered SESSION_POOL while dropping a session"
-        );
+        probe.assert_dropped(1);
         assert_eq!(
             pool().lock().unwrap().sessions.get(&key).map(Vec::len),
             Some(POOL_SIZE_PER_KEY)
         );
         clear_scope(scope);
+        probe.assert_dropped(POOL_SIZE_PER_KEY + 1);
     }
 
     #[test]
     fn clear_scope_drops_sessions_after_releasing_pool_lock() {
+        if !reuse_test_support::in_isolated_process(
+            module_path!(),
+            "clear_scope_drops_sessions_after_releasing_pool_lock",
+        ) {
+            return;
+        }
         let prefix = "snell-v6-clear-reentry:";
         let scope = "snell-v6-clear-reentry:policy";
         clear_scope(prefix);
         let client = test_client(scope);
         let key = test_key(&client, scope, 4403);
-        let reentered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let session = pooled_probe_session(client, &reentered);
-        pool()
-            .lock()
-            .unwrap()
-            .sessions
-            .insert(key, vec![session]);
+        let probe = Arc::new(DropProbeState::default());
+        let session = pooled_probe_session(client, &probe);
+        assert!(session.mark_ready());
+        pool().lock().unwrap().sessions.insert(key, vec![session]);
 
         clear_scope(prefix);
 
-        assert!(
-            !reentered.load(Ordering::Acquire),
-            "clear_scope re-entered SESSION_POOL while dropping a session"
-        );
+        probe.assert_dropped(1);
+        clear_scope(prefix);
+        probe.assert_dropped(1);
     }
 
     #[test]
@@ -1253,6 +1289,10 @@ mod tests {
         clear_scope(prefix);
     }
 }
+
+#[cfg(test)]
+#[path = "reuse_test_support.rs"]
+mod reuse_test_support;
 
 #[cfg(test)]
 #[path = "reuse_tests.rs"]
