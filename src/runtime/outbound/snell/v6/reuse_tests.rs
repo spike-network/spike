@@ -850,14 +850,22 @@ async fn reuse_stores_sessions_under_the_actual_route_scope() {
 
 #[tokio::test]
 async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt as _;
 
+    if !reuse_test_support::in_isolated_process(
+        module_path!(),
+        "invalidate_drops_nested_ready_sibling_without_reentering_pool",
+    ) {
+        return;
+    }
     let mode = Mode::UnsafeRaw;
     let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
     let scope = "nested-invalidate-scope";
+    let physical_scope = "nested-invalidate-physical";
     let server_name = "snell-v6.example.test";
     crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
-    crate::runtime::outbound::snell::v6::reuse::clear_scope("nested-invalidate-physical");
+    crate::runtime::outbound::snell::v6::reuse::clear_scope(physical_scope);
 
     let payload: Vec<u8> = (0..32).map(|i| (i % 251) as u8).collect();
     let (selected_client, selected_server) = tokio::io::duplex(1 << 20);
@@ -879,34 +887,66 @@ async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
     )
     .await
     .unwrap();
-    complete_logical(&mut selected_conn, &payload).await.unwrap();
+    complete_logical(&mut selected_conn, &payload)
+        .await
+        .unwrap();
     drop(selected_conn);
 
     let reentered = std::sync::Arc::new(AtomicBool::new(false));
+    let sibling_drops = std::sync::Arc::new(AtomicUsize::new(0));
+    let physical_drops = std::sync::Arc::new(AtomicUsize::new(0));
     let (nested_client, nested_server) = tokio::io::duplex(1 << 20);
     let nested = tokio::spawn(async move {
         serve_reuse_session(AnyStream::new(nested_server), PSK.as_bytes(), mode, 1)
             .await
             .unwrap()
     });
+    let nested_transport = PoolLockProbe {
+        reentered_while_locked: std::sync::Arc::clone(&reentered),
+        drops: std::sync::Arc::clone(&physical_drops),
+        inner: nested_client,
+    };
     let mut sibling = crate::runtime::outbound::snell::v6::reuse::dial_reused(
         client.clone(),
-        "nested-invalidate-physical",
+        physical_scope,
         server_name,
         4500,
         "physical.example.test",
         443,
         std::time::Duration::from_secs(5),
         |_| None,
-        || async move { Ok(AnyStream::new(nested_client)) },
+        || async move { Ok(AnyStream::new(nested_transport)) },
     )
     .await
     .unwrap();
-    complete_logical(&mut sibling, &payload).await.unwrap();
-    // No second Arc remains. Invalidating the same key drops this unreleased
-    // `V6ReuseConn`, which is the re-entry observed in the hung runtime.
+    // Exchange data without shutdown/read_to_end: completing the logical
+    // connection would release its lease before the outer session is dropped.
+    sibling.write_all(&payload).await.unwrap();
+    let mut got = vec![0u8; payload.len()];
+    sibling.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(
+        pool()
+            .lock()
+            .unwrap()
+            .active_leases
+            .get(physical_scope)
+            .copied(),
+        Some(1),
+        "the nested connection must still own an active lease"
+    );
+    assert_eq!(
+        ready_session_count(&client, physical_scope, server_name, 4500),
+        0
+    );
+    assert_eq!(physical_drops.load(Ordering::Acquire), 0);
+
+    // The outer pool becomes the sole owner of this ACTIVE V6ReuseConn.
+    // Its destructor must really enter release_session(), not take the
+    // already-released fast path that the old fixture accidentally tested.
     let sibling_transport = AnyStream::new(PoolLockProbe {
         reentered_while_locked: std::sync::Arc::clone(&reentered),
+        drops: std::sync::Arc::clone(&sibling_drops),
         inner: sibling,
     });
     crate::runtime::outbound::snell::v6::reuse::park_ready_session_for_test(
@@ -919,7 +959,10 @@ async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
     .await;
     assert_eq!(
         crate::runtime::outbound::snell::v6::reuse::ready_session_count(
-            &client, scope, server_name, 4400,
+            &client,
+            scope,
+            server_name,
+            4400,
         ),
         2
     );
@@ -931,35 +974,45 @@ async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
         4400,
     );
 
+    assert_eq!(sibling_drops.load(Ordering::Acquire), 1);
+    assert_eq!(physical_drops.load(Ordering::Acquire), 1);
     assert!(
         !reentered.load(Ordering::Acquire),
         "dropping the nested reuse sibling re-entered SESSION_POOL"
     );
     assert_eq!(
         crate::runtime::outbound::snell::v6::reuse::ready_session_count(
-            &client, scope, server_name, 4400,
+            &client,
+            scope,
+            server_name,
+            4400,
         ),
         0,
         "invalidation must remove the nested sibling from this key"
     );
     assert_eq!(
-        crate::runtime::outbound::snell::v6::reuse::ready_session_count(
-            &client,
-            "nested-invalidate-physical",
-            server_name,
-            4500,
-        ),
-        1,
-        "the nested V6ReuseConn must finish release() and return its own session"
+        ready_session_count(&client, physical_scope, server_name, 4500),
+        0,
+        "an unfinished nested connection must close instead of returning READY"
     );
-    selected.abort();
+    assert!(
+        !pool()
+            .lock()
+            .unwrap()
+            .active_leases
+            .contains_key(physical_scope),
+        "nested Drop must finish the active lease"
+    );
     nested.abort();
+    let _ = nested.await;
+    assert_eq!(selected.await.unwrap(), 1);
     crate::runtime::outbound::snell::v6::reuse::clear_scope(scope);
-    crate::runtime::outbound::snell::v6::reuse::clear_scope("nested-invalidate-physical");
+    crate::runtime::outbound::snell::v6::reuse::clear_scope(physical_scope);
 }
 
 struct PoolLockProbe<T> {
     reentered_while_locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     inner: T,
 }
 
@@ -1000,6 +1053,8 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PoolLockProbe<T
 impl<T> Drop for PoolLockProbe<T> {
     fn drop(&mut self) {
         let locked = crate::runtime::outbound::snell::v6::reuse::pool_is_locked();
-        self.reentered_while_locked.store(locked, std::sync::atomic::Ordering::Release);
+        self.reentered_while_locked
+            .fetch_or(locked, std::sync::atomic::Ordering::AcqRel);
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
