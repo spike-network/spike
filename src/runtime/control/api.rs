@@ -229,6 +229,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/metrics", get(control_metrics_prometheus))
         .route("/metrics.json", get(control_metrics_json))
         .route("/performance", get(control_performance))
+        .route("/features", get(control_features).post(control_feature_set))
         .route("/traffic-overview", get(control_traffic_overview))
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
@@ -772,6 +773,37 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
 
 async fn control_performance(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.performance().await)
+}
+
+async fn control_features(State(state): State<ControlApiState>) -> Response {
+    control_json(
+        StatusCode::OK,
+        crate::runtime::ControlFeatures {
+            schema_version: 1,
+            ok: true,
+            features: state.plane.feature_states(),
+        },
+    )
+}
+
+async fn control_feature_set(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let value = match parse_json_value(&body) {
+        Ok(value) => value,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(name) = value.get("name").and_then(Value::as_str) else {
+        return control_error(StatusCode::BAD_REQUEST, "name is required");
+    };
+    let Some(enabled) = value.get("enabled").and_then(Value::as_bool) else {
+        return control_error(StatusCode::BAD_REQUEST, "enabled must be a boolean");
+    };
+    match state.plane.set_feature_enabled(name, enabled).await {
+        Ok(enabled) => control_json(
+            StatusCode::OK,
+            serde_json::json!({"ok": true, "name": name, "enabled": enabled}),
+        ),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
 }
 
 async fn control_devices(State(state): State<ControlApiState>) -> Response {

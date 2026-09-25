@@ -333,6 +333,86 @@ pub(super) struct GeoIpArgs {
     query: QueryArgs,
 }
 
+#[derive(Subcommand, Debug)]
+pub(super) enum FeatureCmd {
+    /// List runtime features and whether each one is active
+    List(QueryArgs),
+    /// Enable or disable one runtime feature
+    Set {
+        name: String,
+        /// `on` or `off`
+        state: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+}
+pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    match command {
+        FeatureCmd::List(query) => run_value(
+            query,
+            runtime_dir,
+            |client| client.get_json("features"),
+            |value| {
+                value["features"].as_array().map_or_else(
+                    || value.to_string(),
+                    |features| {
+                        features
+                            .iter()
+                            .map(|feature| {
+                                format!(
+                                    "{}\t{}\t{}\t{}",
+                                    feature["name"].as_str().unwrap_or("?"),
+                                    if feature["enabled"].as_bool().unwrap_or(false) {
+                                        "on"
+                                    } else {
+                                        "off"
+                                    },
+                                    if feature["mutable"].as_bool().unwrap_or(false) {
+                                        "mutable"
+                                    } else {
+                                        "fixed"
+                                    },
+                                    if feature["available"].as_bool().unwrap_or(false) {
+                                        "available"
+                                    } else {
+                                        "unavailable"
+                                    },
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    },
+                )
+            },
+        ),
+        FeatureCmd::Set { name, state, query } => {
+            let enabled = match state.to_ascii_lowercase().as_str() {
+                "on" | "true" | "enable" | "enabled" => true,
+                "off" | "false" | "disable" | "disabled" => false,
+                _ => anyhow::bail!("feature state must be on or off"),
+            };
+            let label = name.clone();
+            run_value(
+                query,
+                runtime_dir,
+                move |client| {
+                    client.post_json_body("features", &json!({"name": name, "enabled": enabled}))
+                },
+                move |value| {
+                    format!(
+                        "{}: {}",
+                        value["name"].as_str().unwrap_or(&label),
+                        if value["enabled"].as_bool().unwrap_or(false) {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )
+                },
+            )
+        }
+    }
+}
 pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode> {
     let client = match args.query.client.into_client(runtime_dir) {
         Ok(client) => client,

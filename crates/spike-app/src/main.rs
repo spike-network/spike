@@ -380,6 +380,11 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::DumpCmd,
     },
+    /// Inspect or toggle runtime features
+    Feature {
+        #[command(subcommand)]
+        command: management_cli::FeatureCmd,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1831,6 +1836,9 @@ fn run() -> Result<ExitCode> {
         Commands::Geoip(args) => management_cli::run_geoip(args, &directories.runtime_dir),
         Commands::Http { command } => management_cli::run_http(command, &directories.runtime_dir),
         Commands::Dump { command } => management_cli::run_dump(command, &directories.runtime_dir),
+        Commands::Feature { command } => {
+            management_cli::run_feature(command, &directories.runtime_dir)
+        }
     }
 }
 

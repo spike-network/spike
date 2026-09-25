@@ -206,6 +206,11 @@ enum RuntimeRequest {
     CancelThroughputTest {
         id: u64,
     },
+    Features,
+    SetFeature {
+        name: String,
+        enabled: bool,
+    },
 }
 
 fn default_event_limit() -> usize {
@@ -486,6 +491,17 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown throughput test task {id}"))?,
                 )
                 .context("serialize cancelled throughput test"),
+                RuntimeRequest::Features => serde_json::to_value(json!({
+                    "ok": true,
+                    "features": plane.feature_states(),
+                }))
+                .context("serialize runtime features"),
+                RuntimeRequest::SetFeature { name, enabled } => serde_json::to_value(json!({
+                    "ok": true,
+                    "name": name,
+                    "enabled": plane.set_feature_enabled(&name, enabled).await?,
+                }))
+                .context("serialize feature update"),
             }
         })
     }
@@ -793,6 +809,15 @@ mod tests {
         assert!(matches!(status, RuntimeRequest::ProviderRefresh { id: 7 }));
     }
 
+    #[test]
+    fn request_contract_supports_feature_and_diagnostic_commands() {
+        let feature: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"set_feature","name":"mitm","enabled":false}"#)
+                .expect("feature request parses");
+        assert!(matches!(
+            feature,
+            RuntimeRequest::SetFeature { name, enabled: false } if name == "mitm"
+        ));
     #[test]
     fn request_contract_supports_diagnostics_and_devices() {
         let devices: RuntimeRequest =

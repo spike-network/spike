@@ -218,6 +218,39 @@ fn managed_profile_update_uses_authenticated_control_request() {
 }
 
 #[test]
+fn feature_summary_and_script_log_use_native_control_routes() {
+    let features = MockApi::start(vec![
+        r#"{"ok":true,"features":[{"name":"mitm","enabled":true,"mutable":true,"available":true}]}"#.into(),
+    ]);
+    let output = run(&["feature", "list", "--url", &features.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("mitm\ton"));
+    assert!(
+        features
+            .finish()
+            .remove(0)
+            .starts_with("GET /spike/features HTTP/1.1")
+    );
+
+    let update = MockApi::start(vec![
+        r#"{"ok":true,"name":"rewrite","enabled":false}"#.into(),
+    ]);
+    let output = run(&["feature", "set", "rewrite", "off", "--url", &update.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = update.finish().remove(0);
+    assert!(request.starts_with("POST /spike/features HTTP/1.1"));
+    assert!(request.contains(r#""name":"rewrite""#));
+    assert!(request.contains(r#""enabled":false"#));
+
+#[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
