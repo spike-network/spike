@@ -901,14 +901,9 @@ pub(super) fn run_set(args: SetArgs, runtime_dir: &Path) -> Result<ExitCode> {
             SetAction::Mode(mode) => client
                 .set_outbound(&ControlOutboundRequest { mode, policy: None })
                 .map(|outbound| json!(outbound.mode)),
-            SetAction::GlobalPolicy(policy) => client.outbound().and_then(|outbound| {
-                client
-                    .set_outbound(&ControlOutboundRequest {
-                        mode: outbound.mode,
-                        policy: Some(policy),
-                    })
-                    .map(|outbound| json!(outbound.global_policy))
-            }),
+            SetAction::GlobalPolicy(policy) => client
+                .set_global_policy(&policy)
+                .map(|outbound| json!(outbound.global_policy)),
             SetAction::GroupSelection { group, member } => client
                 .select_group_with_options(&group, &member, false)
                 .map(|selection| json!(selection.member)),
@@ -1543,7 +1538,9 @@ pub(super) fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<E
                 Ok(client) => client,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            let request = ControlProviderRefreshRequest { id };
+            let request = ControlProviderRefreshRequest {
+                id: id.filter(|value| value != "all"),
+            };
             let mut task = match client.start_provider_refresh_task(&request) {
                 Ok(task) => task,
                 Err(error) => return Ok(report_control_error(error)),

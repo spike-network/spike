@@ -270,6 +270,7 @@ enum Commands {
     /// Run the headless proxy runtime using a profile
     Run(RunArgs),
     /// Inspect and control proxy groups
+    #[command(visible_alias = "policy-group")]
     Group {
         #[command(subcommand)]
         command: GroupCmd,
@@ -280,9 +281,15 @@ enum Commands {
         command: PolicyCmd,
     },
     /// Inspect or change process-wide outbound routing mode
+    #[command(visible_alias = "mode")]
     Outbound {
         #[command(subcommand)]
         command: OutboundCmd,
+    },
+    /// Inspect or change the remembered global proxy policy
+    GlobalPolicy {
+        #[command(subcommand)]
+        command: GlobalPolicyCmd,
     },
     /// Show status from a running Spike control API
     Status {
@@ -358,6 +365,7 @@ enum Commands {
         command: management_cli::ModuleCmd,
     },
     /// Inspect or refresh external resources
+    #[command(visible_alias = "external-resource")]
     Resource {
         #[command(subcommand)]
         command: management_cli::ResourceCmd,
@@ -1116,6 +1124,26 @@ enum GroupCmd {
         #[arg(long, visible_alias = "raw")]
         json: bool,
     },
+    /// Show one runtime group and its current selection
+    Get {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
+    /// Select a group member, or use `auto` to clear a manual override
+    Set {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[arg(value_name = "POLICY|auto")]
+        member: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
     /// Select one member in a running group
     Select {
         #[arg(value_name = "GROUP")]
@@ -1268,6 +1296,7 @@ enum PolicyCmd {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutboundModeArg {
     Direct,
+    #[value(alias = "proxy")]
     Global,
     Rule,
 }
@@ -1298,6 +1327,25 @@ enum OutboundCmd {
         /// Policy used by global mode; the previous value is reused when omitted
         #[arg(long, value_name = "POLICY")]
         policy: Option<String>,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum GlobalPolicyCmd {
+    /// Show the policy selected for Global Proxy mode
+    Get {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
+    /// Select a policy without changing the active outbound mode
+    Set {
+        policy: String,
         #[command(flatten)]
         client: ControlClientArgs,
         #[arg(long, visible_alias = "raw")]
@@ -1988,6 +2036,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Group { command } => run_group_command(command, &directories),
         Commands::Policy { command } => run_policy_command(command, &directories),
         Commands::Outbound { command } => run_outbound_command(command, &directories),
+        Commands::GlobalPolicy { command } => run_global_policy_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
@@ -2136,7 +2185,77 @@ fn run_outbound_command(
     }
 }
 
+fn run_global_policy_command(
+    command: GlobalPolicyCmd,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let (client_args, policy, json) = match command {
+        GlobalPolicyCmd::Get { client, json } => (client, None, json),
+        GlobalPolicyCmd::Set {
+            policy,
+            client,
+            json,
+        } => (client, Some(policy), json),
+    };
+    let result =
+        client_args
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| match policy {
+                Some(policy) => client.set_global_policy(&policy),
+                None => client.outbound(),
+            });
+    match result {
+        Ok(outbound) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mode": outbound.mode,
+                        "policy": outbound.global_policy,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}",
+                    outbound
+                        .global_policy
+                        .as_deref()
+                        .unwrap_or("no global policy selected")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => Ok(report_control_error(error)),
+    }
+}
+
 fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
+    let command = match command {
+        GroupCmd::Set {
+            group,
+            member,
+            client,
+            json,
+        } if member.eq_ignore_ascii_case("auto") => GroupCmd::Auto {
+            group,
+            keep_active: false,
+            client,
+            json,
+        },
+        GroupCmd::Set {
+            group,
+            member,
+            client,
+            json,
+        } => GroupCmd::Select {
+            group,
+            member,
+            keep_active: false,
+            client,
+            json,
+        },
+        command => command,
+    };
     match command {
         GroupCmd::List {
             file: Some(file),
@@ -2158,6 +2277,38 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
                     println!("{}", serde_json::to_string_pretty(&groups)?);
                 } else {
                     print_control_groups(&groups);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(error) => Ok(report_control_error(error)),
+        },
+        GroupCmd::Get {
+            group,
+            client,
+            json,
+        } => match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| {
+                client.groups().and_then(|groups| {
+                    groups
+                        .groups
+                        .into_iter()
+                        .find(|candidate| candidate.name == group)
+                        .ok_or_else(|| {
+                            ControlClientError::InvalidGroup(format!("unknown group `{group}`"))
+                        })
+                })
+            }) {
+            Ok(group) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&group)?);
+                } else {
+                    println!("group: {}", group.name);
+                    println!("kind: {}", group.kind);
+                    println!("selected: {}", group.selected.as_deref().unwrap_or("-"));
+                    if let Some(member) = &group.override_member {
+                        println!("override: {member}");
+                    }
                 }
                 Ok(ExitCode::SUCCESS)
             }
@@ -2225,6 +2376,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             }
             Err(error) => Ok(report_control_error(error)),
         },
+        GroupCmd::Set { .. } => unreachable!("set is normalized to select or auto"),
     }
 }
 

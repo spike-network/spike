@@ -437,6 +437,25 @@ fn outbound_mode_bypasses_rules_and_survives_compatible_reload() {
     assert_eq!(preset["global_policy"], "Unused");
     assert_eq!(runtime.matched_policy("keep.test"), "DIRECT");
 
+    let policy = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "global-policy",
+            "set",
+            "Unused",
+            "--url",
+            runtime.base_url.as_str(),
+            "--bearer",
+            CONTROL_PASSWORD,
+            "--raw",
+        ])
+        .output()
+        .unwrap();
+    assert!(policy.status.success(), "{}", stderr(&policy));
+    let policy: Value = serde_json::from_slice(&policy.stdout).unwrap();
+    assert_eq!(policy["mode"], "direct");
+    assert_eq!(policy["policy"], "Unused");
+    assert_eq!(runtime.matched_policy("keep.test"), "DIRECT");
+
     let invalid = runtime.outbound(&["set", "global", "--policy", "Missing"]);
     assert_eq!(invalid.status.code(), Some(5), "{}", stderr(&invalid));
 

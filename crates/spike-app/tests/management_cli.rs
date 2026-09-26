@@ -819,6 +819,102 @@ fn resource_update_can_return_a_valid_running_task_without_waiting() {
 }
 
 #[test]
+fn surge_style_group_and_resource_commands_use_existing_control_operations() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":4,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node","override_member":"Node"}]}"#.into(),
+    ]);
+    let output = run(&["policy-group", "get", "Proxy", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let group: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(group["selected"], "Node");
+    assert!(api.finish()[0].starts_with("GET /spike/groups HTTP/1.1"));
+
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":4,"group":"Proxy","member":"Node","override_active":false,"active_retest":{"examined":0,"pending":0,"unaffected":0,"unchanged":0,"kill_requested":0,"indeterminate":false}}"#.into(),
+    ]);
+    let output = run(&["policy-group", "set", "Proxy", "auto", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(api.finish()[0].starts_with("DELETE /spike/select HTTP/1.1"));
+
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":4,"group":"Proxy","member":"Node","override_active":true,"active_retest":{"examined":0,"pending":0,"unaffected":0,"unchanged":0,"kill_requested":0,"indeterminate":false}}"#.into(),
+    ]);
+    let output = run(&["policy-group", "set", "Proxy", "Node", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/select HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["member"], "Node");
+    assert!(body["retest_active"].is_null());
+
+    let api = MockApi::start(vec![
+        r#"{"schema_version":3,"id":8,"task_namespace":"runtime-one","status":"running","started_at_unix_ms":1}"#.into(),
+    ]);
+    let output = run(&[
+        "external-resource",
+        "update",
+        "all",
+        "--no-follow",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/provider-refreshes HTTP/1.1"));
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    if !body.is_empty() {
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert!(body["id"].is_null());
+    }
+}
+
+#[test]
+fn surge_style_mode_and_global_policy_preserve_outbound_semantics() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"mode":"global","global_policy":"Proxy"}"#.into(),
+    ]);
+    let output = run(&["mode", "set", "proxy", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let outbound: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outbound["mode"], "global");
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("PUT /spike/outbound HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["mode"], "global");
+
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"mode":"rule","global_policy":"New"}"#.into(),
+    ]);
+    let output = run(&["global-policy", "set", "New", "--url", &api.url, "--raw"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["mode"], "rule");
+    assert_eq!(result["policy"], "New");
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("PUT /spike/outbound/global HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["policy"], "New");
+    assert!(body["mode"].is_null());
+}
+
+#[test]
 fn task_queries_check_runtime_namespace_and_report_failures() {
     let module = MockApi::start(vec![
         r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),
