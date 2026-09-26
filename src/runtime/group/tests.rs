@@ -3208,6 +3208,88 @@ async fn named_udp_policy_test_uses_selected_leaf_and_configured_target() {
 }
 
 #[tokio::test]
+async fn external_ip_test_reads_bounded_response_through_named_policy() {
+    async fn serve_body(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}/ip", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let length = stream.read(&mut request).await.unwrap();
+            assert!(request[..length].starts_with(b"GET /ip HTTP/1.1"));
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        (url, task)
+    }
+
+    let engine = engine_from_profile("[General]\ntest-timeout=2\n[Proxy Group]\nG=select,DIRECT\n");
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
+    let (url, task) = serve_body("203.0.113.42\n".into()).await;
+    let result = engine
+        .test_policy_external_ip("G", &url, Arc::clone(&resolver))
+        .await
+        .unwrap();
+    assert_eq!(result.ip.unwrap().to_string(), "203.0.113.42");
+    assert!(result.error.is_none());
+    task.await.unwrap();
+
+    let (url, task) = serve_body("not an IP".into()).await;
+    let invalid = engine
+        .test_policy_external_ip("G", &url, Arc::clone(&resolver))
+        .await
+        .unwrap();
+    assert!(invalid.ip.is_none());
+    assert!(invalid.error.unwrap().contains("not an IP address"));
+    task.await.unwrap();
+
+    let (url, task) = serve_body("x".repeat(65)).await;
+    let oversized = engine
+        .test_policy_external_ip("G", &url, resolver)
+        .await
+        .unwrap();
+    assert!(oversized.ip.is_none());
+    assert!(oversized.error.unwrap().contains("exceeds 64 bytes"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn external_ip_test_uses_http_forward_proxy() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 1024];
+        let length = stream.read(&mut request).await.unwrap();
+        assert!(request[..length].starts_with(b"GET http://origin.example.test/ip HTTP/1.1"));
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n198.51.100.9",
+            )
+            .await
+            .unwrap();
+    });
+    let engine = engine_from_profile(&format!(
+        "[General]\ntest-timeout=2\n[Proxy]\nForward=http,127.0.0.1,{port}\n"
+    ));
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
+    let result = engine
+        .test_policy_external_ip("Forward", "http://origin.example.test/ip", resolver)
+        .await
+        .unwrap();
+    assert_eq!(result.ip.unwrap().to_string(), "198.51.100.9");
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn udp_probe_snapshot_is_stored_separately_from_tcp_snapshot() {
     let engine = engine_from_profile("[Proxy]\nLeaf=direct\n[Proxy Group]\nG=url-test,Leaf\n");
     let group = engine.table().find_group("G").unwrap();

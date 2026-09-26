@@ -861,6 +861,120 @@ pub(crate) async fn http_probe_once(
     Ok((status, latency_ms, headers))
 }
 
+pub(super) async fn fetch_policy_external_ip(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    url: &str,
+    resolver: Arc<DnsResolver>,
+) -> Result<(IpAddr, u64)> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+
+    const MAX_IP_BODY: usize = 64;
+    let ProbeUrl {
+        host,
+        port,
+        path,
+        authority,
+        absolute,
+        https,
+    } = ProbeUrl::parse(url)?;
+    let started = Instant::now();
+    let addresses = ResolvedAddresses::deferred(Arc::clone(&resolver));
+    let (stream, forward) = if https {
+        let stream = engine
+            .dial_with_resolution(policy, &host, port, addresses, Some(resolver), None)
+            .await?;
+        (stream, None)
+    } else {
+        let dial = engine
+            .dial_http_with_resolution(policy, &host, port, addresses, Some(resolver), None)
+            .await?;
+        (dial.stream, dial.forward)
+    };
+    let stream = prepare_probe_stream(stream, &host, https).await?;
+    let target = if forward.is_some() { &absolute } else { &path };
+    let configured_headers = forward
+        .as_ref()
+        .map_or(&[][..], |item| item.headers.as_slice());
+    let replaces = |name: &str| {
+        configured_headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(name))
+    };
+    let mut request = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(target.as_str());
+    if !replaces("host") {
+        request = request.header(hyper::header::HOST, authority.as_str());
+    }
+    if !replaces("user-agent") {
+        request = request.header(hyper::header::USER_AGENT, HTTP_PROBE_USER_AGENT);
+    }
+    if !replaces("accept") {
+        request = request.header(hyper::header::ACCEPT, "text/plain");
+    }
+    if !replaces("connection") {
+        request = request.header(hyper::header::CONNECTION, "close");
+    }
+    if !replaces("proxy-authorization")
+        && let Some(forward) = &forward
+        && let (Some(username), Some(password)) =
+            (forward.username.as_deref(), forward.password.as_deref())
+    {
+        let token =
+            crate::runtime::outbound::base64_encode_basic(&format!("{username}:{password}"));
+        request = request.header(hyper::header::PROXY_AUTHORIZATION, format!("Basic {token}"));
+    }
+    for header in configured_headers {
+        request = request.header(header.name.as_str(), header.value.as_str());
+    }
+    let request = request
+        .body(Empty::<bytes::Bytes>::new())
+        .context("build external IP request")?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .context("external IP HTTP handshake")?;
+    let _connection = AbortHttpConnection(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let response = sender
+        .send_request(request)
+        .await
+        .context("external IP response")?;
+    ensure!(
+        response.status() == hyper::StatusCode::OK,
+        "external IP endpoint returned {}",
+        response.status()
+    );
+    let mut body = Vec::new();
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.context("external IP body")?;
+        if let Some(data) = frame.data_ref() {
+            ensure!(
+                body.len().saturating_add(data.len()) <= MAX_IP_BODY,
+                "external IP response exceeds {MAX_IP_BODY} bytes"
+            );
+            body.extend_from_slice(data);
+        }
+    }
+    let ip = std::str::from_utf8(&body)
+        .context("external IP response is not UTF-8")?
+        .trim()
+        .parse::<IpAddr>()
+        .context("external IP response is not an IP address")?;
+    Ok((ip, (started.elapsed().as_millis() as u64).max(1)))
+}
+
+struct AbortHttpConnection(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortHttpConnection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(super) async fn probe_policy(
     engine: &Arc<PolicyEngine>,
     target: &ProbeTarget,

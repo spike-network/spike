@@ -1100,6 +1100,9 @@ impl ControlPlane {
             }
             ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
             ("POST", "/policies/test-udp") => self.test_policy_udp_http_api(&body).await,
+            ("POST", "/policies/test-external-ip") => {
+                self.test_policy_external_ip_http_api(&body).await
+            }
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3072,6 +3075,34 @@ impl ControlPlane {
                 "revision": snap.revision,
                 "policy": policy,
                 "underlying": underlying,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn test_policy_external_ip_http_api(&self, body: &Value) -> Result<Value> {
+        const DEFAULT_URL: &str = "https://api64.ipify.org";
+        let Some(policy) = body.get("policy").and_then(Value::as_str) else {
+            return Ok(control_error_value("policy is required"));
+        };
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_URL);
+        let snap = self.state.load_full();
+        match snap
+            .engine
+            .test_policy_external_ip(policy, url, Arc::clone(&snap.dns))
+            .await
+        {
+            Ok(result) => Ok(serde_json::json!({
+                "ok": result.ip.is_some(),
+                "revision": snap.revision,
+                "policy": policy,
+                "target": url,
+                "ip": result.ip,
                 "latency_ms": result.latency_ms,
                 "error": result.error,
             })),

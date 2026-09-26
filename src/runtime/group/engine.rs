@@ -2111,6 +2111,46 @@ impl PolicyEngine {
         Ok((leaf_name, result))
     }
 
+    pub(crate) async fn test_policy_external_ip(
+        self: &Arc<Self>,
+        name: &str,
+        url: &str,
+        resolver: Arc<DnsResolver>,
+    ) -> Result<ExternalIpProbeResult> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "policy name is required");
+        ensure!(
+            self.table.find_leaf(name).is_some() || self.table.find_group(name).is_some(),
+            "unknown policy `{name}`"
+        );
+        parse_http_url_ex(url).context("target must be an absolute http or https URL")?;
+        let started = Instant::now();
+        let outcome = timeout(
+            self.table.test_timeout,
+            ProbeAdmission::new(&self.probe_permits)
+                .run(fetch_policy_external_ip(self, name, url, resolver)),
+        )
+        .await;
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Ok(match outcome {
+            Ok(Ok((ip, latency_ms))) => ExternalIpProbeResult {
+                ip: Some(ip),
+                latency_ms: Some(latency_ms),
+                error: None,
+            },
+            Ok(Err(error)) => ExternalIpProbeResult {
+                ip: None,
+                latency_ms: Some(elapsed_ms),
+                error: Some(probe_error_detail(&error)),
+            },
+            Err(_) => ExternalIpProbeResult {
+                ip: None,
+                latency_ms: Some(elapsed_ms),
+                error: Some("external IP probe timeout".into()),
+            },
+        })
+    }
+
     async fn probe_policies(
         self: &Arc<Self>,
         names: &[String],

@@ -40,10 +40,10 @@ pub(crate) use probe::validate_probe_url;
 use probe::{
     ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,
     collect_nested_groups, configured_group_member, contextual_member_probe_health,
-    duration_millis, fnv_hash, group_has_probe_samples, health_key, instant_from_unix_ms,
-    is_auto_group_kind, migrate_group_choice, parse_http_url_ex, probe_based_winner,
-    probe_error_detail, probe_policy, probe_policy_url, probe_test_url, probe_timeout,
-    probe_udp_policy, probe_udp_resolved_policy, restore_group_choice,
+    duration_millis, fetch_policy_external_ip, fnv_hash, group_has_probe_samples, health_key,
+    instant_from_unix_ms, is_auto_group_kind, migrate_group_choice, parse_http_url_ex,
+    probe_based_winner, probe_error_detail, probe_policy, probe_policy_url, probe_test_url,
+    probe_timeout, probe_udp_policy, probe_udp_resolved_policy, restore_group_choice,
     retransmission_source_from_str, unix_ms_for_instant, unix_time_ms, uses_native_tailscale_probe,
     uses_native_wireguard_probe, waiting_for_probe,
 };
@@ -171,6 +171,12 @@ pub(crate) struct GroupProbeSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupUdpProbeResult {
     pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+pub(crate) struct ExternalIpProbeResult {
+    pub ip: Option<IpAddr>,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
 }

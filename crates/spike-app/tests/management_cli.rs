@@ -1024,6 +1024,47 @@ fn udp_policy_test_uses_dedicated_control_endpoint() {
 }
 
 #[test]
+fn external_ip_policy_test_uses_dedicated_control_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#
+            .into(),
+    ]);
+    let output = run(&[
+        "test-policy-external-ip",
+        "Proxy",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["ip"], "203.0.113.42");
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/policies/test-external-ip HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["policy"], "Proxy");
+    assert!(body["url"].is_null());
+
+    let api = MockApi::start(vec![
+        r#"{"ok":false,"revision":3,"policy":"Proxy","target":"http://127.0.0.1/ip","ip":null,"latency_ms":20,"error":"invalid IP"}"#
+            .into(),
+    ]);
+    let output = run(&[
+        "test-policy-external-ip",
+        "Proxy",
+        "--target",
+        "http://127.0.0.1/ip",
+        "--url",
+        &api.url,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("invalid IP"));
+    let request = api.finish().remove(0);
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["url"], "http://127.0.0.1/ip");
+}
+
+#[test]
 fn surge_style_test_group_uses_existing_group_probe() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","results":[{"member":"Node","ok":true,"latency_ms":42,"error":null}]}"#.into(),
