@@ -20,6 +20,59 @@ fn empty_response(query: &[u8]) -> Vec<u8> {
     response
 }
 
+#[tokio::test]
+async fn upstream_probe_measures_each_configured_server_without_system_fallback() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = server.recv_from(&mut query).await.unwrap();
+        server
+            .send_to(&empty_response(&query[..length]), peer)
+            .await
+            .unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![address],
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+    let probes = resolver.probe_upstreams().await;
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].server, address.to_string());
+    assert!(probes[0].delay_us.is_some_and(|delay| delay > 0));
+    assert!(probes[0].error.is_none());
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn upstream_probe_reports_dns_error_for_one_server() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = server.recv_from(&mut query).await.unwrap();
+        let mut response = empty_response(&query[..length]);
+        response[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+        server.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![address],
+        use_system_resolvers: false,
+        ..Default::default()
+    });
+    let probes = resolver.probe_upstreams().await;
+    assert_eq!(probes.len(), 1);
+    assert!(probes[0].delay_us.is_none());
+    assert!(
+        probes[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains('3'))
+    );
+    task.await.unwrap();
+}
+
 fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
     a_response_with_ttl(query, address, 60)
 }

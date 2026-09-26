@@ -203,6 +203,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             "/network/test-nat-type",
             post(control_network_test_nat_type),
         )
+        .route("/network/test-dns", post(control_network_test_dns))
         .route("/policies/test-all", post(control_policies_test_all))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
@@ -360,6 +361,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(
                 &format!("{prefix}/network/test-nat-type"),
                 post(control_network_test_nat_type),
+            )
+            .route(
+                &format!("{prefix}/network/test-dns"),
+                post(control_network_test_dns),
             )
             .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
             .route(
@@ -1213,6 +1218,13 @@ async fn control_network_test_nat_type(
                 control_json(StatusCode::OK, value)
             }
         }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_network_test_dns(State(state): State<ControlApiState>) -> Response {
+    match state.plane.test_dns_upstreams_http_api().await {
+        Ok(value) => control_json(StatusCode::OK, value),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }

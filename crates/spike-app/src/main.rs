@@ -1337,6 +1337,16 @@ enum NetworkTestCmd {
     ExternalIp(NetworkExternalIpArgs),
     /// Discover UDP NAT behavior through the current routing rules
     NatType(NetworkNatTypeArgs),
+    /// Measure each configured DNS upstream independently
+    Dns(NetworkDnsArgs),
+}
+
+#[derive(Args, Debug)]
+struct NetworkDnsArgs {
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -2525,7 +2535,53 @@ fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -
             };
             print_nat_type_result(&response, args.json)
         }
+        NetworkTestCmd::Dns(args) => {
+            let response: serde_json::Value = match args
+                .client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| {
+                    client.post_json_body("network/test-dns", &serde_json::json!({}))
+                }) {
+                Ok(response) => response,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            print_dns_test_result(&response, args.json)
+        }
     }
+}
+
+fn print_dns_test_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {
+    let ok = response["ok"]
+        .as_bool()
+        .context("DNS test response is missing `ok`")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(response)?);
+    } else {
+        let delays = response["delay"]
+            .as_object()
+            .context("DNS test response is missing `delay`")?;
+        let errors = response["errors"]
+            .as_object()
+            .context("DNS test response is missing `errors`")?;
+        if delays.is_empty() && errors.is_empty() {
+            println!("no DNS upstreams are configured");
+        }
+        for (server, delay) in delays {
+            let micros = delay.as_u64().context("invalid DNS delay")?;
+            println!("{server}: {:.2} ms", micros as f64 / 1_000.0);
+        }
+        for (server, error) in errors {
+            println!(
+                "{server}: failed ({})",
+                error.as_str().unwrap_or("unknown error")
+            );
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn print_external_ip_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {

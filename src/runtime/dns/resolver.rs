@@ -120,6 +120,30 @@ struct EncryptedEndpointRoute {
     resolved_addresses: ResolvedAddresses,
 }
 
+fn dns_upstream_probe_result<T>(
+    server: String,
+    started: Instant,
+    result: std::result::Result<Result<T>, tokio::time::error::Elapsed>,
+) -> DnsUpstreamProbe {
+    match result {
+        Ok(Ok(_)) => DnsUpstreamProbe {
+            server,
+            delay_us: Some(started.elapsed().as_micros().max(1) as u64),
+            error: None,
+        },
+        Ok(Err(error)) => DnsUpstreamProbe {
+            server,
+            delay_us: None,
+            error: Some(error.to_string()),
+        },
+        Err(_) => DnsUpstreamProbe {
+            server,
+            delay_us: None,
+            error: Some("timed out".to_owned()),
+        },
+    }
+}
+
 impl DnsResolver {
     #[cfg(test)]
     pub fn new(cfg: DnsConfig) -> Arc<Self> {
@@ -1035,6 +1059,50 @@ impl DnsResolver {
             Ok(_) => Ok(started.elapsed().as_millis().max(1) as u64),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    pub(crate) async fn probe_upstreams(&self) -> Vec<DnsUpstreamProbe> {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        let name = "example.com";
+        let mut probes: Vec<Pin<Box<dyn Future<Output = DnsUpstreamProbe> + Send + '_>>> =
+            Vec::new();
+        for server in &self.cfg.servers {
+            let server = *server;
+            probes.push(Box::pin(async move {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.query_plain(server, name, false),
+                )
+                .await;
+                dns_upstream_probe_result(server.to_string(), started, result)
+            }));
+        }
+        for upstream in &self.cfg.encrypted {
+            probes.push(Box::pin(async move {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.query_encrypted(upstream, name),
+                )
+                .await;
+                dns_upstream_probe_result(upstream.display_target(), started, result)
+            }));
+        }
+        if self.cfg.use_system_resolvers {
+            probes.push(Box::pin(async move {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.system_addresses(name, false),
+                )
+                .await;
+                dns_upstream_probe_result("system".to_owned(), started, result)
+            }));
+        }
+        futures_util::future::join_all(probes).await
     }
 
     pub(crate) async fn metrics(&self) -> DnsMetricsSnapshot {

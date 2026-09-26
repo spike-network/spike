@@ -1101,6 +1101,35 @@ fn routed_nat_type_test_uses_current_rule_selection_endpoint() {
 }
 
 #[test]
+fn dns_test_reports_each_upstream_and_uses_dedicated_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"delay":{"127.0.0.1:53":12500,"dns.example:853":3200},"errors":{}}"#
+            .into(),
+    ]);
+    let output = run(&["test", "dns", "--url", &api.url]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("127.0.0.1:53: 12.50 ms"));
+    assert!(text.contains("dns.example:853: 3.20 ms"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/network/test-dns HTTP/1.1"));
+}
+
+#[test]
+fn dns_test_reports_partial_failure_and_exits_nonzero() {
+    let api = MockApi::start(vec![
+        r#"{"ok":false,"revision":3,"delay":{"127.0.0.1:53":12500},"errors":{"192.0.2.53:53":"timed out"}}"#
+            .into(),
+    ]);
+    let output = run(&["test", "dns", "--url", &api.url, "--raw"]);
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["delay"]["127.0.0.1:53"], 12500);
+    assert_eq!(result["errors"]["192.0.2.53:53"], "timed out");
+    api.finish();
+}
+
+#[test]
 fn external_ip_policy_test_uses_dedicated_control_endpoint() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#

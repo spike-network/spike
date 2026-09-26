@@ -39,6 +39,12 @@ pub use config::{DnsConfig, DnsFallbackUpstream, EncryptedUpstream, parse_encryp
 pub(crate) use config::{DnsHijackRule, HostMapping, has_wildcard_hijack_binds};
 pub use resolver::DnsResolver;
 
+pub(crate) struct DnsUpstreamProbe {
+    pub server: String,
+    pub delay_us: Option<u64>,
+    pub error: Option<String>,
+}
+
 use crate::profile::{
     Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
 };
