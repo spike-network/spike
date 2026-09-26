@@ -364,6 +364,32 @@ fn set_reports_partial_application_when_a_later_change_fails() {
 }
 
 #[test]
+fn security_ban_commands_use_authenticated_control_routes() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"bans":[{"address":"192.0.2.10","expires_at_unix_ms":12345}]}"#.into(),
+    ]);
+    let output = run(&[
+        "security", "ban", "list", "--url", &api.url, "--bearer", "secret", "--raw",
+    ]);
+    assert!(output.status.success());
+    let bans: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(bans["bans"][0]["address"], "192.0.2.10");
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("GET /spike/security/bans HTTP/1.1"));
+    assert!(request.contains("Bearer secret"));
+
+    let api = MockApi::start(vec![r#"{"schema_version":1,"ok":true,"cleared":2}"#.into()]);
+    let output = run(&[
+        "security", "ban", "clear", "--url", &api.url, "--bearer", "secret",
+    ]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("cleared 2"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("DELETE /spike/security/bans HTTP/1.1"));
+    assert!(request.contains("Bearer secret"));
+}
+
+#[test]
 fn profile_switch_and_script_run_use_authenticated_control_requests() {
     let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
     let output = run(&[

@@ -384,6 +384,67 @@ pub(super) enum FeatureCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub(super) enum SecurityCmd {
+    /// Inspect or clear repeated unauthorized-access bans
+    Ban {
+        #[command(subcommand)]
+        command: SecurityBanCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum SecurityBanCmd {
+    /// List active bans
+    List(QueryArgs),
+    /// Clear all ban and failure-count state
+    Clear(QueryArgs),
+}
+
+pub(super) fn run_security(command: SecurityCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    match command {
+        SecurityCmd::Ban { command } => match command {
+            SecurityBanCmd::List(query) => run_value(
+                query,
+                runtime_dir,
+                |client| client.get_json("security/bans"),
+                |value| {
+                    value["bans"].as_array().map_or_else(
+                        || value.to_string(),
+                        |bans| {
+                            if bans.is_empty() {
+                                "no active bans".to_owned()
+                            } else {
+                                bans.iter()
+                                    .map(|ban| {
+                                        format!(
+                                            "{}\texpires_at_unix_ms={}",
+                                            ban["address"].as_str().unwrap_or("?"),
+                                            ban["expires_at_unix_ms"].as_u64().unwrap_or(0)
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            }
+                        },
+                    )
+                },
+            ),
+            SecurityBanCmd::Clear(query) => run_value(
+                query,
+                runtime_dir,
+                |client| client.delete_json("security/bans"),
+                |value| {
+                    format!(
+                        "cleared {} unauthorized-access records",
+                        value["cleared"].as_u64().unwrap_or(0)
+                    )
+                },
+            ),
+        },
+    }
+}
+
 #[derive(Args, Debug)]
 pub(super) struct ScriptLogArgs {
     /// Restrict records to one script name

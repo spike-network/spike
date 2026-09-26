@@ -471,3 +471,44 @@ fn outbound_mode_bypasses_rules_and_survives_compatible_reload() {
     assert!(fallback.get("global_policy").is_none());
     assert_eq!(runtime.matched_policy("keep.test"), "REJECT");
 }
+
+#[test]
+fn local_control_clients_are_not_banned_after_bad_passwords() {
+    let runtime = RunningSpike::start();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .unwrap();
+    for _ in 0..6 {
+        let response = client
+            .get(format!("{}/spike/status", runtime.base_url))
+            .bearer_auth("wrong-password")
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let security = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args([
+                "security",
+                "ban",
+                action,
+                "--url",
+                runtime.base_url.as_str(),
+                "--bearer",
+                CONTROL_PASSWORD,
+                "--raw",
+            ])
+            .output()
+            .unwrap()
+    };
+    let list = security("list");
+    assert!(list.status.success(), "{}", stderr(&list));
+    let bans: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(bans["bans"].as_array().unwrap().is_empty());
+    let clear = security("clear");
+    assert!(clear.status.success(), "{}", stderr(&clear));
+    let cleared: Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(cleared["cleared"], 0);
+}

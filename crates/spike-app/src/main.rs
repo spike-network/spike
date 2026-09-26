@@ -423,6 +423,11 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::DeviceCmd,
     },
+    /// Inspect and clear unauthorized control-access bans
+    Security {
+        #[command(subcommand)]
+        command: management_cli::SecurityCmd,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -2043,6 +2048,9 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         }
         Commands::Device { command } => {
             management_cli::run_device(command, &directories.runtime_dir)
+        }
+        Commands::Security { command } => {
+            management_cli::run_security(command, &directories.runtime_dir)
         }
     }
 }
