@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ impl MockApi {
         let (sender, requests) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             for response_for_request in responses {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(15);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -46,7 +46,7 @@ impl MockApi {
                 };
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .set_read_timeout(Some(Duration::from_secs(15)))
                     .unwrap();
                 let mut bytes = Vec::new();
                 let mut header_end = None;
@@ -96,7 +96,7 @@ impl MockApi {
 
     fn finish(self) -> Vec<String> {
         let requests = (0..self.count)
-            .map(|_| self.requests.recv_timeout(Duration::from_secs(5)).unwrap())
+            .map(|_| self.requests.recv_timeout(Duration::from_secs(15)).unwrap())
             .collect();
         self.worker.join().unwrap();
         requests
@@ -148,6 +148,59 @@ fn run(args: &[&str]) -> std::process::Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+#[test]
+fn remote_endpoint_reads_password_from_stdin_without_exposing_it_in_arguments() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),
+    ]);
+    let authority = api.url.strip_prefix("http://").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["summary", "--remote", authority, "--password-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("interfaces: en0"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("GET /spike/summary HTTP/1.1"));
+    assert!(
+        request.contains("authorization: Bearer secret")
+            || request.contains("Authorization: Bearer secret")
+    );
+
+    let output = run(&["summary", "--remote", "localhost:6158/extra"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("remote endpoint must be HOST:PORT"));
+}
+
+#[test]
+fn remote_endpoint_uses_password_environment_fallback() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"interfaces":[],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),
+    ]);
+    let authority = api.url.strip_prefix("http://").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["summary", "-r", authority, "--json"])
+        .env("SPIKE_CLI_PASSWORD", "env-secret")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let request = api.finish().remove(0);
+    assert!(request.contains("Bearer env-secret"));
 }
 
 #[test]

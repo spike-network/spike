@@ -649,7 +649,7 @@ struct ControlClientArgs {
     client_config: Option<PathBuf>,
     /// Use the private connection published by Spike for Mac
     #[cfg(target_os = "macos")]
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["client_config", "url", "socket", "bearer", "basic"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["client_config", "url", "remote", "socket", "bearer", "basic", "password_stdin"])]
     app_connection: Option<PathBuf>,
     /// Require this supervisor startup generation in the private client file
     #[arg(long, requires = "client_config")]
@@ -662,12 +662,18 @@ struct ControlClientArgs {
         conflicts_with = "socket"
     )]
     url: Option<String>,
+    /// Connect to a remote Spike control API at HOST:PORT (IPv6 uses [address]:port)
+    #[arg(short = 'r', long, value_name = "HOST:PORT", conflicts_with_all = ["client_config", "url", "socket"])]
+    remote: Option<String>,
     /// Use a Unix control socket (default: runtime/control.sock)
     #[arg(long, value_name = "PATH", num_args = 0..=1)]
     socket: Option<Option<PathBuf>>,
     /// Authenticate with an HTTP Bearer token
     #[arg(long, value_name = "TOKEN", conflicts_with = "basic")]
     bearer: Option<SecretValue>,
+    /// Read the control API password from the first line of standard input
+    #[arg(long, conflicts_with_all = ["client_config", "bearer", "basic"])]
+    password_stdin: bool,
     /// Authenticate with HTTP Basic (`USERNAME:PASSWORD`)
     #[arg(long, value_name = "USERNAME:PASSWORD", conflicts_with = "bearer")]
     basic: Option<BasicCredentials>,
@@ -700,9 +706,11 @@ impl ControlClientArgs {
                     .is_some_and(|name| name == "spike-cli");
                 if !bundled_cli
                     || self.url.is_some()
+                    || self.remote.is_some()
                     || self.socket.is_some()
                     || self.bearer.is_some()
                     || self.basic.is_some()
+                    || self.password_stdin
                 {
                     return None;
                 }
@@ -718,16 +726,62 @@ impl ControlClientArgs {
                 );
             }
         }
-        let auth = match (self.bearer, self.basic) {
-            (Some(token), None) => Some(ControlAuth::bearer(token.0)),
-            (None, Some(credentials)) => Some(ControlAuth::basic(
+        let remote = self
+            .remote
+            .as_ref()
+            .map(|host| {
+                let url = url::Url::parse(&format!("http://{host}")).map_err(|error| {
+                    ControlClientError::Configuration(format!("invalid remote endpoint: {error}"))
+                })?;
+                if url.host_str().is_none()
+                    || url.port().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(ControlClientError::Configuration(
+                        "remote endpoint must be HOST:PORT (IPv6 uses [address]:port)".into(),
+                    ));
+                }
+                Ok(url.to_string().trim_end_matches('/').to_owned())
+            })
+            .transpose()?;
+        let stdin_password = if self.password_stdin {
+            use std::io::BufRead;
+            let mut password = String::new();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut password)
+                .map_err(|error| {
+                    ControlClientError::Configuration(format!("failed to read password: {error}"))
+                })?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            if password.is_empty() {
+                return Err(ControlClientError::Configuration(
+                    "standard input did not contain a password".into(),
+                ));
+            }
+            Some(password.to_owned())
+        } else if remote.is_some() && self.bearer.is_none() && self.basic.is_none() {
+            std::env::var("SPIKE_CLI_PASSWORD")
+                .ok()
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let auth = match (self.bearer, self.basic, stdin_password) {
+            (Some(token), None, None) => Some(ControlAuth::bearer(token.0)),
+            (None, Some(credentials), None) => Some(ControlAuth::basic(
                 credentials.username,
                 credentials.password,
             )),
-            (None, None) => None,
-            (Some(_), Some(_)) => {
+            (None, None, Some(password)) => Some(ControlAuth::bearer(password)),
+            (None, None, None) => None,
+            _ => {
                 return Err(ControlClientError::Configuration(
-                    "Bearer and Basic authentication are mutually exclusive".into(),
+                    "multiple control API authentication sources are not allowed".into(),
                 ));
             }
         };
@@ -742,7 +796,10 @@ impl ControlClientArgs {
                 "Unix control API sockets are not supported on this platform".into(),
             )),
             None => ControlApiClient::new(
-                self.url.as_deref().unwrap_or(DEFAULT_CONTROL_URL),
+                remote
+                    .as_deref()
+                    .or(self.url.as_deref())
+                    .unwrap_or(DEFAULT_CONTROL_URL),
                 auth,
                 timeout,
             ),

@@ -3871,6 +3871,7 @@ dependencies = [
  "spike-core",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]
