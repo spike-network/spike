@@ -327,10 +327,23 @@ enum Commands {
         #[command(subcommand)]
         command: ConnectionCmd,
     },
+    /// Terminate an active connection by ID
+    Kill {
+        id: u64,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
     /// Query or clear DNS state in a running instance
     Dns {
         #[command(subcommand)]
         command: DnsCmd,
+    },
+    /// Clear a runtime cache
+    Flush {
+        #[command(subcommand)]
+        command: FlushCmd,
     },
     /// Explain routing decisions made by a running instance
     Rule {
@@ -1438,6 +1451,17 @@ enum DnsCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum FlushCmd {
+    /// Clear DNS cache and fake-IP mappings
+    Dns {
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum RuleCmd {
     /// Explain the current rule, group, and underlying-proxy route
     #[command(visible_alias = "explain")]
@@ -2033,11 +2057,19 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             }
         }
         Commands::Connection { command } => run_connection_command(command, &directories),
+        Commands::Kill { id, client, json } => {
+            run_connection_command(ConnectionCmd::Kill { id, client, json }, &directories)
+        }
         Commands::Group { command } => run_group_command(command, &directories),
         Commands::Policy { command } => run_policy_command(command, &directories),
         Commands::Outbound { command } => run_outbound_command(command, &directories),
         Commands::GlobalPolicy { command } => run_global_policy_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
+        Commands::Flush { command } => match command {
+            FlushCmd::Dns { client, json } => {
+                run_dns_command(DnsCmd::Flush { client, json }, &directories)
+            }
+        },
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
         Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),

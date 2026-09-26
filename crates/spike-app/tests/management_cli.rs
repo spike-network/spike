@@ -915,6 +915,27 @@ fn surge_style_mode_and_global_policy_preserve_outbound_semantics() {
 }
 
 #[test]
+fn surge_style_kill_and_flush_dns_use_native_control_routes() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"id":42,"already_requested":false}"#.into(),
+    ]);
+    let output = run(&["kill", "42", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let killed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(killed["id"], 42);
+    assert!(api.finish()[0].starts_with("DELETE /spike/connections/42 HTTP/1.1"));
+
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"cache_entries_removed":2,"fake_ip_entries_removed":1}"#.into(),
+    ]);
+    let output = run(&["flush", "dns", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let flushed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(flushed["cache_entries_removed"], 2);
+    assert!(api.finish()[0].starts_with("POST /spike/dns/flush HTTP/1.1"));
+}
+
+#[test]
 fn task_queries_check_runtime_namespace_and_report_failures() {
     let module = MockApi::start(vec![
         r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),
