@@ -43,8 +43,9 @@ use probe::{
     duration_millis, fnv_hash, group_has_probe_samples, health_key, instant_from_unix_ms,
     is_auto_group_kind, migrate_group_choice, parse_http_url_ex, probe_based_winner,
     probe_error_detail, probe_policy, probe_policy_url, probe_test_url, probe_timeout,
-    probe_udp_policy, restore_group_choice, retransmission_source_from_str, unix_ms_for_instant,
-    unix_time_ms, uses_native_tailscale_probe, uses_native_wireguard_probe, waiting_for_probe,
+    probe_udp_policy, probe_udp_resolved_policy, restore_group_choice,
+    retransmission_source_from_str, unix_ms_for_instant, unix_time_ms, uses_native_tailscale_probe,
+    uses_native_wireguard_probe, waiting_for_probe,
 };
 #[cfg(test)]
 use probe::{

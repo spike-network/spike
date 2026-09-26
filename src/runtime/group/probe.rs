@@ -988,6 +988,30 @@ pub(super) async fn probe_udp_policy(
     probe_udp_target_at_port(engine, policy, target, 53, probe_timeout, resolver).await
 }
 
+pub(super) async fn probe_udp_resolved_policy(
+    engine: &Arc<PolicyEngine>,
+    policy: &str,
+    leaf: LeafPolicy,
+    target: &crate::runtime::general::UdpProbeTarget,
+    server_port: u16,
+    probe_timeout: Duration,
+    resolver: Option<Arc<DnsResolver>>,
+) -> Result<u64> {
+    resume_probe().await;
+    let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
+        engine,
+        policy,
+        leaf,
+        vec![policy.to_string()],
+        probe_timeout,
+        engine.dial_options(),
+        resolver,
+    )
+    .await
+    .with_context(|| format!("open UDP probe policy `{policy}`"))?;
+    measure_udp_dns_probe(datagram, policy, target, server_port).await
+}
+
 async fn probe_udp_target_at_port(
     engine: &Arc<PolicyEngine>,
     policy: &ProbeTarget,
@@ -997,8 +1021,6 @@ async fn probe_udp_target_at_port(
     resolver: Option<Arc<DnsResolver>>,
 ) -> Result<u64> {
     resume_probe().await;
-    let server = target.server.to_string();
-    let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
     let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
         engine,
         &policy.member,
@@ -1014,8 +1036,18 @@ async fn probe_udp_target_at_port(
     )
     .await;
     let policy = &policy.member;
-    let mut datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
+    let datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
+    measure_udp_dns_probe(datagram, policy, target, server_port).await
+}
 
+async fn measure_udp_dns_probe(
+    mut datagram: crate::runtime::udp_relay::PolicyDatagram,
+    policy: &str,
+    target: &crate::runtime::general::UdpProbeTarget,
+    server_port: u16,
+) -> Result<u64> {
+    let server = target.server.to_string();
+    let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
     let started = Instant::now();
     datagram
         .send(server, server_port, query.clone())

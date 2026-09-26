@@ -1099,6 +1099,7 @@ impl ControlPlane {
                 Ok(self.surge_policy_detail(&policy_name).await)
             }
             ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
+            ("POST", "/policies/test-udp") => self.test_policy_udp_http_api(&body).await,
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3051,6 +3052,28 @@ impl ControlPlane {
                         })
                     })
                     .collect::<Vec<_>>(),
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn test_policy_udp_http_api(&self, body: &Value) -> Result<Value> {
+        let Some(policy) = body.get("policy").and_then(Value::as_str) else {
+            return Ok(control_error_value("policy is required"));
+        };
+        let snap = self.state.load_full();
+        match snap
+            .engine
+            .test_policy_udp(policy, Some(Arc::clone(&snap.dns)))
+            .await
+        {
+            Ok((underlying, result)) => Ok(serde_json::json!({
+                "ok": result.ok,
+                "revision": snap.revision,
+                "policy": policy,
+                "underlying": underlying,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
             })),
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }

@@ -359,6 +359,8 @@ enum Commands {
     TestPolicyBandwidth(TestPolicyBandwidthArgs),
     /// Measure HTTP latency through one policy
     TestPolicy(TestPolicyArgs),
+    /// Measure UDP DNS relay latency through one policy
+    TestPolicyUdp(TestPolicyUdpArgs),
     /// Measure HTTP latency through every configured leaf policy
     TestAllPolicies(TestAllPoliciesArgs),
     /// Probe every member of one policy group
@@ -1285,6 +1287,16 @@ struct TestPolicyArgs {
 }
 
 #[derive(Args, Debug)]
+struct TestPolicyUdpArgs {
+    #[arg(value_name = "POLICY")]
+    policy: String,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct TestAllPoliciesArgs {
     /// Override the configured proxy-test URL
     #[arg(long, value_name = "URL")]
@@ -2115,6 +2127,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Throughput { command } => run_throughput_command(command, &directories),
         Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),
         Commands::TestPolicy(args) => run_test_policy(args, &directories),
+        Commands::TestPolicyUdp(args) => run_test_policy_udp(args, &directories),
         Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
         Commands::TestGroup {
             group,
@@ -2262,6 +2275,54 @@ fn run_test_policy(args: TestPolicyArgs, directories: &RuntimeDirectories) -> Re
         "policy test response does not match the requested policy"
     );
     print_policy_test_result(&response, json)
+}
+
+fn run_test_policy_udp(
+    args: TestPolicyUdpArgs,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let response: serde_json::Value = match args
+        .client
+        .into_client(&directories.runtime_dir)
+        .and_then(|client| {
+            client.post_json_body(
+                "policies/test-udp",
+                &serde_json::json!({ "policy": args.policy }),
+            )
+        }) {
+        Ok(response) => response,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let ok = response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .context("UDP policy test response is missing `ok`")?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        println!("policy: {}", args.policy);
+        if let Some(underlying) = response
+            .get("underlying")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("underlying: {underlying}");
+        }
+        println!("ok: {ok}");
+        if let Some(latency) = response
+            .get("latency_ms")
+            .and_then(serde_json::Value::as_u64)
+        {
+            println!("latency_ms: {latency}");
+        }
+        if let Some(error) = response.get("error").and_then(serde_json::Value::as_str) {
+            println!("error: {error}");
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn run_test_all_policies(

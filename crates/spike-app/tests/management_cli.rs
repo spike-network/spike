@@ -998,6 +998,32 @@ fn surge_style_policy_test_uses_configured_url_and_reports_probe_failure() {
 }
 
 #[test]
+fn udp_policy_test_uses_dedicated_control_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"policy":"Proxy","underlying":"Node","latency_ms":41,"error":null}"#
+            .into(),
+    ]);
+    let output = run(&["test-policy-udp", "Proxy", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["underlying"], "Node");
+    assert_eq!(result["latency_ms"], 41);
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/policies/test-udp HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["policy"], "Proxy");
+
+    let api = MockApi::start(vec![
+        r#"{"ok":false,"revision":3,"policy":"Proxy","underlying":"Node","latency_ms":2000,"error":"UDP probe timeout"}"#
+            .into(),
+    ]);
+    let output = run(&["test-policy-udp", "Proxy", "--url", &api.url]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("UDP probe timeout"));
+    api.finish();
+}
+
+#[test]
 fn surge_style_test_group_uses_existing_group_probe() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","results":[{"member":"Node","ok":true,"latency_ms":42,"error":null}]}"#.into(),

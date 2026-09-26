@@ -186,6 +186,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/policies", get(control_policies))
         .route("/policies/test", post(control_policies_test))
+        .route("/policies/test-udp", post(control_policies_test_udp))
         .route("/policies/test-all", post(control_policies_test_all))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
@@ -323,6 +324,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(
                 &format!("{prefix}/policies/test"),
                 post(control_policies_test),
+            )
+            .route(
+                &format!("{prefix}/policies/test-udp"),
+                post(control_policies_test_udp),
             )
             .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
             .route(
@@ -1074,6 +1079,23 @@ async fn control_policies_test(State(state): State<ControlApiState>, body: Bytes
     match state.plane.test_policies_http_api(&request).await {
         Ok(value) => {
             if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_policies_test_udp(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid UDP policy test JSON"),
+    };
+    match state.plane.test_policy_udp_http_api(&request).await {
+        Ok(value) => {
+            if value.get("revision").is_none() {
                 control_json(StatusCode::BAD_REQUEST, value)
             } else {
                 control_json(StatusCode::OK, value)

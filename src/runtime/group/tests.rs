@@ -3172,6 +3172,42 @@ async fn udp_probe_round_trip_is_reported_without_changing_tcp_health() {
 }
 
 #[tokio::test]
+async fn named_udp_policy_test_uses_selected_leaf_and_configured_target() {
+    let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let udp_port = udp_server.local_addr().unwrap().port();
+    let udp_task = tokio::spawn(async move {
+        let mut buffer = [0_u8; 512];
+        let (length, peer) = udp_server.recv_from(&mut buffer).await.unwrap();
+        let mut response = buffer[..length].to_vec();
+        response[2] |= 0x80;
+        udp_server.send_to(&response, peer).await.unwrap();
+    });
+    let engine = engine_from_profile(
+        "[General]\nproxy-test-udp=probe.example.test@127.0.0.1\ntest-timeout=2\n[Proxy Group]\nG=select,DIRECT\n",
+    );
+
+    let (underlying, result) = engine
+        .test_policy_udp_at_port("G", None, udp_port)
+        .await
+        .unwrap();
+    assert_eq!(underlying, "DIRECT");
+    assert!(result.ok, "{:?}", result.error);
+    assert!(result.latency_ms.is_some());
+    udp_task.await.unwrap();
+
+    let missing_target = engine_from_profile("[Proxy Group]\nG=select,DIRECT\n")
+        .test_policy_udp_at_port("G", None, udp_port)
+        .await;
+    assert!(missing_target.is_err());
+    let unknown = engine
+        .test_policy_udp_at_port("missing", None, udp_port)
+        .await;
+    assert!(unknown.is_err());
+}
+
+#[tokio::test]
 async fn udp_probe_snapshot_is_stored_separately_from_tcp_snapshot() {
     let engine = engine_from_profile("[Proxy]\nLeaf=direct\n[Proxy Group]\nG=url-test,Leaf\n");
     let group = engine.table().find_group("G").unwrap();

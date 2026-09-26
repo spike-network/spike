@@ -2037,6 +2037,80 @@ impl PolicyEngine {
         self.probe_policies(&names, url, resolver).await
     }
 
+    pub(crate) async fn test_policy_udp(
+        self: &Arc<Self>,
+        name: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<(String, GroupUdpProbeResult)> {
+        self.test_policy_udp_at_port(name, resolver, 53).await
+    }
+
+    pub(super) async fn test_policy_udp_at_port(
+        self: &Arc<Self>,
+        name: &str,
+        resolver: Option<Arc<DnsResolver>>,
+        server_port: u16,
+    ) -> Result<(String, GroupUdpProbeResult)> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "policy name is required");
+        ensure!(
+            self.table.find_leaf(name).is_some() || self.table.find_group(name).is_some(),
+            "unknown policy `{name}`"
+        );
+        let configured_target = self
+            .table
+            .find_leaf(name)
+            .and_then(|leaf| leaf.test_udp.as_ref())
+            .or(self.table.proxy_test_udp.as_ref());
+        let probe_host = configured_target
+            .map(|target| target.server.to_string())
+            .unwrap_or_else(|| "0.0.0.0".into());
+        let resolved = self
+            .resolve_datagram_leaf_with_resolver(name, &probe_host, resolver.clone())
+            .await?;
+        let target = resolved
+            .leaf
+            .test_udp
+            .clone()
+            .or_else(|| self.table.proxy_test_udp.clone())
+            .context("UDP test target is not configured; set proxy-test-udp or leaf test-udp")?;
+        let probe_timeout = probe_timeout(&resolved.leaf, self.table.test_timeout);
+        let leaf_name = resolved.leaf_name;
+        let started = Instant::now();
+        let outcome = timeout(
+            probe_timeout,
+            ProbeAdmission::new(&self.probe_permits).run(probe_udp_resolved_policy(
+                self,
+                &leaf_name,
+                resolved.leaf,
+                &target,
+                server_port,
+                probe_timeout,
+                resolver,
+            )),
+        )
+        .await;
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let result = match outcome {
+            Ok(Ok(latency_ms)) => GroupUdpProbeResult {
+                ok: true,
+                latency_ms: Some(latency_ms),
+                error: None,
+            },
+            Ok(Err(error)) => GroupUdpProbeResult {
+                ok: false,
+                latency_ms: Some(elapsed_ms),
+                error: Some(probe_error_detail(&error)),
+            },
+            Err(_) => GroupUdpProbeResult {
+                ok: false,
+                latency_ms: Some(elapsed_ms),
+                error: Some("UDP probe timeout".into()),
+            },
+        };
+        Ok((leaf_name, result))
+    }
+
     async fn probe_policies(
         self: &Arc<Self>,
         names: &[String],
