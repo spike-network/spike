@@ -1524,20 +1524,29 @@ impl ControlPlane {
         let _outbound_guard = self.outbound_lock.lock().await;
         let snapshot = self.state.load();
         let (_, remembered_policy) = snapshot.router.outbound_mode();
-        let global_policy = match request.mode {
-            crate::runtime::router::OutboundMode::Global => {
-                let requested = request.policy.or(remembered_policy).context(
-                    "global outbound mode requires `policy` until a global policy has been selected",
-                )?;
-                let canonical = snapshot
+        let global_policy = match (request.policy, request.mode) {
+            (Some(requested), _) => Some(
+                snapshot
                     .engine
                     .table()
                     .canonical_policy_name(requested.trim())
-                    .with_context(|| format!("unknown global outbound policy `{requested}`"))?;
-                Some(canonical)
+                    .with_context(|| format!("unknown global outbound policy `{requested}`"))?,
+            ),
+            (None, crate::runtime::router::OutboundMode::Global) => {
+                let remembered = remembered_policy.context(
+                    "global outbound mode requires `policy` until a global policy has been selected",
+                )?;
+                Some(
+                    snapshot
+                        .engine
+                        .table()
+                        .canonical_policy_name(remembered.trim())
+                        .with_context(|| {
+                            format!("unknown global outbound policy `{remembered}`")
+                        })?,
+                )
             }
-            crate::runtime::router::OutboundMode::Direct
-            | crate::runtime::router::OutboundMode::Rule => remembered_policy,
+            (None, _) => remembered_policy,
         };
         snapshot
             .router
