@@ -1,7 +1,7 @@
 //! Spike CLI.
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use spike_control_client::{ControlApiClient, ControlAuth, ControlClientError, ControlFailureKind};
 use spike_control_types::{
     ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlDnsQuery,
@@ -48,13 +48,16 @@ const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
         env!("SPIKE_BUILD_GIT_REVISION"),
         ")"
     ),
-    about = "Linux headless runtime for Surge profiles"
+    about = "Spike proxy runtime and control CLI"
 )]
 struct Cli {
     #[command(flatten)]
     directories: DirectoryArgs,
+    /// Check whether a profile is valid
+    #[arg(short = 'c', long = "check", value_name = "PATH")]
+    check: Option<PathBuf>,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -1391,7 +1394,32 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let directories = cli.directories.resolve()?;
-    match cli.command {
+    let command = match (cli.check, cli.command) {
+        (Some(file), None) => Commands::Check {
+            file,
+            no_includes: false,
+            require_final: false,
+            strict: false,
+            strict_general: false,
+            strict_general_values: false,
+            no_general_check: false,
+            no_proxy_schema: false,
+            strict_proxy_types: false,
+            soft_proxy_schema: false,
+            dump: false,
+            compat: false,
+            compat_strict: false,
+            compat_partial: CompatPartialPolicy::Ignore,
+        },
+        (None, Some(command)) => command,
+        (Some(_), Some(_)) => anyhow::bail!("--check cannot be combined with a command"),
+        (None, None) => {
+            Cli::command().print_help()?;
+            println!();
+            return Ok(ExitCode::from(2));
+        }
+    };
+    match command {
         Commands::ApiInfo => {
             println!(
                 "{}",

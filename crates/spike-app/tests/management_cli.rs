@@ -151,6 +151,25 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn top_level_check_alias_uses_the_same_validator_as_check_command() {
+    let profile = format!(
+        "{}/../../testdata/fixtures/synthetic/run-mvp.conf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let existing = run(&["check", "-f", &profile]);
+    assert!(existing.status.success());
+    for flag in ["--check", "-c"] {
+        let alias = run(&[flag, &profile]);
+        assert_eq!(alias.status.code(), existing.status.code());
+        assert_eq!(alias.stdout, existing.stdout);
+        assert_eq!(alias.stderr, existing.stderr);
+    }
+    let help = run(&[]);
+    assert!(!help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+}
+
+#[test]
 fn remote_endpoint_reads_password_from_stdin_without_exposing_it_in_arguments() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),
