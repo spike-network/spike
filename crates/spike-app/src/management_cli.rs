@@ -6,10 +6,11 @@ use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
     ControlApiInfo, ControlFeatures, ControlHttpProbeRequest, ControlLogs,
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
-    ControlModuleUpdateTasks, ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus,
-    ControlRuleMatchingBenchmarkRequest, ControlStatus, ControlTrafficOverview,
+    ControlModuleUpdateTasks, ControlOutboundRequest, ControlProviderRefreshRequest,
+    ControlProviderRefreshTaskStatus, ControlRuleMatchingBenchmarkRequest, ControlStatus,
+    ControlTrafficOverview, OutboundMode,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
@@ -24,6 +25,15 @@ pub(super) struct QueryArgs {
     /// Print the complete response as JSON
     #[arg(long, visible_alias = "raw")]
     json: bool,
+}
+
+#[derive(Args, Debug)]
+pub(super) struct SetArgs {
+    /// Settings to change, such as outbound.mode=rule or group_selection.Proxy=Node
+    #[arg(required = true, value_name = "KEY=VALUE")]
+    assignments: Vec<String>,
+    #[command(flatten)]
+    query: QueryArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -691,6 +701,204 @@ pub(super) fn run_environment(query: QueryArgs, runtime_dir: &Path) -> Result<Ex
             lines.join("\n")
         },
     )
+}
+
+enum SetAction {
+    Mode(OutboundMode),
+    GlobalPolicy(String),
+    GroupSelection { group: String, member: String },
+    Feature { name: String, enabled: bool },
+}
+
+struct SetChange {
+    key: String,
+    action: SetAction,
+}
+
+fn parse_set_change(assignment: &str) -> Result<SetChange> {
+    let (key, value) = assignment
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("setting must be KEY=VALUE: {assignment}"))?;
+    if key.is_empty() || value.is_empty() {
+        anyhow::bail!("setting key and value must not be empty: {assignment}");
+    }
+    let (key, action) = if matches!(key, "outbound.mode" | "ProxyMode") {
+        let mode = match value.to_ascii_lowercase().as_str() {
+            "direct" | "0" => OutboundMode::Direct,
+            "global" | "proxy" | "1" => OutboundMode::Global,
+            "rule" | "2" => OutboundMode::Rule,
+            _ => anyhow::bail!("outbound mode must be direct, global, or rule"),
+        };
+        ("outbound.mode".to_owned(), SetAction::Mode(mode))
+    } else if matches!(key, "outbound.global_policy" | "AllProxyModePolicyNameKey") {
+        (
+            "outbound.global_policy".to_owned(),
+            SetAction::GlobalPolicy(value.to_owned()),
+        )
+    } else if let Some(group) = key
+        .strip_prefix("group_selection.")
+        .or_else(|| key.strip_prefix("ProxyGroupSelection."))
+    {
+        if group.is_empty() {
+            anyhow::bail!("group selection requires a group name");
+        }
+        (
+            format!("group_selection.{group}"),
+            SetAction::GroupSelection {
+                group: group.to_owned(),
+                member: value.to_owned(),
+            },
+        )
+    } else {
+        let feature = key.strip_prefix("features.").or(match key {
+            "MitMEnabled" => Some("mitm"),
+            "RewriteEnabled" => Some("rewrite"),
+            "ScriptingEnabled" => Some("scripting"),
+            _ => None,
+        });
+        let Some(feature) = feature.filter(|name| !name.is_empty()) else {
+            anyhow::bail!("unsupported environment setting: {key}");
+        };
+        let enabled = match value.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => true,
+            "off" | "false" | "0" => false,
+            _ => anyhow::bail!("feature setting must be on or off: {key}"),
+        };
+        (
+            format!("features.{feature}"),
+            SetAction::Feature {
+                name: feature.to_owned(),
+                enabled,
+            },
+        )
+    };
+    Ok(SetChange { key, action })
+}
+
+pub(super) fn run_set(args: SetArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    let mut seen = BTreeSet::new();
+    let changes = args
+        .assignments
+        .iter()
+        .map(|assignment| {
+            let change = parse_set_change(assignment)?;
+            if !seen.insert(change.key.clone()) {
+                anyhow::bail!("setting is specified more than once: {}", change.key);
+            }
+            Ok(change)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let client = match args.query.client.into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let mode = changes.iter().find_map(|change| match change.action {
+        SetAction::Mode(mode) => Some(mode),
+        _ => None,
+    });
+    let policy = changes.iter().find_map(|change| match &change.action {
+        SetAction::GlobalPolicy(policy) => Some(policy.clone()),
+        _ => None,
+    });
+    let combined_outbound = mode.zip(policy);
+    let mut combined_outbound_applied = false;
+    let mut applied = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let Some((mode, policy)) = &combined_outbound
+            && matches!(
+                change.action,
+                SetAction::Mode(_) | SetAction::GlobalPolicy(_)
+            )
+        {
+            if combined_outbound_applied {
+                continue;
+            }
+            combined_outbound_applied = true;
+            match client.set_outbound(&ControlOutboundRequest {
+                mode: *mode,
+                policy: Some(policy.clone()),
+            }) {
+                Ok(outbound) => {
+                    applied.push(json!({"key": "outbound.mode", "value": outbound.mode}));
+                    applied.push(
+                        json!({"key": "outbound.global_policy", "value": outbound.global_policy}),
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    if !applied.is_empty() {
+                        eprintln!(
+                            "{} setting(s) were applied before this failure; changes are not atomic",
+                            applied.len()
+                        );
+                    }
+                    return Ok(report_control_error(error));
+                }
+            }
+        }
+        let result = match change.action {
+            SetAction::Mode(mode) => client
+                .set_outbound(&ControlOutboundRequest { mode, policy: None })
+                .map(|outbound| json!(outbound.mode)),
+            SetAction::GlobalPolicy(policy) => client.outbound().and_then(|outbound| {
+                client
+                    .set_outbound(&ControlOutboundRequest {
+                        mode: outbound.mode,
+                        policy: Some(policy),
+                    })
+                    .map(|outbound| json!(outbound.global_policy))
+            }),
+            SetAction::GroupSelection { group, member } => client
+                .select_group_with_options(&group, &member, false)
+                .map(|selection| json!(selection.member)),
+            SetAction::Feature { name, enabled } => client
+                .post_json_body::<Value, _>("features", &json!({"name": name, "enabled": enabled}))
+                .and_then(|response| {
+                    if response["ok"].as_bool() == Some(true)
+                        && response["enabled"].as_bool() == Some(enabled)
+                    {
+                        Ok(json!(enabled))
+                    } else {
+                        Err(ControlClientError::InvalidStatus(
+                            "feature update response is inconsistent".into(),
+                        ))
+                    }
+                }),
+        };
+        match result {
+            Ok(value) => applied.push(json!({"key": change.key, "value": value})),
+            Err(error) => {
+                if !applied.is_empty() {
+                    eprintln!(
+                        "{} setting(s) were applied before this failure; changes are not atomic",
+                        applied.len()
+                    );
+                }
+                return Ok(report_control_error(error));
+            }
+        }
+    }
+    if args.query.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "ok": true,
+                "applied": applied,
+            }))?
+        );
+    } else {
+        for setting in applied {
+            println!(
+                "{}={}",
+                setting["key"].as_str().unwrap_or("?"),
+                setting["value"]
+                    .as_str()
+                    .map_or_else(|| setting["value"].to_string(), str::to_owned)
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(super) fn run_summary(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {

@@ -407,6 +407,8 @@ enum Commands {
     Summary(management_cli::QueryArgs),
     /// Show active routing, group selections, and feature settings
     Environment(management_cli::QueryArgs),
+    /// Change active environment settings (key=value; applied sequentially)
+    Set(management_cli::SetArgs),
     /// Compare the original profile with the effective profile
     #[command(name = "profile-diff")]
     ProfileDiff(management_cli::QueryArgs),
@@ -2030,6 +2032,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Environment(query) => {
             management_cli::run_environment(query, &directories.runtime_dir)
         }
+        Commands::Set(args) => management_cli::run_set(args, &directories.runtime_dir),
         Commands::ProfileDiff(query) => {
             management_cli::run_profile_diff(query, &directories.runtime_dir)
         }

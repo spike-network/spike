@@ -283,6 +283,87 @@ fn environment_aggregates_live_routing_groups_and_features() {
 }
 
 #[test]
+fn set_applies_validated_environment_changes_through_native_routes() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"mode":"global","global_policy":"Proxy"}"#.into(),
+        r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","member":"Node","override_active":true}"#.into(),
+        r#"{"ok":true,"name":"rewrite","enabled":true}"#.into(),
+    ]);
+    let output = run(&[
+        "set",
+        "ProxyMode=1",
+        "AllProxyModePolicyNameKey=Proxy",
+        "group_selection.Proxy=Node",
+        "features.rewrite=on",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["applied"].as_array().unwrap().len(), 4);
+    assert_eq!(result["applied"][0]["key"], "outbound.mode");
+    assert_eq!(result["applied"][1]["value"], "Proxy");
+    let requests = api.finish();
+    assert!(requests[0].starts_with("PUT /spike/outbound HTTP/1.1"));
+    let outbound_body: Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(outbound_body["mode"], "global");
+    assert_eq!(outbound_body["policy"], "Proxy");
+    assert!(requests[1].starts_with("POST /spike/select HTTP/1.1"));
+    let selection_body: Value =
+        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(selection_body["retest_active"], false);
+    assert!(requests[2].starts_with("POST /spike/features HTTP/1.1"));
+
+    let invalid = run(&[
+        "set",
+        "features.rewrite=on",
+        "unsupported=value",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unsupported environment setting"));
+}
+
+#[test]
+fn set_reports_partial_application_when_a_later_change_fails() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","member":"Node","override_active":true}"#.into(),
+        r#"{"ok":false,"name":"rewrite","enabled":false}"#.into(),
+    ]);
+    let output = run(&[
+        "set",
+        "group_selection.Proxy=Node",
+        "features.rewrite=on",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("1 setting(s) were applied"), "{stderr}");
+    assert!(stderr.contains("not atomic"), "{stderr}");
+    assert_eq!(api.finish().len(), 2);
+
+    let duplicate = run(&[
+        "set",
+        "ProxyMode=2",
+        "outbound.mode=rule",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("specified more than once"));
+}
+
+#[test]
 fn profile_switch_and_script_run_use_authenticated_control_requests() {
     let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
     let output = run(&[
