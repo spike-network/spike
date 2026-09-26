@@ -1107,6 +1107,9 @@ impl ControlPlane {
             ("POST", "/network/test-external-ip") => self.test_external_ip_http_api(&body).await,
             ("POST", "/network/test-nat-type") => self.test_nat_type_http_api(&body).await,
             ("POST", "/network/test-dns") => self.test_dns_upstreams_http_api().await,
+            ("POST", "/network/test-encrypted-dns") => {
+                self.test_encrypted_dns_upstreams_http_api().await
+            }
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3431,7 +3434,24 @@ impl ControlPlane {
 
     pub async fn test_dns_upstreams_http_api(&self) -> Result<Value> {
         let snap = self.current();
-        let probes = snap.dns.probe_upstreams().await;
+        Ok(Self::dns_upstream_test_response(
+            snap.revision,
+            snap.dns.probe_upstreams().await,
+        ))
+    }
+
+    pub async fn test_encrypted_dns_upstreams_http_api(&self) -> Result<Value> {
+        let snap = self.current();
+        Ok(Self::dns_upstream_test_response(
+            snap.revision,
+            snap.dns.probe_encrypted_upstreams().await,
+        ))
+    }
+
+    fn dns_upstream_test_response(
+        revision: u64,
+        probes: Vec<crate::runtime::dns::DnsUpstreamProbe>,
+    ) -> Value {
         let mut delay = std::collections::BTreeMap::new();
         let mut errors = std::collections::BTreeMap::new();
         for probe in probes {
@@ -3442,12 +3462,12 @@ impl ControlPlane {
             }
         }
         let ok = !delay.is_empty() && errors.is_empty();
-        Ok(serde_json::json!({
+        serde_json::json!({
             "ok": ok,
-            "revision": snap.revision,
+            "revision": revision,
             "delay": delay,
             "errors": errors,
-        }))
+        })
     }
 
     pub async fn list_profile_names(&self) -> Vec<String> {

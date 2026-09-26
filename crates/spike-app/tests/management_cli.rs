@@ -1130,6 +1130,23 @@ fn dns_test_reports_partial_failure_and_exits_nonzero() {
 }
 
 #[test]
+fn encrypted_dns_test_uses_dedicated_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"delay":{"https://dns.example/dns-query":14749},"errors":{}}"#
+            .into(),
+    ]);
+    let output = run(&["test", "encrypted-dns", "--url", &api.url]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("https://dns.example/dns-query: 14.75 ms")
+    );
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/network/test-encrypted-dns HTTP/1.1"));
+}
+
+#[test]
 fn external_ip_policy_test_uses_dedicated_control_endpoint() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#

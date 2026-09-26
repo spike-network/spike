@@ -1062,36 +1062,48 @@ impl DnsResolver {
     }
 
     pub(crate) async fn probe_upstreams(&self) -> Vec<DnsUpstreamProbe> {
+        self.probe_configured_upstreams(false).await
+    }
+
+    pub(crate) async fn probe_encrypted_upstreams(&self) -> Vec<DnsUpstreamProbe> {
+        self.probe_configured_upstreams(true).await
+    }
+
+    async fn probe_configured_upstreams(&self, encrypted_only: bool) -> Vec<DnsUpstreamProbe> {
         use std::future::Future;
         use std::pin::Pin;
 
         let name = "example.com";
         let mut probes: Vec<Pin<Box<dyn Future<Output = DnsUpstreamProbe> + Send + '_>>> =
             Vec::new();
-        for server in &self.cfg.servers {
-            let server = *server;
-            probes.push(Box::pin(async move {
-                let started = Instant::now();
-                let result = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.query_plain(server, name, false),
-                )
-                .await;
-                dns_upstream_probe_result(server.to_string(), started, result)
-            }));
+        if !encrypted_only {
+            for server in &self.cfg.servers {
+                let server = *server;
+                probes.push(Box::pin(async move {
+                    let started = Instant::now();
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        self.query_plain(server, name, false),
+                    )
+                    .await;
+                    dns_upstream_probe_result(server.to_string(), started, result)
+                }));
+            }
         }
-        for upstream in &self.cfg.encrypted {
-            probes.push(Box::pin(async move {
-                let started = Instant::now();
-                let result = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    self.query_encrypted(upstream, name),
-                )
-                .await;
-                dns_upstream_probe_result(upstream.display_target(), started, result)
-            }));
+        if encrypted_only {
+            for upstream in &self.cfg.encrypted {
+                probes.push(Box::pin(async move {
+                    let started = Instant::now();
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        self.query_encrypted(upstream, name),
+                    )
+                    .await;
+                    dns_upstream_probe_result(upstream.display_target(), started, result)
+                }));
+            }
         }
-        if self.cfg.use_system_resolvers {
+        if !encrypted_only && self.cfg.use_system_resolvers {
             probes.push(Box::pin(async move {
                 let started = Instant::now();
                 let result = tokio::time::timeout(

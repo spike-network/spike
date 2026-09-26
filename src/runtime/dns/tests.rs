@@ -73,6 +73,34 @@ async fn upstream_probe_reports_dns_error_for_one_server() {
     task.await.unwrap();
 }
 
+#[tokio::test]
+async fn encrypted_upstream_probe_excludes_plain_servers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Tcp {
+            host: "tcp-dns.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        use_system_resolvers: false,
+        static_hosts: HashMap::from([("tcp-dns.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+    assert!(resolver.probe_upstreams().await.is_empty());
+    let probes = resolver.probe_encrypted_upstreams().await;
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].server, format!("tcp://tcp-dns.test:{port}"));
+    assert!(probes[0].delay_us.is_some_and(|delay| delay > 0));
+    assert!(probes[0].error.is_none());
+    task.await.unwrap();
+}
+
 fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
     a_response_with_ttl(query, address, 60)
 }

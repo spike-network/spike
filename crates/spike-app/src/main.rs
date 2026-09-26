@@ -1339,6 +1339,8 @@ enum NetworkTestCmd {
     NatType(NetworkNatTypeArgs),
     /// Measure each configured DNS upstream independently
     Dns(NetworkDnsArgs),
+    /// Measure each configured encrypted DNS upstream independently
+    EncryptedDns(NetworkDnsArgs),
 }
 
 #[derive(Args, Debug)]
@@ -2545,12 +2547,24 @@ fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -
                 Ok(response) => response,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            print_dns_test_result(&response, args.json)
+            print_dns_test_result(&response, args.json, "DNS")
+        }
+        NetworkTestCmd::EncryptedDns(args) => {
+            let response: serde_json::Value = match args
+                .client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| {
+                    client.post_json_body("network/test-encrypted-dns", &serde_json::json!({}))
+                }) {
+                Ok(response) => response,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            print_dns_test_result(&response, args.json, "encrypted DNS")
         }
     }
 }
 
-fn print_dns_test_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {
+fn print_dns_test_result(response: &serde_json::Value, json: bool, kind: &str) -> Result<ExitCode> {
     let ok = response["ok"]
         .as_bool()
         .context("DNS test response is missing `ok`")?;
@@ -2564,7 +2578,7 @@ fn print_dns_test_result(response: &serde_json::Value, json: bool) -> Result<Exi
             .as_object()
             .context("DNS test response is missing `errors`")?;
         if delays.is_empty() && errors.is_empty() {
-            println!("no DNS upstreams are configured");
+            println!("no {kind} upstreams are configured");
         }
         for (server, delay) in delays {
             let micros = delay.as_u64().context("invalid DNS delay")?;
