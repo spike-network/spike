@@ -10,6 +10,7 @@ use spike_core::runtime::{
     run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,8 @@ struct EmbeddedConfig {
     tun_auto_route: bool,
     #[serde(default)]
     helper_managed_tun: bool,
+    #[serde(skip)]
+    tun_descriptor: Option<std::os::fd::OwnedFd>,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
@@ -105,7 +108,7 @@ impl EmbeddedConfig {
             proxy_auth: None,
             tun: (packet_tunnel_enabled || self.tun).then(TunDeviceConfig::default),
             packet_tunnel_socket: self.packet_tunnel_socket,
-            tun_descriptor: None,
+            tun_descriptor: self.tun_descriptor,
             routes: (!self.helper_managed_tun && self.tun_auto_route)
                 .then(LinuxRouteConfig::default),
             tproxy: None,
@@ -581,6 +584,19 @@ impl SpikeRuntime {
     }
 }
 
+unsafe extern "C" {
+    fn socketpair(domain: i32, kind: i32, protocol: i32, descriptors: *mut i32) -> i32;
+    fn close(descriptor: i32) -> i32;
+}
+
+fn libc_socketpair(domain: i32, kind: i32, protocol: i32, descriptors: *mut i32) -> i32 {
+    unsafe { socketpair(domain, kind, protocol, descriptors) }
+}
+
+fn libc_close(descriptor: i32) -> i32 {
+    unsafe { close(descriptor) }
+}
+
 fn embedded_worker_threads() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -642,6 +658,33 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
 ///
 /// `config_json` must point to a live NUL-terminated string for this call.
 /// When non-null, `error_out` must point to writable storage for one pointer.
+pub unsafe extern "C" fn spike_runtime_create_with_tun(
+    config_json: *const c_char,
+    tun_descriptor: std::os::fd::RawFd,
+    error_out: *mut *mut c_char,
+) -> *mut SpikeRuntime {
+    if !error_out.is_null() {
+        unsafe { *error_out = ptr::null_mut() };
+    }
+    let result = (|| {
+        let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
+        let mut config: EmbeddedConfig =
+            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+        if tun_descriptor < 0 {
+            anyhow::bail!("helper-managed TUN descriptor is invalid");
+        }
+        config.tun_descriptor = Some(unsafe { OwnedFd::from_raw_fd(tun_descriptor) });
+        SpikeRuntime::start(config)
+    })();
+    match result {
+        Ok(runtime) => Box::into_raw(Box::new(runtime)),
+        Err(error) => {
+            set_error(error_out, error);
+            ptr::null_mut()
+        }
+    }
+}
+
 pub unsafe extern "C" fn spike_runtime_create(
     config_json: *const c_char,
     error_out: *mut *mut c_char,
@@ -813,6 +856,22 @@ mod tests {
         assert_eq!(config.api_token.as_deref(), Some("secret"));
         assert!(config.disable_control_web_dashboard);
         assert!(config.disable_control_tls);
+    }
+
+    #[test]
+    fn helper_managed_tun_descriptor_is_adopted_by_runtime_options() {
+        let mut ends = [0; 2];
+        assert_eq!(libc_socketpair(1, 1, 0, ends.as_mut_ptr()), 0);
+        let mut config = serde_json::from_str::<EmbeddedConfig>(
+            r#"{"profile_path":"/tmp/default.conf","tun":true,"helper_managed_tun":true}"#, 
+        )
+        .unwrap();
+        config.tun_descriptor = Some(unsafe { OwnedFd::from_raw_fd(ends[0]) });
+        assert_eq!(libc_close(ends[1]), 0);
+        let options = config.into_options().unwrap();
+        assert!(options.tun.is_some());
+        assert!(options.routes.is_none());
+        assert!(options.tun_descriptor.is_some());
     }
 
     #[test]
