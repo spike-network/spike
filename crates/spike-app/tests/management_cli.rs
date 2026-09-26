@@ -548,6 +548,21 @@ fn feature_summary_and_script_log_use_native_control_routes() {
             .starts_with("GET /spike/features HTTP/1.1")
     );
 
+    let feature = MockApi::start(vec![
+        r#"{"ok":true,"features":[{"name":"system_proxy","enabled":false,"mutable":false,"available":false}]}"#.into(),
+    ]);
+    let output = run(&["feature", "get", "system-proxy", "--url", &feature.url]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("system_proxy: off (fixed, unavailable)")
+    );
+    feature.finish();
+
+    let unknown = MockApi::start(vec![r#"{"ok":true,"features":[]}"#.into()]);
+    let output = run(&["feature", "get", "missing", "--url", &unknown.url]);
+    assert!(!output.status.success());
+    unknown.finish();
+
     let update = MockApi::start(vec![
         r#"{"ok":true,"name":"rewrite","enabled":false}"#.into(),
     ]);
@@ -561,6 +576,21 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     assert!(request.starts_with("POST /spike/features HTTP/1.1"));
     assert!(request.contains(r#""name":"rewrite""#));
     assert!(request.contains(r#""enabled":false"#));
+
+    let capture = MockApi::start(vec![
+        r#"{"ok":true,"name":"http_capture","enabled":true}"#.into(),
+    ]);
+    let output = run(&[
+        "feature",
+        "set",
+        "http-capture",
+        "on",
+        "--url",
+        &capture.url,
+    ]);
+    assert!(output.status.success());
+    let request = capture.finish().remove(0);
+    assert!(request.contains(r#""name":"http_capture""#));
 
     let summary = MockApi::start(vec![
         r#"{"ok":true,"interfaces":["en0"],"routers":["192.0.2.1"],"dns_servers":["1.1.1.1:53"],"warnings":[]}"#.into(),

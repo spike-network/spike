@@ -389,6 +389,12 @@ pub(super) struct GeoIpArgs {
 pub(super) enum FeatureCmd {
     /// List runtime features and whether each one is active
     List(QueryArgs),
+    /// Inspect one runtime feature
+    Get {
+        name: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// Enable or disable one runtime feature
     Set {
         name: String,
@@ -686,7 +692,50 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                 )
             },
         ),
+        FeatureCmd::Get { name, query } => {
+            let name = canonical_feature_name(&name);
+            run_value(
+                query,
+                runtime_dir,
+                |client| {
+                    let value: Value = client.get_json("features")?;
+                    value["features"]
+                        .as_array()
+                        .and_then(|features| {
+                            features.iter().find(|feature| feature["name"] == name)
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            ControlClientError::InvalidStatus(format!(
+                                "unknown runtime feature: {name}"
+                            ))
+                        })
+                },
+                |value| {
+                    format!(
+                        "{}: {} ({}, {})",
+                        value["name"].as_str().unwrap_or("?"),
+                        if value["enabled"].as_bool().unwrap_or(false) {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                        if value["mutable"].as_bool().unwrap_or(false) {
+                            "mutable"
+                        } else {
+                            "fixed"
+                        },
+                        if value["available"].as_bool().unwrap_or(false) {
+                            "available"
+                        } else {
+                            "unavailable"
+                        }
+                    )
+                },
+            )
+        }
         FeatureCmd::Set { name, state, query } => {
+            let name = canonical_feature_name(&name);
             let enabled = match state.to_ascii_lowercase().as_str() {
                 "on" | "true" | "enable" | "enabled" => true,
                 "off" | "false" | "disable" | "disabled" => false,
@@ -712,6 +761,15 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                 },
             )
         }
+    }
+}
+
+fn canonical_feature_name(name: &str) -> String {
+    let normalized = name.replace('-', "_");
+    if normalized == "capture" {
+        "http_capture".into()
+    } else {
+        normalized
     }
 }
 
