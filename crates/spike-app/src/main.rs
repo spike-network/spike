@@ -335,6 +335,8 @@ enum Commands {
         #[command(subcommand)]
         command: ThroughputCmd,
     },
+    /// Run a bounded download or upload test through one policy
+    TestPolicyBandwidth(TestPolicyBandwidthArgs),
     /// Inspect, validate, or switch profiles in the running instance
     Profile {
         #[command(subcommand)]
@@ -1163,6 +1165,38 @@ struct ThroughputStartArgs {
     json: bool,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BandwidthDirectionArg {
+    Download,
+    Upload,
+}
+
+#[derive(Args, Debug)]
+struct TestPolicyBandwidthArgs {
+    #[arg(value_enum)]
+    direction: BandwidthDirectionArg,
+    policy: String,
+    /// Override the configured [Testing] URL
+    #[arg(long, value_name = "URL")]
+    target: Option<String>,
+    /// Transfer connection count (1-8)
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// Wall-clock limit in seconds (1-60)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+    duration: Option<u64>,
+    /// Total transfer cap in bytes (maximum 4 GiB)
+    #[arg(long, value_name = "BYTES")]
+    byte_limit: Option<u64>,
+    /// Progress polling interval in milliseconds
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(100..))]
+    interval: u64,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum ThroughputCmd {
     /// Start a bounded download test
@@ -1934,6 +1968,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
+        Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),
         Commands::Profile { command } => {
             management_cli::run_profile(command, &directories.runtime_dir)
         }
@@ -2168,11 +2203,14 @@ fn run_throughput_command(
     directories: &RuntimeDirectories,
 ) -> Result<ExitCode> {
     match command {
-        ThroughputCmd::Download(args) => {
-            start_throughput(ControlThroughputDirection::Download, args, directories)
-        }
+        ThroughputCmd::Download(args) => start_throughput(
+            ControlThroughputDirection::Download,
+            args,
+            directories,
+            false,
+        ),
         ThroughputCmd::Upload(args) => {
-            start_throughput(ControlThroughputDirection::Upload, args, directories)
+            start_throughput(ControlThroughputDirection::Upload, args, directories, false)
         }
         ThroughputCmd::Get { id, client, json } => match client
             .into_client(&directories.runtime_dir)
@@ -2217,10 +2255,37 @@ fn run_throughput_command(
     }
 }
 
+fn run_test_policy_bandwidth(
+    args: TestPolicyBandwidthArgs,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let direction = match args.direction {
+        BandwidthDirectionArg::Download => ControlThroughputDirection::Download,
+        BandwidthDirectionArg::Upload => ControlThroughputDirection::Upload,
+    };
+    start_throughput(
+        direction,
+        ThroughputStartArgs {
+            policy: args.policy,
+            target: args.target,
+            concurrency: args.concurrency,
+            duration: args.duration,
+            byte_limit: args.byte_limit,
+            no_follow: false,
+            interval: args.interval,
+            client: args.client,
+            json: args.json,
+        },
+        directories,
+        true,
+    )
+}
+
 fn start_throughput(
     direction: ControlThroughputDirection,
     args: ThroughputStartArgs,
     directories: &RuntimeDirectories,
+    final_only: bool,
 ) -> Result<ExitCode> {
     let ThroughputStartArgs {
         policy,
@@ -2249,7 +2314,9 @@ fn start_throughput(
         Ok(task) => task,
         Err(error) => return Ok(report_control_error(error)),
     };
-    print_throughput_task(&task, json)?;
+    if !final_only {
+        print_throughput_task(&task, json)?;
+    }
     if no_follow {
         return Ok(ExitCode::SUCCESS);
     }
@@ -2259,10 +2326,15 @@ fn start_throughput(
             Ok(task) => task,
             Err(error) => return Ok(report_control_error(error)),
         };
+        if !final_only {
+            print_throughput_task(&task, json)?;
+            std::io::stdout()
+                .flush()
+                .context("flush throughput progress")?;
+        }
+    }
+    if final_only {
         print_throughput_task(&task, json)?;
-        std::io::stdout()
-            .flush()
-            .context("flush throughput progress")?;
     }
     Ok(throughput_exit_code(&task))
 }

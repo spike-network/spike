@@ -479,6 +479,80 @@ fn device_commands_use_validated_inventory_and_override_routes() {
 }
 
 #[test]
+fn policy_bandwidth_command_waits_and_emits_one_final_json_result() {
+    let queued = serde_json::json!({
+        "schema_version": 1,
+        "id": 9,
+        "revision": 2,
+        "direction": "download",
+        "policy": "Proxy",
+        "url": "https://example.test/file",
+        "concurrency": 1,
+        "duration_ms": 1000,
+        "byte_limit": 1000,
+        "status": "queued",
+        "cancel_requested": false,
+        "created_at_unix_ms": 1,
+        "bytes": 0,
+        "bytes_per_second": 0
+    });
+    let mut completed = queued.clone();
+    completed["status"] = "completed".into();
+    completed["started_at_unix_ms"] = 2.into();
+    completed["completed_at_unix_ms"] = 3.into();
+    completed["bytes"] = 1000.into();
+    completed["bytes_per_second"] = 500.into();
+    let api = MockApi::start(vec![queued.to_string(), completed.to_string()]);
+    let output = run(&[
+        "test-policy-bandwidth",
+        "download",
+        "Proxy",
+        "--interval",
+        "100",
+        "--raw",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["bytes_per_second"], 500);
+    let requests = api.finish();
+    assert!(requests[0].starts_with("POST /spike/throughput-tests HTTP/1.1"));
+    let body: Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["direction"], "download");
+    assert_eq!(body["policy"], "Proxy");
+    assert!(requests[1].starts_with("GET /spike/throughput-tests/9 HTTP/1.1"));
+
+    let mut failed = completed;
+    failed["direction"] = "upload".into();
+    failed["status"] = "failed".into();
+    failed["bytes"] = 0.into();
+    failed["bytes_per_second"] = 0.into();
+    failed["error"] = "upstream timeout".into();
+    let api = MockApi::start(vec![failed.to_string()]);
+    let output = run(&[
+        "test-policy-bandwidth",
+        "upload",
+        "Proxy",
+        "--raw",
+        "--url",
+        &api.url,
+    ]);
+    assert!(!output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["error"], "upstream timeout");
+    let request = api.finish().remove(0);
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["direction"], "upload");
+}
+
+#[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
