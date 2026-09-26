@@ -3132,6 +3132,7 @@ impl ControlPlane {
             cached: diagnostic.cached,
             elapsed_ms: diagnostic.elapsed_ms,
             cache_ttl_secs: diagnostic.cache_ttl_secs,
+            server: diagnostic.server,
             addresses,
             steps: diagnostic.steps,
         })

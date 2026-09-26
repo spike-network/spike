@@ -836,6 +836,7 @@ impl DnsResolver {
                     cached: false,
                     elapsed_ms: 0,
                     cache_ttl_secs: None,
+                    server: None,
                     addresses: Vec::new(),
                     steps: vec![ControlDnsStep {
                         stage: "fake-ip".into(),
@@ -859,6 +860,7 @@ impl DnsResolver {
                     cached: existed,
                     elapsed_ms: 0,
                     cache_ttl_secs: None,
+                    server: None,
                     addresses: vec![address],
                     steps: vec![ControlDnsStep {
                         stage: "fake-ip".into(),
@@ -895,6 +897,7 @@ impl DnsResolver {
                 cache_ttl_secs: resolution
                     .expires_at
                     .map(|expires| expires.saturating_duration_since(Instant::now()).as_secs()),
+                server: resolution.server,
                 addresses: resolution.ips,
                 steps: resolution.steps,
             });
@@ -925,6 +928,7 @@ impl DnsResolver {
             cache_ttl_secs: resolution
                 .expires_at
                 .map(|expires| expires.saturating_duration_since(Instant::now()).as_secs()),
+            server: resolution.server,
             addresses: resolution.ips,
             steps: resolution.steps,
         })
@@ -1088,6 +1092,7 @@ impl DnsResolver {
                     ips: Vec::new(),
                     expires_at: None,
                     source: "none",
+                    server: None,
                     cached: false,
                     upstream_failed: false,
                     steps,
@@ -1101,6 +1106,7 @@ impl DnsResolver {
                 ips: Vec::new(),
                 expires_at: None,
                 source: "none",
+                server: None,
                 cached: false,
                 upstream_failed: false,
                 steps,
@@ -1113,6 +1119,7 @@ impl DnsResolver {
                 ips: vec![ip],
                 expires_at: None,
                 source: "literal",
+                server: None,
                 cached: false,
                 upstream_failed: false,
                 steps,
@@ -1141,6 +1148,7 @@ impl DnsResolver {
                             entry.expires.min(now + DEFAULT_CLIENT_TTL)
                         }),
                         source: "cache",
+                        server: None,
                         cached: true,
                         upstream_failed: false,
                         steps,
@@ -1158,6 +1166,7 @@ impl DnsResolver {
                 ips,
                 expires_at: Some(Instant::now()),
                 source: "cache-stale",
+                server: None,
                 cached: true,
                 upstream_failed: false,
                 steps,
@@ -1183,6 +1192,7 @@ impl DnsResolver {
                 .store_positive_cache(original_host, ips.clone(), expires_at, resolution_epoch)
                 .await;
         }
+        let server = (!ips.is_empty()).then(|| outcome.server.clone()).flatten();
         RealResolution {
             source: if ips.is_empty() {
                 "none"
@@ -1191,6 +1201,7 @@ impl DnsResolver {
             },
             ips,
             expires_at,
+            server,
             cached: false,
             upstream_failed: outcome.failed,
             steps,
@@ -1262,6 +1273,7 @@ impl DnsResolver {
                             ips: addresses,
                             expires_at: result.ttl.and_then(|ttl| Instant::now().checked_add(ttl)),
                             source: "script",
+                            server: None,
                             failed: false,
                             steps,
                         });
@@ -1285,6 +1297,7 @@ impl DnsResolver {
                                         .or(result.ttl)
                                         .and_then(|ttl| Instant::now().checked_add(ttl)),
                                     source: "script-server",
+                                    server: found.server,
                                     failed: false,
                                     steps,
                                 });
@@ -1318,6 +1331,7 @@ impl DnsResolver {
                     ips: Vec::new(),
                     expires_at: None,
                     source: "none",
+                    server: None,
                     failed: false,
                     steps,
                 });
@@ -1347,6 +1361,7 @@ impl DnsResolver {
                 ips,
                 expires_at: None,
                 source,
+                server: None,
                 failed: false,
                 steps,
             });
@@ -1490,6 +1505,7 @@ impl DnsResolver {
         let mut ips = Vec::new();
         let mut expires_at = None;
         let mut source = "none";
+        let mut server = None;
         let mut upstream_failed = false;
 
         // Per-domain DNS from the first matching [Host] item. Legacy
@@ -1517,6 +1533,7 @@ impl DnsResolver {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
+                server = found.server;
             }
             record_dns_step(
                 &mut steps,
@@ -1543,6 +1560,7 @@ impl DnsResolver {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
+                server = found.server;
             }
             record_dns_step(
                 &mut steps,
@@ -1576,6 +1594,7 @@ impl DnsResolver {
                 Ok(found) => {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+                    server = found.server;
                     if !ips.is_empty() {
                         source = "system-special";
                     }
@@ -1597,6 +1616,7 @@ impl DnsResolver {
                 ips,
                 expires_at,
                 source,
+                server,
                 failed: upstream_failed,
                 steps,
             };
@@ -1624,6 +1644,7 @@ impl DnsResolver {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "encrypted";
+                    server = found.server;
                 }
                 record_dns_step(
                     &mut steps,
@@ -1664,6 +1685,7 @@ impl DnsResolver {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "plain";
+                    server = found.server;
                 }
                 record_dns_step(
                     &mut steps,
@@ -1698,6 +1720,7 @@ impl DnsResolver {
                         upstream_failed = false;
                         ips = found.ips;
                         expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+                        server = found.server;
                         if !ips.is_empty() {
                             source = "system";
                         }
@@ -1748,6 +1771,7 @@ impl DnsResolver {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "failed-server";
+                server = found.server;
             }
             record_dns_step(
                 &mut steps,
@@ -1768,6 +1792,7 @@ impl DnsResolver {
             ips,
             expires_at,
             source,
+            server,
             failed: upstream_failed,
             steps,
         }
@@ -1784,26 +1809,28 @@ impl DnsResolver {
             }
             DnsFallbackUpstream::Tcp { host: server, port } => {
                 let query_v4 = build_query(host, 1)?;
-                if !self.cfg.ipv6 {
-                    return self
-                        .tcp_exchange_direct(server, *port, &query_v4)
+                let mut answer = if self.cfg.ipv6 {
+                    let query_v6 = build_query(host, 28)?;
+                    query_address_families(
+                        async {
+                            self.tcp_exchange_direct(server, *port, &query_v4)
+                                .await
+                                .and_then(|response| parse_answers(&response, 1))
+                        },
+                        async {
+                            self.tcp_exchange_direct(server, *port, &query_v6)
+                                .await
+                                .and_then(|response| parse_answers(&response, 28))
+                        },
+                    )
+                    .await?
+                } else {
+                    self.tcp_exchange_direct(server, *port, &query_v4)
                         .await
-                        .and_then(|response| parse_answers(&response, 1));
-                }
-                let query_v6 = build_query(host, 28)?;
-                query_address_families(
-                    async {
-                        self.tcp_exchange_direct(server, *port, &query_v4)
-                            .await
-                            .and_then(|response| parse_answers(&response, 1))
-                    },
-                    async {
-                        self.tcp_exchange_direct(server, *port, &query_v6)
-                            .await
-                            .and_then(|response| parse_answers(&response, 28))
-                    },
-                )
-                .await
+                        .and_then(|response| parse_answers(&response, 1))?
+                };
+                answer.server = Some(format!("tcp://{server}:{port}"));
+                Ok(answer)
             }
         }
     }
@@ -1848,15 +1875,18 @@ impl DnsResolver {
 
     async fn query_encrypted(&self, up: &EncryptedUpstream, name: &str) -> Result<AddressAnswer> {
         let q = build_query(name, 1)?;
-        if !self.cfg.ipv6 {
-            return self.exchange_validated(up, &q, 1).await;
-        }
-        let q6 = build_query(name, 28)?;
-        query_address_families(
-            self.exchange_validated(up, &q, 1),
-            self.exchange_validated(up, &q6, 28),
-        )
-        .await
+        let mut answer = if self.cfg.ipv6 {
+            let q6 = build_query(name, 28)?;
+            query_address_families(
+                self.exchange_validated(up, &q, 1),
+                self.exchange_validated(up, &q6, 28),
+            )
+            .await?
+        } else {
+            self.exchange_validated(up, &q, 1).await?
+        };
+        answer.server = Some(up.display_target());
+        Ok(answer)
     }
 
     pub(super) async fn exchange_validated(

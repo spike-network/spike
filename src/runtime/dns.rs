@@ -113,6 +113,7 @@ pub(crate) struct DnsQueryDiagnostic {
     pub cached: bool,
     pub elapsed_ms: u64,
     pub cache_ttl_secs: Option<u64>,
+    pub server: Option<String>,
     pub addresses: Vec<IpAddr>,
     pub steps: Vec<ControlDnsStep>,
 }
@@ -152,6 +153,7 @@ struct RealResolution {
     ips: Vec<IpAddr>,
     expires_at: Option<Instant>,
     source: &'static str,
+    server: Option<String>,
     cached: bool,
     upstream_failed: bool,
     steps: Vec<ControlDnsStep>,
@@ -187,6 +189,7 @@ enum HostLookup<'a> {
 pub(crate) struct AddressAnswer {
     pub(crate) ips: Vec<IpAddr>,
     pub(crate) ttl: Option<Duration>,
+    pub(crate) server: Option<String>,
 }
 
 /// Result of one Host action and upstream-ladder run, shared with concurrent same-name
@@ -195,6 +198,7 @@ struct UpstreamOutcome {
     ips: Vec<IpAddr>,
     expires_at: Option<Instant>,
     source: &'static str,
+    server: Option<String>,
     failed: bool,
     steps: Vec<ControlDnsStep>,
 }

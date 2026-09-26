@@ -587,10 +587,24 @@ async fn multiple_host_resolvers_race_for_the_first_address_answer() {
     .unwrap();
     let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
 
+    let diagnostic = resolver
+        .query_diagnostic("race.test", 1, false)
+        .await
+        .unwrap();
     assert_eq!(
-        resolver.resolve("race.test").await,
+        diagnostic.addresses,
         vec!["203.0.113.23".parse::<IpAddr>().unwrap()]
     );
+    assert_eq!(
+        diagnostic.server.as_deref(),
+        Some(working_address.to_string().as_str())
+    );
+    let cached = resolver
+        .query_diagnostic("race.test", 1, false)
+        .await
+        .unwrap();
+    assert!(cached.cached);
+    assert_eq!(cached.server, None);
     server.await.unwrap();
 }
 
@@ -625,9 +639,17 @@ async fn host_doh_resolver_reuses_the_encrypted_exchange_path() {
     .unwrap();
     let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
 
+    let diagnostic = resolver
+        .query_diagnostic("mapped.test", 1, false)
+        .await
+        .unwrap();
     assert_eq!(
-        resolver.resolve("mapped.test").await,
+        diagnostic.addresses,
         vec!["203.0.113.24".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        diagnostic.server.as_deref(),
+        Some(format!("http://{doh_address}/dns-query").as_str())
     );
     server.await.unwrap();
 }
@@ -2806,6 +2828,7 @@ async fn diagnostic_reports_static_host_then_cache_without_upstream_details() {
     assert_eq!(first.name, "cached.test");
     assert_eq!(first.source, "static-host");
     assert!(!first.cached);
+    assert_eq!(first.server, None);
     assert_eq!(
         first.addresses,
         vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
@@ -2825,6 +2848,7 @@ async fn diagnostic_reports_static_host_then_cache_without_upstream_details() {
         .unwrap();
     assert_eq!(second.source, "cache");
     assert!(second.cached);
+    assert_eq!(second.server, None);
     assert!(second.cache_ttl_secs.is_some());
     assert!(
         second
@@ -3450,6 +3474,7 @@ async fn dual_stack_query_returns_partial_answer_after_family_grace() {
                 Ok(AddressAnswer {
                     ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))],
                     ttl: Some(Duration::from_secs(60)),
+                    server: None,
                 })
             },
             std::future::pending::<Result<AddressAnswer>>(),
@@ -3470,6 +3495,7 @@ async fn dual_stack_query_keeps_success_when_other_family_fails() {
         Ok(AddressAnswer {
             ips: vec![IpAddr::V6("2001:db8::62".parse().unwrap())],
             ttl: Some(Duration::from_secs(30)),
+            server: None,
         })
     })
     .await

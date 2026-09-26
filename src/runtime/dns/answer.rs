@@ -105,6 +105,7 @@ pub(super) fn parse_addresses(message: &[u8], want_type: u16) -> Result<AddressA
             .flatten()
             .map(|ttl| Duration::from_secs(u64::from(ttl))),
         ips,
+        server: None,
     })
 }
 

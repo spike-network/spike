@@ -383,14 +383,16 @@ impl DnsResolver {
         name: &str,
         ipv6: bool,
     ) -> Result<AddressAnswer> {
-        match &self.cfg.capture_dns {
+        let mut answer = match &self.cfg.capture_dns {
             Some(context) => {
                 context
                     .addresses_at(&context.explicit_endpoint(server), name, ipv6)
                     .await
             }
             None => query_udp(server, name, ipv6).await,
-        }
+        }?;
+        answer.server = Some(server.to_string());
+        Ok(answer)
     }
 
     pub(super) async fn relay_plain(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {

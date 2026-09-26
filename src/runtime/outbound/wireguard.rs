@@ -2800,6 +2800,7 @@ mod tests {
                         AddressAnswer {
                             ips: vec![IpAddr::from([203, 0, 113, 7])],
                             ttl: Some(Duration::from_secs(60)),
+                            server: None,
                         },
                     ))
                 },
@@ -2809,6 +2810,7 @@ mod tests {
                         AddressAnswer {
                             ips: vec!["2001:db8::7".parse().unwrap()],
                             ttl: Some(Duration::from_secs(60)),
+                            server: None,
                         },
                     ))
                 },

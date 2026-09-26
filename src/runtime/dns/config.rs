@@ -35,6 +35,17 @@ pub enum EncryptedUpstream {
     Doq { host: String, port: u16 },
 }
 
+impl EncryptedUpstream {
+    pub(super) fn display_target(&self) -> String {
+        match self {
+            Self::Tcp { host, port } => format!("tcp://{host}:{port}"),
+            Self::Doh { url } | Self::Doh3 { url } => url.clone(),
+            Self::Dot { addr, sni } => format!("tls://{addr}#{sni}"),
+            Self::Doq { host, port } => format!("quic://{host}:{port}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
     /// Resolver state captured before the helper redirects the host's DNS.

@@ -1081,7 +1081,11 @@ pub(crate) async fn query_system_addresses(name: &str, want_v6: bool) -> Result<
             ips.push(ip);
         }
     }
-    Ok(AddressAnswer { ips, ttl: None })
+    Ok(AddressAnswer {
+        ips,
+        ttl: None,
+        server: None,
+    })
 }
 
 pub(crate) async fn system_resolver_message(query: &[u8]) -> Result<Vec<u8>> {

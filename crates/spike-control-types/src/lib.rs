@@ -1500,6 +1500,8 @@ pub struct ControlDnsQuery {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     pub addresses: Vec<String>,
     pub steps: Vec<ControlDnsStep>,
 }
@@ -1904,5 +1906,6 @@ mod tests {
         .unwrap();
         assert_eq!(query.elapsed_ms, 0);
         assert_eq!(query.cache_ttl_secs, None);
+        assert_eq!(query.server, None);
     }
 }

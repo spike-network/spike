@@ -3129,6 +3129,9 @@ fn print_control_dns_query(query: &ControlDnsQuery, show_trace: bool) {
     if let Some(ttl) = query.cache_ttl_secs {
         println!("cache_ttl_secs: {ttl}");
     }
+    if let Some(server) = &query.server {
+        println!("server: {server}");
+    }
     println!(
         "addresses: {}",
         if query.addresses.is_empty() {
