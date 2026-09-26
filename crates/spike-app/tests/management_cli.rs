@@ -987,6 +987,51 @@ fn surge_style_test_group_uses_existing_group_probe() {
 }
 
 #[test]
+fn test_all_policies_batches_inventory_and_preserves_failures() {
+    let names = (0..17).map(|index| format!("P{index}"));
+    let policies = names
+        .clone()
+        .map(|name| serde_json::json!({ "name": name, "type": "http", "udp": false }))
+        .collect::<Vec<_>>();
+    let results = names
+        .map(|name| {
+            let ok = name != "P16";
+            serde_json::json!({
+                "policy": name,
+                "ok": ok,
+                "latency_ms": if ok { Some(42) } else { None },
+                "error": if ok { None } else { Some("timeout") },
+            })
+        })
+        .collect::<Vec<_>>();
+    let api = MockApi::start(vec![
+        serde_json::json!({
+            "schema_version": 1,
+            "ok": true,
+            "revision": 7,
+            "policies": policies,
+        })
+        .to_string(),
+        serde_json::json!({ "ok": true, "results": &results[..16] }).to_string(),
+        serde_json::json!({ "ok": false, "results": &results[16..] }).to_string(),
+    ]);
+    let output = run(&["test-all-policies", "--url", &api.url, "--raw"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["revision"], 7);
+    assert_eq!(report["results"].as_array().unwrap().len(), 17);
+    assert_eq!(report["results"][16]["error"], "timeout");
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/policies HTTP/1.1"));
+    for (request, count) in requests[1..].iter().zip([16, 1]) {
+        assert!(request.starts_with("POST /spike/policies/test HTTP/1.1"));
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["policy_names"].as_array().unwrap().len(), count);
+        assert!(body["url"].is_null());
+    }
+}
+
+#[test]
 fn task_queries_check_runtime_namespace_and_report_failures() {
     let module = MockApi::start(vec![
         r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),

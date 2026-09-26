@@ -359,6 +359,8 @@ enum Commands {
     TestPolicyBandwidth(TestPolicyBandwidthArgs),
     /// Measure HTTP latency through one policy
     TestPolicy(TestPolicyArgs),
+    /// Measure HTTP latency through every configured leaf policy
+    TestAllPolicies(TestAllPoliciesArgs),
     /// Probe every member of one policy group
     TestGroup {
         #[arg(value_name = "GROUP")]
@@ -1285,6 +1287,17 @@ struct TestPolicyArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct TestAllPoliciesArgs {
+    /// Override the configured proxy-test URL
+    #[arg(long, value_name = "URL")]
+    target: Option<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum ThroughputCmd {
     /// Start a bounded download test
@@ -2098,6 +2111,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Throughput { command } => run_throughput_command(command, &directories),
         Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),
         Commands::TestPolicy(args) => run_test_policy(args, &directories),
+        Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
         Commands::TestGroup {
             group,
             client,
@@ -2235,6 +2249,66 @@ fn run_test_policy(args: TestPolicyArgs, directories: &RuntimeDirectories) -> Re
             Ok(response) => response,
             Err(error) => return Ok(report_control_error(error)),
         };
+    let results = response
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .context("policy test response is missing `results`")?;
+    anyhow::ensure!(
+        results.len() == 1 && results[0]["policy"] == policy,
+        "policy test response does not match the requested policy"
+    );
+    print_policy_test_result(&response, json)
+}
+
+fn run_test_all_policies(
+    args: TestAllPoliciesArgs,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let client = match args.client.into_client(&directories.runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let inventory = match client.policies() {
+        Ok(inventory) => inventory,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    anyhow::ensure!(inventory.ok, "policy inventory is unavailable");
+    let mut results = Vec::with_capacity(inventory.policies.len());
+    for batch in inventory.policies.chunks(16) {
+        let names = batch.iter().map(|policy| &policy.name).collect::<Vec<_>>();
+        let response: serde_json::Value = match client.post_json_body(
+            "policies/test",
+            &serde_json::json!({ "policy_names": names, "url": args.target }),
+        ) {
+            Ok(response) => response,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        let batch_results = response
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .context("policy test response is missing `results`")?;
+        anyhow::ensure!(
+            batch_results.len() == batch.len(),
+            "policy test response contains an unexpected number of results"
+        );
+        for (policy, result) in batch.iter().zip(batch_results) {
+            anyhow::ensure!(
+                result["policy"] == policy.name && result["ok"].as_bool().is_some(),
+                "policy test response does not match the requested inventory"
+            );
+        }
+        results.extend(batch_results.iter().cloned());
+    }
+    let ok = results.iter().all(|result| result["ok"] == true);
+    let response = serde_json::json!({
+        "ok": ok,
+        "revision": inventory.revision,
+        "results": results,
+    });
+    print_policy_test_result(&response, args.json)
+}
+
+fn print_policy_test_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {
     let ok = response
         .get("ok")
         .and_then(serde_json::Value::as_bool)
