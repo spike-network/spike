@@ -403,6 +403,8 @@ enum Commands {
     ScriptLog(management_cli::ScriptLogArgs),
     /// Read structured Logbook records
     Logbook(management_cli::ScriptLogArgs),
+    /// Inspect WireGuard and Tailscale protocol runtime state
+    ProxyRuntimeStatus(management_cli::ProxyRuntimeStatusArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1878,6 +1880,9 @@ fn run() -> Result<ExitCode> {
         }
         Commands::ScriptLog(args) => management_cli::run_script_log(args, &directories.runtime_dir),
         Commands::Logbook(args) => management_cli::run_logbook(args, &directories.runtime_dir),
+        Commands::ProxyRuntimeStatus(args) => {
+            management_cli::run_proxy_runtime_status(args, &directories.runtime_dir)
+        }
     }
 }
 

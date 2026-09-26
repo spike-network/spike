@@ -384,6 +384,109 @@ pub(super) struct ScriptLogArgs {
     query: QueryArgs,
 }
 
+#[derive(Args, Debug)]
+pub(super) struct ProxyRuntimeStatusArgs {
+    /// Inspect only this policy; omit to list protocol-specific policies
+    name: Option<String>,
+    #[command(flatten)]
+    query: QueryArgs,
+}
+
+pub(super) fn run_proxy_runtime_status(
+    args: ProxyRuntimeStatusArgs,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
+    let client = match args.query.client.into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let mut policies = match client.policies() {
+        Ok(policies) => policies,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    if let Some(name) = args.name {
+        policies
+            .policies
+            .retain(|policy| policy.name.eq_ignore_ascii_case(&name));
+        if policies.policies.is_empty() {
+            eprintln!("policy not found: {name}");
+            return Ok(ExitCode::FAILURE);
+        }
+        if policies.policies[0].tailscale.is_none() && policies.policies[0].wireguard.is_none() {
+            eprintln!("policy has no protocol runtime status: {name}");
+            return Ok(ExitCode::FAILURE);
+        }
+    } else {
+        policies
+            .policies
+            .retain(|policy| policy.tailscale.is_some() || policy.wireguard.is_some());
+    }
+    if args.query.json {
+        println!("{}", serde_json::to_string_pretty(&policies)?);
+    } else if policies.policies.is_empty() {
+        println!("no policies with protocol runtime status");
+    } else {
+        for policy in policies.policies {
+            if let Some(status) = policy.tailscale {
+                println!(
+                    "{}\ttailscale\t{}\t{} active connections\t{} health issues",
+                    policy.name, status.state, status.active_connections, status.health_issues
+                );
+                println!("  transport: {}", status.transport);
+                if let Some(backend) = status.backend_state {
+                    println!("  backend: {backend}");
+                }
+                if let Some(hostname) = status.hostname {
+                    println!("  hostname: {hostname}");
+                }
+                if !status.addresses.is_empty() {
+                    println!("  addresses: {}", status.addresses.join(", "));
+                }
+                if let Some(exit_node) = status.selected_exit_node {
+                    println!("  exit node: {exit_node}");
+                }
+                if let Some(error) = status.error {
+                    println!("  error: {error}");
+                }
+                for peer in status.peers {
+                    println!(
+                        "  peer: {}\t{}\t{}",
+                        peer.name,
+                        if peer.online { "online" } else { "offline" },
+                        peer.path
+                    );
+                }
+            }
+            if let Some(status) = policy.wireguard {
+                println!(
+                    "{}\twireguard\t{}\t{} active TCP\t{} active UDP",
+                    policy.name, status.state, status.active_tcp, status.active_udp
+                );
+                println!("  transport: {}", status.transport);
+                if !status.local_addresses.is_empty() {
+                    println!("  addresses: {}", status.local_addresses.join(", "));
+                }
+                if !status.dns_servers.is_empty() {
+                    println!("  DNS: {}", status.dns_servers.join(", "));
+                }
+                if let Some(error) = status.error {
+                    println!("  error: {error}");
+                }
+                for peer in status.peers {
+                    println!("  peer: {}\t{}", peer.endpoint, peer.handshake_state);
+                    if let Some(age_ms) = peer.last_handshake_age_ms {
+                        println!("    last handshake: {age_ms} ms ago");
+                    }
+                    if let Some(error) = peer.error {
+                        println!("    error: {error}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         FeatureCmd::List(query) => run_value(

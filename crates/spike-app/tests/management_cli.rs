@@ -44,6 +44,7 @@ impl MockApi {
                         Err(error) => panic!("accept failed: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -313,6 +314,40 @@ fn logbook_filters_by_script_and_uses_native_control_route() {
             .remove(0)
             .starts_with("GET /spike/logbook?limit=3&script=Daily HTTP/1.1")
     );
+}
+
+#[test]
+fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
+    let response = r#"{"schema_version":1,"ok":true,"revision":7,"policies":[{"name":"DIRECT","type":"direct","udp":true},{"name":"Tunnel","type":"wireguard","udp":true,"wireguard":{"state":"ready","transport":"direct","active_tcp":2,"active_udp":1,"peers":[{"endpoint":"example.test:51820","transport":"direct","allowed_ip_routes":1,"handshake_state":"ready"}]}}]}"#;
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["proxy-runtime-status", "Tunnel", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Tunnel\twireguard\tready\t2 active TCP\t1 active UDP"));
+    assert!(stdout.contains("example.test:51820\tready"));
+    assert!(api.finish()[0].starts_with("GET /spike/policies HTTP/1.1"));
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["proxy-runtime-status", "DIRECT", "--url", &api.url]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("policy has no protocol runtime status: DIRECT")
+    );
+    api.finish();
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["proxy-runtime-status", "--json", "--url", &api.url]);
+    assert!(output.status.success());
+    let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inventory["revision"], 7);
+    assert_eq!(inventory["policies"].as_array().unwrap().len(), 1);
+    assert_eq!(inventory["policies"][0]["name"], "Tunnel");
+    api.finish();
 }
 
 #[test]
