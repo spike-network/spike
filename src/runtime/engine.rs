@@ -592,7 +592,7 @@ async fn run_with_shutdown_source(
         Some(crate::runtime::outbound::InterfaceBinding::new(
             &plan.physical_interface,
             false,
-            true,
+            false,
         )?)
     } else {
         capture_outbound_interface(
@@ -604,6 +604,23 @@ async fn run_with_shutdown_source(
     let capture_outbound_interface_name = capture_outbound_interface
         .as_ref()
         .map(|interface| interface.name().to_string());
+    // The helper has prepared the descriptor but has not redirected DNS or
+    // installed default routes yet. Capture once; the gateway retains this
+    // immutable view across reloads and preview operations.
+    let capture_dns = if helper_tun_plan.is_some() {
+        Some(Arc::new(
+            crate::runtime::dns::CaptureDnsContext::capture(
+                capture_outbound_interface.context("helper TUN lost its physical outlet")?,
+            )
+            .await?,
+        ))
+    } else {
+        None
+    };
+    let _capture_dns_registration = capture_dns
+        .as_ref()
+        .map(|context| crate::runtime::dns::CaptureDnsRegistration::register(Arc::clone(context)))
+        .transpose()?;
     let gateway_config = transparent_capture.then(|| {
         GatewayRuntimeConfig::new(
             opts.gateway.clone(),
@@ -615,6 +632,7 @@ async fn run_with_shutdown_source(
         .with_tun(opts.tun.clone())
         .with_outbound_interface(capture_outbound_interface)
         .with_helper_tun_plan(helper_tun_plan.clone())
+        .with_capture_dns(capture_dns.clone())
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new_persistent(
         opts.directories.state_dir.join("traffic-history.json"),

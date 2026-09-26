@@ -32,6 +32,7 @@ pub struct DnsResolver {
     /// candidate.
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
+    capture_bootstrap: std::sync::OnceLock<Arc<DnsResolver>>,
 }
 
 pub(crate) struct FakeIpActivation<'a> {
@@ -272,6 +273,7 @@ impl DnsResolver {
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
+            capture_bootstrap: std::sync::OnceLock::new(),
         })
     }
 
@@ -381,7 +383,7 @@ impl DnsResolver {
                     match race_first_response(
                         servers
                             .iter()
-                            .map(|server| udp_exchange_message(*server, query)),
+                            .map(|server| self.relay_plain(*server, query)),
                     )
                     .await
                     {
@@ -396,7 +398,8 @@ impl DnsResolver {
         }
 
         if !explicit_resolver && uses_system_hostname_resolver(host) {
-            return system_resolver_message(query)
+            return self
+                .system_message(query)
                 .await
                 .context("system resolver failed for special hostname");
         }
@@ -420,7 +423,7 @@ impl DnsResolver {
                 self.cfg
                     .servers
                     .iter()
-                    .map(|server| udp_exchange_message(*server, query)),
+                    .map(|server| self.relay_plain(*server, query)),
             )
             .await
             {
@@ -430,12 +433,15 @@ impl DnsResolver {
         }
 
         if self.cfg.use_system_resolvers {
+            if self.cfg.capture_dns.is_some() {
+                return self.system_message(query).await;
+            }
             match system_dns_servers() {
                 Ok(system_servers) => match race_first_response(
                     system_servers
                         .into_iter()
                         .filter(|server| self.cfg.ipv6 || server.is_ipv4())
-                        .map(|server| udp_exchange_message(server, query)),
+                        .map(|server| self.relay_plain(server, query)),
                 )
                 .await
                 {
@@ -480,20 +486,26 @@ impl DnsResolver {
     ) -> Result<Vec<u8>> {
         race_first_response(resolvers.iter().map(|resolver| async move {
             match resolver {
-                HostResolverEndpoint::Plain(server) => udp_exchange_message(*server, query).await,
+                HostResolverEndpoint::Plain(server) => self.relay_plain(*server, query).await,
                 HostResolverEndpoint::Encrypted(upstream) => {
                     self.exchange_relay_message(upstream, query).await
+                }
+                HostResolverEndpoint::System if self.cfg.capture_dns.is_some() => {
+                    self.system_message(query).await
+                }
+                HostResolverEndpoint::ForceSystem if self.cfg.capture_dns.is_some() => {
+                    self.force_system_message(query).await
                 }
                 HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
                     race_first_response(
                         system_dns_servers()?
                             .into_iter()
-                            .map(|server| udp_exchange_message(server, query)),
+                            .map(|server| self.relay_plain(server, query)),
                     )
                     .await
                 }
                 HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {
-                    system_resolver_message(query).await
+                    self.system_message(query).await
                 }
             }
         }))
@@ -506,7 +518,7 @@ impl DnsResolver {
         query: &[u8],
     ) -> Result<Vec<u8>> {
         match upstream {
-            DnsFallbackUpstream::Udp(server) => udp_exchange_message(*server, query).await,
+            DnsFallbackUpstream::Udp(server) => self.relay_plain(*server, query).await,
             DnsFallbackUpstream::Tcp { host, port } => {
                 let response = self.tcp_exchange_direct(host, *port, query).await?;
                 validate_dns_response_for_relay(query, &response, false)?;
@@ -1497,7 +1509,7 @@ impl DnsResolver {
             let (found, failed) = race_first_nonempty(
                 servers
                     .iter()
-                    .map(|server| query_udp(*server, host, self.cfg.ipv6)),
+                    .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
             )
             .await;
             upstream_failed = failed;
@@ -1534,7 +1546,7 @@ impl DnsResolver {
             && legacy_servers.is_none()
             && uses_system_hostname_resolver(host);
         if special_system {
-            upstream_failed = match query_system_addresses(host, self.cfg.ipv6).await {
+            upstream_failed = match self.system_addresses(host, self.cfg.ipv6).await {
                 Ok(found) => {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
@@ -1618,7 +1630,7 @@ impl DnsResolver {
                     self.cfg
                         .servers
                         .iter()
-                        .map(|server| query_udp(*server, host, self.cfg.ipv6)),
+                        .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
                 )
                 .await;
                 upstream_failed = failed;
@@ -1655,7 +1667,7 @@ impl DnsResolver {
             } else if !self.cfg.use_system_resolvers {
                 record_dns_step(&mut steps, true, "system", "unconfigured", started);
             } else {
-                match query_system_addresses(host, self.cfg.ipv6).await {
+                match self.system_addresses(host, self.cfg.ipv6).await {
                     Ok(found) => {
                         upstream_failed = false;
                         ips = found.ips;
@@ -1741,7 +1753,9 @@ impl DnsResolver {
         host: &str,
     ) -> Result<AddressAnswer> {
         match upstream {
-            DnsFallbackUpstream::Udp(server) => query_udp(*server, host, self.cfg.ipv6).await,
+            DnsFallbackUpstream::Udp(server) => {
+                self.query_plain(*server, host, self.cfg.ipv6).await
+            }
             DnsFallbackUpstream::Tcp { host: server, port } => {
                 let query_v4 = build_query(host, 1)?;
                 if !self.cfg.ipv6 {
@@ -1776,24 +1790,30 @@ impl DnsResolver {
         race_first_nonempty(resolvers.iter().map(|resolver| async move {
             match resolver {
                 HostResolverEndpoint::Plain(server) => {
-                    query_udp(*server, host, self.cfg.ipv6).await
+                    self.query_plain(*server, host, self.cfg.ipv6).await
                 }
                 HostResolverEndpoint::Encrypted(upstream) => {
                     self.query_encrypted(upstream, host).await
+                }
+                HostResolverEndpoint::System if self.cfg.capture_dns.is_some() => {
+                    self.system_addresses(host, self.cfg.ipv6).await
+                }
+                HostResolverEndpoint::ForceSystem if self.cfg.capture_dns.is_some() => {
+                    self.force_system_addresses(host, self.cfg.ipv6).await
                 }
                 HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
                     let servers = system_dns_servers()?;
                     race_first_nonempty(
                         servers
                             .into_iter()
-                            .map(|server| query_udp(server, host, self.cfg.ipv6)),
+                            .map(|server| self.query_plain(server, host, self.cfg.ipv6)),
                     )
                     .await
                     .0
                     .context("system DNS servers returned no addresses")
                 }
                 HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {
-                    query_system_addresses(host, self.cfg.ipv6).await
+                    self.system_addresses(host, self.cfg.ipv6).await
                 }
             }
         }))
@@ -1825,7 +1845,7 @@ impl DnsResolver {
     }
 
     async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
-        if self.cfg.follow_outbound {
+        if self.cfg.follow_outbound || self.cfg.capture_dns.is_some() {
             return self.exchange_encrypted_via_outbound(up, query).await;
         }
         match up {
@@ -2095,15 +2115,11 @@ impl DnsResolver {
                 }
             }
             let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
+            self.validate_capture_addresses(&resolved_addresses)?;
             let stream = tcp_connect_with_addresses(
                 host,
                 port,
-                DialOptions {
-                    ipv6: self.cfg.ipv6,
-                    read_etc_hosts: self.cfg.read_etc_hosts,
-                    timeout: QUERY_TIMEOUT,
-                    ..DialOptions::default()
-                },
+                self.capture_direct_options(host)?,
                 resolved_addresses,
             )
             .await
@@ -2334,7 +2350,7 @@ impl DnsResolver {
                     timeout: QUERY_TIMEOUT,
                     ..DialOptions::default()
                 },
-                None,
+                self.capture_bootstrap_resolver(),
             )
             .await
             {
@@ -2500,7 +2516,7 @@ impl DnsResolver {
                     timeout: QUERY_TIMEOUT,
                     ..DialOptions::default()
                 },
-                None,
+                self.capture_bootstrap_resolver(),
             )
             .await
             {
@@ -2591,6 +2607,15 @@ impl DnsResolver {
             .outbound
             .as_ref()
             .context("encrypted DNS outbound routing is unavailable")?;
+        if self.cfg.capture_dns.is_some() {
+            self.validate_capture_addresses(&resolved_addresses)?;
+            if !self.cfg.follow_outbound {
+                return Ok(EncryptedEndpointRoute {
+                    policy: "DIRECT".to_string(),
+                    resolved_addresses,
+                });
+            }
+        }
         let resolved_ip = resolved_addresses
             .addresses()
             .and_then(|addresses| addresses.first().copied())
@@ -2643,7 +2668,7 @@ impl DnsResolver {
                 host,
                 port,
                 route.resolved_addresses.clone(),
-                None,
+                self.capture_bootstrap_resolver(),
                 None,
             )
             .await
@@ -2653,6 +2678,26 @@ impl DnsResolver {
                     route.policy
                 )
             })
+    }
+
+    /// A bootstrap resolver cannot use encrypted DNS through the proxy whose
+    /// address it is trying to discover. It has no Host rules or policy engine,
+    /// and shares only explicit plaintext servers and the pre-capture OS view.
+    fn capture_bootstrap_resolver(&self) -> Option<Arc<DnsResolver>> {
+        let context = self.cfg.capture_dns.as_ref()?;
+        Some(Arc::clone(self.capture_bootstrap.get_or_init(|| {
+            Self::new_inner(
+                DnsConfig {
+                    servers: self.cfg.servers.clone(),
+                    use_system_resolvers: true,
+                    ipv6: self.cfg.ipv6,
+                    read_etc_hosts: self.cfg.read_etc_hosts,
+                    capture_dns: Some(Arc::clone(context)),
+                    ..Default::default()
+                },
+                None,
+            )
+        })))
     }
 
     async fn bootstrap_endpoint_addresses(&self, host: &str, port: u16) -> ResolvedAddresses {
@@ -2672,16 +2717,25 @@ impl DnsResolver {
             return addresses;
         }
         if let Some(servers) = domain_servers_for(&self.cfg.domain_servers, &host)
-            && let Some(addresses) =
-                query_endpoint_address_tier(servers.iter().copied(), &host, self.cfg.ipv6).await
-        {
-            return addresses;
-        }
-        if let Some(addresses) =
-            query_endpoint_address_tier(self.cfg.servers.iter().copied(), &host, self.cfg.ipv6)
+            && let Some(addresses) = self
+                .bootstrap_address_tier(servers.iter().copied(), &host, self.cfg.ipv6)
                 .await
         {
             return addresses;
+        }
+        if let Some(addresses) = self
+            .bootstrap_address_tier(self.cfg.servers.iter().copied(), &host, self.cfg.ipv6)
+            .await
+        {
+            return addresses;
+        }
+        if self.cfg.capture_dns.is_some() {
+            return self
+                .system_addresses(&host, self.cfg.ipv6)
+                .await
+                .ok()
+                .and_then(|answer| usable_endpoint_addresses(answer.ips, self.cfg.ipv6))
+                .unwrap_or_else(|| ResolvedAddresses::resolved([]));
         }
         let addresses = tokio::net::lookup_host((host.as_str(), port))
             .await

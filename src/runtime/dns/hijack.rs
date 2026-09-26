@@ -989,6 +989,11 @@ pub(crate) async fn resolve_system_on_interface(
     want_v6: bool,
     binding: crate::runtime::outbound::InterfaceBinding,
 ) -> Result<Vec<IpAddr>> {
+    if let Some(context) = active_capture_dns() {
+        return context
+            .system_addresses_on_interface(name, want_v6, binding)
+            .await;
+    }
     let servers = system_dns_servers()?;
     let (answer, _) = race_first_nonempty(
         servers

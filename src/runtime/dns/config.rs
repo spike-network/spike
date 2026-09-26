@@ -37,6 +37,9 @@ pub enum EncryptedUpstream {
 
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
+    /// Resolver state captured before the helper redirects the host's DNS.
+    /// Reused, not rediscovered, by every profile reload in this runtime.
+    pub(crate) capture_dns: Option<Arc<super::capture::CaptureDnsContext>>,
     pub servers: Vec<SocketAddr>,
     /// Plain UDP/TCP endpoints used only when the normal non-encrypted chain
     /// returned no addresses.
@@ -78,6 +81,7 @@ impl Default for DnsConfig {
             encrypted: Vec::new(),
             encrypted_configured: false,
             use_system_resolvers: true,
+            capture_dns: None,
             skip_cert_verify: false,
             allow_svcb: false,
             follow_outbound: false,
@@ -125,6 +129,7 @@ impl DnsConfig {
             encrypted: dedicated,
             encrypted_configured,
             use_system_resolvers,
+            capture_dns: None,
             static_hosts: host.static_hosts,
             domain_servers: host.domain_servers,
             host_mappings: host.mappings,

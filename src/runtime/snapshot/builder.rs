@@ -346,10 +346,14 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     let mut dns_cfg = DnsConfig::from_general(&profile, &general)
         .with_host_set_mappings(&profile, base_dir, &ruleset_texts)
         .context("load [Host] rule-set bindings")?;
-    if let Some(plan) = options
-        .gateway_config
-        .and_then(GatewayRuntimeConfig::helper_tun_plan)
+    if let Some(config) = options.gateway_config
+        && let Some(plan) = config.helper_tun_plan()
     {
+        dns_cfg.capture_dns = Some(
+            config
+                .capture_dns()
+                .context("helper TUN startup is missing its pre-capture DNS snapshot")?,
+        );
         plan.configure_dns(&mut dns_cfg, &general)?;
     }
     let dns = if options.activate_runtime_state {

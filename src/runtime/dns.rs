@@ -15,11 +15,14 @@
 
 mod answer;
 mod cache;
+mod capture;
 mod config;
 mod hijack;
 mod resolver;
+mod system_snapshot;
 mod transports;
 
+pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration, active_capture_dns};
 pub(crate) use hijack::*;
 pub(crate) use transports::*;
 

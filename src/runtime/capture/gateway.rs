@@ -43,6 +43,7 @@ pub(crate) struct GatewayRuntimeConfig {
     tun: Option<TunDeviceConfig>,
     outbound_interface: Option<crate::runtime::outbound::InterfaceBinding>,
     helper_tun_plan: Option<crate::runtime::EmbeddedTunPlan>,
+    capture_dns: Option<std::sync::Arc<crate::runtime::dns::CaptureDnsContext>>,
 }
 
 impl GatewayRuntimeConfig {
@@ -56,6 +57,7 @@ impl GatewayRuntimeConfig {
             tun: None,
             outbound_interface: None,
             helper_tun_plan: None,
+            capture_dns: None,
         }
     }
 
@@ -78,6 +80,20 @@ impl GatewayRuntimeConfig {
     ) -> Self {
         self.helper_tun_plan = plan;
         self
+    }
+
+    pub(crate) fn with_capture_dns(
+        mut self,
+        context: Option<std::sync::Arc<crate::runtime::dns::CaptureDnsContext>>,
+    ) -> Self {
+        self.capture_dns = context;
+        self
+    }
+
+    pub(crate) fn capture_dns(
+        &self,
+    ) -> Option<std::sync::Arc<crate::runtime::dns::CaptureDnsContext>> {
+        self.capture_dns.clone()
     }
 
     pub(crate) fn helper_tun_plan(&self) -> Option<&crate::runtime::EmbeddedTunPlan> {

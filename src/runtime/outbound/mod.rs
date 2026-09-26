@@ -317,12 +317,9 @@ async fn tcp_connect_inner(
             if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
                 (
                     Some(
-                        crate::runtime::dns::resolve_system_on_interface(
-                            host,
-                            opts.ipv6_enabled(),
-                            binding,
-                        )
-                        .await?,
+                        resolver
+                            .resolve_system_bound(host, opts.ipv6_enabled(), binding)
+                            .await?,
                     ),
                     false,
                 )
@@ -389,6 +386,33 @@ pub(crate) async fn resolve_addresses(
         );
     }
     if candidates.is_empty() {
+        // Legacy protocol connectors sometimes carry only DialOptions. While
+        // this process hosts helper TUN, native lookup_host would query our
+        // own stub. Use the runtime-owned weak snapshot instead.
+        if let Some(context) = crate::runtime::dns::active_capture_dns() {
+            let addresses =
+                if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
+                    context
+                        .system_addresses_on_interface(host, opts.ipv6_enabled(), binding)
+                        .await?
+                } else {
+                    context
+                        .system_addresses(host, opts.ipv6_enabled())
+                        .await?
+                        .ips
+                };
+            let candidates = order_dial_candidates(
+                addresses
+                    .into_iter()
+                    .filter(|ip| opts.ip_version.allows(*ip, opts.ipv6))
+                    .map(|ip| SocketAddr::new(ip, port)),
+                opts.ip_version,
+            );
+            if candidates.is_empty() {
+                bail!("captured system DNS returned no addresses for {host}:{port}");
+            }
+            return Ok(candidates); // never fall back to the managed OS resolver
+        }
         if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
             candidates = order_dial_candidates(
                 crate::runtime::dns::resolve_system_on_interface(

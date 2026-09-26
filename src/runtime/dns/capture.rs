@@ -1,0 +1,632 @@
+//! DNS I/O for an externally managed TUN session.
+//!
+//! System resolver configuration is immutable for this runtime generation.
+//! Every unicast socket, including UDP-to-TCP fallback, has an explicit outlet.
+
+use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream};
+use super::*;
+use crate::runtime::outbound::InterfaceBinding;
+use std::ffi::CString;
+use std::net::SocketAddrV6;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureDnsContext {
+    system: Arc<SystemDnsSnapshot>,
+    physical: InterfaceBinding,
+    scoped: bool,
+}
+
+impl CaptureDnsContext {
+    /// Must run before readiness permits the helper to redirect system DNS.
+    pub(crate) async fn capture(physical: InterfaceBinding) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = physical;
+            bail!("capturing the macOS system resolver is supported only on macOS")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use super::system_snapshot::MAX_SNAPSHOT_BYTES;
+            use std::process::Stdio;
+            let mut child = tokio::process::Command::new("/usr/sbin/scutil")
+                .arg("--dns")
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .context("snapshot system DNS before TUN activation")?;
+            let output = child.stdout.take().context("missing scutil stdout")?;
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut bytes = Vec::new();
+                output
+                    .take((MAX_SNAPSHOT_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                if bytes.len() > MAX_SNAPSHOT_BYTES {
+                    bail!("system DNS snapshot exceeds 1 MiB");
+                }
+                let status = child.wait().await?;
+                if !status.success() {
+                    bail!("scutil could not snapshot system DNS");
+                }
+                let text = String::from_utf8(bytes).context("system DNS output is not UTF-8")?;
+                let system = SystemDnsSnapshot::parse(&text)?;
+                Ok::<Self, anyhow::Error>(Self {
+                    system: Arc::new(system),
+                    physical,
+                    scoped: false,
+                })
+            })
+            .await;
+            match result {
+                Ok(Ok(context)) => Ok(context),
+                Ok(Err(error)) => {
+                    let _ = child.kill().await;
+                    Err(error)
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    bail!("system DNS snapshot timed out")
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_test_snapshot(text: &str) -> Self {
+        Self {
+            system: Arc::new(SystemDnsSnapshot::parse(text).unwrap()),
+            physical: InterfaceBinding::new("en0", false, false).unwrap(),
+            scoped: false,
+        }
+    }
+
+    pub(crate) fn has_system_upstream(&self) -> bool {
+        self.system.has_unicast_default(self.physical.name())
+    }
+
+    fn selected_resolver(&self, name: &str) -> Result<&super::system_snapshot::SystemResolver> {
+        if self.scoped {
+            self.system.scoped_resolver(name, self.physical.name())
+        } else {
+            self.system.resolver(name, self.physical.name())
+        }
+    }
+
+    pub(crate) async fn system_addresses_on_interface(
+        &self,
+        name: &str,
+        ipv6: bool,
+        binding: InterfaceBinding,
+    ) -> Result<Vec<IpAddr>> {
+        let view = Self {
+            system: Arc::clone(&self.system),
+            physical: binding,
+            scoped: true,
+        };
+        view.system_addresses(name, ipv6)
+            .await
+            .map(|answer| answer.ips)
+    }
+
+    fn outlet(&self, endpoint: &ResolverEndpoint) -> Result<(SocketAddr, InterfaceBinding)> {
+        if !safe_upstream(endpoint.address.ip()) {
+            bail!("DNS upstream points into Spike's own virtual network");
+        }
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let interface = if endpoint.address.ip().is_loopback() {
+            loopback
+        } else {
+            endpoint
+                .interface
+                .as_deref()
+                .unwrap_or(self.physical.name())
+        };
+        // No allow-other fallback: a missing interface must not send a DNS
+        // query through the newly installed default TUN route.
+        let binding = InterfaceBinding::new(interface, false, false)?;
+        let mut address = endpoint.address;
+        if let SocketAddr::V6(ref mut v6) = address {
+            let link_local = v6.ip().segments()[0] & 0xffc0 == 0xfe80;
+            if endpoint.zone.is_some() || (link_local && v6.scope_id() == 0) {
+                let scope = match endpoint.zone.as_deref() {
+                    Some(zone) => match zone.parse::<u32>() {
+                        Ok(index) if index != 0 => index,
+                        _ => interface_index(zone)?,
+                    },
+                    None => interface_index(interface)?,
+                };
+                // A supplied zone must agree with the interface we bind.
+                if scope != interface_index(interface)? {
+                    bail!("system DNS scope does not match its interface");
+                }
+                *v6 = SocketAddrV6::new(*v6.ip(), v6.port(), v6.flowinfo(), scope);
+            }
+        }
+        Ok((address, binding))
+    }
+
+    fn explicit_endpoint(&self, address: SocketAddr) -> ResolverEndpoint {
+        ResolverEndpoint {
+            address,
+            interface: None,
+            zone: None,
+        }
+    }
+
+    pub(super) async fn wire(&self, endpoint: &ResolverEndpoint, query: &[u8]) -> Result<Vec<u8>> {
+        let (server, binding) = self.outlet(endpoint)?;
+        tokio::time::timeout(QUERY_TIMEOUT, async {
+            let options = DialOptions {
+                ipv6: server.is_ipv6(),
+                timeout: QUERY_TIMEOUT,
+                interface: Some(binding),
+                ..Default::default()
+            };
+            let socket = crate::runtime::outbound::bind_udp_socket(server.is_ipv6(), options)?;
+            socket.connect(server).await?;
+            socket.send(query).await?;
+            let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
+            let length = socket.recv(&mut response).await?;
+            response.truncate(length);
+            if validate_dns_response_for_relay(query, &response, true)? {
+                // Unlike reconstructing a SocketAddr from server.ip(), this
+                // retains IPv6 link-local scope across the TCP retry.
+                let mut tcp = spike_transport::connect_candidates(
+                    &server.ip().to_string(),
+                    server.port(),
+                    vec![server],
+                    options,
+                )
+                .await?;
+                response = dns_tcp_exchange(&mut tcp, query).await?;
+                validate_dns_response_for_relay(query, &response, false)?;
+            }
+            Ok(response)
+        })
+        .await
+        .context("protected DNS query timed out")?
+    }
+
+    async fn address_query(
+        &self,
+        endpoint: &ResolverEndpoint,
+        name: &str,
+        qtype: u16,
+    ) -> Result<AddressAnswer> {
+        let query = build_query(name, qtype)?;
+        let reply = self.wire(endpoint, &query).await?;
+        // A negative answer is not a transport failure and may advance the
+        // search-domain list. Other rcodes retain the existing error behavior.
+        if reply[3] & 0x0f == 3 {
+            return Ok(AddressAnswer::default());
+        }
+        validate_dns_response(&query, &reply)?;
+        parse_answers(&reply, qtype)
+    }
+
+    async fn addresses_at(
+        &self,
+        endpoint: &ResolverEndpoint,
+        name: &str,
+        ipv6: bool,
+    ) -> Result<AddressAnswer> {
+        if !ipv6 {
+            return self.address_query(endpoint, name, 1).await;
+        }
+        query_address_families(
+            self.address_query(endpoint, name, 1),
+            self.address_query(endpoint, name, 28),
+        )
+        .await
+    }
+
+    pub(crate) async fn system_addresses(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
+        if self.selected_resolver(name).is_ok_and(|r| r.multicast) {
+            // Only genuine multicast names may call the native name service.
+            // A unicast request must never re-enter mDNSResponder's new stub.
+            return query_system_addresses(name, ipv6).await;
+        }
+        let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+        let candidates = if name.ends_with('.') || normalized.contains('.') {
+            vec![normalized]
+        } else {
+            let resolver = self.selected_resolver(&normalized)?;
+            let mut names = resolver
+                .search
+                .iter()
+                .map(|suffix| format!("{normalized}.{suffix}"))
+                .filter(|candidate| candidate.len() <= 253)
+                .collect::<Vec<_>>();
+            names.push(normalized);
+            names
+        };
+        let mut answered = false;
+        for name in candidates {
+            let resolver = self.selected_resolver(&name)?;
+            if resolver.multicast {
+                let answer = query_system_addresses(&name, ipv6).await?;
+                if !answer.ips.is_empty() {
+                    return Ok(answer);
+                }
+                answered = true;
+                continue;
+            }
+            let (answer, failed) = race_first_nonempty(
+                resolver
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| self.addresses_at(endpoint, &name, ipv6)),
+            )
+            .await;
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            answered |= !failed && !resolver.endpoints.is_empty();
+            // Never try the public/default resolver for a failing split name.
+            if failed || resolver.endpoints.is_empty() {
+                bail!("pre-capture system DNS resolver failed for {name}");
+            }
+        }
+        if answered {
+            Ok(AddressAnswer::default())
+        } else {
+            bail!("no usable pre-capture system DNS server")
+        }
+    }
+
+    pub(super) async fn system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
+        let question = parse_dns_question(query)?;
+        let resolver = self.selected_resolver(&question.name)?;
+        if resolver.multicast {
+            // res_9_query is not DNSServiceQueryRecord and may use the stub.
+            // Do not pretend a raw libc query safely implements multicast DNS.
+            bail!("raw multicast DNS relay is unavailable; use the native mDNS service");
+        }
+        race_first_response(
+            resolver
+                .endpoints
+                .iter()
+                .map(|endpoint| self.wire(endpoint, query)),
+        )
+        .await
+    }
+
+    pub(super) fn permits_native_multicast(&self, name: &str) -> bool {
+        self.selected_resolver(name).is_ok_and(|r| r.multicast)
+    }
+
+    pub(super) fn direct_binding(&self, address: Option<IpAddr>) -> Result<InterfaceBinding> {
+        match address {
+            Some(address) => self
+                .outlet(&self.explicit_endpoint(SocketAddr::new(address, 53)))
+                .map(|(_, binding)| binding),
+            None => Ok(self.physical),
+        }
+    }
+}
+
+/// The OS DNS mutation is process-wide, but ownership is runtime-scoped.
+/// Legacy endpoint dials carrying only DialOptions consult this weak view.
+/// Registration rejects a second simultaneous helper runtime; it never
+/// silently replaces a live view, and it is removed on every startup/stop path.
+static ACTIVE_CAPTURE_DNS: std::sync::Mutex<Weak<CaptureDnsContext>> =
+    std::sync::Mutex::new(Weak::new());
+
+pub(crate) struct CaptureDnsRegistration(Arc<CaptureDnsContext>);
+
+impl CaptureDnsRegistration {
+    pub(crate) fn register(context: Arc<CaptureDnsContext>) -> Result<Self> {
+        let mut slot = ACTIVE_CAPTURE_DNS.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.upgrade().is_some() {
+            bail!("another helper TUN runtime still owns this process's DNS view");
+        }
+        *slot = Arc::downgrade(&context);
+        Ok(Self(context))
+    }
+}
+
+impl Drop for CaptureDnsRegistration {
+    fn drop(&mut self) {
+        let mut slot = ACTIVE_CAPTURE_DNS.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.ptr_eq(&Arc::downgrade(&self.0)) {
+            *slot = Weak::new();
+        }
+    }
+}
+
+pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
+    ACTIVE_CAPTURE_DNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upgrade()
+}
+
+fn interface_index(name: &str) -> Result<u32> {
+    let name = CString::new(name).context("invalid resolver interface")?;
+    // SAFETY: the NUL-terminated name is live for the synchronous OS lookup.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        bail!("resolver interface is no longer available");
+    }
+    Ok(index)
+}
+
+impl DnsResolver {
+    /// A deferred configured lookup must keep the original scoped DNS view
+    /// instead of consulting /etc/resolv.conf after helper activation.
+    pub(crate) async fn resolve_system_bound(
+        &self,
+        name: &str,
+        ipv6: bool,
+        binding: InterfaceBinding,
+    ) -> Result<Vec<IpAddr>> {
+        match &self.cfg.capture_dns {
+            Some(context) => {
+                context
+                    .system_addresses_on_interface(name, ipv6, binding)
+                    .await
+            }
+            None => resolve_system_on_interface(name, ipv6, binding).await,
+        }
+    }
+
+    pub(super) async fn query_plain(
+        &self,
+        server: SocketAddr,
+        name: &str,
+        ipv6: bool,
+    ) -> Result<AddressAnswer> {
+        match &self.cfg.capture_dns {
+            Some(context) => {
+                context
+                    .addresses_at(&context.explicit_endpoint(server), name, ipv6)
+                    .await
+            }
+            None => query_udp(server, name, ipv6).await,
+        }
+    }
+
+    pub(super) async fn relay_plain(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+        match &self.cfg.capture_dns {
+            Some(context) => {
+                context
+                    .wire(&context.explicit_endpoint(server), query)
+                    .await
+            }
+            None => udp_exchange_message(server, query).await,
+        }
+    }
+
+    pub(super) async fn system_addresses(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
+        match &self.cfg.capture_dns {
+            Some(context) => context.system_addresses(name, ipv6).await,
+            None => query_system_addresses(name, ipv6).await,
+        }
+    }
+
+    pub(super) async fn system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
+        match &self.cfg.capture_dns {
+            Some(context) => context.system_message(query).await,
+            None => system_resolver_message(query).await,
+        }
+    }
+
+    pub(super) async fn force_system_addresses(
+        &self,
+        name: &str,
+        ipv6: bool,
+    ) -> Result<AddressAnswer> {
+        if self
+            .cfg
+            .capture_dns
+            .as_ref()
+            .is_some_and(|context| !context.permits_native_multicast(name))
+        {
+            bail!("force-syslib for unicast DNS would re-enter the TUN stub; use server:system");
+        }
+        query_system_addresses(name, ipv6).await
+    }
+
+    pub(super) async fn force_system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
+        if self.cfg.capture_dns.is_some() {
+            bail!("force-syslib wire queries are not safe while system DNS points to the TUN stub");
+        }
+        system_resolver_message(query).await
+    }
+
+    pub(super) async fn bootstrap_address_tier(
+        &self,
+        servers: impl IntoIterator<Item = SocketAddr>,
+        host: &str,
+        ipv6: bool,
+    ) -> Option<ResolvedAddresses> {
+        if self.cfg.capture_dns.is_none() {
+            return query_endpoint_address_tier(servers, host, ipv6).await;
+        }
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let mut attempts = servers
+            .into_iter()
+            .map(|server| async move {
+                self.query_plain(server, host, ipv6)
+                    .await
+                    .ok()
+                    .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6))
+            })
+            .collect::<FuturesUnordered<_>>();
+        while let Some(result) = attempts.next().await {
+            if result.is_some() {
+                return result;
+            }
+        }
+        None
+    }
+
+    pub(super) fn validate_capture_addresses(&self, addresses: &ResolvedAddresses) -> Result<()> {
+        if self.cfg.capture_dns.is_some()
+            && addresses
+                .addresses()
+                .is_some_and(|values| values.iter().any(|address| !safe_upstream(*address)))
+        {
+            bail!("DNS endpoint bootstrap resolved into Spike's own virtual network");
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture_direct_options(&self, host: &str) -> Result<DialOptions> {
+        let interface = self
+            .cfg
+            .capture_dns
+            .as_ref()
+            .map(|context| context.direct_binding(host.parse().ok()))
+            .transpose()?;
+        Ok(DialOptions {
+            ipv6: self.cfg.ipv6,
+            read_etc_hosts: self.cfg.read_etc_hosts,
+            timeout: QUERY_TIMEOUT,
+            interface,
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_resolver_is_not_replaced_by_a_later_stub_snapshot() {
+        let original =
+            SystemDnsSnapshot::parse("resolver #1\n nameserver[0] : 192.0.2.53\n").unwrap();
+        let context = CaptureDnsContext {
+            system: Arc::new(original),
+            physical: InterfaceBinding::new("en0", false, false).unwrap(),
+            scoped: false,
+        };
+        let shared = Arc::new(context);
+        let reload = Arc::clone(&shared);
+        let later = SystemDnsSnapshot::parse("resolver #1\n nameserver[0] : 198.18.0.2\n").unwrap();
+        assert!(!later.has_unicast_default("en0"));
+        assert!(reload.has_system_upstream());
+        assert!(Arc::ptr_eq(&shared, &reload));
+    }
+
+    #[tokio::test]
+    async fn default_and_syslib_queries_use_the_frozen_wire_upstream() {
+        // No real socket should be opened: the frozen split resolver contains
+        // only our stub, which was filtered out. This must fail here rather
+        // than consulting the test machine's unrelated system resolver.
+        let context = Arc::new(CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 198.18.0.2\n",
+        ));
+        let resolver = DnsResolver::new(DnsConfig {
+            capture_dns: Some(context),
+            ..Default::default()
+        });
+        assert!(
+            resolver
+                .system_addresses("unresolved.example", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .system_message(&build_query("unresolved.example", 16).unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .force_system_addresses("unresolved.example", false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn encrypted_bootstrap_rejects_synthetic_addresses() {
+        let resolver = DnsResolver::new(DnsConfig {
+            capture_dns: Some(Arc::new(CaptureDnsContext::from_test_snapshot(
+                "resolver #1\n nameserver[0] : 192.0.2.53\n",
+            ))),
+            ..Default::default()
+        });
+        assert!(
+            resolver
+                .validate_capture_addresses(&ResolvedAddresses::resolved(["198.18.0.2"
+                    .parse()
+                    .unwrap(),]))
+                .is_err()
+        );
+        assert!(
+            resolver
+                .validate_capture_addresses(&ResolvedAddresses::resolved(["192.0.2.53"
+                    .parse()
+                    .unwrap(),]))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_own_stub_is_rejected_before_opening_a_socket() {
+        let context = CaptureDnsContext {
+            system: Arc::new(
+                SystemDnsSnapshot::parse("resolver #1\n nameserver[0] : 192.0.2.53\n").unwrap(),
+            ),
+            physical: InterfaceBinding::new("unused0", false, false).unwrap(),
+            scoped: false,
+        };
+        let query = build_query("example.test", 1).unwrap();
+        let error = context
+            .wire(
+                &context.explicit_endpoint("198.18.0.2:53".parse().unwrap()),
+                &query,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("own virtual network"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn udp_truncation_retries_tcp_on_the_bound_loopback_interface() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, from) = udp.recv_from(&mut buf).await.unwrap();
+            let mut truncated = buf[..len].to_vec();
+            truncated[2] |= 0x82;
+            udp.send_to(&truncated, from).await.unwrap();
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let length = stream.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; length];
+            stream.read_exact(&mut query).await.unwrap();
+            query[2] = 0x81;
+            query[3] = 0x80;
+            stream.write_u16(query.len() as u16).await.unwrap();
+            stream.write_all(&query).await.unwrap();
+        });
+        let context = CaptureDnsContext {
+            system: Arc::new(
+                SystemDnsSnapshot::parse("resolver #1\n nameserver[0] : 127.0.0.1\n").unwrap(),
+            ),
+            physical: InterfaceBinding::new("lo0", false, false).unwrap(),
+            scoped: false,
+        };
+        let query = build_query("tcp-retry.test", 16).unwrap();
+        let response = context
+            .wire(&context.explicit_endpoint(address), &query)
+            .await
+            .unwrap();
+        assert_eq!(response[2] & 2, 0);
+        server.await.unwrap();
+    }
+}
