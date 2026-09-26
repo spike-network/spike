@@ -549,6 +549,8 @@ impl TunDevice {
         use std::os::fd::AsRawFd;
         let actual_name = macos::interface_name(file.as_raw_fd())?;
         config.name = actual_name;
+        prepare_link(&macos::MacosLinkOps, &config, false)
+            .context("validate helper-managed utun settings")?;
         tracing::info!(interface = %config.name, mtu = config.mtu, "adopted helper-managed utun device");
         Ok(Self {
             config,

@@ -42,6 +42,7 @@ pub(crate) struct GatewayRuntimeConfig {
     trusted_local_ips: Vec<IpAddr>,
     tun: Option<TunDeviceConfig>,
     outbound_interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    helper_tun_plan: Option<crate::runtime::EmbeddedTunPlan>,
 }
 
 impl GatewayRuntimeConfig {
@@ -54,6 +55,7 @@ impl GatewayRuntimeConfig {
             trusted_local_ips: trusted_local_ips.into_iter().collect(),
             tun: None,
             outbound_interface: None,
+            helper_tun_plan: None,
         }
     }
 
@@ -68,6 +70,18 @@ impl GatewayRuntimeConfig {
     ) -> Self {
         self.outbound_interface = interface;
         self
+    }
+
+    pub(crate) fn with_helper_tun_plan(
+        mut self,
+        plan: Option<crate::runtime::EmbeddedTunPlan>,
+    ) -> Self {
+        self.helper_tun_plan = plan;
+        self
+    }
+
+    pub(crate) fn helper_tun_plan(&self) -> Option<&crate::runtime::EmbeddedTunPlan> {
+        self.helper_tun_plan.as_ref()
     }
 
     pub(crate) fn outbound_interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {
@@ -266,6 +280,9 @@ pub(crate) struct GatewayRuntimePolicy {
 
 impl GatewayRuntimePolicy {
     pub(crate) fn activate(profile: &Profile, config: &GatewayRuntimeConfig) -> Result<Self> {
+        if let Some(plan) = config.helper_tun_plan() {
+            plan.validate_profile(profile)?;
+        }
         let plan = GatewayPlan::compile(profile, &config.policy)?;
         let addresses = if_addrs::get_if_addrs().context("enumerate local gateway interfaces")?;
         let available = addresses

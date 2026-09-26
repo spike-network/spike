@@ -1,0 +1,208 @@
+//! Immutable host-owned TUN contract, prepared before changing system routes.
+#[cfg(target_os = "macos")]
+use crate::profile::ParseOptions;
+use crate::profile::Profile;
+use crate::runtime::RuntimeDirectories;
+use crate::runtime::capture::{CapturePlanReport, tun::TunDeviceConfig};
+use crate::runtime::dns::{DnsConfig, DnsHijackRule};
+use crate::runtime::general::GeneralSettings;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedTunPlan {
+    pub schema_version: u32,
+    pub mtu: u32,
+    pub ipv4_address: String,
+    pub ipv6_address: Option<String>,
+    pub physical_interface: String,
+    pub dns_server: String,
+    pub capture_plan: Value,
+}
+
+impl EmbeddedTunPlan {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn compile(profile: &Profile, physical_interface: String) -> Result<Self> {
+        let capture = CapturePlanReport::compile(profile)
+            .plan
+            .context("invalid TUN capture plan")?;
+        // Do not silently promise OS-specific include-all/local semantics that
+        // traditional routes cannot enforce against competing network services.
+        ensure!(
+            !capture.network_scope.include_all_networks
+                && !capture.network_scope.include_local_networks,
+            "traditional TUN does not implement include-all-networks/include-local-networks"
+        );
+        let config = TunDeviceConfig::default().resolve_profile_ipv6(profile)?;
+        let plan = Self {
+            schema_version: 1,
+            mtu: config.mtu,
+            ipv4_address: config.ipv4_address.to_string(),
+            ipv6_address: config.ipv6_address.map(|value| value.to_string()),
+            physical_interface,
+            dns_server: "198.18.0.2".into(),
+            capture_plan: serde_json::to_value(capture)?,
+        };
+        plan.device_config()?;
+        let general = GeneralSettings::from_profile(profile);
+        let mut dns = DnsConfig::from_general(profile, &general);
+        plan.configure_dns(&mut dns, &general)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn device_config(&self) -> Result<TunDeviceConfig> {
+        ensure!(
+            self.schema_version == 1,
+            "unsupported helper TUN plan version"
+        );
+        ensure!(
+            self.mtu == 1500
+                && self.ipv4_address == "198.18.0.1/15"
+                && self.dns_server == "198.18.0.2",
+            "unexpected TUN interface or DNS settings"
+        );
+        ensure!(
+            self.ipv6_address
+                .as_deref()
+                .is_none_or(|v| v == "fd00:6152::1/64"),
+            "unexpected TUN IPv6 address"
+        );
+        let name = &self.physical_interface;
+        ensure!(
+            !name.is_empty()
+                && name.len() < 16
+                && !name.starts_with("utun")
+                && !name.starts_with('-')
+                && name != "lo0"
+                && name
+                    .bytes()
+                    .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-' | b'.')),
+            "invalid physical TUN outlet"
+        );
+        let mut config = TunDeviceConfig::default();
+        config.ipv6_address = self
+            .ipv6_address
+            .as_ref()
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate_profile(&self, profile: &Profile) -> Result<()> {
+        let capture = CapturePlanReport::compile(profile)
+            .plan
+            .context("invalid TUN capture plan")?;
+        ensure!(
+            serde_json::to_value(capture)? == self.capture_plan,
+            "TUN capture settings changed; stop and restart Enhanced Mode to apply them"
+        );
+        self.device_config()?;
+        Ok(())
+    }
+
+    pub(crate) fn configure_dns(
+        &self,
+        dns: &mut DnsConfig,
+        general: &GeneralSettings,
+    ) -> Result<()> {
+        // System DNS is about to point to us. Never use it as our upstream.
+        // Require the user's chosen explicit upstream rather than selecting a
+        // third-party resolver behind their back.
+        ensure!(
+            !dns.use_system_resolvers && (!dns.servers.is_empty() || !dns.encrypted.is_empty()),
+            "traditional TUN requires an explicit dns-server (without system) to prevent DNS recursion"
+        );
+        let stub = format!("{}:53", self.dns_server).parse()?;
+        ensure!(
+            !dns.servers.contains(&stub),
+            "TUN DNS cannot use its own stub as upstream"
+        );
+        let rule = DnsHijackRule::Exact(stub);
+        if !dns.hijack_rules.contains(&rule) {
+            dns.hijack_rules.push(rule);
+        }
+        dns.fake_ip_enabled = !general.always_real_ip.covers_all();
+        dns.follow_outbound = true;
+        Ok(())
+    }
+}
+
+pub async fn prepare_embedded_tun_plan(
+    profile_path: &Path,
+    directories: &RuntimeDirectories,
+) -> Result<EmbeddedTunPlan> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (profile_path, directories);
+        anyhow::bail!("helper TUN is supported only on macOS")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        directories.validate_for_profile(profile_path)?;
+        directories.prepare()?;
+        let installed = directories.state_dir.join("modules");
+        let profile = crate::runtime::provider::remote_include::load_profile_with_modules(
+            profile_path,
+            &ParseOptions {
+                expand_includes: true,
+                ..Default::default()
+            },
+            &directories.cache_dir,
+            Some(&installed),
+        )
+        .await?;
+        let physical = crate::runtime::network::default_route_interface()
+            .context("resolve physical outlet before preparing TUN")?;
+        EmbeddedTunPlan::compile(&profile, physical)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plan_rejects_a_tunnel_as_the_physical_outlet() {
+        let plan = EmbeddedTunPlan {
+            schema_version: 1,
+            mtu: 1500,
+            ipv4_address: "198.18.0.1/15".into(),
+            ipv6_address: None,
+            physical_interface: "utun0".into(),
+            dns_server: "198.18.0.2".into(),
+            capture_plan: Value::Null,
+        };
+        assert!(plan.device_config().is_err());
+    }
+    #[test]
+    fn system_dns_cannot_recurse_into_the_tun_stub() {
+        let plan = EmbeddedTunPlan {
+            schema_version: 1,
+            mtu: 1500,
+            ipv4_address: "198.18.0.1/15".into(),
+            ipv6_address: None,
+            physical_interface: "en0".into(),
+            dns_server: "198.18.0.2".into(),
+            capture_plan: Value::Null,
+        };
+        assert!(
+            plan.configure_dns(&mut DnsConfig::default(), &GeneralSettings::default())
+                .is_err()
+        );
+        let mut dns = DnsConfig {
+            use_system_resolvers: false,
+            servers: vec!["192.0.2.53:53".parse().unwrap()],
+            ..Default::default()
+        };
+        plan.configure_dns(&mut dns, &GeneralSettings::default())
+            .unwrap();
+        assert!(
+            dns.hijack_rules
+                .contains(&DnsHijackRule::Exact("198.18.0.2:53".parse().unwrap()))
+        );
+        assert!(dns.follow_outbound);
+    }
+}

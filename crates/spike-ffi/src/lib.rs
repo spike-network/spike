@@ -45,6 +45,7 @@ struct EmbeddedConfig {
     helper_managed_tun: bool,
     #[serde(skip)]
     tun_descriptor: Option<std::os::fd::OwnedFd>,
+    helper_tun_plan: Option<spike_core::runtime::EmbeddedTunPlan>,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
@@ -301,7 +302,11 @@ impl SpikeRuntime {
         {
             anyhow::bail!("supplied TUN descriptor cannot be combined with other capture modes");
         }
+        if config.helper_managed_tun != config.helper_tun_plan.is_some() {
+            anyhow::bail!("helper-managed TUN requires a prepared plan");
+        }
         let descriptor = config.tun_descriptor.take();
+        let plan = config.helper_tun_plan.take();
         let options = config.into_options()?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(embedded_worker_threads())
@@ -310,8 +315,11 @@ impl SpikeRuntime {
             .build()
             .context("create embedded async runtime")?;
         let executor = runtime.handle().clone();
-        let control =
-            descriptor.map_or_else(RuntimeControl::new, RuntimeControl::with_tun_descriptor);
+        let control = match (descriptor, plan) {
+            (Some(descriptor), Some(plan)) => RuntimeControl::with_helper_tun(descriptor, plan),
+            (None, None) => RuntimeControl::new(),
+            _ => anyhow::bail!("incomplete helper TUN startup resources"),
+        };
         let runtime_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("spike-runtime-host".into())
@@ -647,6 +655,31 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
         .unwrap_or(ptr::null_mut());
     // SAFETY: A non-null error_out is caller-owned storage for one pointer.
     unsafe { *error_out = message };
+}
+
+#[unsafe(no_mangle)]
+/// Prepare a TUN plan without changing interfaces, DNS, or routes.
+/// # Safety
+/// `config_json` points to a live NUL-terminated UTF-8 configuration string.
+pub unsafe extern "C" fn spike_tun_prepare(config_json: *const c_char) -> *mut c_char {
+    response((|| {
+        let json = unsafe { parse_c_string(config_json, "config_json") }?;
+        let config: EmbeddedConfig = serde_json::from_str(json)?;
+        let options = config.into_options()?;
+        let executor = Builder::new_current_thread().enable_all().build()?;
+        let plan = executor.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                spike_core::runtime::prepare_embedded_tun_plan(
+                    &options.profile,
+                    &options.directories,
+                ),
+            )
+            .await
+            .context("prepare helper TUN timed out")?
+        })?;
+        Ok(serde_json::to_value(plan)?)
+    })())
 }
 
 #[unsafe(no_mangle)]

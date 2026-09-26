@@ -214,6 +214,7 @@ struct RuntimeLifecycle {
     changed: tokio::sync::Notify,
     // Clones share one slot; startup takes the descriptor exactly once.
     tun_descriptor: StdMutex<Option<std::os::fd::OwnedFd>>,
+    helper_tun_plan: StdMutex<Option<crate::runtime::EmbeddedTunPlan>>,
 }
 
 #[derive(Default)]
@@ -248,6 +249,19 @@ impl RuntimeControl {
             .tun_descriptor
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(descriptor);
+        control
+    }
+
+    pub fn with_helper_tun(
+        descriptor: std::os::fd::OwnedFd,
+        plan: crate::runtime::EmbeddedTunPlan,
+    ) -> Self {
+        let control = Self::with_tun_descriptor(descriptor);
+        *control
+            .lifecycle
+            .helper_tun_plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(plan);
         control
     }
 
@@ -491,6 +505,18 @@ async fn run_with_shutdown_source(
     mut shutdown_source: ShutdownSource,
 ) -> Result<()> {
     let mut opts = opts;
+    let helper_tun_plan = match &shutdown_source {
+        ShutdownSource::Embedded(control) => control
+            .lifecycle
+            .helper_tun_plan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+        ShutdownSource::Process(_) => None,
+    };
+    if let Some(plan) = &helper_tun_plan {
+        opts.tun = Some(plan.device_config()?);
+    }
     let mut tun_descriptor = match &shutdown_source {
         ShutdownSource::Embedded(control) => control
             .lifecycle
@@ -562,9 +588,19 @@ async fn run_with_shutdown_source(
     );
     // Initial load (also sets up tracing)
     let stores = snapshot::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
-    let capture_outbound_interface = capture_outbound_interface(
-        opts.routes.is_some() || opts.packet_tunnel_socket.is_some() || tun_descriptor.is_some(),
-    )?;
+    let capture_outbound_interface = if let Some(plan) = &helper_tun_plan {
+        Some(crate::runtime::outbound::InterfaceBinding::new(
+            &plan.physical_interface,
+            false,
+            true,
+        )?)
+    } else {
+        capture_outbound_interface(
+            opts.routes.is_some()
+                || opts.packet_tunnel_socket.is_some()
+                || tun_descriptor.is_some(),
+        )?
+    };
     let capture_outbound_interface_name = capture_outbound_interface
         .as_ref()
         .map(|interface| interface.name().to_string());
@@ -578,6 +614,7 @@ async fn run_with_shutdown_source(
         )
         .with_tun(opts.tun.clone())
         .with_outbound_interface(capture_outbound_interface)
+        .with_helper_tun_plan(helper_tun_plan.clone())
     });
     let runtime_metrics = crate::runtime::stats::RuntimeMetrics::new_persistent(
         opts.directories.state_dir.join("traffic-history.json"),

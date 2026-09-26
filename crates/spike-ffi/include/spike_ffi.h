@@ -24,6 +24,11 @@ SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
 SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_descriptor, char **error_out);
 
 
+/* Plan preparation does not alter system routes, interfaces, or DNS.
+ * Returns the standard {ok,result,error} envelope; release with spike_string_free.
+ */
+char *spike_tun_prepare(const char *config_json);
+
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
