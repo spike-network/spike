@@ -1169,6 +1169,69 @@ fn v4_router_test_reports_ping_and_failure() {
 }
 
 #[test]
+fn diagnostics_streams_stages_and_continues_after_probe_failures() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"profile":"/tmp/Default.conf"}"#.into(),
+        r#"{"error":null}"#.into(),
+        r#"{"interfaces":["en0"],"routers":["192.0.2.1"],"dns_servers":["192.0.2.53"],"warnings":[]}"#.into(),
+        r#"{"ok":true,"router":"192.0.2.1","ping":3}"#.into(),
+        r#"{"ok":false,"delay":{"192.0.2.53:53":12000},"errors":{"192.0.2.54:53":"timed out"}}"#.into(),
+        r#"{"ok":true,"delay":{},"errors":{}}"#.into(),
+        r#"{"ok":true,"policies":[{"name":"DIRECT","type":"direct"},{"name":"Node","type":"snell"}]}"#.into(),
+        r#"{"ok":true,"results":[{"policy":"DIRECT","ok":true,"latency_ms":20}]}"#.into(),
+        r#"{"ok":false,"results":[{"policy":"Node","ok":false,"error":"UDP unavailable"}]}"#.into(),
+    ]);
+    let output = run(&["diagnostics", "--url", &api.url, "--raw"]);
+    assert_eq!(output.status.code(), Some(1));
+    let events = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert!(events.iter().any(|event| event["start"] == "Configuration"));
+    assert!(events.iter().any(|event| event["start"] == "Direct policy"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["start"] == "Proxy policies")
+    );
+    assert!(events.iter().any(|event| event["start"] == "UDP relay"));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["output"] == "192.0.2.54:53: timed out")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["output"] == "Node: UDP unavailable")
+    );
+    assert_eq!(events.last().unwrap()["result"], "complete");
+    assert_eq!(events.last().unwrap()["failures"], 2);
+    let requests = api.finish();
+    assert_eq!(requests.len(), 9);
+    assert!(requests[8].starts_with("POST /spike/policies/test-all-udp HTTP/1.1"));
+}
+
+#[test]
+fn diagnostics_stops_after_initial_control_connection_failure() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let output = run(&["diagnostics", "--url", &url, "--timeout", "1", "--raw"]);
+    assert_eq!(output.status.code(), Some(1));
+    let events = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["start"], "Configuration");
+    assert_eq!(events[1]["icon"], "error");
+    assert_eq!(events[2]["result"], "complete");
+}
+
+#[test]
 fn external_ip_policy_test_uses_dedicated_control_endpoint() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#

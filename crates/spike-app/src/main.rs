@@ -32,6 +32,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
+mod diagnostics_cli;
 mod embedded;
 mod interactive_cli;
 mod management_cli;
@@ -370,6 +371,8 @@ enum Commands {
         #[command(subcommand)]
         command: NetworkTestCmd,
     },
+    /// Run staged configuration, network, DNS, TCP, and UDP diagnostics
+    Diagnostics(diagnostics_cli::DiagnosticsArgs),
     /// Measure HTTP latency through every configured leaf policy
     TestAllPolicies(TestAllPoliciesArgs),
     /// Probe every member of one policy group
@@ -2210,6 +2213,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::TestPolicyNatType(args) => run_test_policy_nat_type(args, &directories),
         Commands::TestPolicyExternalIp(args) => run_test_policy_external_ip(args, &directories),
         Commands::Test { command } => run_network_test(command, &directories),
+        Commands::Diagnostics(args) => diagnostics_cli::run(args, &directories.runtime_dir),
         Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
         Commands::TestGroup {
             group,
