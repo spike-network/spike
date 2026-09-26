@@ -317,6 +317,14 @@ pub struct ControlPlane {
     stop_requested: AtomicBool,
     stop_token: tokio_util::sync::CancellationToken,
     embedded_host: bool,
+    host_features: StdMutex<Option<HostFeatureStates>>,
+}
+
+#[derive(Clone, Copy)]
+struct HostFeatureStates {
+    system_proxy: bool,
+    enhanced_mode: bool,
+    helper_ready: bool,
 }
 
 pub(super) enum TemporaryRuleChange {

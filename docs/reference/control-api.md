@@ -47,6 +47,16 @@ host must perform any platform cleanup and then shut down Core. On macOS,
 Spike handles that event through its normal application termination path so
 the helper can be disarmed and the system proxy restored first.
 
+## Host-owned features
+
+The embedded macOS host publishes the helper's current system-proxy and
+traditional-TUN states to Core. `GET /spike/features` reports these as
+`system_proxy` and `enhanced_mode` with their actual enabled state and helper
+availability. Both remain `mutable: false` through the Core API: changing them
+requires host-managed proxy cleanup or a Core restart, so `POST /spike/features`
+rejects these names instead of applying a partial change. A headless runtime
+reports both as unavailable.
+
 ## HTTP capture sessions
 
 `features.http_capture = 1` advertises the process-local HTTP capture pipeline.

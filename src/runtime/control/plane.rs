@@ -71,7 +71,21 @@ impl ControlPlane {
             stop_requested: AtomicBool::new(false),
             stop_token,
             embedded_host,
+            host_features: StdMutex::new(None),
         }
+    }
+
+    pub fn set_host_feature_states(
+        &self,
+        system_proxy: bool,
+        enhanced_mode: bool,
+        helper_ready: bool,
+    ) {
+        *self.host_features.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostFeatureStates {
+            system_proxy,
+            enhanced_mode,
+            helper_ready,
+        });
     }
 
     pub(crate) fn request_stop(&self) -> Value {
@@ -1267,6 +1281,7 @@ impl ControlPlane {
 
     pub fn feature_states(&self) -> Vec<crate::runtime::ControlFeature> {
         let snap = self.current();
+        let host_features = *self.host_features.lock().unwrap_or_else(|e| e.into_inner());
         let capture = self
             .readiness()
             .checks
@@ -1308,8 +1323,20 @@ impl ControlPlane {
                 true,
             ),
             feature_state("packet_capture", "Packet Capture", capture, false, capture),
-            feature_state("system_proxy", "System Proxy", false, false, false),
-            feature_state("enhanced_mode", "Enhanced Mode", false, false, false),
+            feature_state(
+                "system_proxy",
+                "System Proxy",
+                host_features.is_some_and(|state| state.system_proxy),
+                false,
+                host_features.is_some_and(|state| state.helper_ready),
+            ),
+            feature_state(
+                "enhanced_mode",
+                "Enhanced Mode",
+                host_features.is_some_and(|state| state.enhanced_mode),
+                false,
+                host_features.is_some_and(|state| state.helper_ready),
+            ),
             feature_state("cellular_mode", "Cellular Mode", false, false, false),
         ]
     }

@@ -232,6 +232,11 @@ enum RuntimeRequest {
         name: String,
         enabled: bool,
     },
+    SetHostFeatures {
+        system_proxy: bool,
+        enhanced_mode: bool,
+        helper_ready: bool,
+    },
     NetworkSummary,
     ProfileDiff,
     ScriptLog {
@@ -555,6 +560,14 @@ impl SpikeRuntime {
                     "enabled": plane.set_feature_enabled(&name, enabled).await?,
                 }))
                 .context("serialize feature update"),
+                RuntimeRequest::SetHostFeatures {
+                    system_proxy,
+                    enhanced_mode,
+                    helper_ready,
+                } => {
+                    plane.set_host_feature_states(system_proxy, enhanced_mode, helper_ready);
+                    Ok(json!({}))
+                }
                 RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
                     .context("serialize network summary"),
                 RuntimeRequest::ProfileDiff => plane.profile_diff().await,
@@ -890,8 +903,7 @@ mod tests {
         response
     }
 
-    #[test]
-    fn embedded_stop_notifies_the_host_without_exiting_core() {
+    fn start_test_runtime() -> (SpikeRuntime, PathBuf, u16) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -918,6 +930,12 @@ mod tests {
         .unwrap();
         let runtime = SpikeRuntime::start(config).unwrap();
         runtime.wait_ready(Some(Duration::from_secs(10))).unwrap();
+        (runtime, root, port)
+    }
+
+    #[test]
+    fn embedded_stop_notifies_the_host_without_exiting_core() {
+        let (runtime, root, port) = start_test_runtime();
 
         for _ in 0..2 {
             let response = post_stop(port);
@@ -933,6 +951,52 @@ mod tests {
             }
             assert!(runtime.control.control_plane().is_some());
         }
+
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_host_features_reflect_helper_state() {
+        let (runtime, root, _) = start_test_runtime();
+        let plane = runtime.plane().unwrap();
+        runtime
+            .request(RuntimeRequest::SetHostFeatures {
+                system_proxy: true,
+                enhanced_mode: false,
+                helper_ready: true,
+            })
+            .unwrap();
+        let features = plane.feature_states();
+        let system_proxy = features
+            .iter()
+            .find(|feature| feature.name == "system_proxy")
+            .unwrap();
+        assert!(system_proxy.enabled);
+        assert!(system_proxy.available);
+        assert!(!system_proxy.mutable);
+        let enhanced_mode = features
+            .iter()
+            .find(|feature| feature.name == "enhanced_mode")
+            .unwrap();
+        assert!(!enhanced_mode.enabled);
+        assert!(enhanced_mode.available);
+
+        runtime
+            .request(RuntimeRequest::SetHostFeatures {
+                system_proxy: false,
+                enhanced_mode: false,
+                helper_ready: false,
+            })
+            .unwrap();
+        let system_proxy = plane
+            .feature_states()
+            .into_iter()
+            .find(|feature| feature.name == "system_proxy")
+            .unwrap();
+        assert!(!system_proxy.enabled);
+        assert!(!system_proxy.available);
 
         runtime.control.shutdown();
         runtime.join();
