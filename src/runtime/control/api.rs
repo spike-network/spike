@@ -944,12 +944,25 @@ async fn control_encryption_benchmark(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let iterations = parse_json_value(&body)
-        .ok()
-        .and_then(|value| value.get("iterations").and_then(Value::as_u64))
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(1_000);
-    control_json(StatusCode::OK, state.plane.encryption_benchmark(iterations))
+    let request = match parse_json_value(&body) {
+        Ok(request) => request,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let size_mib = match request.get("data_size_mib") {
+        None if request.get("iterations").is_none() => 100,
+        Some(value) => match value.as_u64().and_then(|size| u16::try_from(size).ok()) {
+            Some(size @ 1..=1024) => size,
+            _ => return control_error(StatusCode::BAD_REQUEST, "data_size_mib must be 1-1024"),
+        },
+        None => return control_error(StatusCode::BAD_REQUEST, "use data_size_mib, not iterations"),
+    };
+    match state.plane.encryption_benchmark(size_mib).await {
+        Ok(result) => control_json(StatusCode::OK, result),
+        Err(error) if error.is::<super::encryption_benchmark::BenchmarkBusy>() => {
+            control_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
 }
 
 async fn control_devices(State(state): State<ControlApiState>) -> Response {

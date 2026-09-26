@@ -763,6 +763,33 @@ fn rule_matching_benchmark_defaults_to_random_hosts() {
 }
 
 #[test]
+fn encryption_benchmark_requests_data_size_and_reports_cipher_throughput() {
+    let api = MockApi::start(vec![
+        serde_json::json!({
+            "ok": true,
+            "data_size_mib": 8,
+            "algorithms": [{
+                "algorithm": "aes-128-gcm",
+                "encrypt_mib_per_s": 123.4,
+                "decrypt_mib_per_s": 234.5,
+                "verified": true,
+            }],
+        })
+        .to_string(),
+    ]);
+    let output = run(&["benchmark", "encryption", "8", "--url", &api.url]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("8 MiB per algorithm"));
+    assert!(text.contains("aes-128-gcm: encrypt 123.4 MiB/s, decrypt 234.5 MiB/s"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/benchmarks/encryption HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["data_size_mib"], 8);
+    assert!(body.get("iterations").is_none());
+}
+
+#[test]
 fn set_log_level_uses_native_control_route() {
     let api = MockApi::start(vec![r#"{"ok":true,"level":"debug"}"#.into()]);
     let output = run(&[

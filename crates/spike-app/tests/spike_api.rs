@@ -246,6 +246,46 @@ fn policy_test_uses_profile_url_when_omitted() {
 }
 
 #[test]
+fn encryption_benchmark_measures_real_aead_round_trips() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let response = post_json(
+        &client,
+        format!("{}/spike/benchmarks/encryption", runtime.base_url),
+        serde_json::json!({ "data_size_mib": 1 }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let report = response_json(response);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["data_size_mib"], 1);
+    assert_eq!(report["algorithms"].as_array().unwrap().len(), 3);
+    assert!(
+        report["algorithms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|algorithm| algorithm["verified"] == true)
+    );
+
+    let invalid = post_json(
+        &client,
+        format!("{}/spike/benchmarks/encryption", runtime.base_url),
+        serde_json::json!({ "data_size_mib": 0 }),
+    )
+    .header("X-Key", CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn automatic_group_history_is_isolated_when_switching_profiles() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

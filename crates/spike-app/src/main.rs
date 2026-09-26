@@ -735,18 +735,19 @@ struct ControlClientArgs {
     #[arg(long, value_name = "USERNAME:PASSWORD", conflicts_with = "bearer")]
     basic: Option<BasicCredentials>,
     /// Request timeout in whole seconds
-    #[arg(long, value_name = "SECONDS", default_value_t = 5)]
-    timeout: u64,
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<u64>,
 }
 
 impl ControlClientArgs {
     fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
+        let timeout = Duration::from_secs(self.timeout.unwrap_or(5));
         if let Some(path) = self.client_config {
             #[cfg(unix)]
             return ControlApiClient::from_local_config(
                 &path,
                 self.client_generation.as_deref(),
-                Duration::from_secs(self.timeout),
+                timeout,
             );
             #[cfg(not(unix))]
             return Err(ControlClientError::Configuration(format!(
@@ -777,10 +778,7 @@ impl ControlClientArgs {
                 })
             });
             if let Some(path) = app_connection {
-                return ControlApiClient::from_mac_app_connection(
-                    &path,
-                    Duration::from_secs(self.timeout),
-                );
+                return ControlApiClient::from_mac_app_connection(&path, timeout);
             }
         }
         let remote = self
@@ -856,7 +854,6 @@ impl ControlClientArgs {
                 ));
             }
         };
-        let timeout = Duration::from_secs(self.timeout);
         match resolve_control_socket_path(self.socket, runtime_dir).map_err(|detail| {
             ControlClientError::Configuration(format!("invalid control API socket: {detail}"))
         })? {

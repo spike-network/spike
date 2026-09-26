@@ -240,8 +240,8 @@ enum RuntimeRequest {
         limit: usize,
     },
     EncryptionBenchmark {
-        #[serde(default = "default_benchmark_iterations")]
-        iterations: u32,
+        #[serde(default = "default_benchmark_data_size_mib")]
+        data_size_mib: u16,
     },
 }
 
@@ -257,8 +257,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_benchmark_iterations() -> u32 {
-    1_000
+fn default_benchmark_data_size_mib() -> u16 {
+    100
 }
 
 #[derive(Serialize)]
@@ -562,8 +562,8 @@ impl SpikeRuntime {
                     serde_json::to_value(plane.script_records(script.as_deref(), limit))
                         .context("serialize script records")
                 }
-                RuntimeRequest::EncryptionBenchmark { iterations } => {
-                    Ok(plane.encryption_benchmark(iterations))
+                RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
+                    plane.encryption_benchmark(data_size_mib).await
                 }
             }
         })
@@ -866,6 +866,29 @@ pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encryption_benchmark_request_uses_data_size_not_hash_iterations() {
+        let request = serde_json::from_str::<RuntimeRequest>(
+            r#"{"command":"encryption_benchmark","data_size_mib":8}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            RuntimeRequest::EncryptionBenchmark { data_size_mib: 8 }
+        ));
+        let default =
+            serde_json::from_str::<RuntimeRequest>(r#"{"command":"encryption_benchmark"}"#)
+                .unwrap();
+        assert!(matches!(
+            default,
+            RuntimeRequest::EncryptionBenchmark { data_size_mib: 100 }
+        ));
+        let old = serde_json::from_str::<RuntimeRequest>(
+            r#"{"command":"encryption_benchmark","iterations":1000}"#,
+        );
+        assert!(old.unwrap_err().to_string().contains("unknown field"));
+    }
 
     #[test]
     fn rejects_unknown_configuration_fields() {

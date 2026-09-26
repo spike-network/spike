@@ -76,10 +76,11 @@ pub(super) enum BenchmarkCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
-    /// Measure local SHA-256 throughput on the running device
+    /// Measure AEAD encryption and decryption throughput on the running device
     Encryption {
-        #[arg(long, default_value_t = 1_000)]
-        iterations: u32,
+        /// Data size per algorithm in MiB (1-1024)
+        #[arg(default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1024))]
+        data_size_mib: u16,
         #[command(flatten)]
         query: QueryArgs,
     },
@@ -122,25 +123,37 @@ pub(super) fn run_benchmark(command: BenchmarkCmd, runtime_dir: &Path) -> Result
                 )
             },
         ),
-        BenchmarkCmd::Encryption { iterations, query } => run_value(
-            query,
-            runtime_dir,
-            |client| {
-                client.post_json_body(
-                    "benchmarks/encryption",
-                    &json!({ "iterations": iterations }),
-                )
-            },
-            |value| {
-                format!(
-                    "{}: {} iterations, {} ns/hash, verified {}",
-                    value["algorithm"].as_str().unwrap_or("hash"),
-                    value["iterations"],
-                    value["hash_ns"],
-                    value["verified"]
-                )
-            },
-        ),
+        BenchmarkCmd::Encryption {
+            data_size_mib,
+            mut query,
+        } => {
+            query.client.timeout.get_or_insert(120);
+            run_value(
+                query,
+                runtime_dir,
+                |client| {
+                    client.post_json_body(
+                        "benchmarks/encryption",
+                        &json!({ "data_size_mib": data_size_mib }),
+                    )
+                },
+                |value| {
+                    let mut lines = vec![format!("{} MiB per algorithm", value["data_size_mib"])];
+                    if let Some(algorithms) = value["algorithms"].as_array() {
+                        for algorithm in algorithms {
+                            lines.push(format!(
+                                "{}: encrypt {:.1} MiB/s, decrypt {:.1} MiB/s, verified {}",
+                                algorithm["algorithm"].as_str().unwrap_or("unknown"),
+                                algorithm["encrypt_mib_per_s"].as_f64().unwrap_or(0.0),
+                                algorithm["decrypt_mib_per_s"].as_f64().unwrap_or(0.0),
+                                algorithm["verified"]
+                            ));
+                        }
+                    }
+                    lines.join("\n")
+                },
+            )
+        }
     }
 }
 
@@ -1135,7 +1148,12 @@ pub(super) fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode>
             policy,
             query,
         } => {
-            let timeout_seconds = query.client.timeout.saturating_sub(1).clamp(1, 30);
+            let timeout_seconds = query
+                .client
+                .timeout
+                .unwrap_or(5)
+                .saturating_sub(1)
+                .clamp(1, 30);
             let client = match query.client.into_client(runtime_dir) {
                 Ok(client) => client,
                 Err(error) => return Ok(report_control_error(error)),
