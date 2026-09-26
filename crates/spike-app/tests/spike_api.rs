@@ -204,6 +204,32 @@ fn response_json(response: reqwest::blocking::Response) -> Value {
 }
 
 #[test]
+fn policy_test_uses_profile_url_when_omitted() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let response = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/policies/test", runtime.base_url),
+            serde_json::json!({ "policy_names": ["Missing"] }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown policy")
+    );
+}
+
+#[test]
 fn automatic_group_history_is_isolated_when_switching_profiles() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

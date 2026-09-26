@@ -3030,9 +3030,11 @@ impl ControlPlane {
             .iter()
             .filter_map(|value| value.as_str().map(str::to_owned))
             .collect::<Vec<_>>();
-        let Some(url) = body.get("url").and_then(Value::as_str) else {
-            return Ok(control_error_value("url is required"));
-        };
+        let default_url = self.state.load().engine.table().proxy_test_url.clone();
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(&default_url);
         match self.test_policies(&names, url).await {
             Ok(results) => Ok(serde_json::json!({
                 "ok": results.iter().all(|result| result.ok),
