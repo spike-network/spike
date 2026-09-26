@@ -111,6 +111,8 @@ pub(crate) struct DnsQueryDiagnostic {
     pub name: String,
     pub source: String,
     pub cached: bool,
+    pub elapsed_ms: u64,
+    pub cache_ttl_secs: Option<u64>,
     pub addresses: Vec<IpAddr>,
     pub steps: Vec<ControlDnsStep>,
 }

@@ -3101,6 +3101,10 @@ fn print_control_dns_query(query: &ControlDnsQuery) {
     println!("ok: {}", query.ok);
     println!("source: {}", query.source);
     println!("cached: {}", query.cached);
+    println!("elapsed_ms: {}", query.elapsed_ms);
+    if let Some(ttl) = query.cache_ttl_secs {
+        println!("cache_ttl_secs: {ttl}");
+    }
     println!(
         "addresses: {}",
         if query.addresses.is_empty() {

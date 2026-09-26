@@ -3130,6 +3130,8 @@ impl ControlPlane {
             mode: if client_mode { "client" } else { "real" }.into(),
             source: diagnostic.source,
             cached: diagnostic.cached,
+            elapsed_ms: diagnostic.elapsed_ms,
+            cache_ttl_secs: diagnostic.cache_ttl_secs,
             addresses,
             steps: diagnostic.steps,
         })

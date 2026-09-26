@@ -810,6 +810,20 @@ impl DnsResolver {
         qtype: u16,
         client_mode: bool,
     ) -> Result<DnsQueryDiagnostic> {
+        let started = Instant::now();
+        let mut diagnostic = self
+            .query_diagnostic_inner(name, qtype, client_mode)
+            .await?;
+        diagnostic.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(diagnostic)
+    }
+
+    async fn query_diagnostic_inner(
+        &self,
+        name: &str,
+        qtype: u16,
+        client_mode: bool,
+    ) -> Result<DnsQueryDiagnostic> {
         if !matches!(qtype, 1 | 28) {
             bail!("DNS query type must be A or AAAA");
         }
@@ -820,6 +834,8 @@ impl DnsResolver {
                     name,
                     source: "none".into(),
                     cached: false,
+                    elapsed_ms: 0,
+                    cache_ttl_secs: None,
                     addresses: Vec::new(),
                     steps: vec![ControlDnsStep {
                         stage: "fake-ip".into(),
@@ -841,6 +857,8 @@ impl DnsResolver {
                     name,
                     source: "fake-ip".into(),
                     cached: existed,
+                    elapsed_ms: 0,
+                    cache_ttl_secs: None,
                     addresses: vec![address],
                     steps: vec![ControlDnsStep {
                         stage: "fake-ip".into(),
@@ -873,6 +891,10 @@ impl DnsResolver {
                     resolution.source.into()
                 },
                 cached: resolution.cached,
+                elapsed_ms: 0,
+                cache_ttl_secs: resolution
+                    .expires_at
+                    .map(|expires| expires.saturating_duration_since(Instant::now()).as_secs()),
                 addresses: resolution.ips,
                 steps: resolution.steps,
             });
@@ -899,6 +921,10 @@ impl DnsResolver {
                 resolution.source.into()
             },
             cached: resolution.cached,
+            elapsed_ms: 0,
+            cache_ttl_secs: resolution
+                .expires_at
+                .map(|expires| expires.saturating_duration_since(Instant::now()).as_secs()),
             addresses: resolution.ips,
             steps: resolution.steps,
         })

@@ -1496,6 +1496,10 @@ pub struct ControlDnsQuery {
     pub mode: String,
     pub source: String,
     pub cached: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
     pub addresses: Vec<String>,
     pub steps: Vec<ControlDnsStep>,
 }
@@ -1881,5 +1885,24 @@ mod tests {
         );
         assert!(connections.ok);
         assert_eq!(connections.sequence, 0);
+    }
+
+    #[test]
+    fn decodes_dns_query_without_timing_fields() {
+        let query: ControlDnsQuery = serde_json::from_value(serde_json::json!({
+            "schema_version": CONTROL_DNS_SCHEMA_VERSION,
+            "ok": true,
+            "revision": 1,
+            "name": "example.test",
+            "qtype": "A",
+            "mode": "real",
+            "source": "cache",
+            "cached": true,
+            "addresses": ["203.0.113.10"],
+            "steps": []
+        }))
+        .unwrap();
+        assert_eq!(query.elapsed_ms, 0);
+        assert_eq!(query.cache_ttl_secs, None);
     }
 }

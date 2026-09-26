@@ -2825,12 +2825,37 @@ async fn diagnostic_reports_static_host_then_cache_without_upstream_details() {
         .unwrap();
     assert_eq!(second.source, "cache");
     assert!(second.cached);
+    assert!(second.cache_ttl_secs.is_some());
     assert!(
         second
             .steps
             .iter()
             .any(|step| step.stage == "cache" && step.status == "hit")
     );
+}
+
+#[tokio::test]
+async fn diagnostic_reports_remaining_cache_lifetime() {
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    resolver.cache.write().await.insert(
+        "ttl.test".into(),
+        CacheEntry {
+            ips: vec!["203.0.113.10".parse().unwrap()],
+            expires: Instant::now() + Duration::from_secs(42),
+            has_upstream_ttl: true,
+            last_access: AtomicU64::new(1),
+        },
+    );
+
+    let query = resolver
+        .query_diagnostic("ttl.test", 1, false)
+        .await
+        .unwrap();
+    assert!(query.cached);
+    assert!(matches!(query.cache_ttl_secs, Some(40..=42)));
 }
 
 #[tokio::test]
