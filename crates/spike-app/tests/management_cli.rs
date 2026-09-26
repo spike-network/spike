@@ -430,6 +430,40 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
 }
 
 #[test]
+fn nested_and_legacy_profile_diff_print_unified_output() {
+    let diff = "--- original\n+++ effective\n@@ -1 +1 @@\n-[Rule] DOMAIN,a.test,DIRECT\n+[Rule] DOMAIN,a.test,Proxy\n";
+    let reply = serde_json::json!({"ok":true,"changed":true,"diff":diff,"changes":[]}).to_string();
+    let api = MockApi::start(vec![reply.clone(), reply]);
+    let nested = run(&["profile", "diff", "--url", &api.url]);
+    let legacy = run(&["profile-diff", "--url", &api.url]);
+    assert!(nested.status.success());
+    assert!(legacy.status.success());
+    assert_eq!(nested.stdout, legacy.stdout);
+    assert_eq!(
+        String::from_utf8(nested.stdout).unwrap().trim_end(),
+        diff.trim_end()
+    );
+    for request in api.finish() {
+        assert!(request.starts_with("GET /spike/profiles/diff HTTP/1.1"));
+    }
+}
+
+#[test]
+fn profile_diff_falls_back_to_older_control_response() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"changed":true,"changes":[{"op":"add","text":"[Rule] DOMAIN,a.test,Proxy"}]}"#
+            .into(),
+    ]);
+    let output = run(&["profile", "diff", "--url", &api.url]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        "add [Rule] DOMAIN,a.test,Proxy"
+    );
+    api.finish();
+}
+
+#[test]
 fn managed_profile_update_uses_authenticated_control_request() {
     let api = MockApi::start(vec![r#"{"updated":true,"revision":4}"#.into()]);
     let output = run(&[

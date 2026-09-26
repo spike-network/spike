@@ -42,6 +42,8 @@ pub(super) enum ProfileCmd {
     List(QueryArgs),
     /// Print the active profile text
     Current(QueryArgs),
+    /// Compare the original profile with the effective profile after modules
+    Diff(QueryArgs),
     /// Validate a named profile without switching
     Check {
         name: String,
@@ -993,6 +995,13 @@ pub(super) fn run_profile_diff(query: QueryArgs, runtime_dir: &Path) -> Result<E
         runtime_dir,
         |client| client.get_json("profiles/diff"),
         |value| {
+            if let Some(diff) = value["diff"].as_str() {
+                return if diff.is_empty() {
+                    "no profile changes".into()
+                } else {
+                    diff.trim_end_matches('\n').into()
+                };
+            }
             value["changes"].as_array().map_or_else(
                 || "no profile changes".into(),
                 |changes| {
@@ -1364,6 +1373,7 @@ pub(super) fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<Exi
             |client| client.get_json("profiles/current"),
             |value| value["profile"].as_str().unwrap_or("").to_owned(),
         ),
+        ProfileCmd::Diff(query) => run_profile_diff(query, runtime_dir),
         ProfileCmd::Check { name, query } => run_value(
             query,
             runtime_dir,

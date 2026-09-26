@@ -3866,7 +3866,7 @@ impl ControlPlane {
     pub async fn profile_diff(&self) -> Result<Value> {
         let path = self.active_profile_path();
         let directories = self.directories.clone();
-        let changes = tokio::task::spawn_blocking(move || {
+        let (changes, diff) = tokio::task::spawn_blocking(move || {
             let options = crate::profile::ParseOptions {
                 expand_includes: false,
                 base_dir: path.parent().map(Path::to_path_buf),
@@ -3884,14 +3884,15 @@ impl ControlPlane {
                 Some(&module_dir),
             );
             let effective = futures_executor_block(loaded)?;
-            anyhow::Ok(profile_changes(&base, &effective))
+            anyhow::Ok(profile_comparison(&base, &effective))
         })
         .await
         .context("compare effective profile")??;
         Ok(serde_json::json!({
             "ok": true,
-            "changed": !changes.is_empty(),
+            "changed": !diff.is_empty(),
             "changes": changes,
+            "diff": diff,
         }))
     }
 
@@ -3936,25 +3937,72 @@ fn feature_state(
     }
 }
 
-fn profile_changes(
+fn profile_comparison(
     before: &crate::profile::Profile,
     after: &crate::profile::Profile,
-) -> Vec<Value> {
-    let before = profile_lines(before);
-    let after = profile_lines(after);
-    let mut changes = Vec::new();
-    for line in &after {
-        if !before.contains(line) {
-            changes.push(serde_json::json!({"op":"add","text":line}));
-        }
+) -> (Vec<Value>, String) {
+    let before = profile_lines(before).join("\n");
+    let after = profile_lines(after).join("\n");
+    if before == after {
+        return (Vec::new(), String::new());
     }
-    for line in &before {
-        if !after.contains(line) {
-            changes.push(serde_json::json!({"op":"remove","text":line}));
-        }
+    let before = format!("{before}\n");
+    let after = format!("{after}\n");
+    let comparison = similar::TextDiff::from_lines(&before, &after);
+    let changes = comparison
+        .iter_all_changes()
+        .filter_map(|change| {
+            let op = match change.tag() {
+                similar::ChangeTag::Delete => "remove",
+                similar::ChangeTag::Insert => "add",
+                similar::ChangeTag::Equal => return None,
+            };
+            Some(serde_json::json!({
+                "op": op,
+                "text": change.to_string().trim_end_matches('\n'),
+            }))
+        })
+        .take(200)
+        .collect();
+    let diff = comparison
+        .unified_diff()
+        .header("original", "effective")
+        .to_string();
+    (changes, diff)
+}
+
+#[cfg(test)]
+mod profile_diff_tests {
+    use super::*;
+
+    fn profile(source: &str) -> crate::profile::Profile {
+        crate::profile::parse_str(source, &crate::profile::ParseOptions::default()).unwrap()
     }
-    changes.truncate(200);
-    changes
+
+    #[test]
+    fn reports_duplicate_line_removal_in_unified_diff() {
+        let before =
+            profile("[Rule]\nDOMAIN,a.test,DIRECT\nDOMAIN,a.test,DIRECT\nDOMAIN,b.test,DIRECT\n");
+        let after = profile("[Rule]\nDOMAIN,a.test,DIRECT\nDOMAIN,b.test,DIRECT\n");
+        let (changes, diff) = profile_comparison(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["op"], "remove");
+        assert!(diff.starts_with("--- original\n+++ effective\n"));
+        assert!(diff.contains("@@"));
+        assert!(diff.contains("-DOMAIN,a.test,DIRECT"));
+    }
+
+    #[test]
+    fn reports_reordered_lines_and_no_change() {
+        let before = profile("[Rule]\nDOMAIN,a.test,DIRECT\nDOMAIN,b.test,DIRECT\n");
+        let after = profile("[Rule]\nDOMAIN,b.test,DIRECT\nDOMAIN,a.test,DIRECT\n");
+        let (changes, diff) = profile_comparison(&before, &after);
+        assert!(!changes.is_empty());
+        assert!(diff.contains("@@"));
+        let (changes, diff) = profile_comparison(&before, &before);
+        assert!(changes.is_empty());
+        assert!(diff.is_empty());
+    }
 }
 
 fn profile_lines(profile: &crate::profile::Profile) -> Vec<String> {
@@ -3962,10 +4010,8 @@ fn profile_lines(profile: &crate::profile::Profile) -> Vec<String> {
         .sections
         .iter()
         .flat_map(|section| {
-            section
-                .entries
-                .iter()
-                .map(move |entry| format!("[{}] {}", section.name, entry_text(entry)))
+            std::iter::once(format!("[{}]", section.name))
+                .chain(section.entries.iter().map(entry_text))
         })
         .collect()
 }
