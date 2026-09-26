@@ -1458,22 +1458,12 @@ impl DnsRecordType {
 
 #[derive(Subcommand, Debug)]
 enum DnsCmd {
-    /// Resolve a name through the running instance and show each safe stage
-    Query {
-        #[arg(value_name = "NAME")]
-        name: String,
-        /// DNS record type
-        #[arg(long = "type", value_enum, default_value = "a", ignore_case = true)]
-        qtype: DnsRecordType,
-        /// Apply the client-facing fake-IP behavior used by DNS hijack
-        #[arg(long = "client")]
-        client_mode: bool,
-        #[command(flatten)]
-        client: ControlClientArgs,
-        /// Print the stable DNS query result as JSON
-        #[arg(long, visible_alias = "raw")]
-        json: bool,
-    },
+    /// Resolve a name through the running instance
+    Lookup(DnsResolveArgs),
+    /// Resolve a name and show each DNS pipeline stage
+    Trace(DnsResolveArgs),
+    /// Legacy spelling of `dns trace`
+    Query(DnsResolveArgs),
     /// Clear the running instance's DNS cache and fake-IP mappings
     Flush {
         #[command(flatten)]
@@ -1482,6 +1472,23 @@ enum DnsCmd {
         #[arg(long, visible_alias = "raw")]
         json: bool,
     },
+}
+
+#[derive(Args, Debug)]
+struct DnsResolveArgs {
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// DNS record type
+    #[arg(long = "type", value_enum, default_value = "a", ignore_case = true)]
+    qtype: DnsRecordType,
+    /// Apply the client-facing fake-IP behavior used by DNS hijack
+    #[arg(long = "client")]
+    client_mode: bool,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    /// Print the DNS result as JSON
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2778,30 +2785,8 @@ fn run_connection_command(
 
 fn run_dns_command(command: DnsCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
     match command {
-        DnsCmd::Query {
-            name,
-            qtype,
-            client_mode,
-            client,
-            json,
-        } => match client
-            .into_client(&directories.runtime_dir)
-            .and_then(|client| client.query_dns(&name, qtype.as_str(), client_mode))
-        {
-            Ok(query) => {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&query)?);
-                } else {
-                    print_control_dns_query(&query);
-                }
-                Ok(if query.ok {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                })
-            }
-            Err(error) => Ok(report_control_error(error)),
-        },
+        DnsCmd::Lookup(args) => run_dns_resolve(args, directories, false),
+        DnsCmd::Trace(args) | DnsCmd::Query(args) => run_dns_resolve(args, directories, true),
         DnsCmd::Flush { client, json } => {
             match client
                 .into_client(&directories.runtime_dir)
@@ -2818,6 +2803,45 @@ fn run_dns_command(command: DnsCmd, directories: &RuntimeDirectories) -> Result<
                 Err(error) => Ok(report_control_error(error)),
             }
         }
+    }
+}
+
+fn run_dns_resolve(
+    args: DnsResolveArgs,
+    directories: &RuntimeDirectories,
+    show_trace: bool,
+) -> Result<ExitCode> {
+    let DnsResolveArgs {
+        name,
+        qtype,
+        client_mode,
+        client,
+        json,
+    } = args;
+    match client
+        .into_client(&directories.runtime_dir)
+        .and_then(|client| client.query_dns(&name, qtype.as_str(), client_mode))
+    {
+        Ok(query) => {
+            if json {
+                let mut value = serde_json::to_value(&query)?;
+                if !show_trace {
+                    value
+                        .as_object_mut()
+                        .expect("DNS query is an object")
+                        .remove("steps");
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                print_control_dns_query(&query, show_trace);
+            }
+            Ok(if query.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        Err(error) => Ok(report_control_error(error)),
     }
 }
 
@@ -3093,7 +3117,7 @@ fn print_control_connection_kill(killed: &ControlConnectionKill) {
     );
 }
 
-fn print_control_dns_query(query: &ControlDnsQuery) {
+fn print_control_dns_query(query: &ControlDnsQuery, show_trace: bool) {
     println!("revision: {}", query.revision);
     println!("name: {}", query.name);
     println!("type: {}", query.qtype);
@@ -3113,11 +3137,13 @@ fn print_control_dns_query(query: &ControlDnsQuery) {
             query.addresses.join(", ")
         }
     );
-    for step in &query.steps {
-        println!(
-            "step: {}  status={}  latency_ms={}",
-            step.stage, step.status, step.latency_ms
-        );
+    if show_trace {
+        for step in &query.steps {
+            println!(
+                "step: {}  status={}  latency_ms={}",
+                step.stage, step.status, step.latency_ms
+            );
+        }
     }
 }
 

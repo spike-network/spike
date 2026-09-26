@@ -147,6 +147,27 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(cached["source"], "cache");
     assert_eq!(cached["cached"], true);
 
+    let lookup = dns_command(
+        &runtime.base_url,
+        &["lookup", "cached.test", "--json"],
+        true,
+    );
+    assert!(lookup.status.success(), "{}", stderr(&lookup));
+    let lookup: Value = serde_json::from_slice(&lookup.stdout).unwrap();
+    assert_eq!(lookup["source"], "cache");
+    assert!(lookup.get("steps").is_none());
+
+    let trace = dns_command(&runtime.base_url, &["trace", "cached.test", "--json"], true);
+    assert!(trace.status.success(), "{}", stderr(&trace));
+    let trace: Value = serde_json::from_slice(&trace.stdout).unwrap();
+    assert!(
+        trace["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| { step["stage"] == "cache" && step["status"] == "hit" })
+    );
+
     let fake = query_json(&runtime, "fake.example.test", true);
     assert_eq!(fake["source"], "fake-ip");
     assert_eq!(fake["mode"], "client");
