@@ -4,7 +4,7 @@ use serde_json::Value;
 use spike_control_client::{ControlApiClient, ControlAuth};
 use spike_control_types::ControlRuleUsage;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -152,6 +152,65 @@ impl Drop for RunningSpike {
         let _ = std::fs::remove_file(&self.profile);
         let _ = std::fs::remove_dir_all(&self.writable_root);
     }
+}
+
+#[test]
+fn routed_nat_type_test_uses_live_temporary_protocol_rule() {
+    let runtime = RunningSpike::start();
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let reply = std::thread::spawn(move || {
+        let mut buffer = [0u8; 512];
+        let (length, peer) = server.recv_from(&mut buffer).unwrap();
+        assert_eq!(length, 20);
+        let mut response = Vec::from(0x0101u16.to_be_bytes());
+        response.extend_from_slice(&12u16.to_be_bytes());
+        response.extend_from_slice(&buffer[4..20]);
+        response.extend_from_slice(&0x0020u16.to_be_bytes());
+        response.extend_from_slice(&8u16.to_be_bytes());
+        response.extend_from_slice(&[0, 1]);
+        response.extend_from_slice(&(peer.port() ^ 0x2112).to_be_bytes());
+        let std::net::IpAddr::V4(ip) = peer.ip() else {
+            panic!("expected IPv4 peer");
+        };
+        for (byte, key) in ip.octets().into_iter().zip([0x21, 0x12, 0xa4, 0x42]) {
+            response.push(byte ^ key);
+        }
+        server.send_to(&response, peer).unwrap();
+    });
+
+    let added = runtime.rule(&["temp", "add", "PROTOCOL,STUN,DIRECT"], true);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "test",
+            "nat-type",
+            "--server",
+            &format!("127.0.0.1:{port}"),
+            "--url",
+            &runtime.base_url,
+            "--bearer",
+            CONTROL_PASSWORD,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["policy"], "DIRECT");
+    assert_eq!(result["matched_rule"], "TEMP-PROTOCOL#1");
+    assert_eq!(result["nat_type"], "unknown");
+    assert_eq!(result["rfc5780_supported"], false);
+    assert!(
+        result["mapped_address"]
+            .as_str()
+            .unwrap()
+            .starts_with("127.0.0.1:")
+    );
+    reply.join().unwrap();
 }
 
 fn stderr(output: &Output) -> String {

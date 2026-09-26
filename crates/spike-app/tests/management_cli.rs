@@ -1024,6 +1024,49 @@ fn udp_policy_test_uses_dedicated_control_endpoint() {
 }
 
 #[test]
+fn nat_type_policy_test_uses_dedicated_control_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"policy":"Proxy","underlying":"Node","server":"stun.example:3478","mapped_address":"203.0.113.2:53000","nat_type":"unknown","mapping_behavior":null,"filtering_behavior":null,"rfc5780_supported":false,"latency_ms":41,"error":null}"#
+            .into(),
+    ]);
+    let output = run(&[
+        "test-policy-nat-type",
+        "Proxy",
+        "--server",
+        "stun.example:3478",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["mapped_address"], "203.0.113.2:53000");
+    assert_eq!(result["nat_type"], "unknown");
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/policies/test-nat-type HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["policy"], "Proxy");
+    assert_eq!(body["server"], "stun.example:3478");
+}
+
+#[test]
+fn routed_nat_type_test_uses_current_rule_selection_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"policy":"Proxy","matched_rule":"PROTOCOL#2","underlying":"Node","server":"stun.cloudflare.com:3478","mapped_address":"203.0.113.2:53000","nat_type":"unknown","mapping_behavior":null,"filtering_behavior":null,"rfc5780_supported":false,"latency_ms":41,"error":null}"#
+            .into(),
+    ]);
+    let output = run(&["test", "nat-type", "--url", &api.url]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("matched_rule: PROTOCOL#2"));
+    assert!(text.contains("mapped_address: 203.0.113.2:53000"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/network/test-nat-type HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["server"].is_null());
+}
+
+#[test]
 fn external_ip_policy_test_uses_dedicated_control_endpoint() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#

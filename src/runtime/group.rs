@@ -7,6 +7,7 @@ mod probe;
 mod projection;
 mod selection;
 mod state;
+mod stun;
 mod udp;
 
 pub use engine::PolicyEngine;
@@ -68,6 +69,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stun::{StunProbeResult, probe_nat_behavior};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 // AsyncReadExt used by probe HTTP header reads
 use tokio::sync::{RwLock, watch};

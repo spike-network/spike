@@ -1100,10 +1100,12 @@ impl ControlPlane {
             }
             ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
             ("POST", "/policies/test-udp") => self.test_policy_udp_http_api(&body).await,
+            ("POST", "/policies/test-nat-type") => self.test_policy_nat_type_http_api(&body).await,
             ("POST", "/policies/test-external-ip") => {
                 self.test_policy_external_ip_http_api(&body).await
             }
             ("POST", "/network/test-external-ip") => self.test_external_ip_http_api(&body).await,
+            ("POST", "/network/test-nat-type") => self.test_nat_type_http_api(&body).await,
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3083,6 +3085,103 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) async fn test_policy_nat_type_http_api(&self, body: &Value) -> Result<Value> {
+        let Some(policy) = body.get("policy").and_then(Value::as_str) else {
+            return Ok(control_error_value("policy is required"));
+        };
+        let (server, host, port) = match parse_stun_server(body) {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(control_error_value(format!("{error:#}"))),
+        };
+        let snap = self.state.load_full();
+        match snap
+            .engine
+            .test_policy_nat_type(policy, &host, port, Some(Arc::clone(&snap.dns)))
+            .await
+        {
+            Ok((underlying, result)) => {
+                let nat_type = match (result.mapping_behavior, result.filtering_behavior) {
+                    (Some(mapping), Some(filtering)) => {
+                        format!("{mapping} mapping, {filtering} filtering")
+                    }
+                    _ => "unknown".into(),
+                };
+                Ok(serde_json::json!({
+                    "ok": result.mapped_address.is_some(),
+                    "revision": snap.revision,
+                    "policy": policy,
+                    "underlying": underlying,
+                    "server": server,
+                    "mapped_address": result.mapped_address,
+                    "nat_type": nat_type,
+                    "mapping_behavior": result.mapping_behavior,
+                    "filtering_behavior": result.filtering_behavior,
+                    "rfc5780_supported": result.rfc5780_supported,
+                    "latency_ms": result.latency_ms,
+                    "error": result.error,
+                }))
+            }
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn test_nat_type_http_api(&self, body: &Value) -> Result<Value> {
+        let (server, host, port) = match parse_stun_server(body) {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(control_error_value(format!("{error:#}"))),
+        };
+        let snap = self.state.load_full();
+        let mut meta = crate::runtime::router::RequestMeta {
+            host: host.clone(),
+            port,
+            protocol: Some("STUN".into()),
+            ..Default::default()
+        };
+        let detail = snap
+            .router
+            .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
+            .await;
+        let matched_rule = if let Some(id) = detail.temporary_rule_id {
+            format!("{}#{id}", detail.rule_type)
+        } else {
+            detail.rule_index.map_or_else(
+                || "DEFAULT".into(),
+                |index| format!("{}#{index}", detail.rule_type),
+            )
+        };
+        let policy = detail.policy;
+        match snap
+            .engine
+            .test_policy_nat_type(&policy, &host, port, Some(Arc::clone(&snap.dns)))
+            .await
+        {
+            Ok((underlying, result)) => {
+                let nat_type = match (result.mapping_behavior, result.filtering_behavior) {
+                    (Some(mapping), Some(filtering)) => {
+                        format!("{mapping} mapping, {filtering} filtering")
+                    }
+                    _ => "unknown".into(),
+                };
+                Ok(serde_json::json!({
+                    "ok": result.mapped_address.is_some(),
+                    "revision": snap.revision,
+                    "policy": policy,
+                    "matched_rule": matched_rule,
+                    "underlying": underlying,
+                    "server": server,
+                    "mapped_address": result.mapped_address,
+                    "nat_type": nat_type,
+                    "mapping_behavior": result.mapping_behavior,
+                    "filtering_behavior": result.filtering_behavior,
+                    "rfc5780_supported": result.rfc5780_supported,
+                    "latency_ms": result.latency_ms,
+                    "error": result.error,
+                }))
+            }
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
     pub(crate) async fn test_policy_external_ip_http_api(&self, body: &Value) -> Result<Value> {
         const DEFAULT_URL: &str = "https://api64.ipify.org";
         let Some(policy) = body.get("policy").and_then(Value::as_str) else {
@@ -3883,4 +3982,62 @@ fn entry_text(entry: &crate::profile::Entry) -> String {
 
 fn futures_executor_block<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
+fn parse_stun_server(body: &Value) -> Result<(String, String, u16)> {
+    let server = body
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("stun.cloudflare.com:3478");
+    anyhow::ensure!(server.len() <= 253, "STUN server is too long");
+    let parsed = reqwest::Url::parse(&format!("stun://{server}"))?;
+    anyhow::ensure!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path().is_empty()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "STUN server must be host:port"
+    );
+    let host = parsed
+        .host_str()
+        .context("STUN server has no host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = parsed.port().unwrap_or(3478);
+    anyhow::ensure!(port != 0, "STUN server port must be nonzero");
+    Ok((server.to_string(), host.to_string(), port))
+}
+
+#[cfg(test)]
+mod stun_server_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_default_and_bracketed_ipv6_server() {
+        assert_eq!(
+            parse_stun_server(&serde_json::json!({})).unwrap(),
+            (
+                "stun.cloudflare.com:3478".into(),
+                "stun.cloudflare.com".into(),
+                3478
+            )
+        );
+        assert_eq!(
+            parse_stun_server(&serde_json::json!({"server":"[::1]:19302"})).unwrap(),
+            ("[::1]:19302".into(), "::1".into(), 19302)
+        );
+    }
+
+    #[test]
+    fn rejects_stun_server_credentials_and_paths() {
+        for server in [
+            "user@host:3478",
+            "host:3478/path",
+            "host:3478?x=1",
+            "host:0",
+        ] {
+            assert!(parse_stun_server(&serde_json::json!({"server":server})).is_err());
+        }
+    }
 }

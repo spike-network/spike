@@ -3208,6 +3208,131 @@ async fn named_udp_policy_test_uses_selected_leaf_and_configured_target() {
 }
 
 #[tokio::test]
+async fn nat_type_test_uses_policy_udp_and_keeps_unsupported_classification_unknown() {
+    let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 512];
+        let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..2], &1u16.to_be_bytes());
+        assert_eq!(&buffer[4..8], &[0x21, 0x12, 0xa4, 0x42]);
+        assert_eq!(length, 20);
+        let mut response = Vec::from(0x0101u16.to_be_bytes());
+        response.extend_from_slice(&12u16.to_be_bytes());
+        response.extend_from_slice(&buffer[4..20]);
+        response.extend_from_slice(&0x0020u16.to_be_bytes());
+        response.extend_from_slice(&8u16.to_be_bytes());
+        response.extend_from_slice(&[0, 1]);
+        response.extend_from_slice(&(peer.port() ^ 0x2112).to_be_bytes());
+        let IpAddr::V4(ip) = peer.ip() else {
+            panic!("expected IPv4 peer");
+        };
+        for (byte, key) in ip.octets().into_iter().zip([0x21, 0x12, 0xa4, 0x42]) {
+            response.push(byte ^ key);
+        }
+        server.send_to(&response, peer).await.unwrap();
+    });
+    let engine = engine_from_profile("[General]\ntest-timeout=2\n[Proxy Group]\nG=select,DIRECT\n");
+    let (underlying, result) = engine
+        .test_policy_nat_type("G", "127.0.0.1", port, None)
+        .await
+        .unwrap();
+    assert_eq!(underlying, "DIRECT");
+    assert_eq!(
+        result.mapped_address.unwrap().ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(!result.rfc5780_supported);
+    assert!(result.mapping_behavior.is_none());
+    assert!(result.filtering_behavior.is_none());
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn nat_type_test_classifies_rfc5780_responses_before_mapping_probes() {
+    fn response(
+        request: &[u8],
+        mapped: SocketAddr,
+        origin: SocketAddr,
+        other: SocketAddr,
+    ) -> Vec<u8> {
+        fn address(address: SocketAddr) -> [u8; 8] {
+            let IpAddr::V4(ip) = address.ip() else {
+                panic!("expected IPv4 address");
+            };
+            let mut value = [0u8; 8];
+            value[1] = 1;
+            value[2..4].copy_from_slice(&address.port().to_be_bytes());
+            value[4..8].copy_from_slice(&ip.octets());
+            value
+        }
+        let mut reply = Vec::from(0x0101u16.to_be_bytes());
+        reply.extend_from_slice(&36u16.to_be_bytes());
+        reply.extend_from_slice(&request[4..20]);
+        for (kind, value) in [
+            (0x0001u16, address(mapped)),
+            (0x802bu16, address(origin)),
+            (0x802cu16, address(other)),
+        ] {
+            reply.extend_from_slice(&kind.to_be_bytes());
+            reply.extend_from_slice(&8u16.to_be_bytes());
+            reply.extend_from_slice(&value);
+        }
+        reply
+    }
+
+    let primary = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let alternate = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let primary_address = primary.local_addr().unwrap();
+    let alternate_address = alternate.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 512];
+        for expected_change in [0u32, 6, 0] {
+            let (length, peer) = primary.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(length, if expected_change == 0 { 20 } else { 28 });
+            if expected_change != 0 {
+                assert_eq!(
+                    u32::from_be_bytes(buffer[24..28].try_into().unwrap()),
+                    expected_change
+                );
+            }
+            let source = if expected_change == 6 {
+                &alternate
+            } else {
+                &primary
+            };
+            let origin = if expected_change == 6 {
+                alternate_address
+            } else {
+                primary_address
+            };
+            source
+                .send_to(&response(&buffer, peer, origin, alternate_address), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let engine = engine_from_profile("[General]\ntest-timeout=2\n[Proxy Group]\nG=select,DIRECT\n");
+    let (underlying, result) = engine
+        .test_policy_nat_type("G", "127.0.0.1", primary_address.port(), None)
+        .await
+        .unwrap();
+    assert_eq!(underlying, "DIRECT");
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result.rfc5780_supported);
+    assert_eq!(result.mapping_behavior, Some("endpoint-independent"));
+    assert_eq!(result.filtering_behavior, Some("endpoint-independent"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn external_ip_test_reads_bounded_response_through_named_policy() {
     async fn serve_body(body: String) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

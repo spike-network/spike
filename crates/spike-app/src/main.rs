@@ -361,6 +361,8 @@ enum Commands {
     TestPolicy(TestPolicyArgs),
     /// Measure UDP DNS relay latency through one policy
     TestPolicyUdp(TestPolicyUdpArgs),
+    /// Discover the UDP NAT mapping and filtering behavior of one policy
+    TestPolicyNatType(TestPolicyNatTypeArgs),
     /// Determine the public IP address used by one policy
     TestPolicyExternalIp(TestPolicyExternalIpArgs),
     /// Run active network diagnostics through the current routing rules
@@ -1304,6 +1306,19 @@ struct TestPolicyUdpArgs {
 }
 
 #[derive(Args, Debug)]
+struct TestPolicyNatTypeArgs {
+    #[arg(value_name = "POLICY")]
+    policy: String,
+    /// STUN server (default: stun.cloudflare.com:3478)
+    #[arg(long, value_name = "HOST:PORT")]
+    server: Option<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct TestPolicyExternalIpArgs {
     #[arg(value_name = "POLICY")]
     policy: String,
@@ -1320,6 +1335,8 @@ struct TestPolicyExternalIpArgs {
 enum NetworkTestCmd {
     /// Determine the public IP address selected by current routing rules
     ExternalIp(NetworkExternalIpArgs),
+    /// Discover UDP NAT behavior through the current routing rules
+    NatType(NetworkNatTypeArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1327,6 +1344,17 @@ struct NetworkExternalIpArgs {
     /// Override the default IP echo endpoint
     #[arg(long, value_name = "URL")]
     target: Option<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct NetworkNatTypeArgs {
+    /// STUN server (default: stun.cloudflare.com:3478)
+    #[arg(long, value_name = "HOST:PORT")]
+    server: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
     #[arg(long, visible_alias = "raw")]
@@ -2165,6 +2193,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),
         Commands::TestPolicy(args) => run_test_policy(args, &directories),
         Commands::TestPolicyUdp(args) => run_test_policy_udp(args, &directories),
+        Commands::TestPolicyNatType(args) => run_test_policy_nat_type(args, &directories),
         Commands::TestPolicyExternalIp(args) => run_test_policy_external_ip(args, &directories),
         Commands::Test { command } => run_network_test(command, &directories),
         Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
@@ -2364,6 +2393,87 @@ fn run_test_policy_udp(
     })
 }
 
+fn run_test_policy_nat_type(
+    args: TestPolicyNatTypeArgs,
+    directories: &RuntimeDirectories,
+) -> Result<ExitCode> {
+    let response: serde_json::Value = match args
+        .client
+        .into_client(&directories.runtime_dir)
+        .and_then(|client| {
+            client.post_json_body(
+                "policies/test-nat-type",
+                &serde_json::json!({ "policy": args.policy, "server": args.server }),
+            )
+        }) {
+        Ok(response) => response,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    print_nat_type_result(&response, args.json)
+}
+
+fn print_nat_type_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {
+    let ok = response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .context("NAT test response is missing `ok`")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        if let Some(policy) = response.get("policy").and_then(serde_json::Value::as_str) {
+            println!("policy: {policy}");
+        }
+        if let Some(rule) = response
+            .get("matched_rule")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("matched_rule: {rule}");
+        }
+        if let Some(underlying) = response
+            .get("underlying")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("underlying: {underlying}");
+        }
+        if let Some(mapped) = response
+            .get("mapped_address")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("mapped_address: {mapped}");
+        }
+        if let Some(mapping) = response
+            .get("mapping_behavior")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("mapping_behavior: {mapping}");
+        }
+        if let Some(filtering) = response
+            .get("filtering_behavior")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("filtering_behavior: {filtering}");
+        }
+        println!(
+            "nat_type: {}",
+            response["nat_type"].as_str().unwrap_or("unknown")
+        );
+        if let Some(supported) = response
+            .get("rfc5780_supported")
+            .and_then(serde_json::Value::as_bool)
+        {
+            println!("rfc5780_supported: {supported}");
+        }
+        if let Some(error) = response.get("error").and_then(serde_json::Value::as_str) {
+            println!("error: {error}");
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
 fn run_test_policy_external_ip(
     args: TestPolicyExternalIpArgs,
     directories: &RuntimeDirectories,
@@ -2399,6 +2509,21 @@ fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -
                 Err(error) => return Ok(report_control_error(error)),
             };
             print_external_ip_result(&response, args.json)
+        }
+        NetworkTestCmd::NatType(args) => {
+            let response: serde_json::Value = match args
+                .client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| {
+                    client.post_json_body(
+                        "network/test-nat-type",
+                        &serde_json::json!({ "server": args.server }),
+                    )
+                }) {
+                Ok(response) => response,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            print_nat_type_result(&response, args.json)
         }
     }
 }

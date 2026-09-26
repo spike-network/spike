@@ -2045,6 +2045,65 @@ impl PolicyEngine {
         self.test_policy_udp_at_port(name, resolver, 53).await
     }
 
+    pub(crate) async fn test_policy_nat_type(
+        self: &Arc<Self>,
+        name: &str,
+        server: &str,
+        server_port: u16,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<(String, StunProbeResult)> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), "policy name is required");
+        ensure!(
+            self.table.find_leaf(name).is_some() || self.table.find_group(name).is_some(),
+            "unknown policy `{name}`"
+        );
+        let resolved = self
+            .resolve_datagram_leaf_with_resolver(name, server, resolver.clone())
+            .await?;
+        let probe_timeout = probe_timeout(&resolved.leaf, self.table.test_timeout);
+        let leaf_name = resolved.leaf_name;
+        let outcome = timeout(
+            probe_timeout.saturating_mul(5).min(Duration::from_secs(15)),
+            ProbeAdmission::new(&self.probe_permits).run(async {
+                let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
+                    self,
+                    &leaf_name,
+                    resolved.leaf,
+                    vec![leaf_name.clone()],
+                    probe_timeout,
+                    self.dial_options(),
+                    resolver,
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(
+                    probe_nat_behavior(datagram, server, server_port, probe_timeout).await,
+                )
+            }),
+        )
+        .await;
+        let result = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => StunProbeResult {
+                mapped_address: None,
+                mapping_behavior: None,
+                filtering_behavior: None,
+                rfc5780_supported: false,
+                latency_ms: None,
+                error: Some(probe_error_detail(&error)),
+            },
+            Err(_) => StunProbeResult {
+                mapped_address: None,
+                mapping_behavior: None,
+                filtering_behavior: None,
+                rfc5780_supported: false,
+                latency_ms: None,
+                error: Some("STUN probe timeout".into()),
+            },
+        };
+        Ok((leaf_name, result))
+    }
+
     pub(super) async fn test_policy_udp_at_port(
         self: &Arc<Self>,
         name: &str,
