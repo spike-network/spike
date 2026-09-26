@@ -2264,47 +2264,18 @@ fn run_test_all_policies(
     args: TestAllPoliciesArgs,
     directories: &RuntimeDirectories,
 ) -> Result<ExitCode> {
-    let client = match args.client.into_client(&directories.runtime_dir) {
-        Ok(client) => client,
+    let response: serde_json::Value = match args
+        .client
+        .into_client(&directories.runtime_dir)
+        .and_then(|client| {
+            client.post_json_body(
+                "policies/test-all",
+                &serde_json::json!({ "url": args.target }),
+            )
+        }) {
+        Ok(response) => response,
         Err(error) => return Ok(report_control_error(error)),
     };
-    let inventory = match client.policies() {
-        Ok(inventory) => inventory,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    anyhow::ensure!(inventory.ok, "policy inventory is unavailable");
-    let mut results = Vec::with_capacity(inventory.policies.len());
-    for batch in inventory.policies.chunks(16) {
-        let names = batch.iter().map(|policy| &policy.name).collect::<Vec<_>>();
-        let response: serde_json::Value = match client.post_json_body(
-            "policies/test",
-            &serde_json::json!({ "policy_names": names, "url": args.target }),
-        ) {
-            Ok(response) => response,
-            Err(error) => return Ok(report_control_error(error)),
-        };
-        let batch_results = response
-            .get("results")
-            .and_then(serde_json::Value::as_array)
-            .context("policy test response is missing `results`")?;
-        anyhow::ensure!(
-            batch_results.len() == batch.len(),
-            "policy test response contains an unexpected number of results"
-        );
-        for (policy, result) in batch.iter().zip(batch_results) {
-            anyhow::ensure!(
-                result["policy"] == policy.name && result["ok"].as_bool().is_some(),
-                "policy test response does not match the requested inventory"
-            );
-        }
-        results.extend(batch_results.iter().cloned());
-    }
-    let ok = results.iter().all(|result| result["ok"] == true);
-    let response = serde_json::json!({
-        "ok": ok,
-        "revision": inventory.revision,
-        "results": results,
-    });
     print_policy_test_result(&response, args.json)
 }
 
