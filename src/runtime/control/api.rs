@@ -234,6 +234,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/summary", get(control_network_summary))
         .route("/profiles/diff", get(control_profile_diff))
         .route("/script-log", get(control_script_log))
+        .route("/logbook", get(control_logbook))
         .route("/benchmarks/encryption", post(control_encryption_benchmark))
         .route("/traffic-overview", get(control_traffic_overview))
         .route("/providers", get(control_providers))
@@ -833,6 +834,19 @@ async fn control_script_log(
         .and_then(|value| value.parse().ok())
         .unwrap_or(100);
     control_json(StatusCode::OK, state.plane.script_records(script, limit))
+}
+
+async fn control_logbook(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let script = query.get("script").map(String::as_str);
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
+    control_json(StatusCode::OK, state.plane.logbook_records(script, limit))
 }
 
 async fn control_encryption_benchmark(

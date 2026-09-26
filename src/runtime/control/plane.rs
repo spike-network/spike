@@ -3620,27 +3620,15 @@ impl ControlPlane {
         script: Option<&str>,
         limit: usize,
     ) -> crate::runtime::ControlEvents {
-        let limit = limit.clamp(1, 1_000);
-        let events = self.events.snapshot(0, limit, None);
-        let mut records = events
-            .events
-            .into_iter()
-            .filter(|event| event.kind == "script.log" || event.kind == "script.logbook")
-            .filter(|event| {
-                script.is_none_or(|name| {
-                    event
-                        .data
-                        .get("script")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| value.eq_ignore_ascii_case(name))
-                })
-            })
-            .collect::<Vec<_>>();
-        records.truncate(limit);
-        crate::runtime::ControlEvents {
-            events: records,
-            ..events
-        }
+        self.events.script_records(script, limit, false)
+    }
+
+    pub fn logbook_records(
+        &self,
+        script: Option<&str>,
+        limit: usize,
+    ) -> crate::runtime::ControlEvents {
+        self.events.script_records(script, limit, true)
     }
 
     pub fn encryption_benchmark(&self, iterations: u32) -> Value {

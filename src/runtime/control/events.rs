@@ -125,6 +125,46 @@ impl RuntimeEventLog {
         self.snapshot_filtered(after, limit, kind, None, None)
     }
 
+    pub(crate) fn script_records(
+        &self,
+        script: Option<&str>,
+        limit: usize,
+        logbook_only: bool,
+    ) -> ControlEvents {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut events = state
+            .recent_events
+            .iter()
+            .rev()
+            .filter(|event| {
+                (event.kind == "script.logbook" || (!logbook_only && event.kind == "script.log"))
+                    && script.is_none_or(|name| {
+                        event
+                            .data
+                            .get("script")
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| value.eq_ignore_ascii_case(name))
+                    })
+            })
+            .take(limit.clamp(1, 1_000))
+            .cloned()
+            .collect::<Vec<_>>();
+        events.reverse();
+        ControlEvents {
+            event_namespace: self.namespace.clone(),
+            schema_version: CONTROL_EVENT_SCHEMA_VERSION,
+            ok: true,
+            sequence: state.sequence,
+            oldest_sequence: state
+                .recent_events
+                .front()
+                .map_or(state.sequence, |event| event.sequence),
+            next_sequence: state.sequence,
+            truncated: false,
+            events,
+        }
+    }
+
     pub(crate) fn namespace(&self) -> &str {
         &self.namespace
     }
@@ -872,6 +912,35 @@ mod tests {
         assert_eq!(retained_logs.entries.len(), 64);
         assert_eq!(retained_logs.entries[0].message, "log-6");
         assert_eq!(retained_logs.entries[63].message, "log-69");
+    }
+
+    #[test]
+    fn script_records_filter_before_applying_limit() {
+        let log = RuntimeEventLog::new(64);
+        log.publish(
+            "script.logbook",
+            serde_json::json!({ "script": "Daily", "content": "first" }),
+        );
+        log.publish(
+            "script.log",
+            serde_json::json!({ "script": "Other", "content": "noise" }),
+        );
+        log.publish(
+            "script.logbook",
+            serde_json::json!({ "script": "Daily", "content": "second" }),
+        );
+        for value in 0..20 {
+            log.publish("provider.refresh-succeeded", value);
+        }
+
+        let records = log.script_records(Some("daily"), 1, false);
+        assert_eq!(records.events.len(), 1);
+        assert_eq!(records.events[0].data["content"], "second");
+
+        let logbook = log.script_records(None, 2, true);
+        assert_eq!(logbook.events.len(), 2);
+        assert_eq!(logbook.events[0].data["content"], "first");
+        assert_eq!(logbook.events[1].data["content"], "second");
     }
 
     #[test]

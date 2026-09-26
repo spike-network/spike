@@ -401,6 +401,8 @@ enum Commands {
     ProfileDiff(management_cli::QueryArgs),
     /// Read structured script log records
     ScriptLog(management_cli::ScriptLogArgs),
+    /// Read structured Logbook records
+    Logbook(management_cli::ScriptLogArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1875,6 +1877,7 @@ fn run() -> Result<ExitCode> {
             management_cli::run_profile_diff(query, &directories.runtime_dir)
         }
         Commands::ScriptLog(args) => management_cli::run_script_log(args, &directories.runtime_dir),
+        Commands::Logbook(args) => management_cli::run_logbook(args, &directories.runtime_dir),
     }
 }
 

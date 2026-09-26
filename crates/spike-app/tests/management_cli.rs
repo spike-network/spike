@@ -287,6 +287,35 @@ fn feature_summary_and_script_log_use_native_control_routes() {
 }
 
 #[test]
+fn logbook_filters_by_script_and_uses_native_control_route() {
+    let records = MockApi::start(vec![
+        r#"{"ok":true,"events":[{"kind":"script.logbook","data":{"script":"Daily","content":"complete"}}]}"#
+            .into(),
+    ]);
+    let output = run(&[
+        "logbook",
+        "--script",
+        "Daily",
+        "--limit",
+        "3",
+        "--url",
+        &records.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("script.logbook\tDaily\tcomplete"));
+    assert!(
+        records
+            .finish()
+            .remove(0)
+            .starts_with("GET /spike/logbook?limit=3&script=Daily HTTP/1.1")
+    );
+}
+
+#[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),

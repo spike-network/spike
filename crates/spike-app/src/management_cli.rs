@@ -500,13 +500,26 @@ pub(super) fn run_profile_diff(query: QueryArgs, runtime_dir: &Path) -> Result<E
 }
 
 pub(super) fn run_script_log(args: ScriptLogArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_script_records(args, runtime_dir, "script-log", "no script records")
+}
+
+pub(super) fn run_logbook(args: ScriptLogArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_script_records(args, runtime_dir, "logbook", "no Logbook records")
+}
+
+fn run_script_records(
+    args: ScriptLogArgs,
+    runtime_dir: &Path,
+    endpoint: &str,
+    empty_message: &str,
+) -> Result<ExitCode> {
     let script = args.script.clone();
     let limit = args.limit;
     run_value(
         args.query,
         runtime_dir,
         |client| {
-            let mut path = format!("script-log?limit={limit}");
+            let mut path = format!("{endpoint}?limit={limit}");
             if let Some(script) = script {
                 path.push_str("&script=");
                 path.push_str(&urlencoding_query(&script));
@@ -515,10 +528,10 @@ pub(super) fn run_script_log(args: ScriptLogArgs, runtime_dir: &Path) -> Result<
         },
         |value| {
             value["events"].as_array().map_or_else(
-                || "no script records".into(),
+                || empty_message.into(),
                 |events| {
                     if events.is_empty() {
-                        "no script records".into()
+                        empty_message.into()
                     } else {
                         events
                             .iter()
