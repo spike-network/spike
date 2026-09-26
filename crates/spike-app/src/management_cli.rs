@@ -392,6 +392,79 @@ pub(super) struct ProxyRuntimeStatusArgs {
     query: QueryArgs,
 }
 
+#[derive(Subcommand, Debug)]
+pub(super) enum DeviceCmd {
+    /// List configured device names and their source
+    List(QueryArgs),
+    /// Inspect one known device by MAC address
+    Show {
+        mac: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Set a device name override
+    Set {
+        mac: String,
+        name: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Clear a device name override
+    Clear {
+        mac: String,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+}
+
+pub(super) fn run_device(command: DeviceCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    let (query, mac, operation) = match command {
+        DeviceCmd::List(query) => (query, None, None),
+        DeviceCmd::Show { mac, query } => (query, Some(mac), None),
+        DeviceCmd::Set { mac, name, query } => (query, Some(mac), Some(Some(name))),
+        DeviceCmd::Clear { mac, query } => (query, Some(mac), Some(None)),
+    };
+    let client = match query.client.into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let inspect = mac.is_some() && operation.is_none();
+    let devices = match (&mac, operation) {
+        (Some(mac), Some(Some(name))) => client.set_device(mac, &name),
+        (Some(mac), Some(None)) => client.clear_device(mac),
+        _ => client.devices(),
+    };
+    let devices = match devices {
+        Ok(devices) => devices,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    if let Some(mac) = mac.filter(|_| inspect) {
+        let Some(device) = devices
+            .devices
+            .iter()
+            .find(|device| device.mac_address.eq_ignore_ascii_case(&mac))
+        else {
+            eprintln!("device not found: {mac}");
+            return Ok(ExitCode::FAILURE);
+        };
+        if query.json {
+            println!("{}", serde_json::to_string_pretty(device)?);
+        } else {
+            println!("{}\t{}\t{}", device.mac_address, device.name, device.source);
+        }
+    } else if query.json {
+        println!("{}", serde_json::to_string_pretty(&devices)?);
+    } else if devices.devices.is_empty() {
+        println!("no known devices");
+    } else {
+        println!("mac\tname\tsource");
+        for device in devices.devices {
+            println!("{}\t{}\t{}", device.mac_address, device.name, device.source);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn run_proxy_runtime_status(
     args: ProxyRuntimeStatusArgs,
     runtime_dir: &Path,

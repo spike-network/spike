@@ -411,6 +411,55 @@ fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
 }
 
 #[test]
+fn device_commands_use_validated_inventory_and_override_routes() {
+    let response = r#"{"schema_version":1,"ok":true,"revision":4,"devices":[{"mac_address":"AA:BB:CC:DD:EE:FF","name":"Laptop","source":"override"}]}"#;
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["device", "list", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("AA:BB:CC:DD:EE:FF\tLaptop\toverride")
+    );
+    assert!(api.finish()[0].starts_with("GET /spike/devices HTTP/1.1"));
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&[
+        "device",
+        "show",
+        "aa:bb:cc:dd:ee:ff",
+        "--raw",
+        "--url",
+        &api.url,
+    ]);
+    assert!(output.status.success());
+    let device: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(device["name"], "Laptop");
+    api.finish();
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&[
+        "device",
+        "set",
+        "aa:bb:cc:dd:ee:ff",
+        "Laptop",
+        "--url",
+        &api.url,
+    ]);
+    assert!(output.status.success());
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("PUT /spike/devices/AA:BB:CC:DD:EE:FF HTTP/1.1"));
+    assert!(request.contains(r#""name":"Laptop""#));
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["device", "clear", "aa:bb:cc:dd:ee:ff", "--url", &api.url]);
+    assert!(output.status.success());
+    assert!(api.finish()[0].starts_with("DELETE /spike/devices/AA:BB:CC:DD:EE:FF HTTP/1.1"));
+}
+
+#[test]
 fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),

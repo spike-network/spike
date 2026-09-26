@@ -405,6 +405,11 @@ enum Commands {
     Logbook(management_cli::ScriptLogArgs),
     /// Inspect WireGuard and Tailscale protocol runtime state
     ProxyRuntimeStatus(management_cli::ProxyRuntimeStatusArgs),
+    /// Inspect or name known gateway devices
+    Device {
+        #[command(subcommand)]
+        command: management_cli::DeviceCmd,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1939,6 +1944,9 @@ fn run() -> Result<ExitCode> {
         Commands::Logbook(args) => management_cli::run_logbook(args, &directories.runtime_dir),
         Commands::ProxyRuntimeStatus(args) => {
             management_cli::run_proxy_runtime_status(args, &directories.runtime_dir)
+        }
+        Commands::Device { command } => {
+            management_cli::run_device(command, &directories.runtime_dir)
         }
     }
 }
