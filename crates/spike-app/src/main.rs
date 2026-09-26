@@ -25,6 +25,7 @@ use spike_core::runtime::{
     run_with_dashboard_assets as runtime_run,
 };
 use std::fmt;
+use std::io::IsTerminal;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,7 +33,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 mod embedded;
+mod interactive_cli;
 mod management_cli;
+
+use interactive_cli::run_interactive;
 
 const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
@@ -1392,7 +1396,11 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+    run_cli(Cli::parse(), true)
+}
+
+fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
+    let directory_args = cli.directories.clone();
     let directories = cli.directories.resolve()?;
     let command = match (cli.check, cli.command) {
         (Some(file), None) => Commands::Check {
@@ -1413,6 +1421,9 @@ fn run() -> Result<ExitCode> {
         },
         (None, Some(command)) => command,
         (Some(_), Some(_)) => anyhow::bail!("--check cannot be combined with a command"),
+        (None, None) if allow_interactive && std::io::stdin().is_terminal() => {
+            return run_interactive(directory_args);
+        }
         (None, None) => {
             Cli::command().print_help()?;
             println!();
