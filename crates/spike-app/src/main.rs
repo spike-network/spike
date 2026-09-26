@@ -363,6 +363,11 @@ enum Commands {
     TestPolicyUdp(TestPolicyUdpArgs),
     /// Determine the public IP address used by one policy
     TestPolicyExternalIp(TestPolicyExternalIpArgs),
+    /// Run active network diagnostics through the current routing rules
+    Test {
+        #[command(subcommand)]
+        command: NetworkTestCmd,
+    },
     /// Measure HTTP latency through every configured leaf policy
     TestAllPolicies(TestAllPoliciesArgs),
     /// Probe every member of one policy group
@@ -1311,6 +1316,23 @@ struct TestPolicyExternalIpArgs {
     json: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum NetworkTestCmd {
+    /// Determine the public IP address selected by current routing rules
+    ExternalIp(NetworkExternalIpArgs),
+}
+
+#[derive(Args, Debug)]
+struct NetworkExternalIpArgs {
+    /// Override the default IP echo endpoint
+    #[arg(long, value_name = "URL")]
+    target: Option<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
 #[derive(Args, Debug)]
 struct TestAllPoliciesArgs {
     /// Override the configured proxy-test URL
@@ -2144,6 +2166,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::TestPolicy(args) => run_test_policy(args, &directories),
         Commands::TestPolicyUdp(args) => run_test_policy_udp(args, &directories),
         Commands::TestPolicyExternalIp(args) => run_test_policy_external_ip(args, &directories),
+        Commands::Test { command } => run_network_test(command, &directories),
         Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
         Commands::TestGroup {
             group,
@@ -2357,14 +2380,46 @@ fn run_test_policy_external_ip(
         Ok(response) => response,
         Err(error) => return Ok(report_control_error(error)),
     };
+    print_external_ip_result(&response, args.json)
+}
+
+fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
+    match command {
+        NetworkTestCmd::ExternalIp(args) => {
+            let response: serde_json::Value = match args
+                .client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| {
+                    client.post_json_body(
+                        "network/test-external-ip",
+                        &serde_json::json!({ "url": args.target }),
+                    )
+                }) {
+                Ok(response) => response,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            print_external_ip_result(&response, args.json)
+        }
+    }
+}
+
+fn print_external_ip_result(response: &serde_json::Value, json: bool) -> Result<ExitCode> {
     let ok = response
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .context("external IP test response is missing `ok`")?;
-    if args.json {
+    if json {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
-        println!("policy: {}", args.policy);
+        if let Some(policy) = response.get("policy").and_then(serde_json::Value::as_str) {
+            println!("policy: {policy}");
+        }
+        if let Some(rule) = response
+            .get("matched_rule")
+            .and_then(serde_json::Value::as_str)
+        {
+            println!("matched_rule: {rule}");
+        }
         println!("ok: {ok}");
         if let Some(ip) = response.get("ip").and_then(serde_json::Value::as_str) {
             println!("ip: {ip}");

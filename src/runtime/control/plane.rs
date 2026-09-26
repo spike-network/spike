@@ -1103,6 +1103,7 @@ impl ControlPlane {
             ("POST", "/policies/test-external-ip") => {
                 self.test_policy_external_ip_http_api(&body).await
             }
+            ("POST", "/network/test-external-ip") => self.test_external_ip_http_api(&body).await,
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3101,6 +3102,71 @@ impl ControlPlane {
                 "ok": result.ip.is_some(),
                 "revision": snap.revision,
                 "policy": policy,
+                "target": url,
+                "ip": result.ip,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
+    pub(crate) async fn test_external_ip_http_api(&self, body: &Value) -> Result<Value> {
+        const DEFAULT_URL: &str = "https://api64.ipify.org";
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_URL);
+        if url.len() > 4096 {
+            return Ok(control_error_value("target URL is too long"));
+        }
+        if let Err(error) = crate::runtime::group::validate_probe_url(url) {
+            return Ok(control_error_value(format!("{error:#}")));
+        }
+        let parsed = reqwest::Url::parse(url)?;
+        let host = parsed.host_str().context("target URL has no host")?;
+        let port = parsed
+            .port_or_known_default()
+            .context("target URL has no port")?;
+        let snap = self.state.load_full();
+        let mut meta = crate::runtime::router::RequestMeta {
+            host: host.to_string(),
+            port,
+            protocol: Some(
+                if parsed.scheme() == "https" {
+                    "HTTPS"
+                } else {
+                    "HTTP"
+                }
+                .into(),
+            ),
+            url: Some(url.to_string()),
+            user_agent: Some(crate::runtime::group::HTTP_PROBE_USER_AGENT.into()),
+            ..Default::default()
+        };
+        let detail = snap
+            .router
+            .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
+            .await;
+        let matched_rule = if let Some(id) = detail.temporary_rule_id {
+            format!("{}#{id}", detail.rule_type)
+        } else {
+            detail.rule_index.map_or_else(
+                || "DEFAULT".into(),
+                |index| format!("{}#{index}", detail.rule_type),
+            )
+        };
+        let policy = detail.policy;
+        match snap
+            .engine
+            .test_policy_external_ip(&policy, url, Arc::clone(&snap.dns))
+            .await
+        {
+            Ok(result) => Ok(serde_json::json!({
+                "ok": result.ip.is_some(),
+                "revision": snap.revision,
+                "policy": policy,
+                "matched_rule": matched_rule,
                 "target": url,
                 "ip": result.ip,
                 "latency_ms": result.latency_ms,

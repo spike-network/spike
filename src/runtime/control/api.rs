@@ -191,6 +191,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             "/policies/test-external-ip",
             post(control_policies_test_external_ip),
         )
+        .route(
+            "/network/test-external-ip",
+            post(control_network_test_external_ip),
+        )
         .route("/policies/test-all", post(control_policies_test_all))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
@@ -336,6 +340,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(
                 &format!("{prefix}/policies/test-external-ip"),
                 post(control_policies_test_external_ip),
+            )
+            .route(
+                &format!("{prefix}/network/test-external-ip"),
+                post(control_network_test_external_ip),
             )
             .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
             .route(
@@ -1122,6 +1130,26 @@ async fn control_policies_test_external_ip(
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid external IP test JSON"),
     };
     match state.plane.test_policy_external_ip_http_api(&request).await {
+        Ok(value) => {
+            if value.get("revision").is_none() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_network_test_external_ip(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid external IP test JSON"),
+    };
+    match state.plane.test_external_ip_http_api(&request).await {
         Ok(value) => {
             if value.get("revision").is_none() {
                 control_json(StatusCode::BAD_REQUEST, value)

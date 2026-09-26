@@ -1065,6 +1065,24 @@ fn external_ip_policy_test_uses_dedicated_control_endpoint() {
 }
 
 #[test]
+fn routed_external_ip_test_uses_current_rule_selection_endpoint() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"policy":"Proxy","matched_rule":"DOMAIN#2","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":57,"error":null}"#
+            .into(),
+    ]);
+    let output = run(&["test", "external-ip", "--url", &api.url]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("policy: Proxy"));
+    assert!(text.contains("matched_rule: DOMAIN#2"));
+    assert!(text.contains("ip: 203.0.113.42"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/network/test-external-ip HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["url"].is_null());
+}
+
+#[test]
 fn surge_style_test_group_uses_existing_group_probe() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","results":[{"member":"Node","ok":true,"latency_ms":42,"error":null}]}"#.into(),
