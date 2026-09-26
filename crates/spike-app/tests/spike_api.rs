@@ -718,10 +718,10 @@ fn module_update_tasks_do_not_apply_to_a_replaced_profile() {
 }
 
 #[test]
-fn v4_router_test_route_returns_a_bounded_result() {
+fn network_diagnostic_routes_return_structured_results() {
     let runtime = RunningSpike::start();
     let client = Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
     let response = response_json(
@@ -742,6 +742,19 @@ fn v4_router_test_route_returns_a_bounded_result() {
     } else {
         assert!(response["error"].as_str().is_some());
     }
+    let udp = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/policies/test-all-udp", runtime.base_url),
+            serde_json::json!({}),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(udp["revision"].as_u64().is_some());
+    assert!(udp["ok"].as_bool().is_some());
+    assert!(udp["results"].as_array().is_some());
 }
 
 #[test]

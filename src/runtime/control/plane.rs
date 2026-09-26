@@ -1100,6 +1100,7 @@ impl ControlPlane {
             }
             ("POST", "/policies/test") => self.test_policies_http_api(&body).await,
             ("POST", "/policies/test-udp") => self.test_policy_udp_http_api(&body).await,
+            ("POST", "/policies/test-all-udp") => self.test_all_policies_udp_http_api().await,
             ("POST", "/policies/test-nat-type") => self.test_policy_nat_type_http_api(&body).await,
             ("POST", "/policies/test-external-ip") => {
                 self.test_policy_external_ip_http_api(&body).await
@@ -3088,6 +3089,49 @@ impl ControlPlane {
             })),
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
+    }
+
+    pub(crate) async fn test_all_policies_udp_http_api(&self) -> Result<Value> {
+        const MAX_CONCURRENT_UDP_TESTS: usize = 10;
+        let snap = self.state.load_full();
+        let names = snap
+            .engine
+            .table()
+            .leaves
+            .iter()
+            .filter(|(_, leaf)| leaf.outbound.udp_capable())
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let mut results = stream::iter(names)
+            .map(|name| {
+                let engine = Arc::clone(&snap.engine);
+                let dns = Arc::clone(&snap.dns);
+                async move {
+                    match engine.test_policy_udp(&name, Some(dns)).await {
+                        Ok((underlying, result)) => serde_json::json!({
+                            "policy": name,
+                            "underlying": underlying,
+                            "ok": result.ok,
+                            "latency_ms": result.latency_ms,
+                            "error": result.error,
+                        }),
+                        Err(error) => serde_json::json!({
+                            "policy": name,
+                            "ok": false,
+                            "error": format!("{error:#}"),
+                        }),
+                    }
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_UDP_TESTS)
+            .collect::<Vec<_>>()
+            .await;
+        results.sort_by(|left, right| left["policy"].as_str().cmp(&right["policy"].as_str()));
+        Ok(serde_json::json!({
+            "ok": results.iter().all(|result| result["ok"] == true),
+            "revision": snap.revision,
+            "results": results,
+        }))
     }
 
     pub(crate) async fn test_policy_nat_type_http_api(&self, body: &Value) -> Result<Value> {

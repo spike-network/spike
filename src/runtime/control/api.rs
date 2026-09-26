@@ -188,6 +188,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/policies/test", post(control_policies_test))
         .route("/policies/test-udp", post(control_policies_test_udp))
         .route(
+            "/policies/test-all-udp",
+            post(control_policies_test_all_udp),
+        )
+        .route(
             "/policies/test-nat-type",
             post(control_policies_test_nat_type),
         )
@@ -353,6 +357,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(
                 &format!("{prefix}/policies/test-udp"),
                 post(control_policies_test_udp),
+            )
+            .route(
+                &format!("{prefix}/policies/test-all-udp"),
+                post(control_policies_test_all_udp),
             )
             .route(
                 &format!("{prefix}/policies/test-nat-type"),
@@ -1154,6 +1162,13 @@ async fn control_policies_test_udp(State(state): State<ControlApiState>, body: B
                 control_json(StatusCode::OK, value)
             }
         }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_policies_test_all_udp(State(state): State<ControlApiState>) -> Response {
+    match state.plane.test_all_policies_udp_http_api().await {
+        Ok(value) => control_json(StatusCode::OK, value),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
