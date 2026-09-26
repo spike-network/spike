@@ -357,6 +357,17 @@ enum Commands {
     },
     /// Run a bounded download or upload test through one policy
     TestPolicyBandwidth(TestPolicyBandwidthArgs),
+    /// Measure HTTP latency through one policy
+    TestPolicy(TestPolicyArgs),
+    /// Probe every member of one policy group
+    TestGroup {
+        #[arg(value_name = "GROUP")]
+        group: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
     /// Inspect, validate, or switch profiles in the running instance
     Profile {
         #[command(subcommand)]
@@ -1261,6 +1272,19 @@ struct TestPolicyBandwidthArgs {
     json: bool,
 }
 
+#[derive(Args, Debug)]
+struct TestPolicyArgs {
+    #[arg(value_name = "POLICY")]
+    policy: String,
+    /// Override the configured proxy-test URL
+    #[arg(long, value_name = "URL")]
+    target: Option<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum ThroughputCmd {
     /// Start a bounded download test
@@ -2073,6 +2097,20 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
         Commands::TestPolicyBandwidth(args) => run_test_policy_bandwidth(args, &directories),
+        Commands::TestPolicy(args) => run_test_policy(args, &directories),
+        Commands::TestGroup {
+            group,
+            client,
+            json,
+        } => run_group_command(
+            GroupCmd::Test {
+                group,
+                member: None,
+                client,
+                json,
+            },
+            &directories,
+        ),
         Commands::Profile { command } => {
             management_cli::run_profile(command, &directories.runtime_dir)
         }
@@ -2176,6 +2214,56 @@ fn run_policy_command(command: PolicyCmd, directories: &RuntimeDirectories) -> R
             Err(error) => Ok(report_control_error(error)),
         },
     }
+}
+
+fn run_test_policy(args: TestPolicyArgs, directories: &RuntimeDirectories) -> Result<ExitCode> {
+    let TestPolicyArgs {
+        policy,
+        target,
+        client,
+        json,
+    } = args;
+    let response: serde_json::Value =
+        match client
+            .into_client(&directories.runtime_dir)
+            .and_then(|client| {
+                client.post_json_body(
+                    "policies/test",
+                    &serde_json::json!({ "policy_names": [policy], "url": target }),
+                )
+            }) {
+            Ok(response) => response,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+    let ok = response
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .context("policy test response is missing `ok`")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&response)?);
+    } else {
+        let results = response
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .context("policy test response is missing `results`")?;
+        for result in results {
+            let name = result["policy"].as_str().unwrap_or("-");
+            if result["ok"] == true {
+                println!("{}: {} ms", name, result["latency_ms"]);
+            } else {
+                println!(
+                    "{}: failed ({})",
+                    name,
+                    result["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+        }
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }
 
 fn run_outbound_command(

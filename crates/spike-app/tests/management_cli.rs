@@ -936,6 +936,57 @@ fn surge_style_kill_and_flush_dns_use_native_control_routes() {
 }
 
 #[test]
+fn surge_style_policy_test_uses_configured_url_and_reports_probe_failure() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"results":[{"policy":"Proxy","ok":true,"latency_ms":42,"error":null}]}"#
+            .into(),
+    ]);
+    let output = run(&["test-policy", "Proxy", "--url", &api.url]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Proxy: 42 ms"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/policies/test HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["policy_names"], serde_json::json!(["Proxy"]));
+    assert!(body["url"].is_null());
+
+    let api = MockApi::start(vec![
+        r#"{"ok":false,"results":[{"policy":"Proxy","ok":false,"latency_ms":null,"error":"timeout"}]}"#.into(),
+    ]);
+    let output = run(&[
+        "test-policy",
+        "Proxy",
+        "--target",
+        "http://127.0.0.1:9/",
+        "--url",
+        &api.url,
+        "--raw",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["results"][0]["error"], "timeout");
+    let request = api.finish().remove(0);
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["url"], "http://127.0.0.1:9/");
+}
+
+#[test]
+fn surge_style_test_group_uses_existing_group_probe() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","results":[{"member":"Node","ok":true,"latency_ms":42,"error":null}]}"#.into(),
+    ]);
+    let output = run(&["test-group", "Proxy", "--url", &api.url, "--raw"]);
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["results"][0]["latency_ms"], 42);
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/groups/test HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["group"], "Proxy");
+    assert!(body["member"].is_null());
+}
+
+#[test]
 fn task_queries_check_runtime_namespace_and_report_failures() {
     let module = MockApi::start(vec![
         r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),
