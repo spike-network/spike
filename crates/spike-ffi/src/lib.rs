@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LogFormat, OutboundMode,
-    RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig, run_embedded,
+    LinuxRouteConfig, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -35,6 +36,10 @@ struct EmbeddedConfig {
     dashboard_api_port: Option<u16>,
     dashboard_api_token: Option<String>,
     packet_tunnel_socket: Option<PathBuf>,
+    #[serde(default)]
+    tun: bool,
+    #[serde(default)]
+    tun_auto_route: bool,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
@@ -64,6 +69,9 @@ impl EmbeddedConfig {
             runtime_dir: self.runtime_dir,
         })?;
         let packet_tunnel_enabled = self.packet_tunnel_socket.is_some();
+        if self.tun_auto_route && !self.tun && !packet_tunnel_enabled {
+            anyhow::bail!("traditional TUN routes require tun capture");
+        }
         Ok(RunOptions {
             profile: self.profile_path,
             listen: Some(self.listen),
@@ -87,9 +95,9 @@ impl EmbeddedConfig {
             log_format: LogFormat::Text,
             directories,
             proxy_auth: None,
-            tun: packet_tunnel_enabled.then(TunDeviceConfig::default),
+            tun: (packet_tunnel_enabled || self.tun).then(TunDeviceConfig::default),
             packet_tunnel_socket: self.packet_tunnel_socket,
-            routes: None,
+            routes: self.tun_auto_route.then(LinuxRouteConfig::default),
             tproxy: None,
             gateway: GatewayConfig::default(),
             limits: RuntimeLimits::default(),
