@@ -1142,6 +1142,27 @@ pub(super) fn run_script(command: ScriptCmd, runtime_dir: &Path) -> Result<ExitC
     }
 }
 
+pub(super) fn run_set_log_level(
+    level: &str,
+    client: ControlClientArgs,
+    json_output: bool,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
+    match client.into_client(runtime_dir).and_then(|client| {
+        client.post_json_body::<Value, _>("logs/level", &json!({"level": level}))
+    }) {
+        Ok(value) => {
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("log level: {}", value["level"].as_str().unwrap_or(level));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => Ok(report_control_error(error)),
+    }
+}
+
 pub(super) fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         LogCmd::List { limit, query } => {

@@ -363,6 +363,15 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::LogCmd,
     },
+    /// Change the running instance's log level
+    SetLogLevel {
+        #[arg(value_enum)]
+        level: LogLevelArg,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow live runtime measurements
     Watch {
         #[command(subcommand)]
@@ -1839,6 +1848,21 @@ fn run() -> Result<ExitCode> {
             management_cli::run_script(command, &directories.runtime_dir)
         }
         Commands::Log { command } => management_cli::run_log(command, &directories.runtime_dir),
+        Commands::SetLogLevel {
+            level,
+            client,
+            json,
+        } => management_cli::run_set_log_level(
+            match level {
+                LogLevelArg::Verbose => "verbose",
+                LogLevelArg::Info => "info",
+                LogLevelArg::Notify => "notify",
+                LogLevelArg::Warning => "warning",
+            },
+            client,
+            json,
+            &directories.runtime_dir,
+        ),
         Commands::Watch { command } => management_cli::run_watch(command, &directories.runtime_dir),
         Commands::Geoip(args) => management_cli::run_geoip(args, &directories.runtime_dir),
         Commands::Http { command } => management_cli::run_http(command, &directories.runtime_dir),

@@ -330,6 +330,36 @@ fn rule_matching_benchmark_defaults_to_random_hosts() {
 }
 
 #[test]
+fn set_log_level_uses_native_control_route() {
+    let api = MockApi::start(vec![r#"{"ok":true,"level":"debug"}"#.into()]);
+    let output = run(&[
+        "set-log-level",
+        "verbose",
+        "--url",
+        &api.url,
+        "--bearer",
+        "secret",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "log level: debug"
+    );
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/logs/level HTTP/1.1"));
+    assert!(
+        request.contains("authorization: Bearer secret")
+            || request.contains("Authorization: Bearer secret")
+    );
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["level"], "verbose");
+}
+
+#[test]
 fn resource_update_can_return_a_valid_running_task_without_waiting() {
     let api = MockApi::start(vec![
         r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"running","provider_id":"source-a","started_at_unix_ms":1}"#.into(),

@@ -225,6 +225,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/reload/preview", post(control_reload_preview))
         .route("/select", post(control_select).delete(control_clear_select))
         .route("/logs", get(control_logs))
+        .route("/logs/level", post(surge_log_level))
         .route("/logs/stream", get(control_log_stream))
         .route("/metrics", get(control_metrics_prometheus))
         .route("/metrics.json", get(control_metrics_json))
