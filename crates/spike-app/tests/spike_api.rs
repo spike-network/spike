@@ -1021,7 +1021,7 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         result["rejected"]
             .as_str()
             .unwrap()
-            .contains("cannot be toggled")
+            .contains("controlled by the macOS application")
     );
 
     let bad = post_json(
