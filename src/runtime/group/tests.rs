@@ -2412,6 +2412,39 @@ async fn explicit_policy_tests_run_concurrently_and_preserve_order() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn test_all_policies_probes_more_than_one_named_batch() {
+    let mut profile = String::from("[Proxy]\n");
+    for index in 0..17 {
+        profile.push_str(&format!("P{index} = http, 127.0.0.1, 9\n"));
+    }
+    let engine = engine_from_profile(&profile);
+    let names = (0..17).map(|index| format!("P{index}")).collect::<Vec<_>>();
+    assert!(
+        engine
+            .test_policies(&names, "http://127.0.0.1:9/", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("at most 16")
+    );
+
+    let results = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.test_all_policies("http://127.0.0.1:9/", None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(results.len(), engine.table().leaves.len());
+    assert!(
+        names
+            .iter()
+            .all(|name| results.iter().any(|result| result.member == *name))
+    );
+    assert!(results.iter().all(|result| !result.ok));
+}
+
 #[test]
 fn smart_order_deduplicates_priority_and_sticky_members() {
     let engine = engine_from_profile(

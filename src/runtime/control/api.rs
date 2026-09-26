@@ -186,6 +186,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/policies", get(control_policies))
         .route("/policies/test", post(control_policies_test))
+        .route("/policies/test-all", post(control_policies_test_all))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
         .route("/connections", get(control_connections))
@@ -1058,6 +1059,23 @@ async fn control_policies_test(State(state): State<ControlApiState>, body: Bytes
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid policy test JSON"),
     };
     match state.plane.test_policies_http_api(&request).await {
+        Ok(value) => {
+            if value.get("error").and_then(Value::as_str).is_some() {
+                control_json(StatusCode::BAD_REQUEST, value)
+            } else {
+                control_json(StatusCode::OK, value)
+            }
+        }
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_policies_test_all(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid policy test JSON"),
+    };
+    match state.plane.test_all_policies_http_api(&request).await {
         Ok(value) => {
             if value.get("error").and_then(Value::as_str).is_some() {
                 control_json(StatusCode::BAD_REQUEST, value)

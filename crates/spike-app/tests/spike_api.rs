@@ -227,6 +227,22 @@ fn policy_test_uses_profile_url_when_omitted() {
             .unwrap()
             .contains("unknown policy")
     );
+
+    let all = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/policies/test-all", runtime.base_url),
+            serde_json::json!({ "url": "http://127.0.0.1:9/" }),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(all["revision"].as_u64().is_some());
+    let tested = all["results"].as_array().unwrap();
+    assert!(tested.iter().any(|result| result["policy"] == "A"));
+    assert!(tested.iter().any(|result| result["policy"] == "B"));
+    assert!(tested.iter().all(|result| result["ok"] == false));
 }
 
 #[test]

@@ -3054,6 +3054,31 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) async fn test_all_policies_http_api(&self, body: &Value) -> Result<Value> {
+        let snap = self.state.load_full();
+        let url = body
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(&snap.engine.table().proxy_test_url);
+        match snap
+            .engine
+            .test_all_policies(url, Some(Arc::clone(&snap.dns)))
+            .await
+        {
+            Ok(results) => Ok(serde_json::json!({
+                "ok": results.iter().all(|result| result.ok),
+                "revision": snap.revision,
+                "results": results.into_iter().map(|result| serde_json::json!({
+                    "policy": result.member,
+                    "ok": result.ok,
+                    "latency_ms": result.latency_ms,
+                    "error": result.error,
+                })).collect::<Vec<_>>(),
+            })),
+            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+        }
+    }
+
     pub async fn test_policies(
         &self,
         names: &[String],

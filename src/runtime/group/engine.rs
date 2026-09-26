@@ -2013,11 +2013,37 @@ impl PolicyEngine {
         url: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<Vec<GroupProbeResult>> {
-        ensure!(!names.is_empty(), "policy_names is required");
         ensure!(
             names.len() <= 16,
             "at most 16 policies can be tested at once"
         );
+        self.probe_policies(names, url, resolver).await
+    }
+
+    pub(crate) async fn test_all_policies(
+        self: &Arc<Self>,
+        url: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<Vec<GroupProbeResult>> {
+        let mut names = self.table.leaves.keys().cloned().collect::<Vec<_>>();
+        names.sort_by(|left, right| {
+            left.to_ascii_lowercase()
+                .cmp(&right.to_ascii_lowercase())
+                .then_with(|| left.cmp(right))
+        });
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.probe_policies(&names, url, resolver).await
+    }
+
+    async fn probe_policies(
+        self: &Arc<Self>,
+        names: &[String],
+        url: &str,
+        resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<Vec<GroupProbeResult>> {
+        ensure!(!names.is_empty(), "policy_names is required");
         parse_http_url_ex(url).context("url must be an absolute http or https URL")?;
         let mut unique = HashSet::new();
         for name in names {
@@ -2080,7 +2106,7 @@ impl PolicyEngine {
                     (index, result)
                 }
             })
-            .buffer_unordered(names.len())
+            .buffer_unordered(names.len().min(16))
             .collect::<Vec<_>>()
             .await;
         results.sort_unstable_by_key(|(index, _)| *index);
