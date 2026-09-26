@@ -1055,6 +1055,7 @@ impl<T> Drop for PoolLockProbe<T> {
         let locked = crate::runtime::outbound::snell::v6::reuse::pool_is_locked();
         self.reentered_while_locked
             .fetch_or(locked, std::sync::atomic::Ordering::AcqRel);
-        self.drops.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.drops
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }

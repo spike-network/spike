@@ -73,7 +73,10 @@ pub(super) fn in_isolated_process(module: &str, name: &str) -> bool {
         .join()
         .expect("join child output reader")
         .expect("read child output");
-    assert!(status.success(), "isolated test {test_name} failed\n{output}");
+    assert!(
+        status.success(),
+        "isolated test {test_name} failed\n{output}"
+    );
     assert!(
         output
             .lines()
