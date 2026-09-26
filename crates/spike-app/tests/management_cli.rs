@@ -241,6 +241,48 @@ fn remote_endpoint_without_password_fails_in_noninteractive_session() {
 }
 
 #[test]
+fn environment_aggregates_live_routing_groups_and_features() {
+    let responses = [
+        r#"{"schema_version":1,"ok":true,"revision":7,"profile":"Default.conf","loaded_at_unix":1,"groups":1,"leaves":1,"rules":1,"geoip_loaded":false,"dns_servers":[]}"#,
+        r#"{"schema_version":1,"ok":true,"mode":"rule","global_policy":"Proxy"}"#,
+        r#"{"schema_version":1,"ok":true,"revision":7,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node"}]}"#,
+        r#"{"schema_version":1,"ok":true,"features":[{"name":"rewrite","label":"Rewrite","enabled":true,"mutable":true,"available":true}]}"#,
+    ];
+    let api = MockApi::start(responses.iter().map(ToString::to_string).collect());
+    let output = run(&["environment", "--url", &api.url, "--raw"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let environment: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(environment["profile"], "Default.conf");
+    assert_eq!(environment["profile_revision"], 7);
+    assert_eq!(environment["outbound"]["mode"], "rule");
+    assert_eq!(environment["group_revision"], 7);
+    assert_eq!(environment["group_selection"]["Proxy"], "Node");
+    assert_eq!(environment["features"]["rewrite"], true);
+    let requests = api.finish();
+    for (request, path) in requests.iter().zip([
+        "/spike/status",
+        "/spike/outbound",
+        "/spike/groups",
+        "/spike/features",
+    ]) {
+        assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
+    }
+
+    let api = MockApi::start(responses.iter().map(ToString::to_string).collect());
+    let output = run(&["environment", "--url", &api.url]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("mode: rule"), "{text}");
+    assert!(text.contains("group Proxy: Node"), "{text}");
+    assert!(text.contains("feature rewrite: on"), "{text}");
+    api.finish();
+}
+
+#[test]
 fn profile_switch_and_script_run_use_authenticated_control_requests() {
     let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
     let output = run(&[

@@ -4,11 +4,12 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
-    ControlApiInfo, ControlHttpProbeRequest, ControlLogs, ControlModuleUpdateRequest,
-    ControlModuleUpdateStatus, ControlModuleUpdateTask, ControlModuleUpdateTasks,
-    ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus,
+    ControlApiInfo, ControlFeatures, ControlHttpProbeRequest, ControlLogs,
+    ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
+    ControlModuleUpdateTasks, ControlProviderRefreshRequest, ControlProviderRefreshTaskStatus,
     ControlRuleMatchingBenchmarkRequest, ControlStatus, ControlTrafficOverview,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
@@ -626,6 +627,70 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
             )
         }
     }
+}
+
+pub(super) fn run_environment(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_value(
+        query,
+        runtime_dir,
+        |client| {
+            let status = client.status()?;
+            let outbound = client.outbound()?;
+            let groups = client.groups()?;
+            let features: ControlFeatures = client.get_json("features")?;
+            let group_selection = groups
+                .groups
+                .into_iter()
+                .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
+                .collect::<BTreeMap<_, _>>();
+            let features = features
+                .features
+                .into_iter()
+                .map(|feature| (feature.name, feature.enabled))
+                .collect::<BTreeMap<_, _>>();
+            Ok(json!({
+                "schema_version": 1,
+                "profile": status.profile,
+                "profile_revision": status.revision,
+                "outbound": outbound,
+                "group_revision": groups.revision,
+                "group_selection": group_selection,
+                "features": features,
+            }))
+        },
+        |value| {
+            let mut lines = vec![format!(
+                "profile: {}",
+                value["profile"].as_str().unwrap_or("?")
+            )];
+            let outbound = &value["outbound"];
+            lines.push(format!(
+                "mode: {}",
+                outbound["mode"].as_str().unwrap_or("?")
+            ));
+            if let Some(policy) = outbound["global_policy"].as_str() {
+                lines.push(format!("global policy: {policy}"));
+            }
+            if let Some(groups) = value["group_selection"].as_object() {
+                lines.extend(groups.iter().map(|(name, selected)| {
+                    format!("group {name}: {}", selected.as_str().unwrap_or("?"))
+                }));
+            }
+            if let Some(features) = value["features"].as_object() {
+                lines.extend(features.iter().map(|(name, enabled)| {
+                    format!(
+                        "feature {name}: {}",
+                        if enabled.as_bool().unwrap_or(false) {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )
+                }));
+            }
+            lines.join("\n")
+        },
+    )
 }
 
 pub(super) fn run_summary(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
