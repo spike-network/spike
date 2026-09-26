@@ -1110,6 +1110,7 @@ impl ControlPlane {
             ("POST", "/network/test-encrypted-dns") => {
                 self.test_encrypted_dns_upstreams_http_api().await
             }
+            ("POST", "/network/test-v4-router") => Ok(self.test_v4_router_http_api().await),
             ("GET", "/policy_groups") => {
                 let groups = self.list_groups().await;
                 let policy_groups = groups
@@ -3446,6 +3447,34 @@ impl ControlPlane {
             snap.revision,
             snap.dns.probe_encrypted_upstreams().await,
         ))
+    }
+
+    pub async fn test_v4_router_http_api(&self) -> Value {
+        let revision = self.current().revision;
+        let router = match crate::runtime::network::v4_default_router() {
+            Ok(router) => router,
+            Err(error) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "revision": revision,
+                    "error": error.to_string(),
+                });
+            }
+        };
+        match crate::runtime::network::ping_v4_router(router).await {
+            Ok(ping) => serde_json::json!({
+                "ok": true,
+                "revision": revision,
+                "router": router.to_string(),
+                "ping": ping,
+            }),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "revision": revision,
+                "router": router.to_string(),
+                "error": error,
+            }),
+        }
     }
 
     fn dns_upstream_test_response(

@@ -187,7 +187,25 @@ impl RunningSpike {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Spike's own API did not become ready");
+        let last_response = match client
+            .get(format!("{}/spike/status", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+        {
+            Ok(response) => format!(
+                "status={} body={}",
+                response.status(),
+                response.text().unwrap_or_default()
+            ),
+            Err(error) => format!("request failed: {error}"),
+        };
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut detail = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut detail);
+        }
+        panic!("Spike's own API did not become ready\n{last_response}\n{detail}");
     }
 }
 
@@ -697,6 +715,33 @@ fn module_update_tasks_do_not_apply_to_a_replaced_profile() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn v4_router_test_route_returns_a_bounded_result() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let response = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/network/test-v4-router", runtime.base_url),
+            serde_json::json!({}),
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert!(response["revision"].as_u64().is_some());
+    assert!(response["ok"].as_bool().is_some());
+    if response["ok"] == true {
+        assert!(response["ping"].as_u64().is_some());
+        assert!(response["router"].as_str().is_some());
+    } else {
+        assert!(response["error"].as_str().is_some());
+    }
 }
 
 #[test]

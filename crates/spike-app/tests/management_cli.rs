@@ -1147,6 +1147,28 @@ fn encrypted_dns_test_uses_dedicated_endpoint() {
 }
 
 #[test]
+fn v4_router_test_reports_ping_and_failure() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"revision":3,"router":"192.0.2.1","ping":6}"#.into(),
+        r#"{"ok":false,"revision":3,"error":"no IPv4 default router was detected"}"#.into(),
+    ]);
+    let success = run(&["test", "v4-router", "--url", &api.url]);
+    assert!(success.status.success());
+    assert!(
+        String::from_utf8(success.stdout)
+            .unwrap()
+            .contains("ping: 6 ms")
+    );
+    let failure = run(&["test", "v4-router", "--url", &api.url, "--raw"]);
+    assert_eq!(failure.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(result["error"], "no IPv4 default router was detected");
+    for request in api.finish() {
+        assert!(request.starts_with("POST /spike/network/test-v4-router HTTP/1.1"));
+    }
+}
+
+#[test]
 fn external_ip_policy_test_uses_dedicated_control_endpoint() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#

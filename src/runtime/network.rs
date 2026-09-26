@@ -132,6 +132,69 @@ pub(crate) fn diagnostic_snapshot() -> (Vec<String>, Option<String>, Option<Stri
     )
 }
 
+pub(crate) async fn ping_v4_router(router: Ipv4Addr) -> Result<u64, String> {
+    #[cfg(target_os = "macos")]
+    let (ping, wait) = ("/sbin/ping", "1000");
+    #[cfg(not(target_os = "macos"))]
+    let (ping, wait) = (
+        ["/usr/bin/ping", "/bin/ping"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).is_file())
+            .unwrap_or("/usr/bin/ping"),
+        "1",
+    );
+
+    let mut command = tokio::process::Command::new(ping);
+    command
+        .args(["-n", "-c", "1", "-W", wait, &router.to_string()])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(3), command.output())
+        .await
+        .map_err(|_| "router ping timed out".to_owned())?
+        .map_err(|error| format!("run router ping: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("router ping failed ({})", output.status));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ping_milliseconds(&stdout).ok_or_else(|| "router ping returned no RTT".to_owned())
+}
+
+pub(crate) fn v4_default_router() -> anyhow::Result<Ipv4Addr> {
+    #[cfg(target_os = "macos")]
+    {
+        let physical = default_route_interface()?;
+        let (gateway, interface) = macos_scoped_default_route("-inet", &physical)?;
+        anyhow::ensure!(
+            interface == physical && !interface.starts_with("utun"),
+            "IPv4 default route resolved to unexpected interface `{interface}`"
+        );
+        match gateway {
+            Some(IpAddr::V4(router)) => Ok(router),
+            _ => anyhow::bail!("no IPv4 default router was detected"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        default_routes()
+            .0
+            .into_iter()
+            .find_map(|address| match address {
+                IpAddr::V4(router) => Some(router),
+                IpAddr::V6(_) => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("no IPv4 default router was detected"))
+    }
+}
+
+fn parse_ping_milliseconds(output: &str) -> Option<u64> {
+    output
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("time="))
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.round() as u64)
+}
+
 pub(crate) fn current() -> NetworkSnapshot {
     let cache = NETWORK_CACHE.get_or_init(|| Mutex::new(None));
     let mut cache = cache
@@ -464,6 +527,18 @@ fn glob_match(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_router_ping_rtt_without_treating_statistics_as_a_reply() {
+        let output = "64 bytes from 10.0.0.1: icmp_seq=0 ttl=64 time=5.539 ms\n\
+                      round-trip min/avg/max/stddev = 5.539/5.539/5.539/nan ms";
+        assert_eq!(parse_ping_milliseconds(output), Some(6));
+        assert_eq!(
+            parse_ping_milliseconds("1 packets transmitted, 0 received"),
+            None
+        );
+        assert_eq!(parse_ping_milliseconds("time=nan ms"), None);
+    }
 
     #[test]
     fn subnet_expressions_preserve_documented_matching_rules() {

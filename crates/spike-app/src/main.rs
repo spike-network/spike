@@ -1338,13 +1338,15 @@ enum NetworkTestCmd {
     /// Discover UDP NAT behavior through the current routing rules
     NatType(NetworkNatTypeArgs),
     /// Measure each configured DNS upstream independently
-    Dns(NetworkDnsArgs),
+    Dns(NetworkProbeArgs),
     /// Measure each configured encrypted DNS upstream independently
-    EncryptedDns(NetworkDnsArgs),
+    EncryptedDns(NetworkProbeArgs),
+    /// Ping the active IPv4 default router once
+    V4Router(NetworkProbeArgs),
 }
 
 #[derive(Args, Debug)]
-struct NetworkDnsArgs {
+struct NetworkProbeArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     #[arg(long, visible_alias = "raw")]
@@ -2560,6 +2562,38 @@ fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -
                 Err(error) => return Ok(report_control_error(error)),
             };
             print_dns_test_result(&response, args.json, "encrypted DNS")
+        }
+        NetworkTestCmd::V4Router(args) => {
+            let response: serde_json::Value = match args
+                .client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| {
+                    client.post_json_body("network/test-v4-router", &serde_json::json!({}))
+                }) {
+                Ok(response) => response,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let ok = response["ok"]
+                .as_bool()
+                .context("router test response is missing `ok`")?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            } else {
+                if let Some(router) = response["router"].as_str() {
+                    println!("router: {router}");
+                }
+                if let Some(ping) = response["ping"].as_u64() {
+                    println!("ping: {ping} ms");
+                }
+                if let Some(error) = response["error"].as_str() {
+                    println!("error: {error}");
+                }
+            }
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
     }
 }
