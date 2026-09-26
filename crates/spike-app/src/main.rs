@@ -159,7 +159,7 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-plan report as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Recover journaled Linux capture resources after an abnormal exit
@@ -168,7 +168,7 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-recovery report as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Render the IPv4 nftables and policy-routing transparent-proxy plan
@@ -196,7 +196,7 @@ enum Commands {
         #[command(flatten)]
         gateway: GatewayArgs,
         /// Print the stable tproxy-plan report as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Diagnose local prerequisites for a Linux runtime deployment
@@ -229,7 +229,7 @@ enum Commands {
         #[arg(long, value_name = "PID", hide = true)]
         allow_listener_owner_pid: Option<u32>,
         /// Print the stable diagnostic report as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Print the redacted effective runtime configuration as JSON
@@ -282,14 +282,14 @@ enum Commands {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable status object as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Show application, Core, CLI, and controller protocol versions
     Version {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Transactionally reload a running Spike instance
@@ -297,7 +297,7 @@ enum Commands {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable reload result as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
         /// Compile and classify the candidate without changing the runtime
         #[arg(long)]
@@ -369,7 +369,7 @@ enum Commands {
         level: LogLevelArg,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Follow live runtime measurements
@@ -1076,7 +1076,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Select one member in a running group
@@ -1091,7 +1091,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Clear a manual choice and resume the group's configured/automatic behavior
@@ -1104,7 +1104,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Probe every member in a running group, or one optional member
@@ -1116,7 +1116,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1147,7 +1147,7 @@ struct ThroughputStartArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print JSON; followed tests emit one object per line
-    #[arg(long)]
+    #[arg(long, visible_alias = "raw")]
     json: bool,
 }
 
@@ -1162,7 +1162,7 @@ enum ThroughputCmd {
         id: u64,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// List recent throughput tasks
@@ -1171,7 +1171,7 @@ enum ThroughputCmd {
         limit: usize,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Cancel a queued or running throughput task
@@ -1179,7 +1179,7 @@ enum ThroughputCmd {
         id: u64,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1191,7 +1191,7 @@ enum PolicyCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable policy inventory as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1219,7 +1219,7 @@ enum OutboundCmd {
     Get {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Switch to direct, global, or rule mode
@@ -1231,7 +1231,7 @@ enum OutboundCmd {
         policy: Option<String>,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1243,7 +1243,7 @@ enum ConnectionCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable connection snapshot as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Poll connection snapshots until interrupted or `--count` is reached
@@ -1262,7 +1262,7 @@ enum ConnectionCmd {
         #[arg(long, default_value_t = 0)]
         count: usize,
         /// Emit one compact JSON object per line
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Request cancellation of one live connection ID
@@ -1272,7 +1272,7 @@ enum ConnectionCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable kill result as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1307,7 +1307,7 @@ enum DnsCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable DNS query result as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Clear the running instance's DNS cache and fake-IP mappings
@@ -1315,7 +1315,7 @@ enum DnsCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable DNS flush result as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
 }
@@ -1363,7 +1363,7 @@ enum RuleCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable route explanation as JSON
-        #[arg(long)]
+        #[arg(long, visible_alias = "raw")]
         json: bool,
     },
     /// Manage process-local rules that precede profile rules

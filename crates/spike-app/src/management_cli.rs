@@ -21,7 +21,7 @@ pub(super) struct QueryArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print the complete response as JSON
-    #[arg(long)]
+    #[arg(long, visible_alias = "raw")]
     json: bool,
 }
 

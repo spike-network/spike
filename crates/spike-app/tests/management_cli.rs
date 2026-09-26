@@ -394,12 +394,19 @@ fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
     api.finish();
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["proxy-runtime-status", "--json", "--url", &api.url]);
+    let output = run(&["proxy-runtime-status", "--raw", "--url", &api.url]);
     assert!(output.status.success());
     let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(inventory["revision"], 7);
     assert_eq!(inventory["policies"].as_array().unwrap().len(), 1);
     assert_eq!(inventory["policies"][0]["name"], "Tunnel");
+    api.finish();
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["policy", "list", "--raw", "--url", &api.url]);
+    assert!(output.status.success());
+    let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inventory["policies"].as_array().unwrap().len(), 2);
     api.finish();
 }
 
