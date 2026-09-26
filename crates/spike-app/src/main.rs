@@ -1610,56 +1610,71 @@ enum FlushCmd {
 enum RuleCmd {
     /// Explain the current rule, group, and underlying-proxy route
     #[command(visible_alias = "explain")]
-    Match {
-        #[arg(value_name = "HOST_OR_URL")]
-        host: String,
-        /// Destination port
-        #[arg(long)]
-        port: Option<u16>,
-        /// Router protocol tag such as TCP, UDP, HTTP, HTTPS, or QUIC
-        #[arg(long)]
-        protocol: Option<String>,
-        /// Client/source IP used by SRC-IP rules
-        #[arg(long = "source", visible_alias = "client", value_name = "IP")]
-        source_ip: Option<std::net::IpAddr>,
-        /// Client/source port used by SRC-PORT rules
-        #[arg(long, value_name = "PORT")]
-        source_port: Option<u16>,
-        /// Inbound listener port used by IN-PORT rules
-        #[arg(long, value_name = "PORT")]
-        in_port: Option<u16>,
-        /// Known destination IP; avoids DNS resolution for IP-based rules
-        #[arg(long, value_name = "IP")]
-        destination_ip: Option<std::net::IpAddr>,
-        /// User-Agent context used by USER-AGENT rules
-        #[arg(long, value_name = "VALUE")]
-        user_agent: Option<String>,
-        /// Full request URL used by URL-REGEX rules
-        #[arg(long = "request-url", value_name = "URL")]
-        request_url: Option<String>,
-        /// Originating executable name used by process rules
-        #[arg(long, value_name = "NAME")]
-        process_name: Option<String>,
-        /// Originating executable path used by process rules
-        #[arg(long, value_name = "PATH")]
-        process_path: Option<String>,
-        /// Originating Linux cgroup path used by process rules
-        #[arg(long, value_name = "PATH")]
-        process_cgroup: Option<String>,
-        /// Positional port or routing context overrides such as source-address=192.0.2.10
-        #[arg(value_name = "PORT_OR_KEY=VALUE")]
-        overrides: Vec<String>,
-        #[command(flatten)]
-        client: ControlClientArgs,
-        /// Print the stable route explanation as JSON
-        #[arg(long, visible_alias = "raw")]
-        json: bool,
-    },
+    Match(Box<RuleMatchArgs>),
     /// Manage process-local rules that precede profile rules
     Temp {
         #[command(subcommand)]
-        command: management_cli::TemporaryRuleCmd,
+        command: Box<management_cli::TemporaryRuleCmd>,
     },
+}
+
+#[derive(Args, Debug)]
+struct RuleMatchArgs {
+    #[arg(value_name = "HOST_OR_URL")]
+    host: String,
+    /// Destination port
+    #[arg(long)]
+    port: Option<u16>,
+    /// Router protocol tag such as TCP, UDP, HTTP, HTTPS, or QUIC
+    #[arg(long)]
+    protocol: Option<String>,
+    /// Client/source IP used by SRC-IP rules
+    #[arg(long = "source", visible_alias = "client", value_name = "IP")]
+    source_ip: Option<std::net::IpAddr>,
+    /// Client/source port used by SRC-PORT rules
+    #[arg(long, value_name = "PORT")]
+    source_port: Option<u16>,
+    /// Inbound listener port used by IN-PORT rules
+    #[arg(long, value_name = "PORT")]
+    in_port: Option<u16>,
+    /// Known destination IP; avoids DNS resolution for IP-based rules
+    #[arg(long, value_name = "IP")]
+    destination_ip: Option<std::net::IpAddr>,
+    /// User-Agent context used by USER-AGENT rules
+    #[arg(long, value_name = "VALUE")]
+    user_agent: Option<String>,
+    /// Full request URL used by URL-REGEX rules
+    #[arg(long = "request-url", value_name = "URL")]
+    request_url: Option<String>,
+    /// TLS server name used by extended domain matching
+    #[arg(long, value_name = "HOST")]
+    sni: Option<String>,
+    /// HTTP Host or :authority used by extended domain matching
+    #[arg(long, value_name = "HOST")]
+    http_host: Option<String>,
+    /// Gateway client MAC address
+    #[arg(long, value_name = "MAC")]
+    client_mac: Option<String>,
+    /// Gateway client device name
+    #[arg(long, value_name = "NAME")]
+    device_name: Option<String>,
+    /// Originating executable name used by process rules
+    #[arg(long, value_name = "NAME")]
+    process_name: Option<String>,
+    /// Originating executable path used by process rules
+    #[arg(long, value_name = "PATH")]
+    process_path: Option<String>,
+    /// Originating Linux cgroup path used by process rules
+    #[arg(long, value_name = "PATH")]
+    process_cgroup: Option<String>,
+    /// Positional port or routing context overrides such as source-address=192.0.2.10
+    #[arg(value_name = "PORT_OR_KEY=VALUE")]
+    overrides: Vec<String>,
+    #[command(flatten)]
+    client: ControlClientArgs,
+    /// Print the stable route explanation as JSON
+    #[arg(long, visible_alias = "raw")]
+    json: bool,
 }
 
 fn main() -> ExitCode {
@@ -3365,6 +3380,10 @@ fn apply_route_overrides(
             }
             "user-agent" => request.user_agent = (!value.is_empty()).then(|| value.into()),
             "url" => request.url = (!value.is_empty()).then(|| value.into()),
+            "sni" => request.tls_sni = (!value.is_empty()).then(|| value.into()),
+            "http-host" => request.http_host = (!value.is_empty()).then(|| value.into()),
+            "client-mac" => request.source_mac = (!value.is_empty()).then(|| value.into()),
+            "device-name" => request.source_device = (!value.is_empty()).then(|| value.into()),
             "process-name" => request.process_name = (!value.is_empty()).then(|| value.into()),
             "process-path" => request.process_path = (!value.is_empty()).then(|| value.into()),
             "process-cgroup" => request.process_cgroup = (!value.is_empty()).then(|| value.into()),
@@ -3376,23 +3395,28 @@ fn apply_route_overrides(
 
 fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
     match command {
-        RuleCmd::Match {
-            host,
-            port,
-            protocol,
-            source_ip,
-            source_port,
-            in_port,
-            destination_ip,
-            user_agent,
-            request_url,
-            process_name,
-            process_path,
-            process_cgroup,
-            overrides,
-            client,
-            json,
-        } => {
+        RuleCmd::Match(args) => {
+            let RuleMatchArgs {
+                host,
+                port,
+                protocol,
+                source_ip,
+                source_port,
+                in_port,
+                destination_ip,
+                user_agent,
+                request_url,
+                sni,
+                http_host,
+                client_mac,
+                device_name,
+                process_name,
+                process_path,
+                process_cgroup,
+                overrides,
+                client,
+                json,
+            } = *args;
             let (host, port, protocol, request_url) =
                 route_target(host, port, protocol, request_url)?;
             let mut request = ControlRouteExplainRequest {
@@ -3405,6 +3429,10 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 destination_ip,
                 user_agent,
                 url: request_url,
+                tls_sni: sni,
+                http_host,
+                source_mac: client_mac,
+                source_device: device_name,
                 process_name,
                 process_path,
                 process_cgroup,
@@ -3430,7 +3458,7 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
             }
         }
         RuleCmd::Temp { command } => {
-            management_cli::run_temporary_rule(command, &directories.runtime_dir)
+            management_cli::run_temporary_rule(*command, &directories.runtime_dir)
         }
     }
 }

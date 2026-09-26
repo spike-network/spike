@@ -553,6 +553,27 @@ impl ControlPlane {
             request.source_port != Some(0),
             "source_port must be greater than zero"
         );
+        for (name, value) in [
+            ("tls_sni", &request.tls_sni),
+            ("http_host", &request.http_host),
+        ] {
+            if let Some(value) = value {
+                anyhow::ensure!(
+                    !value.is_empty() && value.len() <= 253 && !value.chars().any(char::is_control),
+                    "{name} must be a non-empty host of at most 253 bytes"
+                );
+            }
+        }
+        if let Some(name) = request.source_device.as_deref() {
+            crate::profile::validate_device_name(name)?;
+        }
+        let source_mac = request
+            .source_mac
+            .as_deref()
+            .map(|mac| {
+                crate::profile::normalize_mac_address(mac).context("invalid client MAC address")
+            })
+            .transpose()?;
 
         let snap = self.state.load_full();
         let mut meta = crate::runtime::router::RequestMeta {
@@ -565,6 +586,10 @@ impl ControlPlane {
             protocol: Some(protocol.clone()),
             user_agent: request.user_agent.clone(),
             url: request.url.clone(),
+            tls_sni: request.tls_sni.clone(),
+            http_host: request.http_host.clone(),
+            source_mac: source_mac.clone(),
+            source_device: request.source_device.clone(),
             process_name: request.process_name.clone(),
             process_path: request.process_path.clone(),
             process_cgroup: request.process_cgroup.clone(),
@@ -607,6 +632,10 @@ impl ControlPlane {
                 destination_ip: request.destination_ip,
                 user_agent: request.user_agent,
                 url: request.url,
+                tls_sni: request.tls_sni,
+                http_host: request.http_host,
+                source_mac,
+                source_device: request.source_device,
                 process_name: request.process_name,
                 process_path: request.process_path,
                 process_cgroup: request.process_cgroup,
@@ -658,6 +687,10 @@ impl ControlPlane {
                     destination_ip: None,
                     user_agent: Some(crate::runtime::group::HTTP_PROBE_USER_AGENT.into()),
                     url: Some(request.url.clone()),
+                    tls_sni: None,
+                    http_host: None,
+                    source_mac: None,
+                    source_device: None,
                     process_name: None,
                     process_path: None,
                     process_cgroup: None,

@@ -52,10 +52,10 @@ port, and full request URL; `--port`, `--protocol`, and `--request-url` override
 those defaults. A legacy positional port and trailing `key=value` fields are
 also accepted. Supported keys are `hostname`, `dest-port`/`port`, `protocol`,
 `source-address`, `source-port`, `listen-port`, `destination-ip`, `user-agent`,
-`url`, `process-name`, `process-path`, and `process-cgroup`. These are applied
-after named options. Fields not represented by the route explanation request,
-including `sni`, `http-host`, `is-local`, `client-mac`, and `device-name`, fail
-explicitly rather than being silently ignored.
+`url`, `sni`, `http-host`, `client-mac`, `device-name`, `process-name`,
+`process-path`, and `process-cgroup`. These are applied after named options.
+MAC addresses are normalized before matching. `is-local` has no corresponding
+router context and fails explicitly rather than being silently ignored.
 
 ## Intentional limit
 

@@ -7,11 +7,16 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONTROL_PASSWORD: &str = "control-secret";
+static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+static CORE_INSTANCE_LOCK: Mutex<()> = Mutex::new(());
 
 struct RunningSpike {
+    _instance_guard: MutexGuard<'static, ()>,
     child: Child,
     profile: PathBuf,
     writable_root: PathBuf,
@@ -21,6 +26,9 @@ struct RunningSpike {
 
 impl RunningSpike {
     fn start() -> Self {
+        let instance_guard = CORE_INSTANCE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();
@@ -31,18 +39,22 @@ impl RunningSpike {
         drop(listeners);
 
         let unique = format!(
-            "{}-{}",
+            "{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed)
         );
         let profile = std::env::temp_dir().join(format!("spike-rule-cli-{unique}.conf"));
         let writable_root = std::env::temp_dir().join(format!("spike-rule-cli-{unique}"));
         let cache = writable_root.join("cache");
         let state = writable_root.join("state");
         let runtime = writable_root.join("runtime");
+        std::fs::create_dir_all(&writable_root).unwrap();
+        let startup_log = writable_root.join("startup.log");
+        let stderr_file = std::fs::File::create(&startup_log).unwrap();
         std::fs::write(
             &profile,
             format!(
@@ -53,7 +65,10 @@ impl RunningSpike {
                  [Rule]\nSRC-IP,192.0.2.0/24,Nested\n\
                  DOMAIN,rejected.test,REJECT\n\
                  DOMAIN,missing.test,Missing\n\
-                 DOMAIN,127.0.0.1,REJECT\n"
+                 DOMAIN,127.0.0.1,REJECT\n\
+                 DOMAIN,alternate.test,REJECT,extended-matching\n\
+                 MAC-ADDRESS,02:00:00:00:00:10,REJECT\n\
+                 DEVICE-NAME,Gateway*,REJECT\n"
             ),
         )
         .unwrap();
@@ -80,26 +95,29 @@ impl RunningSpike {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap();
         let mut running = Self {
+            _instance_guard: instance_guard,
             child,
             profile,
             writable_root,
             base_url: format!("http://{api_address}"),
             mixed_address,
         };
-        for _ in 0..200 {
+        for _ in 0..1200 {
             if TcpStream::connect(api_address).is_ok() {
                 return running;
             }
             if let Some(status) = running.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
+                let log = std::fs::read_to_string(&startup_log).unwrap_or_default();
+                panic!("Spike exited before control API startup: {status}: {log}");
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Spike control API on {api_address} did not become ready");
+        let log = std::fs::read_to_string(&startup_log).unwrap_or_default();
+        panic!("Spike control API on {api_address} did not become ready: {log}");
     }
 
     fn rule(&self, args: &[&str], authenticated: bool) -> Output {
@@ -420,9 +438,60 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
     let positional_port: Value = serde_json::from_slice(&positional_port.stdout).unwrap();
     assert_eq!(positional_port["context"]["port"], 8080);
 
-    let unsupported = runtime.rule(&["match", "service.test", "sni=other.test"], true);
+    let by_sni = runtime.rule(
+        &["match", "service.test", "sni=alternate.test", "--json"],
+        true,
+    );
+    assert!(by_sni.status.success(), "{}", stderr(&by_sni));
+    let by_sni: Value = serde_json::from_slice(&by_sni.stdout).unwrap();
+    assert_eq!(by_sni["matched_rule"]["id"], "DOMAIN#4");
+    assert_eq!(by_sni["context"]["tls_sni"], "alternate.test");
+
+    let by_host = runtime.rule(
+        &[
+            "match",
+            "service.test",
+            "http-host=alternate.test",
+            "--json",
+        ],
+        true,
+    );
+    assert!(by_host.status.success(), "{}", stderr(&by_host));
+    let by_host: Value = serde_json::from_slice(&by_host.stdout).unwrap();
+    assert_eq!(by_host["matched_rule"]["id"], "DOMAIN#4");
+    assert_eq!(by_host["context"]["http_host"], "alternate.test");
+
+    let by_mac = runtime.rule(
+        &[
+            "match",
+            "service.test",
+            "client-mac=02:00:00:00:00:10",
+            "--json",
+        ],
+        true,
+    );
+    assert!(by_mac.status.success(), "{}", stderr(&by_mac));
+    let by_mac: Value = serde_json::from_slice(&by_mac.stdout).unwrap();
+    assert_eq!(by_mac["matched_rule"]["id"], "MAC-ADDRESS#5");
+    assert_eq!(by_mac["context"]["source_mac"], "02:00:00:00:00:10");
+
+    let by_device = runtime.rule(
+        &[
+            "match",
+            "service.test",
+            "device-name=Gateway Client",
+            "--json",
+        ],
+        true,
+    );
+    assert!(by_device.status.success(), "{}", stderr(&by_device));
+    let by_device: Value = serde_json::from_slice(&by_device.stdout).unwrap();
+    assert_eq!(by_device["matched_rule"]["id"], "DEVICE-NAME#6");
+    assert_eq!(by_device["context"]["source_device"], "Gateway Client");
+
+    let unsupported = runtime.rule(&["match", "service.test", "is-local=on"], true);
     assert!(!unsupported.status.success());
-    assert!(stderr(&unsupported).contains("unsupported route context override: sni"));
+    assert!(stderr(&unsupported).contains("unsupported route context override: is-local"));
 
     let rejected = runtime.rule(&["match", "rejected.test", "--json"], true);
     assert!(rejected.status.success(), "{}", stderr(&rejected));
@@ -577,7 +646,7 @@ fn temporary_rule_controls_real_mixed_proxy_connections() {
     .unwrap();
     let page: ControlRuleUsage = client.get_json("rules/usage?offset=1&limit=1").unwrap();
     assert_eq!(page.offset, 1);
-    assert_eq!(page.total, 4);
+    assert_eq!(page.total, before["rules"].as_array().unwrap().len());
     assert_eq!(page.rules.len(), 1);
     assert_eq!(page.rules[0].id, "DOMAIN#1");
     assert!(!connect_response(&runtime, port).starts_with("HTTP/1.1 200"));

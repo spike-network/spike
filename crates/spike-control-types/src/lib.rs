@@ -1559,6 +1559,14 @@ pub struct ControlRouteExplainRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_path: Option<String>,
@@ -1584,6 +1592,14 @@ pub struct ControlRouteContext {
     pub user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1907,5 +1923,22 @@ mod tests {
         assert_eq!(query.elapsed_ms, 0);
         assert_eq!(query.cache_ttl_secs, None);
         assert_eq!(query.server, None);
+    }
+
+    #[test]
+    fn route_explanation_request_keeps_new_metadata_optional() {
+        let request: ControlRouteExplainRequest = serde_json::from_value(serde_json::json!({
+            "host": "example.test",
+            "port": 443,
+            "protocol": "HTTPS"
+        }))
+        .unwrap();
+        assert!(request.tls_sni.is_none());
+        assert!(request.http_host.is_none());
+        assert!(request.source_mac.is_none());
+        assert!(request.source_device.is_none());
+        let encoded = serde_json::to_value(request).unwrap();
+        assert!(encoded.get("tls_sni").is_none());
+        assert!(encoded.get("source_mac").is_none());
     }
 }
