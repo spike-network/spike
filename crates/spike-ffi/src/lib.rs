@@ -866,6 +866,78 @@ pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn reserve_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn post_stop(port: u16) -> String {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .write_all(
+                b"POST /spike/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn embedded_stop_notifies_the_host_without_exiting_core() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("spike-ffi-stop-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            "[General]\nloglevel = error\n[Proxy Group]\nPROXY = select, DIRECT, REJECT\n[Rule]\nFINAL,PROXY\n",
+        )
+        .unwrap();
+        let port = reserve_port();
+        let config: EmbeddedConfig = serde_json::from_value(json!({
+            "profile_path": profile,
+            "mixed_port": reserve_port(),
+            "dashboard_api_port": port,
+            "dashboard_api_token": "test-token",
+            "cache_dir": root.join("cache"),
+            "state_dir": root.join("state"),
+            "runtime_dir": root.join("runtime"),
+        }))
+        .unwrap();
+        let runtime = SpikeRuntime::start(config).unwrap();
+        runtime.wait_ready(Some(Duration::from_secs(10))).unwrap();
+
+        for _ in 0..2 {
+            let response = post_stop(port);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("\"stopping\":true"), "{response}");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let event = runtime.next_event(Duration::from_millis(500)).unwrap();
+                if event["kind"] == "runtime.stop-requested" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "stop event was not delivered");
+            }
+            assert!(runtime.control.control_plane().is_some());
+        }
+
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn encryption_benchmark_request_uses_data_size_not_hash_iterations() {
