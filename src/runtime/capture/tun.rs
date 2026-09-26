@@ -540,6 +540,26 @@ impl TunDevice {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn adopt_utun(
+        mut config: TunDeviceConfig,
+        descriptor: std::os::fd::OwnedFd,
+    ) -> Result<Self> {
+        config.validate().map_err(anyhow::Error::msg)?;
+        let file = std::fs::File::from(descriptor);
+        use std::os::fd::AsRawFd;
+        let actual_name = macos::interface_name(file.as_raw_fd())?;
+        config.name = actual_name;
+        tracing::info!(interface = %config.name, mtu = config.mtu, "adopted helper-managed utun device");
+        Ok(Self {
+            config,
+            file,
+            created: false,
+            framing: TunPacketFraming::Utun,
+            platform: "macOS",
+        })
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn open_packet_tunnel(mut config: TunDeviceConfig, path: &std::path::Path) -> Result<Self> {
         config.validate().map_err(anyhow::Error::msg)?;
         config.name = "packet-tunnel".into();
@@ -979,11 +999,16 @@ mod macos {
             });
         }
 
+        let actual_name = interface_name(descriptor.as_raw_fd())?;
+        Ok((std::fs::File::from(descriptor), actual_name))
+    }
+
+    pub(super) fn interface_name(descriptor: libc::c_int) -> Result<String> {
         let mut actual_name = [0 as libc::c_char; libc::IFNAMSIZ];
         let mut name_length = actual_name.len() as libc::socklen_t;
         if unsafe {
             libc::getsockopt(
-                descriptor.as_raw_fd(),
+                descriptor,
                 libc::SYSPROTO_CONTROL,
                 libc::UTUN_OPT_IFNAME,
                 actual_name.as_mut_ptr().cast(),
@@ -1001,7 +1026,7 @@ mod macos {
             actual_name.starts_with("utun"),
             "kernel returned unexpected TUN interface name {actual_name}"
         );
-        Ok((std::fs::File::from(descriptor), actual_name))
+        Ok(actual_name)
     }
 
     fn requested_unit(name: &str) -> Result<u32> {

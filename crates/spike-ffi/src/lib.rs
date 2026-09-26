@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
-    ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LogFormat, OutboundMode,
-    LinuxRouteConfig, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
+    OutboundMode, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
     run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
@@ -40,6 +40,8 @@ struct EmbeddedConfig {
     tun: bool,
     #[serde(default)]
     tun_auto_route: bool,
+    #[serde(default)]
+    helper_managed_tun: bool,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
@@ -69,6 +71,12 @@ impl EmbeddedConfig {
             runtime_dir: self.runtime_dir,
         })?;
         let packet_tunnel_enabled = self.packet_tunnel_socket.is_some();
+        if self.helper_managed_tun && !self.tun {
+            anyhow::bail!("helper-managed TUN requires tun capture");
+        }
+        if self.tun_auto_route && self.helper_managed_tun {
+            anyhow::bail!("helper-managed TUN owns route changes outside the unprivileged runtime");
+        }
         if self.tun_auto_route && !self.tun && !packet_tunnel_enabled {
             anyhow::bail!("traditional TUN routes require tun capture");
         }
@@ -97,7 +105,9 @@ impl EmbeddedConfig {
             proxy_auth: None,
             tun: (packet_tunnel_enabled || self.tun).then(TunDeviceConfig::default),
             packet_tunnel_socket: self.packet_tunnel_socket,
-            routes: self.tun_auto_route.then(LinuxRouteConfig::default),
+            tun_descriptor: None,
+            routes: (!self.helper_managed_tun && self.tun_auto_route)
+                .then(LinuxRouteConfig::default),
             tproxy: None,
             gateway: GatewayConfig::default(),
             limits: RuntimeLimits::default(),

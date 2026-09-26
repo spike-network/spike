@@ -44,7 +44,6 @@ pub enum LogFormat {
     Json,
 }
 
-#[derive(Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
     /// Explicit CLI/environment listener host override. `None` preserves the
@@ -82,6 +81,7 @@ pub struct RunOptions {
     pub tun: Option<TunDeviceConfig>,
     /// Local Unix datagram endpoint supplied by a macOS Packet Tunnel provider.
     pub packet_tunnel_socket: Option<PathBuf>,
+    pub tun_descriptor: Option<std::os::fd::OwnedFd>,
     /// Optional transactional platform route lifecycle for the TUN.
     pub routes: Option<LinuxRouteConfig>,
     /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
@@ -91,6 +91,43 @@ pub struct RunOptions {
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
+}
+
+impl Clone for RunOptions {
+    fn clone(&self) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            listen: self.listen.clone(),
+            mixed_port: self.mixed_port,
+            http_port: self.http_port,
+            socks_port: self.socks_port,
+            api_port: self.api_port,
+            api_listen: self.api_listen.clone(),
+            api_token: self.api_token.clone(),
+            disable_control_listener: self.disable_control_listener,
+            disable_control_web_dashboard: self.disable_control_web_dashboard,
+            disable_control_tls: self.disable_control_tls,
+            wifi_access: self.wifi_access,
+            wifi_http_port: self.wifi_http_port,
+            wifi_socks_port: self.wifi_socks_port,
+            mtproto_port: self.mtproto_port,
+            api_socket: self.api_socket.clone(),
+            profile_watch: self.profile_watch,
+            disable_skip_proxy: self.disable_skip_proxy,
+            log_level: self.log_level,
+            log_format: self.log_format,
+            directories: self.directories.clone(),
+            proxy_auth: self.proxy_auth.clone(),
+            tun: self.tun.clone(),
+            packet_tunnel_socket: self.packet_tunnel_socket.clone(),
+            tun_descriptor: None,
+            routes: self.routes,
+            tproxy: self.tproxy,
+            gateway: self.gateway.clone(),
+            limits: self.limits,
+            selects: self.selects.clone(),
+        }
+    }
 }
 
 struct TproxyAcceptedConnection {
@@ -702,9 +739,23 @@ async fn run_with_shutdown_source(
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let (mut tun_runtime, active_tun_config) = match opts.tun.clone() {
         Some(config) => {
-            let device = match opts.packet_tunnel_socket.as_deref() {
-                Some(path) => TunDevice::open_packet_tunnel(config, path)?,
-                None => TunDevice::open(config)?,
+            let device = if let Some(descriptor) = opts.tun_descriptor.take() {
+                #[cfg(target_os = "macos")]
+                {
+                    TunDevice::adopt_utun(config, descriptor)?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (config, descriptor);
+                    anyhow::bail!(
+                        "adopting a helper-managed TUN descriptor is only supported on macOS"
+                    );
+                }
+            } else {
+                match opts.packet_tunnel_socket.as_deref() {
+                    Some(path) => TunDevice::open_packet_tunnel(config, path)?,
+                    None => TunDevice::open(config)?,
+                }
             };
             let active_config = device.config().clone();
             let runtime = TunTcpRuntime::start(
