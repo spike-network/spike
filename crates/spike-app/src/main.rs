@@ -779,9 +779,23 @@ impl ControlClientArgs {
             }
             Some(password.to_owned())
         } else if remote.is_some() && self.bearer.is_none() && self.basic.is_none() {
-            std::env::var("SPIKE_CLI_PASSWORD")
-                .ok()
-                .filter(|value| !value.is_empty())
+            match std::env::var("SPIKE_CLI_PASSWORD") {
+                Ok(password) if !password.is_empty() => Some(password),
+                _ => {
+                    let password = rpassword::prompt_password("Remote control password: ")
+                        .map_err(|error| {
+                            ControlClientError::Configuration(format!(
+                                "failed to read remote password from terminal: {error}; use --password-stdin or SPIKE_CLI_PASSWORD in non-interactive sessions"
+                            ))
+                        })?;
+                    if password.is_empty() {
+                        return Err(ControlClientError::Configuration(
+                            "remote control password must not be empty".into(),
+                        ));
+                    }
+                    Some(password)
+                }
+            }
         } else {
             None
         };

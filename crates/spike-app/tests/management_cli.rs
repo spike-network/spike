@@ -223,6 +223,24 @@ fn remote_endpoint_uses_password_environment_fallback() {
 }
 
 #[test]
+fn remote_endpoint_without_password_fails_in_noninteractive_session() {
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["summary", "--remote", "127.0.0.1:1"])
+        .env_remove("SPIKE_CLI_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--password-stdin or SPIKE_CLI_PASSWORD"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn profile_switch_and_script_run_use_authenticated_control_requests() {
     let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
     let output = run(&[
