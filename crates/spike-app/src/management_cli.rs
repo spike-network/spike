@@ -21,10 +21,10 @@ type JsonRequest = Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlCli
 #[derive(Args, Debug)]
 pub(super) struct QueryArgs {
     #[command(flatten)]
-    client: ControlClientArgs,
+    pub(super) client: ControlClientArgs,
     /// Print the complete response as JSON
     #[arg(long, visible_alias = "raw")]
-    json: bool,
+    pub(super) json: bool,
 }
 
 #[derive(Args, Debug)]

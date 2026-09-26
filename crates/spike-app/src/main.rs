@@ -389,6 +389,14 @@ enum Commands {
         #[command(subcommand)]
         command: management_cli::ProfileCmd,
     },
+    /// Validate and activate a named profile in the running instance
+    SwitchProfile {
+        name: String,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long, visible_alias = "raw")]
+        json: bool,
+    },
     /// Force an update of the active managed profile
     ManagedProfile {
         #[command(subcommand)]
@@ -2231,6 +2239,13 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Profile { command } => {
             management_cli::run_profile(command, &directories.runtime_dir)
         }
+        Commands::SwitchProfile { name, client, json } => management_cli::run_profile(
+            management_cli::ProfileCmd::Switch {
+                name,
+                query: management_cli::QueryArgs { client, json },
+            },
+            &directories.runtime_dir,
+        ),
         Commands::ManagedProfile { command } => {
             management_cli::run_managed_profile(command, &directories.runtime_dir)
         }

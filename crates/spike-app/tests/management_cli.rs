@@ -415,6 +415,25 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
     );
     assert!(request.contains(r#""name":"Work""#));
 
+    let alias = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":4}"#.into()]);
+    let output = run(&[
+        "switch-profile",
+        "Work",
+        "--url",
+        &alias.url,
+        "--bearer",
+        "secret",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("active profile: Work"));
+    let request = alias.finish().remove(0);
+    assert!(request.starts_with("POST /spike/profiles/switch HTTP/1.1"));
+    assert!(request.contains(r#""name":"Work""#));
+
     let script = MockApi::start(vec![r#"{"ok":true,"result":"done"}"#.into()]);
     let output = run(&["script", "run", "Refresh", "--url", &script.url, "--json"]);
     assert!(
