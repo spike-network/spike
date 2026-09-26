@@ -1523,6 +1523,25 @@ impl ControlPlane {
         request: crate::runtime::ControlOutboundRequest,
     ) -> Result<crate::runtime::ControlOutbound> {
         let _outbound_guard = self.outbound_lock.lock().await;
+        self.set_outbound_locked(request)
+    }
+
+    pub async fn set_global_policy(
+        &self,
+        policy: String,
+    ) -> Result<crate::runtime::ControlOutbound> {
+        let _outbound_guard = self.outbound_lock.lock().await;
+        let (mode, _) = self.state.load().router.outbound_mode();
+        self.set_outbound_locked(crate::runtime::ControlOutboundRequest {
+            mode,
+            policy: Some(policy),
+        })
+    }
+
+    fn set_outbound_locked(
+        &self,
+        request: crate::runtime::ControlOutboundRequest,
+    ) -> Result<crate::runtime::ControlOutbound> {
         let snapshot = self.state.load();
         let (_, remembered_policy) = snapshot.router.outbound_mode();
         let global_policy = match (request.policy, request.mode) {

@@ -432,6 +432,12 @@ impl<G> ControlApiClientImpl<G> {
         validate_control_outbound(outbound)
     }
 
+    pub fn set_global_policy(&self, policy: &str) -> Result<ControlOutbound, ControlClientError> {
+        let outbound: ControlOutbound =
+            self.put_json_body("outbound/global", &serde_json::json!({ "policy": policy }))?;
+        validate_control_outbound(outbound)
+    }
+
     pub fn metrics(&self) -> Result<ControlMetrics, ControlClientError> {
         let metrics: ControlMetrics = self.get_json("metrics.json")?;
         let connections = &metrics.connections;
