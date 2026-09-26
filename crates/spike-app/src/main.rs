@@ -318,6 +318,8 @@ enum Commands {
         #[arg(long)]
         preview: bool,
     },
+    /// Gracefully shut down the running instance
+    Stop(management_cli::QueryArgs),
     /// Fetch live/recent connections from a running spike API
     Connections {
         #[command(flatten)]
@@ -2145,6 +2147,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Version { client, json } => {
             management_cli::run_version(client, json, &directories.runtime_dir)
         }
+        Commands::Stop(query) => management_cli::run_stop(query, &directories.runtime_dir),
         Commands::Reload {
             client,
             json,

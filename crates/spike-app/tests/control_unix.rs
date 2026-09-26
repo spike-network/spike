@@ -151,6 +151,48 @@ fn reserve_port() -> u16 {
 }
 
 #[test]
+fn stop_command_returns_before_graceful_runtime_exit() {
+    let root = TestRoot::new("stop-command");
+    let socket = root.path().join("control.sock");
+    let profile = root.profile(None);
+    let mut command = root.command();
+    command.args([
+        "run",
+        "--file",
+        profile.to_str().unwrap(),
+        "--mixed-port",
+        &reserve_port().to_string(),
+        "--no-profile-watch",
+        "--api-socket",
+        socket.to_str().unwrap(),
+    ]);
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_socket(&socket);
+
+    let output = spike_output(&["stop", "--socket", socket.to_str().unwrap(), "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["stopping"], true);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = runtime.child.try_wait().unwrap() {
+            assert!(status.success(), "{status}: {}", runtime.stderr());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Spike did not stop after the API request"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
 fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_requests() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let root = TestRoot::new("local-client");

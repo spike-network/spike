@@ -16,6 +16,8 @@ impl ControlPlane {
             tracing_subscriber::Registry,
         >,
         profile_log_reload: bool,
+        stop_token: tokio_util::sync::CancellationToken,
+        embedded_host: bool,
     ) -> Self {
         let current = state.load();
         let provider_refresh = current.provider_refresh;
@@ -66,7 +68,28 @@ impl ControlPlane {
             last_network_change: StdMutex::new(None),
             script_control_plane: StdMutex::new(None),
             managed_notify: tokio::sync::Notify::new(),
+            stop_requested: AtomicBool::new(false),
+            stop_token,
+            embedded_host,
         }
+    }
+
+    pub(crate) fn request_stop(&self) -> Value {
+        let first_request = !self.stop_requested.swap(true, Ordering::AcqRel);
+        if self.embedded_host || first_request {
+            let token = self.stop_token.clone();
+            let events = Arc::clone(&self.events);
+            let embedded_host = self.embedded_host;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if embedded_host {
+                    events.publish("runtime.stop-requested", serde_json::json!({}));
+                } else {
+                    token.cancel();
+                }
+            });
+        }
+        serde_json::json!({"ok": true, "stopping": true})
     }
 
     pub(super) fn current_stores(&self) -> Arc<RuntimeStores> {
@@ -1217,9 +1240,7 @@ impl ControlPlane {
                     "device management is macOS product-surface behavior and is not mapped for the Linux headless runtime",
                 ))
             }
-            ("POST", "/stop") => Ok(surge_unsupported_value(
-                "remote engine shutdown is not exposed by the compatibility API; stop Spike via its supervisor or process signal",
-            )),
+            ("POST", "/stop") => Ok(self.request_stop()),
             ("GET", "/events") => Ok(self.surge_events(&query)),
             ("GET", "/rules") => Ok(self.surge_rules()),
             ("GET", "/traffic") => Ok(self.surge_traffic().await),

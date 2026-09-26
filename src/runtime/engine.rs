@@ -905,6 +905,8 @@ async fn run_with_shutdown_source(
     let mut linux_tproxy_cleanup = LinuxTproxyCleanup::new(linux_tproxy.clone());
     let (live_listeners, accepted_rx, port_forward_accepted_rx) =
         LiveListenerSet::new(Arc::clone(&conn_sem), Arc::clone(&readiness));
+    let stop_token = CancellationToken::new();
+    let embedded_host = matches!(&shutdown_source, ShutdownSource::Embedded(_));
     let plane = Arc::new(ControlPlane::new(
         Arc::clone(&state),
         Arc::clone(&conn_log),
@@ -916,6 +918,8 @@ async fn run_with_shutdown_source(
         live_listeners,
         log_filter,
         cli_log_override,
+        stop_token.clone(),
+        embedded_host,
     ));
     plane.attach_current_scripts();
     events.publish(
@@ -1156,6 +1160,7 @@ async fn run_with_shutdown_source(
     let signal = loop {
         tokio::select! {
             result = shutdown_source.recv() => break result?,
+            () = stop_token.cancelled() => break ShutdownSignal::Requested,
             accepted = receive_explicit_connection(&mut accepted_rx, true) => {
                 let Some(accepted) = accepted else {
                     anyhow::bail!("all data listeners stopped unexpectedly");

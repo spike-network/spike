@@ -70,7 +70,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -314,6 +314,9 @@ pub struct ControlPlane {
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
     managed_notify: tokio::sync::Notify,
+    stop_requested: AtomicBool,
+    stop_token: tokio_util::sync::CancellationToken,
+    embedded_host: bool,
 }
 
 pub(super) enum TemporaryRuleChange {

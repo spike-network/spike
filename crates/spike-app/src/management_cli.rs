@@ -1292,6 +1292,23 @@ fn run_value(
     }
 }
 
+pub(super) fn run_stop(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    run_value(
+        query,
+        runtime_dir,
+        |client| {
+            let value: Value = client.post_json("stop")?;
+            if value["ok"] != true || value["stopping"] != true {
+                return Err(ControlClientError::InvalidStatus(
+                    "server did not confirm graceful shutdown".into(),
+                ));
+            }
+            Ok(value)
+        },
+        |_| "shutdown requested".to_owned(),
+    )
+}
+
 pub(super) fn run_version(
     client_args: ControlClientArgs,
     json_output: bool,

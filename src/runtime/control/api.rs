@@ -269,6 +269,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/geoip/lookup", post(control_geoip_lookup))
         .route("/http/probe", post(control_http_probe))
         .route("/reload", post(control_reload).put(control_reload))
+        .route("/stop", post(control_stop))
         .route("/profiles", get(control_profiles))
         .route("/profiles/current", get(control_profiles_current))
         .route("/profiles/check", post(control_profiles_check))
@@ -453,7 +454,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
                 &format!("{prefix}/resources/devices-icon"),
                 get(surge_unsupported),
             )
-            .route(&format!("{prefix}/stop"), post(surge_unsupported))
+            .route(&format!("{prefix}/stop"), post(control_stop))
             .route(&format!("{prefix}/events"), get(surge_events))
             .route(&format!("{prefix}/rules"), get(surge_rules))
             .route(&format!("{prefix}/traffic"), get(surge_traffic))
@@ -2199,6 +2200,10 @@ async fn control_dns_flush(State(state): State<ControlApiState>) -> Response {
         Ok(flushed) => control_json(StatusCode::OK, flushed),
         Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
     }
+}
+
+async fn control_stop(State(state): State<ControlApiState>) -> Json<Value> {
+    Json(state.plane.request_stop())
 }
 
 async fn control_reload(State(state): State<ControlApiState>) -> Response {

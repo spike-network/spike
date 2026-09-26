@@ -449,6 +449,25 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
 }
 
 #[test]
+fn stop_requests_graceful_shutdown_over_the_control_api() {
+    let api = MockApi::start(vec![r#"{"ok":true,"stopping":true}"#.into()]);
+    let output = run(&["stop", "--url", &api.url, "--bearer", "secret"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("shutdown requested"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("POST /spike/stop HTTP/1.1"));
+    assert!(
+        request.contains("authorization: Bearer secret")
+            || request.contains("Authorization: Bearer secret")
+    );
+
+    let rejected = MockApi::start(vec![r#"{"ok":false,"error":"unsupported"}"#.into()]);
+    let output = run(&["stop", "--url", &rejected.url]);
+    assert!(!output.status.success());
+    rejected.finish();
+}
+
+#[test]
 fn nested_and_legacy_profile_diff_print_unified_output() {
     let diff = "--- original\n+++ effective\n@@ -1 +1 @@\n-[Rule] DOMAIN,a.test,DIRECT\n+[Rule] DOMAIN,a.test,Proxy\n";
     let reply = serde_json::json!({"ok":true,"changed":true,"diff":diff,"changes":[]}).to_string();

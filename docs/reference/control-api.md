@@ -37,6 +37,16 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Runtime shutdown
+
+`POST /spike/stop` (also exposed as `POST /stop` by the compatibility API)
+returns `{"ok":true,"stopping":true}` before requesting graceful shutdown.
+The headless runtime drains connections using the same path as a termination
+signal. An embedded runtime publishes `runtime.stop-requested` instead; its
+host must perform any platform cleanup and then shut down Core. On macOS,
+Spike handles that event through its normal application termination path so
+the helper can be disarmed and the system proxy restored first.
+
 ## HTTP capture sessions
 
 `features.http_capture = 1` advertises the process-local HTTP capture pipeline.
