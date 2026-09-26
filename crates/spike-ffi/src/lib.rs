@@ -10,7 +10,7 @@ use spike_core::runtime::{
     run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -108,7 +108,6 @@ impl EmbeddedConfig {
             proxy_auth: None,
             tun: (packet_tunnel_enabled || self.tun).then(TunDeviceConfig::default),
             packet_tunnel_socket: self.packet_tunnel_socket,
-            tun_descriptor: self.tun_descriptor,
             routes: (!self.helper_managed_tun && self.tun_auto_route)
                 .then(LinuxRouteConfig::default),
             tproxy: None,
@@ -293,7 +292,16 @@ pub struct SpikeRuntime {
 }
 
 impl SpikeRuntime {
-    fn start(config: EmbeddedConfig) -> Result<Self> {
+    fn start(mut config: EmbeddedConfig) -> Result<Self> {
+        if config.helper_managed_tun != config.tun_descriptor.is_some() {
+            anyhow::bail!("helper-managed TUN requires exactly one supplied descriptor");
+        }
+        if config.tun_descriptor.is_some()
+            && (!config.tun || config.tun_auto_route || config.packet_tunnel_socket.is_some())
+        {
+            anyhow::bail!("supplied TUN descriptor cannot be combined with other capture modes");
+        }
+        let descriptor = config.tun_descriptor.take();
         let options = config.into_options()?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(embedded_worker_threads())
@@ -302,7 +310,8 @@ impl SpikeRuntime {
             .build()
             .context("create embedded async runtime")?;
         let executor = runtime.handle().clone();
-        let control = RuntimeControl::new();
+        let control =
+            descriptor.map_or_else(RuntimeControl::new, RuntimeControl::with_tun_descriptor);
         let runtime_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("spike-runtime-host".into())
@@ -584,19 +593,6 @@ impl SpikeRuntime {
     }
 }
 
-unsafe extern "C" {
-    fn socketpair(domain: i32, kind: i32, protocol: i32, descriptors: *mut i32) -> i32;
-    fn close(descriptor: i32) -> i32;
-}
-
-fn libc_socketpair(domain: i32, kind: i32, protocol: i32, descriptors: *mut i32) -> i32 {
-    unsafe { socketpair(domain, kind, protocol, descriptors) }
-}
-
-fn libc_close(descriptor: i32) -> i32 {
-    unsafe { close(descriptor) }
-}
-
 fn embedded_worker_threads() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -658,6 +654,9 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
 ///
 /// `config_json` must point to a live NUL-terminated string for this call.
 /// When non-null, `error_out` must point to writable storage for one pointer.
+/// `tun_descriptor` must be a valid, open descriptor that the caller keeps
+/// alive until this call returns. It is BORROWED on both success and failure;
+/// the runtime owns a CLOEXEC duplicate. The caller still closes the original.
 pub unsafe extern "C" fn spike_runtime_create_with_tun(
     config_json: *const c_char,
     tun_descriptor: std::os::fd::RawFd,
@@ -667,13 +666,19 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
         unsafe { *error_out = ptr::null_mut() };
     }
     let result = (|| {
-        let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
-        let mut config: EmbeddedConfig =
-            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
         if tun_descriptor < 0 {
             anyhow::bail!("helper-managed TUN descriptor is invalid");
         }
-        config.tun_descriptor = Some(unsafe { OwnedFd::from_raw_fd(tun_descriptor) });
+        // SAFETY: the C caller keeps this valid borrowed descriptor open for
+        // this call. Only our CLOEXEC duplicate is ever consumed or closed.
+        let descriptor = unsafe { BorrowedFd::borrow_raw(tun_descriptor) }
+            .try_clone_to_owned()
+            .context("duplicate helper-managed TUN descriptor")?;
+        // SAFETY: required by this function's C contract.
+        let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
+        let mut config: EmbeddedConfig =
+            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+        config.tun_descriptor = Some(descriptor);
         SpikeRuntime::start(config)
     })();
     match result {
@@ -685,6 +690,10 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
     }
 }
 
+#[unsafe(no_mangle)]
+/// # Safety
+/// `config_json` is a valid NUL-terminated UTF-8 string. If non-null,
+/// `error_out` points to writable storage for an owned error string.
 pub unsafe extern "C" fn spike_runtime_create(
     config_json: *const c_char,
     error_out: *mut *mut c_char,
@@ -859,19 +868,36 @@ mod tests {
     }
 
     #[test]
-    fn helper_managed_tun_descriptor_is_adopted_by_runtime_options() {
-        let mut ends = [0; 2];
-        assert_eq!(libc_socketpair(1, 1, 0, ends.as_mut_ptr()), 0);
-        let mut config = serde_json::from_str::<EmbeddedConfig>(
-            r#"{"profile_path":"/tmp/default.conf","tun":true,"helper_managed_tun":true}"#, 
+    fn invalid_tun_configuration_preserves_the_callers_descriptor() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (mut supplied, mut peer) = UnixStream::pair().unwrap();
+        let invalid = CString::new("not json").unwrap();
+        let mut error = ptr::null_mut();
+        let runtime = unsafe {
+            spike_runtime_create_with_tun(invalid.as_ptr(), supplied.as_raw_fd(), &mut error)
+        };
+        assert!(runtime.is_null());
+        assert!(!error.is_null());
+        unsafe { spike_string_free(error) };
+        supplied.write_all(b"x").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        // No leaked duplicate may keep the stream open after the caller closes it.
+        drop(supplied);
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn helper_mode_without_a_descriptor_fails_synchronously() {
+        let config = serde_json::from_str::<EmbeddedConfig>(
+            r#"{"profile_path":"/tmp/default.conf","tun":true,"helper_managed_tun":true}"#,
         )
         .unwrap();
-        config.tun_descriptor = Some(unsafe { OwnedFd::from_raw_fd(ends[0]) });
-        assert_eq!(libc_close(ends[1]), 0);
-        let options = config.into_options().unwrap();
-        assert!(options.tun.is_some());
-        assert!(options.routes.is_none());
-        assert!(options.tun_descriptor.is_some());
+        assert!(SpikeRuntime::start(config).is_err());
     }
 
     #[test]

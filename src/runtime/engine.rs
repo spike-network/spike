@@ -44,6 +44,7 @@ pub enum LogFormat {
     Json,
 }
 
+#[derive(Clone)]
 pub struct RunOptions {
     pub profile: PathBuf,
     /// Explicit CLI/environment listener host override. `None` preserves the
@@ -81,7 +82,6 @@ pub struct RunOptions {
     pub tun: Option<TunDeviceConfig>,
     /// Local Unix datagram endpoint supplied by a macOS Packet Tunnel provider.
     pub packet_tunnel_socket: Option<PathBuf>,
-    pub tun_descriptor: Option<std::os::fd::OwnedFd>,
     /// Optional transactional platform route lifecycle for the TUN.
     pub routes: Option<LinuxRouteConfig>,
     /// Optional IPv4 transparent TCP/UDP listener and nftables mode.
@@ -91,43 +91,6 @@ pub struct RunOptions {
     pub limits: RuntimeLimits,
     /// Initial select overrides: `GroupName=MemberName`
     pub selects: Vec<(String, String)>,
-}
-
-impl Clone for RunOptions {
-    fn clone(&self) -> Self {
-        Self {
-            profile: self.profile.clone(),
-            listen: self.listen.clone(),
-            mixed_port: self.mixed_port,
-            http_port: self.http_port,
-            socks_port: self.socks_port,
-            api_port: self.api_port,
-            api_listen: self.api_listen.clone(),
-            api_token: self.api_token.clone(),
-            disable_control_listener: self.disable_control_listener,
-            disable_control_web_dashboard: self.disable_control_web_dashboard,
-            disable_control_tls: self.disable_control_tls,
-            wifi_access: self.wifi_access,
-            wifi_http_port: self.wifi_http_port,
-            wifi_socks_port: self.wifi_socks_port,
-            mtproto_port: self.mtproto_port,
-            api_socket: self.api_socket.clone(),
-            profile_watch: self.profile_watch,
-            disable_skip_proxy: self.disable_skip_proxy,
-            log_level: self.log_level,
-            log_format: self.log_format,
-            directories: self.directories.clone(),
-            proxy_auth: self.proxy_auth.clone(),
-            tun: self.tun.clone(),
-            packet_tunnel_socket: self.packet_tunnel_socket.clone(),
-            tun_descriptor: None,
-            routes: self.routes,
-            tproxy: self.tproxy,
-            gateway: self.gateway.clone(),
-            limits: self.limits,
-            selects: self.selects.clone(),
-        }
-    }
 }
 
 struct TproxyAcceptedConnection {
@@ -249,6 +212,8 @@ pub struct RuntimeControl {
 struct RuntimeLifecycle {
     state: StdMutex<RuntimeLifecycleState>,
     changed: tokio::sync::Notify,
+    // Clones share one slot; startup takes the descriptor exactly once.
+    tun_descriptor: StdMutex<Option<std::os::fd::OwnedFd>>,
 }
 
 #[derive(Default)]
@@ -272,6 +237,18 @@ impl Default for RuntimeControl {
 impl RuntimeControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Supply an owned descriptor before starting an embedded runtime.
+    /// The caller must not use the same control to start multiple runtimes.
+    pub fn with_tun_descriptor(descriptor: std::os::fd::OwnedFd) -> Self {
+        let control = Self::default();
+        *control
+            .lifecycle
+            .tun_descriptor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(descriptor);
+        control
     }
 
     pub fn shutdown(&self) {
@@ -514,6 +491,20 @@ async fn run_with_shutdown_source(
     mut shutdown_source: ShutdownSource,
 ) -> Result<()> {
     let mut opts = opts;
+    let mut tun_descriptor = match &shutdown_source {
+        ShutdownSource::Embedded(control) => control
+            .lifecycle
+            .tun_descriptor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+        ShutdownSource::Process(_) => None,
+    };
+    ensure!(
+        tun_descriptor.is_none()
+            || (opts.tun.is_some() && opts.routes.is_none() && opts.packet_tunnel_socket.is_none()),
+        "a supplied TUN descriptor requires exclusive, externally managed TUN capture"
+    );
     ensure!(
         !(opts.tun.is_some() && opts.tproxy.is_some()),
         "Linux TUN and TPROXY capture cannot run together"
@@ -571,8 +562,9 @@ async fn run_with_shutdown_source(
     );
     // Initial load (also sets up tracing)
     let stores = snapshot::RuntimeStores::open(&opts.profile, &opts.directories.state_dir).await;
-    let capture_outbound_interface =
-        capture_outbound_interface(opts.routes.is_some() || opts.packet_tunnel_socket.is_some())?;
+    let capture_outbound_interface = capture_outbound_interface(
+        opts.routes.is_some() || opts.packet_tunnel_socket.is_some() || tun_descriptor.is_some(),
+    )?;
     let capture_outbound_interface_name = capture_outbound_interface
         .as_ref()
         .map(|interface| interface.name().to_string());
@@ -739,7 +731,7 @@ async fn run_with_shutdown_source(
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
     let (mut tun_runtime, active_tun_config) = match opts.tun.clone() {
         Some(config) => {
-            let device = if let Some(descriptor) = opts.tun_descriptor.take() {
+            let device = if let Some(descriptor) = tun_descriptor.take() {
                 #[cfg(target_os = "macos")]
                 {
                     TunDevice::adopt_utun(config, descriptor)?

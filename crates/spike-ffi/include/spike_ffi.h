@@ -15,6 +15,15 @@ typedef struct SpikeRuntime SpikeRuntime;
  */
 SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
 
+/*
+ * BORROWS tun_descriptor for this call; the runtime takes a CLOEXEC duplicate.
+ * The caller closes its original on both success and failure. It must remain
+ * open until return. Requires tun=true and helper_managed_tun=true; incompatible
+ * with packet_tunnel_socket and tun_auto_route. No implicit device fallback.
+ */
+SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_descriptor, char **error_out);
+
+
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
