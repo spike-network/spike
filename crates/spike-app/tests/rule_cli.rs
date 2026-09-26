@@ -363,6 +363,67 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
     assert_eq!(explained["context"]["process_path"], "/usr/bin/curl");
     assert_eq!(explained["context"]["process_cgroup"], "/user.slice");
 
+    let url_target = runtime.rule(
+        &[
+            "match",
+            "https://service.test:8443/path?q=1",
+            "source-address=192.0.2.10",
+            "process-path=/usr/bin/curl",
+            "port=9443",
+            "--json",
+        ],
+        true,
+    );
+    assert!(url_target.status.success(), "{}", stderr(&url_target));
+    let url_target: Value = serde_json::from_slice(&url_target.stdout).unwrap();
+    assert_eq!(url_target["context"]["host"], "service.test");
+    assert_eq!(url_target["context"]["port"], 9443);
+    assert_eq!(url_target["context"]["protocol"], "HTTPS");
+    assert_eq!(
+        url_target["context"]["url"],
+        "https://service.test:8443/path?q=1"
+    );
+    assert_eq!(url_target["context"]["source_ip"], "192.0.2.10");
+    assert_eq!(url_target["context"]["process_path"], "/usr/bin/curl");
+    assert_eq!(url_target["matched_rule"]["id"], "SRC-IP#0");
+
+    let default_url = runtime.rule(&["match", "https://service.test/path", "--json"], true);
+    assert!(default_url.status.success(), "{}", stderr(&default_url));
+    let default_url: Value = serde_json::from_slice(&default_url.stdout).unwrap();
+    assert_eq!(default_url["context"]["port"], 443);
+    assert_eq!(default_url["context"]["protocol"], "HTTPS");
+
+    let explicit_port = runtime.rule(
+        &[
+            "match",
+            "http://service.test/path",
+            "--port",
+            "8081",
+            "--json",
+        ],
+        true,
+    );
+    assert!(explicit_port.status.success(), "{}", stderr(&explicit_port));
+    let explicit_port: Value = serde_json::from_slice(&explicit_port.stdout).unwrap();
+    assert_eq!(explicit_port["context"]["port"], 8081);
+    assert_eq!(explicit_port["context"]["protocol"], "HTTP");
+
+    let positional_port = runtime.rule(
+        &["match", "https://service.test/path", "8080", "--json"],
+        true,
+    );
+    assert!(
+        positional_port.status.success(),
+        "{}",
+        stderr(&positional_port)
+    );
+    let positional_port: Value = serde_json::from_slice(&positional_port.stdout).unwrap();
+    assert_eq!(positional_port["context"]["port"], 8080);
+
+    let unsupported = runtime.rule(&["match", "service.test", "sni=other.test"], true);
+    assert!(!unsupported.status.success());
+    assert!(stderr(&unsupported).contains("unsupported route context override: sni"));
+
     let rejected = runtime.rule(&["match", "rejected.test", "--json"], true);
     assert!(rejected.status.success(), "{}", stderr(&rejected));
     let rejected: Value = serde_json::from_slice(&rejected.stdout).unwrap();

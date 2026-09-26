@@ -1611,14 +1611,14 @@ enum RuleCmd {
     /// Explain the current rule, group, and underlying-proxy route
     #[command(visible_alias = "explain")]
     Match {
-        #[arg(value_name = "HOST")]
+        #[arg(value_name = "HOST_OR_URL")]
         host: String,
         /// Destination port
-        #[arg(long, default_value_t = 443)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         /// Router protocol tag such as TCP, UDP, HTTP, HTTPS, or QUIC
-        #[arg(long, default_value = "TCP")]
-        protocol: String,
+        #[arg(long)]
+        protocol: Option<String>,
         /// Client/source IP used by SRC-IP rules
         #[arg(long = "source", visible_alias = "client", value_name = "IP")]
         source_ip: Option<std::net::IpAddr>,
@@ -1646,6 +1646,9 @@ enum RuleCmd {
         /// Originating Linux cgroup path used by process rules
         #[arg(long, value_name = "PATH")]
         process_cgroup: Option<String>,
+        /// Positional port or routing context overrides such as source-address=192.0.2.10
+        #[arg(value_name = "PORT_OR_KEY=VALUE")]
+        overrides: Vec<String>,
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable route explanation as JSON
@@ -3273,6 +3276,104 @@ fn run_dns_resolve(
     }
 }
 
+fn route_target(
+    target: String,
+    port: Option<u16>,
+    protocol: Option<String>,
+    request_url: Option<String>,
+) -> Result<(String, u16, String, Option<String>)> {
+    if !target.contains("://") {
+        return Ok((
+            target,
+            port.unwrap_or(443),
+            protocol.unwrap_or_else(|| "TCP".into()),
+            request_url,
+        ));
+    }
+    let parsed = url::Url::parse(&target).context("invalid route target URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("route target URL must use HTTP or HTTPS");
+    }
+    let host = parsed
+        .host_str()
+        .context("route target URL has no host")?
+        .to_owned();
+    let port = port
+        .or_else(|| parsed.port_or_known_default())
+        .context("route target URL has no port")?;
+    let protocol = protocol.unwrap_or_else(|| parsed.scheme().to_ascii_uppercase());
+    Ok((host, port, protocol, request_url.or(Some(target))))
+}
+
+fn apply_route_overrides(
+    request: &mut ControlRouteExplainRequest,
+    overrides: &[String],
+) -> Result<()> {
+    for (index, override_) in overrides.iter().enumerate() {
+        let Some((key, value)) = override_.split_once('=') else {
+            if index == 0 {
+                request.port = override_
+                    .parse()
+                    .context("invalid positional destination port")?;
+                continue;
+            }
+            anyhow::bail!("route override must be key=value: {override_}");
+        };
+        match key {
+            "hostname" => {
+                if value.is_empty() {
+                    anyhow::bail!("hostname override cannot be empty");
+                }
+                request.host = value.into();
+            }
+            "dest-port" | "port" => {
+                request.port = value.parse().context("invalid destination port")?
+            }
+            "protocol" => {
+                if value.is_empty() {
+                    anyhow::bail!("protocol override cannot be empty");
+                }
+                request.protocol = value.into();
+            }
+            "source-address" => {
+                request.source_ip = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse().context("invalid source address")?)
+                }
+            }
+            "source-port" => {
+                request.source_port = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse().context("invalid source port")?)
+                }
+            }
+            "listen-port" => {
+                request.in_port = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse().context("invalid listener port")?)
+                }
+            }
+            "destination-ip" => {
+                request.destination_ip = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.parse().context("invalid destination IP")?)
+                }
+            }
+            "user-agent" => request.user_agent = (!value.is_empty()).then(|| value.into()),
+            "url" => request.url = (!value.is_empty()).then(|| value.into()),
+            "process-name" => request.process_name = (!value.is_empty()).then(|| value.into()),
+            "process-path" => request.process_path = (!value.is_empty()).then(|| value.into()),
+            "process-cgroup" => request.process_cgroup = (!value.is_empty()).then(|| value.into()),
+            _ => anyhow::bail!("unsupported route context override: {key}"),
+        }
+    }
+    Ok(())
+}
+
 fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Result<ExitCode> {
     match command {
         RuleCmd::Match {
@@ -3288,10 +3389,13 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
             process_name,
             process_path,
             process_cgroup,
+            overrides,
             client,
             json,
         } => {
-            let request = ControlRouteExplainRequest {
+            let (host, port, protocol, request_url) =
+                route_target(host, port, protocol, request_url)?;
+            let mut request = ControlRouteExplainRequest {
                 host,
                 port,
                 protocol,
@@ -3305,6 +3409,7 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 process_path,
                 process_cgroup,
             };
+            apply_route_overrides(&mut request, &overrides)?;
             match client
                 .into_client(&directories.runtime_dir)
                 .and_then(|client| client.explain_route(&request))

@@ -44,6 +44,19 @@ TUN/TPROXY 的 forwarded client 另在显式 gateway interface 上以 netlink �
 
 `[Device]` 以规范化 MAC 为稳定键提供静态 `name = MAC` 映射，持久 Control API override 优先；有效名称与 MAC 都必须一对一。每次 reload 重新构建完整映射，规则求值和 `/connections[].client.device_name` 读取同一 snapshot；未知 MAC 不会生成名称。`DEVICE-NAME` 使用大小写敏感 glob。
 
+## CLI route diagnostics
+
+`spike rule match` and its `rule explain` alias accept a hostname or an HTTP(S)
+URL. A URL supplies the host, scheme-derived protocol, default or explicit
+port, and full request URL; `--port`, `--protocol`, and `--request-url` override
+those defaults. A legacy positional port and trailing `key=value` fields are
+also accepted. Supported keys are `hostname`, `dest-port`/`port`, `protocol`,
+`source-address`, `source-port`, `listen-port`, `destination-ip`, `user-agent`,
+`url`, `process-name`, `process-path`, and `process-cgroup`. These are applied
+after named options. Fields not represented by the route explanation request,
+including `sni`, `http-host`, `is-local`, `client-mac`, and `device-name`, fail
+explicitly rather than being silently ignored.
+
 ## Intentional limit
 
 Full JS script runtime for SCRIPT rules (only constant / spike-eval bodies).
