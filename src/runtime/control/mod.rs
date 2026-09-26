@@ -12,6 +12,7 @@ mod performance;
 pub(crate) mod readiness;
 mod reload;
 mod scheduler;
+mod security_ban;
 pub(crate) mod socket;
 pub(crate) mod tls;
 
@@ -295,6 +296,7 @@ pub struct ControlPlane {
     provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
     provider_refresh_task_ids: AtomicU64,
     module_updates: module_tasks::ModuleUpdates,
+    security_bans: StdMutex<security_ban::SecurityBanTracker>,
     reload_lock: tokio::sync::Mutex<()>,
     outbound_lock: tokio::sync::Mutex<()>,
     selection_lock: tokio::sync::Mutex<()>,

@@ -49,7 +49,7 @@ pub async fn serve_control_api(
         "spike control API listening"
     );
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, peer) = listener.accept().await?;
         if let Some(tls) = tls.as_ref() {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(tls));
             let app = app.clone();
@@ -61,14 +61,26 @@ pub async fn serve_control_api(
                 };
                 match tokio::time::timeout(CONTROL_READ_TIMEOUT, acceptor.accept(socket)).await {
                     Ok(Ok(socket)) => {
-                        serve_control_connection_with_permit(socket, &app, permit).await
+                        serve_control_connection_with_permit(
+                            socket,
+                            &app,
+                            permit,
+                            Some(security_ban::ControlPeer(peer.ip().to_canonical())),
+                        )
+                        .await
                     }
                     Ok(Err(error)) => tracing::debug!(%error, "control API TLS handshake failed"),
                     Err(_) => tracing::debug!("control API TLS handshake timed out"),
                 }
             });
         } else {
-            serve_control_connection(socket, &app, &connection_permits).await;
+            serve_control_connection(
+                socket,
+                &app,
+                &connection_permits,
+                Some(security_ban::ControlPeer(peer.ip().to_canonical())),
+            )
+            .await
         }
     }
 }
@@ -103,7 +115,7 @@ pub async fn serve_control_api_unix(
     );
     loop {
         let (socket, _) = listener.accept().await?;
-        serve_control_connection(socket, &app, &connection_permits).await;
+        serve_control_connection(socket, &app, &connection_permits, None).await;
     }
 }
 
@@ -111,6 +123,7 @@ async fn serve_control_connection<Socket>(
     mut socket: Socket,
     app: &AxumRouter,
     connection_permits: &Arc<Semaphore>,
+    peer: Option<security_ban::ControlPeer>,
 ) where
     Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -125,19 +138,25 @@ async fn serve_control_connection<Socket>(
             return;
         }
     };
-    serve_control_connection_with_permit(socket, app, permit).await;
+    serve_control_connection_with_permit(socket, app, permit, peer).await;
 }
 
 async fn serve_control_connection_with_permit<Socket>(
     socket: Socket,
     app: &AxumRouter,
     permit: tokio::sync::OwnedSemaphorePermit,
+    peer: Option<security_ban::ControlPeer>,
 ) where
     Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = app
-        .clone()
-        .map_request(|request: hyper::Request<hyper::body::Incoming>| request.map(Body::new));
+    let service =
+        app.clone()
+            .map_request(move |mut request: hyper::Request<hyper::body::Incoming>| {
+                if let Some(peer) = peer {
+                    request.extensions_mut().insert(peer);
+                }
+                request.map(Body::new)
+            });
     tokio::spawn(async move {
         let _permit = permit;
         let io = hyper_util::rt::TokioIo::new(socket);
@@ -161,6 +180,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/api", get(control_api_info))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
+        .route(
+            "/security/bans",
+            get(control_security_bans).delete(control_security_bans_clear),
+        )
         .route("/policies", get(control_policies))
         .route("/policies/test", post(control_policies_test))
         .route("/outbound", get(control_outbound).put(control_outbound_set))
@@ -481,6 +504,17 @@ async fn control_guard(
         );
     }
     if let Some(password) = state.password.as_deref() {
+        let remote_peer = remote_control_peer(&request);
+        if let Some(address) = remote_peer
+            && state
+                .plane
+                .security_bans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_banned(address, Instant::now())
+        {
+            return control_error(StatusCode::TOO_MANY_REQUESTS, "control source is banned");
+        }
         // The SPA shell and its static assets are browsable without auth (a
         // browser navigation cannot carry an Authorization header); every API
         // call inside the page still does. The connection secret is entered in
@@ -491,12 +525,33 @@ async fn control_guard(
         if !is_ui_request {
             let authorized = control_request_authorized(&request, password);
             if !authorized {
+                if let Some(address) = remote_peer
+                    && state
+                        .plane
+                        .security_bans
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_failure(address, Instant::now())
+                {
+                    return control_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "control source is banned",
+                    );
+                }
                 let mut response = StatusCode::UNAUTHORIZED.into_response();
                 response.headers_mut().insert(
                     WWW_AUTHENTICATE,
                     HeaderValue::from_static("Basic realm=\"spike\""),
                 );
                 return control_response(response);
+            }
+            if let Some(address) = remote_peer {
+                state
+                    .plane
+                    .security_bans
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear_source(address);
             }
         }
     }
@@ -515,6 +570,14 @@ async fn control_guard(
         );
     }
     control_response(next.run(request).await)
+}
+
+fn remote_control_peer(request: &Request) -> Option<std::net::IpAddr> {
+    request
+        .extensions()
+        .get::<security_ban::ControlPeer>()
+        .map(|peer| peer.0)
+        .filter(|address| !address.is_loopback())
 }
 
 fn is_same_origin_control_request(request: &Request, scheme: &str) -> bool {
@@ -775,6 +838,32 @@ async fn control_readiness(State(state): State<ControlApiState>) -> Response {
 
 async fn control_status(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.status())
+}
+
+async fn control_security_bans(State(state): State<ControlApiState>) -> Response {
+    let bans = state
+        .plane
+        .security_bans
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active(Instant::now());
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({"schema_version": 1, "ok": true, "bans": bans}),
+    )
+}
+
+async fn control_security_bans_clear(State(state): State<ControlApiState>) -> Response {
+    let cleared = state
+        .plane
+        .security_bans
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear_all();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({"schema_version": 1, "ok": true, "cleared": cleared}),
+    )
 }
 
 async fn control_performance(State(state): State<ControlApiState>) -> Response {
@@ -2821,6 +2910,25 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ban_source_uses_only_tcp_peer_and_exempts_loopback() {
+        let mut request = axum::http::Request::builder()
+            .uri("/spike/status")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(remote_control_peer(&request), None);
+        request
+            .extensions_mut()
+            .insert(security_ban::ControlPeer("127.0.0.1".parse().unwrap()));
+        assert_eq!(remote_control_peer(&request), None);
+        request
+            .extensions_mut()
+            .insert(security_ban::ControlPeer("192.0.2.10".parse().unwrap()));
+        assert_eq!(
+            remote_control_peer(&request),
+            Some("192.0.2.10".parse().unwrap())
+        );
+    }
     #[test]
     fn rule_matching_benchmark_is_bounded_and_does_not_record_rule_usage() {
         let profile = crate::profile::parse_str(

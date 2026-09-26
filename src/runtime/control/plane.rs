@@ -50,6 +50,7 @@ impl ControlPlane {
             provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
             provider_refresh_task_ids: AtomicU64::new(0),
             module_updates: module_tasks::ModuleUpdates::default(),
+            security_bans: StdMutex::new(security_ban::SecurityBanTracker::default()),
             reload_lock: tokio::sync::Mutex::new(()),
             outbound_lock: tokio::sync::Mutex::new(()),
             selection_lock: tokio::sync::Mutex::new(()),
