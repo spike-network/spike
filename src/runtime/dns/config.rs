@@ -161,21 +161,71 @@ impl DnsConfig {
         }
     }
 
-    /// Whether an ordered [Host] mapping can re-enter the system resolver.
-    ///
-    /// Traditional TUN replaces the system DNS servers with Spike's own stub,
-    /// so either system resolver variant would recurse back into the capture.
-    pub(crate) fn has_system_host_resolvers(&self) -> bool {
-        self.host_mappings.iter().any(|mapping| {
-            matches!(
-                &mapping.action,
-                HostMappingAction::Resolvers(resolvers)
-                    if resolvers.iter().any(|resolver| matches!(
-                        resolver,
-                        HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem
-                    ))
-            )
-        })
+    /// Reject known self endpoints, not the user's choice of `system`.
+    /// Names are checked again after protected bootstrap resolves them.
+    pub(crate) fn validate_capture_dns_endpoints(&self) -> Result<()> {
+        fn address(value: IpAddr) -> Result<()> {
+            if !super::system_snapshot::safe_upstream(value) {
+                bail!("a DNS upstream points into Spike's virtual network or an invalid address");
+            }
+            Ok(())
+        }
+        fn literal(host: &str) -> Result<()> {
+            if let Ok(ip) = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+            {
+                address(ip)?;
+            }
+            Ok(())
+        }
+        fn encrypted(upstream: &EncryptedUpstream) -> Result<()> {
+            match upstream {
+                EncryptedUpstream::Tcp { host, .. } | EncryptedUpstream::Doq { host, .. } => {
+                    literal(host)
+                }
+                EncryptedUpstream::Doh { url } | EncryptedUpstream::Doh3 { url } => {
+                    let parsed = reqwest::Url::parse(url)?;
+                    literal(parsed.host_str().context("DNS endpoint has no host")?)
+                }
+                EncryptedUpstream::Dot { addr, sni } => {
+                    if addr.ip().is_unspecified() {
+                        literal(sni)
+                    } else {
+                        address(addr.ip())
+                    }
+                }
+            }
+        }
+        for server in self
+            .servers
+            .iter()
+            .chain(self.domain_servers.values().flatten())
+        {
+            address(server.ip())?;
+        }
+        for server in &self.failed_servers {
+            match server {
+                DnsFallbackUpstream::Udp(server) => address(server.ip())?,
+                DnsFallbackUpstream::Tcp { host, .. } => literal(host)?,
+            }
+        }
+        for upstream in &self.encrypted {
+            encrypted(upstream)?;
+        }
+        for mapping in &self.host_mappings {
+            if let HostMappingAction::Resolvers(resolvers) = &mapping.action {
+                for resolver in resolvers {
+                    match resolver {
+                        HostResolverEndpoint::Plain(server) => address(server.ip())?,
+                        HostResolverEndpoint::Encrypted(upstream) => encrypted(upstream)?,
+                        HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Backward-compatible helper used by unit tests.
@@ -860,32 +910,41 @@ pub(super) fn expand_host_set_mappings(
 mod traditional_tun_system_resolver_tests {
     use super::*;
 
-    fn config_with_host_resolver(resolver: HostResolverEndpoint) -> DnsConfig {
-        DnsConfig {
-            host_mappings: vec![HostMapping::new(
-                "internal.example".into(),
-                HostMappingAction::Resolvers(vec![resolver]),
-                true,
-            )],
-            ..Default::default()
+    #[test]
+    fn default_and_host_system_resolvers_are_valid_capture_inputs() {
+        DnsConfig::default()
+            .validate_capture_dns_endpoints()
+            .unwrap();
+        for token in ["system", "syslib", "force-syslib"] {
+            let config = DnsConfig {
+                host_mappings: vec![HostMapping::new(
+                    "internal.example".into(),
+                    HostMappingAction::Resolvers(parse_host_resolvers(token).unwrap()),
+                    true,
+                )],
+                ..Default::default()
+            };
+            config.validate_capture_dns_endpoints().unwrap();
         }
     }
 
     #[test]
-    fn detects_system_host_resolvers_that_would_recurse_through_tun() {
-        assert!(
-            config_with_host_resolver(HostResolverEndpoint::System).has_system_host_resolvers()
-        );
-        assert!(
-            config_with_host_resolver(HostResolverEndpoint::ForceSystem)
-                .has_system_host_resolvers()
-        );
-        assert!(
-            !config_with_host_resolver(HostResolverEndpoint::Plain(
-                "192.0.2.53:53".parse().unwrap()
-            ))
-            .has_system_host_resolvers()
-        );
+    fn self_referential_plain_encrypted_and_host_endpoints_are_rejected() {
+        for endpoint in [
+            "198.18.0.2",
+            "tls://198.18.0.2",
+            "https://198.18.0.2/dns-query",
+        ] {
+            let config = DnsConfig {
+                host_mappings: vec![HostMapping::new(
+                    "internal.example".into(),
+                    HostMappingAction::Resolvers(parse_host_resolvers(endpoint).unwrap()),
+                    true,
+                )],
+                ..Default::default()
+            };
+            assert!(config.validate_capture_dns_endpoints().is_err());
+        }
     }
 }
 

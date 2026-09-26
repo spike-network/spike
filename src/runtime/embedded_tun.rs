@@ -109,17 +109,19 @@ impl EmbeddedTunPlan {
         dns: &mut DnsConfig,
         general: &GeneralSettings,
     ) -> Result<()> {
-        // System DNS is about to point to us. Never use it as our upstream.
-        // Require the user's chosen explicit upstream rather than selecting a
-        // third-party resolver behind their back.
-        ensure!(
-            !dns.use_system_resolvers && (!dns.servers.is_empty() || !dns.encrypted.is_empty()),
-            "traditional TUN requires an explicit dns-server (without system) to prevent DNS recursion"
-        );
-        ensure!(
-            !dns.has_system_host_resolvers(),
-            "traditional TUN cannot use system/syslib/force-syslib in [Host] DNS mappings"
-        );
+        // Pure plan preparation has no network effects and no captured DNS
+        // context yet. The real startup attaches its original resolver view
+        // before this method, and reloads retain that same immutable view.
+        if let Some(context) = &dns.capture_dns {
+            ensure!(
+                !dns.use_system_resolvers
+                    || !dns.servers.is_empty()
+                    || !dns.encrypted.is_empty()
+                    || context.has_system_upstream(),
+                "the pre-capture network has no usable DNS resolver"
+            );
+        }
+        dns.validate_capture_dns_endpoints()?;
         let stub = format!("{}:53", self.dns_server).parse()?;
         ensure!(
             !dns.servers.contains(&stub),
@@ -130,7 +132,11 @@ impl EmbeddedTunPlan {
             dns.hijack_rules.push(rule);
         }
         dns.fake_ip_enabled = !general.always_real_ip.covers_all();
-        dns.follow_outbound = true;
+        // Captured packets are handled by the userspace DNS responder. Do not
+        // also bind wildcard :53 and intercept an original loopback resolver.
+        dns.hijack_binds.clear();
+        // Keep the Profile's encrypted-DNS follow-outbound preference. Both
+        // DIRECT and policy-routed DNS use protected sockets during capture.
         Ok(())
     }
 }
@@ -182,7 +188,7 @@ mod tests {
         assert!(plan.device_config().is_err());
     }
     #[test]
-    fn system_dns_cannot_recurse_into_the_tun_stub() {
+    fn system_dns_is_accepted_without_replacing_user_upstreams() {
         let plan = EmbeddedTunPlan {
             schema_version: 1,
             mtu: 1500,
@@ -192,10 +198,10 @@ mod tests {
             dns_server: "198.18.0.2".into(),
             capture_plan: Value::Null,
         };
-        assert!(
-            plan.configure_dns(&mut DnsConfig::default(), &GeneralSettings::default())
-                .is_err()
-        );
+        let mut system = DnsConfig::default();
+        plan.configure_dns(&mut system, &GeneralSettings::default())
+            .unwrap();
+        assert!(system.use_system_resolvers);
         let mut dns = DnsConfig {
             use_system_resolvers: false,
             servers: vec!["192.0.2.53:53".parse().unwrap()],
@@ -207,6 +213,6 @@ mod tests {
             dns.hijack_rules
                 .contains(&DnsHijackRule::Exact("198.18.0.2:53".parse().unwrap()))
         );
-        assert!(dns.follow_outbound);
+        assert!(!dns.follow_outbound);
     }
 }
