@@ -920,8 +920,21 @@ mod tests {
         assert_eq!(byte, *b"x");
         // No leaked duplicate may keep the stream open after the caller closes it.
         drop(supplied);
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        peer.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match peer.read(&mut byte) {
+                Ok(0) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "caller FD was retained"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => panic!("expected EOF after caller FD closed, got {result:?}"),
+            }
+        }
     }
 
     #[test]
