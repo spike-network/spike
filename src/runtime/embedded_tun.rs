@@ -82,14 +82,15 @@ impl EmbeddedTunPlan {
                     .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-' | b'.')),
             "invalid physical TUN outlet"
         );
-        let mut config = TunDeviceConfig::default();
-        config.ipv6_address = self
-            .ipv6_address
-            .as_ref()
-            .map(|v| v.parse())
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
-        Ok(config)
+        Ok(TunDeviceConfig {
+            ipv6_address: self
+                .ipv6_address
+                .as_ref()
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(anyhow::Error::msg)?,
+            ..Default::default()
+        })
     }
 
     pub(crate) fn validate_profile(&self, profile: &Profile) -> Result<()> {

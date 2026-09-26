@@ -906,48 +906,6 @@ pub(super) fn expand_host_set_mappings(
     Ok(mappings)
 }
 
-#[cfg(test)]
-mod traditional_tun_system_resolver_tests {
-    use super::*;
-
-    #[test]
-    fn default_and_host_system_resolvers_are_valid_capture_inputs() {
-        DnsConfig::default()
-            .validate_capture_dns_endpoints()
-            .unwrap();
-        for token in ["system", "syslib", "force-syslib"] {
-            let config = DnsConfig {
-                host_mappings: vec![HostMapping::new(
-                    "internal.example".into(),
-                    HostMappingAction::Resolvers(parse_host_resolvers(token).unwrap()),
-                    true,
-                )],
-                ..Default::default()
-            };
-            config.validate_capture_dns_endpoints().unwrap();
-        }
-    }
-
-    #[test]
-    fn self_referential_plain_encrypted_and_host_endpoints_are_rejected() {
-        for endpoint in [
-            "198.18.0.2",
-            "tls://198.18.0.2",
-            "https://198.18.0.2/dns-query",
-        ] {
-            let config = DnsConfig {
-                host_mappings: vec![HostMapping::new(
-                    "internal.example".into(),
-                    HostMappingAction::Resolvers(parse_host_resolvers(endpoint).unwrap()),
-                    true,
-                )],
-                ..Default::default()
-            };
-            assert!(config.validate_capture_dns_endpoints().is_err());
-        }
-    }
-}
-
 pub(super) fn parse_host_resolvers(raw: &str) -> Option<Vec<HostResolverEndpoint>> {
     let mut resolvers = Vec::new();
     for endpoint in raw.split(',').map(str::trim) {
@@ -1018,4 +976,46 @@ pub(super) fn matching_host_mapping<'a>(
         })
         .max_by_key(|(index, mapping)| (mapping.pattern.len(), std::cmp::Reverse(*index)))
         .map(|(_, mapping)| mapping)
+}
+
+#[cfg(test)]
+mod traditional_tun_system_resolver_tests {
+    use super::*;
+
+    #[test]
+    fn default_and_host_system_resolvers_are_valid_capture_inputs() {
+        DnsConfig::default()
+            .validate_capture_dns_endpoints()
+            .unwrap();
+        for token in ["system", "syslib", "force-syslib"] {
+            let config = DnsConfig {
+                host_mappings: vec![HostMapping::new(
+                    "internal.example".into(),
+                    HostMappingAction::Resolvers(parse_host_resolvers(token).unwrap()),
+                    true,
+                )],
+                ..Default::default()
+            };
+            config.validate_capture_dns_endpoints().unwrap();
+        }
+    }
+
+    #[test]
+    fn self_referential_plain_encrypted_and_host_endpoints_are_rejected() {
+        for endpoint in [
+            "198.18.0.2",
+            "tls://198.18.0.2",
+            "https://198.18.0.2/dns-query",
+        ] {
+            let config = DnsConfig {
+                host_mappings: vec![HostMapping::new(
+                    "internal.example".into(),
+                    HostMappingAction::Resolvers(parse_host_resolvers(endpoint).unwrap()),
+                    true,
+                )],
+                ..Default::default()
+            };
+            assert!(config.validate_capture_dns_endpoints().is_err());
+        }
+    }
 }
