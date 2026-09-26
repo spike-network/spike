@@ -156,6 +156,23 @@ impl DnsConfig {
         }
     }
 
+    /// Whether an ordered [Host] mapping can re-enter the system resolver.
+    ///
+    /// Traditional TUN replaces the system DNS servers with Spike's own stub,
+    /// so either system resolver variant would recurse back into the capture.
+    pub(crate) fn has_system_host_resolvers(&self) -> bool {
+        self.host_mappings.iter().any(|mapping| {
+            matches!(
+                &mapping.action,
+                HostMappingAction::Resolvers(resolvers)
+                    if resolvers.iter().any(|resolver| matches!(
+                        resolver,
+                        HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem
+                    ))
+            )
+        })
+    }
+
     /// Backward-compatible helper used by unit tests.
     #[allow(dead_code)] // test-only constructor
     pub fn from_profile(
@@ -832,6 +849,39 @@ pub(super) fn expand_host_set_mappings(
         }
     }
     Ok(mappings)
+}
+
+#[cfg(test)]
+mod traditional_tun_system_resolver_tests {
+    use super::*;
+
+    fn config_with_host_resolver(resolver: HostResolverEndpoint) -> DnsConfig {
+        DnsConfig {
+            host_mappings: vec![HostMapping::new(
+                "internal.example".into(),
+                HostMappingAction::Resolvers(vec![resolver]),
+                true,
+            )],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn detects_system_host_resolvers_that_would_recurse_through_tun() {
+        assert!(
+            config_with_host_resolver(HostResolverEndpoint::System).has_system_host_resolvers()
+        );
+        assert!(
+            config_with_host_resolver(HostResolverEndpoint::ForceSystem)
+                .has_system_host_resolvers()
+        );
+        assert!(
+            !config_with_host_resolver(HostResolverEndpoint::Plain(
+                "192.0.2.53:53".parse().unwrap()
+            ))
+            .has_system_host_resolvers()
+        );
+    }
 }
 
 pub(super) fn parse_host_resolvers(raw: &str) -> Option<Vec<HostResolverEndpoint>> {

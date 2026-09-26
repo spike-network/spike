@@ -116,6 +116,10 @@ impl EmbeddedTunPlan {
             !dns.use_system_resolvers && (!dns.servers.is_empty() || !dns.encrypted.is_empty()),
             "traditional TUN requires an explicit dns-server (without system) to prevent DNS recursion"
         );
+        ensure!(
+            !dns.has_system_host_resolvers(),
+            "traditional TUN cannot use system/syslib/force-syslib in [Host] DNS mappings"
+        );
         let stub = format!("{}:53", self.dns_server).parse()?;
         ensure!(
             !dns.servers.contains(&stub),
