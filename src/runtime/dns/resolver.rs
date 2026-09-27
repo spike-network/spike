@@ -266,7 +266,7 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
-        let http = dns_http_client(cfg.skip_cert_verify);
+        let http = dns_http_client(cfg.skip_cert_verify, None);
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
             cfg,
@@ -1030,7 +1030,7 @@ impl DnsResolver {
         self.doh3_pool.retain(|_| false);
         self.outbound_dns_pool.clear();
         self.http
-            .store(Arc::new(dns_http_client(self.cfg.skip_cert_verify)));
+            .store(Arc::new(dns_http_client(self.cfg.skip_cert_verify, None)));
         cache_entries_removed
     }
 

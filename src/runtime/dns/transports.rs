@@ -244,10 +244,13 @@ pub(crate) async fn parse_doh_body(
     Ok(bytes)
 }
 
-pub(crate) fn dns_http_client(skip_cert_verify: bool) -> reqwest::Client {
+pub(crate) fn dns_http_client(skip_cert_verify: bool, interface: Option<&str>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(QUERY_TIMEOUT)
         .pool_max_idle_per_host(4);
+    if let Some(interface) = interface {
+        builder = builder.interface(interface);
+    }
     // Preconfigure rustls with bundled webpki roots: reqwest's default
     // rustls path loads the system CA store and fails where it does not
     // exist (slim container images).
