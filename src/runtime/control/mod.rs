@@ -10,6 +10,7 @@ mod encryption_benchmark;
 pub(crate) mod events;
 mod module_tasks;
 mod performance;
+mod platform;
 pub(crate) mod readiness;
 mod reload;
 mod scheduler;

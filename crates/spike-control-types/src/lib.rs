@@ -212,7 +212,11 @@ pub struct ControlStatusPayload<G> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
     pub groups: usize,
     pub leaves: usize,
     pub rules: usize,

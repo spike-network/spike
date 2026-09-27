@@ -1397,7 +1397,9 @@ pub(super) fn run_version(
         "controller_api_version": api.api_version,
         "minimum_controller_api_version": api.minimum_supported_api_version,
         "platform_os": status.platform_os,
+        "platform_os_version": status.platform_os_version,
         "platform_arch": status.platform_arch,
+        "device_model": status.device_model,
     });
     if json_output {
         println!("{}", serde_json::to_string_pretty(&version)?);
@@ -1410,7 +1412,9 @@ pub(super) fn run_version(
             ("CLI commit", "cli_commit"),
             ("Controller API", "controller_api_version"),
             ("OS", "platform_os"),
+            ("OS version", "platform_os_version"),
             ("Architecture", "platform_arch"),
+            ("Device", "device_model"),
         ] {
             let value = version[key]
                 .as_str()

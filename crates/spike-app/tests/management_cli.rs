@@ -1551,7 +1551,7 @@ fn geoip_command_queries_the_active_runtime_database() {
 #[test]
 fn version_command_uses_running_core_and_controller_versions() {
     let api = MockApi::start(vec![
-        r#"{"schema_version":1,"ok":true,"profile":"Default.conf","loaded_at_unix":1,"groups":0,"leaves":0,"rules":1,"geoip_loaded":false,"dns_servers":[],"core_version":"0.1.0-beta.3","core_commit":"abc123","app_version":"0.1.0","platform_os":"macos","platform_arch":"aarch64"}"#.into(),
+        r#"{"schema_version":1,"ok":true,"profile":"Default.conf","loaded_at_unix":1,"groups":0,"leaves":0,"rules":1,"geoip_loaded":false,"dns_servers":[],"core_version":"0.1.0-beta.3","core_commit":"abc123","app_version":"0.1.0","platform_os":"macos","platform_os_version":"26.0 (25A1)","platform_arch":"aarch64","device_model":"MacBookPro18,3"}"#.into(),
         r#"{"schema_version":1,"ok":true,"api_version":1,"minimum_supported_api_version":1,"features":{}}"#.into(),
     ]);
     let output = run(&["version", "--json", "--url", &api.url]);
@@ -1564,6 +1564,8 @@ fn version_command_uses_running_core_and_controller_versions() {
     assert_eq!(version["app_version"], "0.1.0");
     assert_eq!(version["core_commit"], "abc123");
     assert_eq!(version["controller_api_version"], 1);
+    assert_eq!(version["platform_os_version"], "26.0 (25A1)");
+    assert_eq!(version["device_model"], "MacBookPro18,3");
     let requests = api.finish();
     assert!(requests[0].starts_with("GET /spike/status HTTP/1.1"));
     assert!(requests[1].starts_with("GET /spike/api HTTP/1.1"));
