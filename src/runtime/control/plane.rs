@@ -72,6 +72,8 @@ impl ControlPlane {
             stop_token,
             embedded_host,
             host_features: StdMutex::new(None),
+            host_feature_requests: StdMutex::new(BTreeMap::new()),
+            host_feature_request_ids: AtomicU64::new(0),
         }
     }
 
@@ -86,6 +88,55 @@ impl ControlPlane {
             enhanced_mode,
             helper_ready,
         });
+    }
+
+    pub fn complete_host_feature_request(
+        &self,
+        id: u64,
+        result: Result<bool, String>,
+    ) -> Result<()> {
+        let sender = self
+            .host_feature_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id)
+            .with_context(|| format!("unknown host feature request {id}"))?;
+        sender
+            .send(result)
+            .map_err(|_| anyhow!("host feature request {id} expired"))
+    }
+
+    async fn request_host_feature(&self, name: &str, enabled: bool) -> Result<bool> {
+        let host = *self
+            .host_features
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            self.embedded_host && host.is_some_and(|state| state.helper_ready),
+            "macOS helper is unavailable for feature `{name}`"
+        );
+        let id = self
+            .host_feature_request_ids
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.host_feature_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, sender);
+        let _pending = PendingHostFeatureRequest {
+            id,
+            requests: &self.host_feature_requests,
+        };
+        self.events.publish(
+            "host-feature.request",
+            serde_json::json!({ "id": id, "name": name, "enabled": enabled }),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(15), receiver).await;
+        result
+            .context("macOS host did not respond to feature request")?
+            .context("macOS host stopped handling feature request")?
+            .map_err(anyhow::Error::msg)
     }
 
     pub(crate) fn request_stop(&self) -> Value {
@@ -1363,7 +1414,7 @@ impl ControlPlane {
                 "system_proxy",
                 "System Proxy",
                 host_features.is_some_and(|state| state.system_proxy),
-                false,
+                self.embedded_host && host_features.is_some_and(|state| state.helper_ready),
                 host_features.is_some_and(|state| state.helper_ready),
             ),
             feature_state(
@@ -1408,7 +1459,8 @@ impl ControlPlane {
                 snap.scripts.set_capture_enabled(enabled);
                 enabled
             }
-            "system_proxy" | "enhanced_mode" | "packet_capture" | "cellular_mode" => {
+            "system_proxy" => self.request_host_feature(name, enabled).await?,
+            "enhanced_mode" | "packet_capture" | "cellular_mode" => {
                 bail!(
                     "feature `{name}` is controlled by the macOS application, not the embedded runtime"
                 )

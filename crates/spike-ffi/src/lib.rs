@@ -237,6 +237,11 @@ enum RuntimeRequest {
         enhanced_mode: bool,
         helper_ready: bool,
     },
+    CompleteHostFeatureRequest {
+        id: u64,
+        enabled: Option<bool>,
+        error: Option<String>,
+    },
     NetworkSummary,
     ProfileDiff,
     ScriptLog {
@@ -568,6 +573,15 @@ impl SpikeRuntime {
                     plane.set_host_feature_states(system_proxy, enhanced_mode, helper_ready);
                     Ok(json!({}))
                 }
+                RuntimeRequest::CompleteHostFeatureRequest { id, enabled, error } => {
+                    let result = match (enabled, error) {
+                        (Some(enabled), None) => Ok(enabled),
+                        (None, Some(error)) => Err(error),
+                        _ => anyhow::bail!("host feature response must have enabled or error"),
+                    };
+                    plane.complete_host_feature_request(id, result)?;
+                    Ok(json!({}))
+                }
                 RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
                     .context("serialize network summary"),
                 RuntimeRequest::ProfileDiff => plane.profile_diff().await,
@@ -881,7 +895,10 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
     fn reserve_port() -> u16 {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -908,8 +925,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("spike-ffi-stop-{}-{nonce}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "spike-ffi-stop-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir(&root).unwrap();
         let profile = root.join("profile.conf");
         std::fs::write(
@@ -975,7 +995,7 @@ mod tests {
             .unwrap();
         assert!(system_proxy.enabled);
         assert!(system_proxy.available);
-        assert!(!system_proxy.mutable);
+        assert!(system_proxy.mutable);
         let enhanced_mode = features
             .iter()
             .find(|feature| feature.name == "enhanced_mode")
@@ -1001,6 +1021,61 @@ mod tests {
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_system_proxy_request_waits_for_host_result() {
+        let (runtime, root, _) = start_test_runtime();
+        runtime
+            .request(RuntimeRequest::SetHostFeatures {
+                system_proxy: false,
+                enhanced_mode: false,
+                helper_ready: true,
+            })
+            .unwrap();
+        let plane = runtime.plane().unwrap();
+        let task = runtime
+            .executor
+            .spawn(async move { plane.set_feature_enabled("system_proxy", true).await });
+
+        let request = loop {
+            let event = runtime.next_event(Duration::from_secs(1)).unwrap();
+            if event["kind"] == "host-feature.request" {
+                break event;
+            }
+        };
+        assert_eq!(request["data"]["name"], "system_proxy");
+        assert_eq!(request["data"]["enabled"], true);
+        let id = request["data"]["id"].as_u64().unwrap();
+        assert!(!task.is_finished());
+        runtime
+            .request(RuntimeRequest::CompleteHostFeatureRequest {
+                id,
+                enabled: Some(true),
+                error: None,
+            })
+            .unwrap();
+        assert!(runtime.executor.block_on(task).unwrap().unwrap());
+
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_feature_response_command_accepts_swift_wire_shape() {
+        let command = serde_json::from_str::<RuntimeRequest>(
+            r#"{"command":"complete_host_feature_request","id":7,"enabled":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            RuntimeRequest::CompleteHostFeatureRequest {
+                id: 7,
+                enabled: Some(true),
+                error: None,
+            }
+        ));
     }
 
     #[test]

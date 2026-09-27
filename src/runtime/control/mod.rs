@@ -53,7 +53,7 @@ use crate::runtime::snapshot::{
 };
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::throughput_tasks::ThroughputTaskManager;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, Request, State};
@@ -319,6 +319,9 @@ pub struct ControlPlane {
     stop_token: tokio_util::sync::CancellationToken,
     embedded_host: bool,
     host_features: StdMutex<Option<HostFeatureStates>>,
+    host_feature_requests:
+        StdMutex<BTreeMap<u64, tokio::sync::oneshot::Sender<Result<bool, String>>>>,
+    host_feature_request_ids: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +329,20 @@ struct HostFeatureStates {
     system_proxy: bool,
     enhanced_mode: bool,
     helper_ready: bool,
+}
+
+struct PendingHostFeatureRequest<'a> {
+    id: u64,
+    requests: &'a StdMutex<BTreeMap<u64, tokio::sync::oneshot::Sender<Result<bool, String>>>>,
+}
+
+impl Drop for PendingHostFeatureRequest<'_> {
+    fn drop(&mut self) {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
 }
 
 pub(super) enum TemporaryRuleChange {
