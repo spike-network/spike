@@ -933,15 +933,15 @@ impl<G> ControlApiClientImpl<G> {
             .trim_end_matches(']')
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        let query: ControlDnsQuery = self.post_json_body(
-            "dns/query",
-            &serde_json::json!({
-                "name": name,
-                "qtype": qtype,
-                "client": client_mode,
-                "interface": interface,
-            }),
-        )?;
+        let mut request = serde_json::json!({
+            "name": name,
+            "qtype": qtype,
+            "client": client_mode,
+        });
+        if let Some(interface) = interface {
+            request["interface"] = serde_json::json!(interface);
+        }
+        let query: ControlDnsQuery = self.post_json_body("dns/query", &request)?;
         if query.schema_version != CONTROL_DNS_SCHEMA_VERSION
             || query.name != expected_name
             || !query.qtype.eq_ignore_ascii_case(qtype)
@@ -1754,6 +1754,32 @@ mod tests {
             .expect("mock server did not receive a request");
         handle.join().unwrap();
         request
+    }
+
+    #[test]
+    fn dns_query_omits_unset_interface() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema_version": CONTROL_DNS_SCHEMA_VERSION,
+            "ok": true,
+            "revision": 1,
+            "name": "example.com",
+            "qtype": "A",
+            "mode": "client",
+            "source": "fake-ip",
+            "cached": false,
+            "addresses": ["198.18.1.1"],
+            "steps": [{"stage": "fake-ip", "status": "allocated-deferred", "latency_ms": 0}]
+        }))
+        .unwrap();
+        let (url, requests, handle) =
+            spawn_http_server(200, body.clone(), Some(body.len()), Vec::new());
+        let client = ControlApiClient::new(&url, None, Duration::from_secs(2)).unwrap();
+        client.query_dns("example.com", "A", true, None).unwrap();
+        let request = String::from_utf8(join_request(requests, handle)).unwrap();
+        let payload: Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload["client"], true);
+        assert!(payload.get("interface").is_none());
     }
 
     #[test]

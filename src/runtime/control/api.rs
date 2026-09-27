@@ -1995,6 +1995,7 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
         None => false,
     };
     let interface = match value.get("interface") {
+        Some(serde_json::Value::Null) => None,
         Some(value) => match value.as_str() {
             Some(value) => Some(value),
             None => return control_error(StatusCode::BAD_REQUEST, "interface must be a string"),
