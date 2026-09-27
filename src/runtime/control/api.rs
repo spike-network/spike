@@ -1982,8 +1982,10 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
         1
     } else if qtype_name.eq_ignore_ascii_case("AAAA") {
         28
+    } else if qtype_name.eq_ignore_ascii_case("ALL") {
+        0
     } else {
-        return control_error(StatusCode::BAD_REQUEST, "qtype must be A or AAAA");
+        return control_error(StatusCode::BAD_REQUEST, "qtype must be A, AAAA, or ALL");
     };
     let client_mode = match value.get("client") {
         Some(value) => match value.as_bool() {

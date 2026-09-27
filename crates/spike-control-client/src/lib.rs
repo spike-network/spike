@@ -920,9 +920,11 @@ impl<G> ControlApiClientImpl<G> {
             "A"
         } else if qtype.eq_ignore_ascii_case("AAAA") {
             "AAAA"
+        } else if qtype.eq_ignore_ascii_case("ALL") {
+            "ALL"
         } else {
             return Err(ControlClientError::Configuration(
-                "DNS query type must be A or AAAA".into(),
+                "DNS query type must be A, AAAA, or ALL".into(),
             ));
         };
         let expected_name = name

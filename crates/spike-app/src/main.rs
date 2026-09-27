@@ -1549,6 +1549,7 @@ enum ConnectionCmd {
 enum DnsRecordType {
     A,
     Aaaa,
+    All,
 }
 
 impl DnsRecordType {
@@ -1556,6 +1557,7 @@ impl DnsRecordType {
         match self {
             Self::A => "A",
             Self::Aaaa => "AAAA",
+            Self::All => "ALL",
         }
     }
 }
@@ -1583,14 +1585,17 @@ struct DnsResolveArgs {
     #[arg(value_name = "NAME")]
     name: String,
     /// DNS record type
-    #[arg(long = "type", value_enum, default_value = "a", ignore_case = true)]
-    qtype: DnsRecordType,
+    #[arg(long = "type", value_enum, ignore_case = true)]
+    qtype: Option<DnsRecordType>,
     /// Apply the client-facing fake-IP behavior used by DNS hijack
     #[arg(long = "client")]
     client_mode: bool,
     /// Force the DNS pipeline to use this network interface
     #[arg(long, conflicts_with = "client_mode")]
     interface: Option<String>,
+    /// Surge-compatible spelling for --interface
+    #[arg(value_name = "interface=NAME", conflicts_with_all = ["interface", "client_mode"])]
+    interface_argument: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print the DNS result as JSON
@@ -3265,9 +3270,25 @@ fn run_dns_resolve(
         qtype,
         client_mode,
         interface,
+        interface_argument,
         client,
         json,
     } = args;
+    let interface = match interface_argument {
+        Some(argument) => Some(
+            argument
+                .strip_prefix("interface=")
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("expected interface=<network-interface>"))?
+                .to_owned(),
+        ),
+        None => interface,
+    };
+    let qtype = qtype.unwrap_or(if client_mode {
+        DnsRecordType::A
+    } else {
+        DnsRecordType::All
+    });
     match client
         .into_client(&directories.runtime_dir)
         .and_then(|client| {
@@ -3701,14 +3722,37 @@ fn print_control_dns_query(query: &ControlDnsQuery, show_trace: bool) {
     if let Some(interface) = &query.interface {
         println!("interface: {interface}");
     }
-    println!(
-        "addresses: {}",
-        if query.addresses.is_empty() {
-            "-".into()
-        } else {
-            query.addresses.join(", ")
+    if query.qtype == "ALL" {
+        for (label, is_family) in [("A", true), ("AAAA", false)] {
+            let addresses = query
+                .addresses
+                .iter()
+                .filter(|address| {
+                    address
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_ipv4() == is_family)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            println!(
+                "{label}: {}",
+                if addresses.is_empty() {
+                    "-".into()
+                } else {
+                    addresses.join(", ")
+                }
+            );
         }
-    );
+    } else {
+        println!(
+            "addresses: {}",
+            if query.addresses.is_empty() {
+                "-".into()
+            } else {
+                query.addresses.join(", ")
+            }
+        );
+    }
     if show_trace {
         for step in &query.steps {
             println!(

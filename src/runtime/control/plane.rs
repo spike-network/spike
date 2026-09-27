@@ -3488,7 +3488,12 @@ impl ControlPlane {
             ok: !addresses.is_empty(),
             revision: snap.revision,
             name: diagnostic.name,
-            qtype: if qtype == 1 { "A" } else { "AAAA" }.into(),
+            qtype: match qtype {
+                1 => "A",
+                28 => "AAAA",
+                _ => "ALL",
+            }
+            .into(),
             mode: if client_mode { "client" } else { "real" }.into(),
             source: diagnostic.source,
             cached: diagnostic.cached,

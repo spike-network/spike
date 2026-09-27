@@ -877,10 +877,13 @@ impl DnsResolver {
         qtype: u16,
         client_mode: bool,
     ) -> Result<DnsQueryDiagnostic> {
-        if !matches!(qtype, 1 | 28) {
-            bail!("DNS query type must be A or AAAA");
+        if !matches!(qtype, 0 | 1 | 28) {
+            bail!("DNS query type must be A, AAAA, or ALL");
         }
         let name = validate_query_name(name)?;
+        if client_mode && qtype == 0 {
+            bail!("client fake-IP mode requires A or AAAA");
+        }
         if client_mode && !self.must_real_ip(&name, 0) && self.cfg.fake_ip_enabled {
             if qtype == 28 && !self.cfg.ipv6 {
                 return Ok(DnsQueryDiagnostic {
@@ -959,7 +962,7 @@ impl DnsResolver {
         let mut resolution = self.resolve_real_with_trace(&name, true).await;
         if qtype == 1 {
             resolution.ips.retain(IpAddr::is_ipv4);
-        } else {
+        } else if qtype == 28 {
             resolution.ips.retain(IpAddr::is_ipv6);
         }
         if client_mode {

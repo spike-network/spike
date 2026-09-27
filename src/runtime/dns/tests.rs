@@ -1542,6 +1542,42 @@ async fn invalid_only_encrypted_config_never_leaks_to_plain_dns() {
 }
 
 #[tokio::test]
+async fn diagnostic_all_returns_both_address_families() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let mut packet = [0_u8; 512];
+            let (length, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            let query = &packet[..length];
+            let question = parse_dns_question(query).unwrap();
+            assert_eq!(question.name, "dual-family.test");
+            let response = match question.qtype {
+                1 => a_response(query, Ipv4Addr::new(203, 0, 113, 45)),
+                28 => aaaa_response(query, "2001:db8::45".parse().unwrap()),
+                other => panic!("unexpected DNS query type {other}"),
+            };
+            upstream.send_to(&response, peer).await.unwrap();
+        }
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![server_address],
+        ipv6: true,
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic("dual-family.test", 0, false)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "plain");
+    assert!(result.addresses.contains(&"203.0.113.45".parse().unwrap()));
+    assert!(result.addresses.contains(&"2001:db8::45".parse().unwrap()));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn diagnostic_interface_binds_configured_plain_dns() {
     #[cfg(target_os = "macos")]
