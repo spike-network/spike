@@ -1135,7 +1135,7 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         result["rejected"]
             .as_str()
             .unwrap()
-            .contains("controlled by the macOS application")
+            .contains("macOS helper is unavailable")
     );
 
     let bad = post_json(
