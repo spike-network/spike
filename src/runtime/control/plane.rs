@@ -133,10 +133,15 @@ impl ControlPlane {
             serde_json::json!({ "id": id, "name": name, "enabled": enabled }),
         );
         let result = tokio::time::timeout(Duration::from_secs(15), receiver).await;
-        result
+        let applied = result
             .context("macOS host did not respond to feature request")?
             .context("macOS host stopped handling feature request")?
-            .map_err(anyhow::Error::msg)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            applied == enabled,
+            "macOS host reported `{name}` as {applied}, requested {enabled}"
+        );
+        Ok(applied)
     }
 
     pub(crate) fn request_stop(&self) -> Value {

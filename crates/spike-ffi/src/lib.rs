@@ -1057,6 +1057,31 @@ mod tests {
             .unwrap();
         assert!(runtime.executor.block_on(task).unwrap().unwrap());
 
+        let plane = runtime.plane().unwrap();
+        let task = runtime
+            .executor
+            .spawn(async move { plane.set_feature_enabled("system_proxy", false).await });
+        let request = loop {
+            let event = runtime.next_event(Duration::from_secs(1)).unwrap();
+            if event["kind"] == "host-feature.request" {
+                break event;
+            }
+        };
+        runtime
+            .request(RuntimeRequest::CompleteHostFeatureRequest {
+                id: request["data"]["id"].as_u64().unwrap(),
+                enabled: Some(true),
+                error: None,
+            })
+            .unwrap();
+        assert!(runtime
+            .executor
+            .block_on(task)
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("requested false"));
+
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
