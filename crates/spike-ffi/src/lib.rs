@@ -1002,6 +1002,13 @@ mod tests {
             .unwrap();
         assert!(!enhanced_mode.enabled);
         assert!(enhanced_mode.available);
+        let packet_capture = features
+            .iter()
+            .find(|feature| feature.name == "packet_capture")
+            .unwrap();
+        assert!(!packet_capture.enabled);
+        assert!(!packet_capture.available);
+        assert!(!packet_capture.mutable);
 
         runtime
             .request(RuntimeRequest::SetHostFeatures {

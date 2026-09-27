@@ -1374,13 +1374,6 @@ impl ControlPlane {
     pub fn feature_states(&self) -> Vec<crate::runtime::ControlFeature> {
         let snap = self.current();
         let host_features = *self.host_features.lock().unwrap_or_else(|e| e.into_inner());
-        let capture = self
-            .readiness()
-            .checks
-            .iter()
-            .find(|check| check.name == "capture")
-            .and_then(|check| check.expected)
-            .is_some_and(|expected| expected > 0);
         let rewrite_available = !snap.http_inspect.rewrite.url.is_empty()
             || !snap.http_inspect.rewrite.headers.is_empty()
             || !snap.http_inspect.body.is_empty()
@@ -1414,7 +1407,8 @@ impl ControlPlane {
                 true,
                 true,
             ),
-            feature_state("packet_capture", "Packet Capture", capture, false, capture),
+            // TUN ingress is not a user-controlled packet recording session.
+            feature_state("packet_capture", "Packet Capture", false, false, false),
             feature_state(
                 "system_proxy",
                 "System Proxy",
