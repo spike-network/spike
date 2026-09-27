@@ -1542,6 +1542,10 @@ pub struct ControlGeoIpLookup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_build_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_database_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn_database_build_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asn: Option<u32>,

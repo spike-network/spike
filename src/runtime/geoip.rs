@@ -17,12 +17,16 @@ pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
 /// GeoIP database handle.
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
+    asn_reader: Option<maxminddb::Reader<Vec<u8>>>,
 }
 
 impl GeoDb {
     /// Empty DB (only built-in private/test helpers).
     pub fn empty() -> Arc<Self> {
-        Arc::new(Self { reader: None })
+        Arc::new(Self {
+            reader: None,
+            asn_reader: None,
+        })
     }
 
     pub fn loaded(&self) -> bool {
@@ -31,6 +35,11 @@ impl GeoDb {
 
     pub fn database_info(&self) -> Option<(String, u64)> {
         let metadata = self.reader.as_ref()?.metadata();
+        Some((metadata.database_type.clone(), metadata.build_epoch))
+    }
+
+    pub fn asn_database_info(&self) -> Option<(String, u64)> {
+        let metadata = self.asn_reader.as_ref()?.metadata();
         Some((metadata.database_type.clone(), metadata.build_epoch))
     }
 
@@ -47,7 +56,26 @@ impl GeoDb {
             .with_context(|| format!("parse geoip {source}"))?;
         Ok(Arc::new(Self {
             reader: Some(reader),
+            asn_reader: None,
         }))
+    }
+
+    fn with_asn_path(mut db: Arc<Self>, path: &Path) -> Arc<Self> {
+        if path.is_file() {
+            match std::fs::read(path)
+                .with_context(|| format!("read ASN database {}", path.display()))
+                .and_then(|data| maxminddb::Reader::from_source(data).context("parse ASN database"))
+            {
+                Ok(reader) => {
+                    Arc::get_mut(&mut db)
+                        .expect("new GeoDB has one owner")
+                        .asn_reader = Some(reader);
+                    info!(path = %path.display(), "ASN database loaded");
+                }
+                Err(error) => warn!(%error, "ASN database open failed"),
+            }
+        }
+        db
     }
 
     /// ISO country code uppercase, e.g. `CN`, `US`.
@@ -69,7 +97,7 @@ impl GeoDb {
     /// Autonomous System organization for `$utils.ipaso`.
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub fn aso(&self, ip: IpAddr) -> Option<String> {
-        let reader = self.reader.as_ref()?;
+        let reader = self.asn_reader.as_ref().or(self.reader.as_ref())?;
         if let Ok(result) = reader.lookup(ip)
             && let Ok(Some(asn)) = result.decode::<geoip2::Asn>()
         {
@@ -80,7 +108,7 @@ impl GeoDb {
 
     /// Autonomous System Number for `IP-ASN` rules (needs ASN-capable MMDB).
     pub fn asn(&self, ip: IpAddr) -> Option<u32> {
-        let reader = self.reader.as_ref()?;
+        let reader = self.asn_reader.as_ref().or(self.reader.as_ref())?;
         // GeoLite2-ASN or Country DB may not have ASN; try Asn type.
         if let Ok(result) = reader.lookup(ip)
             && let Ok(Some(asn)) = result.decode::<geoip2::Asn>()
@@ -112,6 +140,17 @@ pub fn db_path(cache_root: &Path) -> PathBuf {
     cache_root.join("GeoLite2-Country.mmdb")
 }
 
+pub fn asn_db_path(cache_root: &Path) -> PathBuf {
+    if let Ok(p) = std::env::var("SPIKE_ASN_DB") {
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            return path;
+        }
+        warn!("ignoring relative SPIKE_ASN_DB; file override must be absolute");
+    }
+    cache_root.join("GeoLite2-ASN.mmdb")
+}
+
 /// Load geoip: env path → cache path → optional download from URL.
 pub async fn load_geoip(
     maxmind_url: Option<&str>,
@@ -139,7 +178,7 @@ pub async fn load_geoip(
         && (force_refresh || refresh_due)
     {
         match download_db(url, &path, fetch_policy).await {
-            Ok(db) => return Ok(db),
+            Ok(db) => return Ok(GeoDb::with_asn_path(db, &asn_db_path(cache_root))),
             Err(error) => {
                 warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "geoip download failed");
                 return Err(error).context("refresh geoip database");
@@ -148,13 +187,16 @@ pub async fn load_geoip(
     }
 
     if let Some(cached) = cached {
-        return Ok(cached);
+        return Ok(GeoDb::with_asn_path(cached, &asn_db_path(cache_root)));
     }
 
     warn!(
         "geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)"
     );
-    Ok(GeoDb::empty())
+    Ok(GeoDb::with_asn_path(
+        GeoDb::empty(),
+        &asn_db_path(cache_root),
+    ))
 }
 
 async fn download_db(
@@ -234,6 +276,19 @@ mod tests {
     fn private_no_country() {
         let db = GeoDb::empty();
         assert!(db.country_code("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn invalid_asn_database_does_not_break_country_lookup() {
+        let path = std::env::temp_dir().join(format!(
+            "spike-invalid-asn-{:032x}.mmdb",
+            rand::random::<u128>()
+        ));
+        std::fs::write(&path, b"invalid MMDB").unwrap();
+        let db = GeoDb::with_asn_path(GeoDb::empty(), &path);
+        assert!(db.asn_database_info().is_none());
+        assert!(db.asn("8.8.8.8".parse().unwrap()).is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

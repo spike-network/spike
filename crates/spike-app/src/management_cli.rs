@@ -1187,7 +1187,14 @@ pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode>
             lookup.database_type.as_deref().unwrap_or("unavailable")
         );
         if let Some(build) = lookup.database_build_unix {
-            println!("database_build_unix: {build}");
+            println!("database_build: {}", format_database_date(build));
+        }
+        println!(
+            "asn_database: {}",
+            lookup.asn_database_type.as_deref().unwrap_or("unavailable")
+        );
+        if let Some(build) = lookup.asn_database_build_unix {
+            println!("asn_database_build: {}", format_database_date(build));
         }
         println!("country: {}", lookup.country_code.as_deref().unwrap_or("-"));
         println!(
@@ -1200,6 +1207,14 @@ pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode>
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn format_database_date(build_unix: u64) -> String {
+    i64::try_from(build_unix)
+        .ok()
+        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| build_unix.to_string())
 }
 
 #[derive(Subcommand, Debug)]

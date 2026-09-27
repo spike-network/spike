@@ -3510,13 +3510,16 @@ impl ControlPlane {
     pub fn geoip_lookup(&self, ip: std::net::IpAddr) -> crate::runtime::ControlGeoIpLookup {
         let snap = self.state.load();
         let database = snap.geoip.database_info();
+        let asn_database = snap.geoip.asn_database_info();
         crate::runtime::ControlGeoIpLookup {
             schema_version: crate::runtime::CONTROL_GEOIP_SCHEMA_VERSION,
             ok: true,
             ip,
-            database_loaded: database.is_some(),
+            database_loaded: database.is_some() || asn_database.is_some(),
             database_type: database.as_ref().map(|(name, _)| name.clone()),
             database_build_unix: database.map(|(_, build)| build),
+            asn_database_type: asn_database.as_ref().map(|(name, _)| name.clone()),
+            asn_database_build_unix: asn_database.map(|(_, build)| build),
             country_code: snap.geoip.country_code(ip),
             asn: snap.geoip.asn(ip),
             organization: snap.geoip.aso(ip),

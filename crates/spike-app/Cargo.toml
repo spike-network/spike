@@ -41,6 +41,7 @@ interop-mtproto = ["interop-tests", "spike-core/interop-mtproto"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 rustyline = { version = "18", default-features = false }
 rpassword = "7.5"
 serde_json = "1"
