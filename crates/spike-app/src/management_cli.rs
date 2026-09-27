@@ -1040,8 +1040,11 @@ pub(super) fn run_summary(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCo
         |client| client.get_json("summary"),
         |value| {
             format!(
-                "interfaces: {}\nrouters: {}\ndns: {}\nwarnings: {}",
+                "interfaces: {}\naddresses: {}\nnetwork_type: {}\nssid: {}\nrouters: {}\ndns: {}\nwarnings: {}",
                 join_strings(&value["interfaces"]),
+                join_strings(&value["addresses"]),
+                value["network_type"].as_str().unwrap_or("-"),
+                value["ssid"].as_str().unwrap_or("-"),
                 join_strings(&value["routers"]),
                 join_strings(&value["dns_servers"]),
                 join_strings(&value["warnings"]),

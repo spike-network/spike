@@ -691,7 +691,7 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     assert!(request.contains(r#""name":"http_capture""#));
 
     let summary = MockApi::start(vec![
-        r#"{"ok":true,"interfaces":["en0"],"routers":["192.0.2.1"],"dns_servers":["1.1.1.1:53"],"warnings":[]}"#.into(),
+        r#"{"ok":true,"interfaces":["en0"],"addresses":["192.0.2.2"],"network_type":"wifi","ssid":"Office","routers":["192.0.2.1"],"dns_servers":["1.1.1.1:53"],"warnings":[]}"#.into(),
     ]);
     let output = run(&["summary", "--url", &summary.url]);
     assert!(
@@ -700,6 +700,9 @@ fn feature_summary_and_script_log_use_native_control_routes() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("interfaces: en0"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("addresses: 192.0.2.2"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("network_type: wifi"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("ssid: Office"));
     assert!(
         summary
             .finish()

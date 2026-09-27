@@ -113,23 +113,44 @@ impl NetworkExpression {
 type NetworkCache = OnceLock<Mutex<Option<(Instant, NetworkSnapshot)>>>;
 static NETWORK_CACHE: NetworkCache = OnceLock::new();
 
-pub(crate) fn diagnostic_snapshot() -> (Vec<String>, Option<String>, Option<String>, Vec<IpAddr>) {
+pub(crate) struct NetworkDiagnosticSnapshot {
+    pub(crate) interfaces: Vec<String>,
+    pub(crate) addresses: Vec<String>,
+    pub(crate) network_type: Option<String>,
+    pub(crate) ssid: Option<String>,
+    pub(crate) routers: Vec<IpAddr>,
+}
+
+pub(crate) fn diagnostic_snapshot() -> NetworkDiagnosticSnapshot {
     let snapshot = current();
     let (routers, interface) = default_routes();
-    (
-        interface.into_iter().collect(),
-        snapshot.network_type.map(|kind| match kind {
+    let interfaces: Vec<_> = interface.into_iter().collect();
+    let addresses = if_addrs::get_if_addrs()
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter(|address| interfaces.contains(&address.name))
+        .map(|address| address.ip())
+        .filter(|address| !address.is_loopback() && !address.is_unspecified())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect();
+    NetworkDiagnosticSnapshot {
+        interfaces,
+        addresses,
+        network_type: snapshot.network_type.map(|kind| match kind {
             NetworkType::Wifi => "wifi".into(),
             NetworkType::Wired => "wired".into(),
             NetworkType::Cellular => "cellular".into(),
         }),
-        snapshot.ssid,
-        if routers.is_empty() {
+        ssid: snapshot.ssid,
+        routers: if routers.is_empty() {
             snapshot.routers
         } else {
             routers
         },
-    )
+    }
 }
 
 pub(crate) async fn ping_v4_router(router: Ipv4Addr) -> Result<u64, String> {
@@ -270,6 +291,10 @@ fn infer_network_type(interface: &str) -> NetworkType {
     {
         return NetworkType::Cellular;
     }
+    #[cfg(target_os = "macos")]
+    if macos_wifi_interface(interface) {
+        return NetworkType::Wifi;
+    }
     if std::path::Path::new("/sys/class/net")
         .join(interface)
         .join("wireless")
@@ -279,6 +304,43 @@ fn infer_network_type(interface: &str) -> NetworkType {
     } else {
         NetworkType::Wired
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_wifi_interface(interface: &str) -> bool {
+    static HARDWARE_PORTS: OnceLock<String> = OnceLock::new();
+    if let Some(output) = HARDWARE_PORTS.get() {
+        return parse_macos_wifi_interface(output, interface);
+    }
+    let output = std::process::Command::new("/usr/sbin/networksetup")
+        .env("LC_ALL", "C")
+        .arg("-listallhardwareports")
+        .output();
+    output.is_ok_and(|output| {
+        if !output.status.success() {
+            return false;
+        }
+        let output = String::from_utf8_lossy(&output.stdout).into_owned();
+        let wifi = parse_macos_wifi_interface(&output, interface);
+        let _ = HARDWARE_PORTS.set(output);
+        wifi
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_wifi_interface(output: &str, interface: &str) -> bool {
+    let mut wifi_port = false;
+    for line in output.lines().map(str::trim) {
+        if let Some(port) = line.strip_prefix("Hardware Port:") {
+            wifi_port = matches!(port.trim(), "Wi-Fi" | "AirPort");
+        } else if let Some(device) = line.strip_prefix("Device:")
+            && wifi_port
+            && device.trim() == interface
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn default_routes() -> (Vec<IpAddr>, Option<String>) {
@@ -527,6 +589,31 @@ fn glob_match(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_hardware_ports_identify_wifi_by_device_name() {
+        let output = "Hardware Port: Ethernet\nDevice: en3\n\n\
+                      Hardware Port: Wi-Fi\nDevice: en0\n\n\
+                      Hardware Port: Thunderbolt Bridge\nDevice: bridge0\n";
+        assert!(parse_macos_wifi_interface(output, "en0"));
+        assert!(!parse_macos_wifi_interface(output, "en3"));
+        assert!(!parse_macos_wifi_interface(output, "bridge0"));
+    }
+
+    #[test]
+    fn diagnostic_summary_contains_active_interface_addresses() {
+        let summary = diagnostic_snapshot();
+        let addresses = if_addrs::get_if_addrs().unwrap();
+        for address in addresses {
+            let ip = address.ip();
+            if summary.interfaces.contains(&address.name)
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+            {
+                assert!(summary.addresses.contains(&ip.to_string()));
+            }
+        }
+    }
 
     #[test]
     fn parses_router_ping_rtt_without_treating_statistics_as_a_reply() {

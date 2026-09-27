@@ -4046,8 +4046,7 @@ impl ControlPlane {
     }
 
     pub fn network_summary(&self) -> crate::runtime::ControlNetworkSummary {
-        let (interfaces, network_type, ssid, routers) =
-            crate::runtime::network::diagnostic_snapshot();
+        let network = crate::runtime::network::diagnostic_snapshot();
         let dns_servers = self
             .current()
             .dns
@@ -4057,10 +4056,13 @@ impl ControlPlane {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         let mut warnings = Vec::new();
-        if interfaces.is_empty() {
+        if network.interfaces.is_empty() {
             warnings.push("no active default-route interface was detected".into());
         }
-        if routers.is_empty() {
+        if network.addresses.is_empty() && !network.interfaces.is_empty() {
+            warnings.push("the default-route interface has no IP address".into());
+        }
+        if network.routers.is_empty() {
             warnings.push("no default router was detected".into());
         }
         if dns_servers.is_empty() {
@@ -4069,11 +4071,11 @@ impl ControlPlane {
         crate::runtime::ControlNetworkSummary {
             schema_version: 1,
             ok: true,
-            addresses: Vec::new(),
-            interfaces,
-            routers: routers.iter().map(ToString::to_string).collect(),
-            network_type,
-            ssid,
+            addresses: network.addresses,
+            interfaces: network.interfaces,
+            routers: network.routers.iter().map(ToString::to_string).collect(),
+            network_type: network.network_type,
+            ssid: network.ssid,
             dns_servers,
             warnings,
         }
