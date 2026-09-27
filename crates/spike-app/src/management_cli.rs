@@ -276,6 +276,8 @@ pub(super) enum WatchCmd {
 
 #[derive(Subcommand, Debug)]
 pub(super) enum DumpCmd {
+    /// Show the passive network environment (legacy spelling of `summary`)
+    Summary(QueryArgs),
     /// Show process memory, uptime, active connections, and cache sizes
     Performance(QueryArgs),
     /// Show data-plane match counts for every configured rule
@@ -296,6 +298,7 @@ pub(super) enum DumpCmd {
 
 pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
+        DumpCmd::Summary(query) => run_summary(query, runtime_dir),
         DumpCmd::Performance(query) => {
             let client = match query.client.into_client(runtime_dir) {
                 Ok(client) => client,

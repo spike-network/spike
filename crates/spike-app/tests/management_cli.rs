@@ -203,6 +203,28 @@ fn remote_endpoint_reads_password_from_stdin_without_exposing_it_in_arguments() 
 }
 
 #[test]
+fn dump_summary_is_an_alias_for_top_level_summary() {
+    let body = r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#;
+    let api = MockApi::start(vec![body.into(), body.into()]);
+    let direct = run(&["summary", "--url", &api.url, "--json"]);
+    let legacy = run(&["dump", "summary", "--url", &api.url, "--json"]);
+    assert!(
+        direct.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert!(
+        legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy.stderr)
+    );
+    assert_eq!(legacy.stdout, direct.stdout);
+    for request in api.finish() {
+        assert!(request.starts_with("GET /spike/summary HTTP/1.1"));
+    }
+}
+
+#[test]
 fn remote_endpoint_uses_password_environment_fallback() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"interfaces":[],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),
