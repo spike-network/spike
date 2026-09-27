@@ -1748,6 +1748,20 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) async fn set_embedded_tun_gateway(
+        &self,
+        config: Option<GatewayRuntimeConfig>,
+    ) -> Result<()> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let previous = self.transparent.gateway_config();
+        self.transparent.gateway_config.store(config.map(Arc::new));
+        if let Err(error) = self.reload_snapshot_locked(false, false, true).await {
+            self.transparent.gateway_config.store(previous);
+            return Err(error.context("apply embedded TUN gateway configuration"));
+        }
+        Ok(())
+    }
+
     pub async fn preview_reload(&self) -> crate::runtime::ControlReloadPreview {
         let _reload_guard = self.reload_lock.lock().await;
         let _device_guard = self.device_lock.lock().await;

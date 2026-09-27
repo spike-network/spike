@@ -170,19 +170,43 @@ mod tests {
         let readiness = RuntimeReadiness::new(1, 0);
         let _listener = readiness.listener_guard();
         readiness.mark_serving();
-        assert_eq!(readiness.snapshot().capture, ComponentCounts { expected: 0, active: 0 });
+        assert_eq!(
+            readiness.snapshot().capture,
+            ComponentCounts {
+                expected: 0,
+                active: 0
+            }
+        );
 
         readiness.set_expected_capture(2);
         let tcp = readiness.capture_guard();
         let udp = readiness.capture_guard();
-        assert_eq!(readiness.snapshot().capture, ComponentCounts { expected: 2, active: 2 });
+        assert_eq!(
+            readiness.snapshot().capture,
+            ComponentCounts {
+                expected: 2,
+                active: 2
+            }
+        );
 
         readiness.set_expected_capture(0);
         drop(tcp);
         drop(udp);
         let snapshot = readiness.snapshot();
         assert_eq!(snapshot.phase, RuntimePhase::Serving);
-        assert_eq!(snapshot.listeners, ComponentCounts { expected: 1, active: 1 });
-        assert_eq!(snapshot.capture, ComponentCounts { expected: 0, active: 0 });
+        assert_eq!(
+            snapshot.listeners,
+            ComponentCounts {
+                expected: 1,
+                active: 1
+            }
+        );
+        assert_eq!(
+            snapshot.capture,
+            ComponentCounts {
+                expected: 0,
+                active: 0
+            }
+        );
     }
 }

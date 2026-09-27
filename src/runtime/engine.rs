@@ -31,6 +31,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
+#[cfg(target_os = "macos")]
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
@@ -215,6 +217,20 @@ struct RuntimeLifecycle {
     // Clones share one slot; startup takes the descriptor exactly once.
     tun_descriptor: StdMutex<Option<std::os::fd::OwnedFd>>,
     helper_tun_plan: StdMutex<Option<crate::runtime::EmbeddedTunPlan>>,
+    #[cfg(target_os = "macos")]
+    dynamic_tun: StdMutex<Option<mpsc::UnboundedSender<DynamicTunRequest>>>,
+}
+
+#[cfg(target_os = "macos")]
+enum DynamicTunRequest {
+    Attach {
+        descriptor: std::os::fd::OwnedFd,
+        plan: crate::runtime::EmbeddedTunPlan,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Detach {
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 #[derive(Default)]
@@ -263,6 +279,52 @@ impl RuntimeControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(plan);
         control
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn attach_helper_tun(
+        &self,
+        descriptor: std::os::fd::OwnedFd,
+        plan: crate::runtime::EmbeddedTunPlan,
+    ) -> Result<()> {
+        self.wait_until_ready().await?;
+        let sender = self
+            .lifecycle
+            .dynamic_tun
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .context("this embedded runtime does not support hot TUN attachment")?;
+        let (reply, result) = oneshot::channel();
+        sender
+            .send(DynamicTunRequest::Attach {
+                descriptor,
+                plan,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("embedded TUN manager stopped"))?;
+        result
+            .await
+            .context("embedded TUN manager closed without a reply")?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn detach_helper_tun(&self) -> Result<()> {
+        self.wait_until_ready().await?;
+        let sender = self
+            .lifecycle
+            .dynamic_tun
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .context("this embedded runtime does not support hot TUN detachment")?;
+        let (reply, result) = oneshot::channel();
+        sender
+            .send(DynamicTunRequest::Detach { reply })
+            .map_err(|_| anyhow::anyhow!("embedded TUN manager stopped"))?;
+        result
+            .await
+            .context("embedded TUN manager closed without a reply")?
     }
 
     pub fn shutdown(&self) {
@@ -922,6 +984,36 @@ async fn run_with_shutdown_source(
         stop_token.clone(),
         embedded_host,
     ));
+    #[cfg(target_os = "macos")]
+    let (dynamic_tun_stop, dynamic_tun_task) =
+        if let ShutdownSource::Embedded(control) = &shutdown_source {
+            if opts.tun.is_none() && opts.tproxy.is_none() && opts.packet_tunnel_socket.is_none() {
+                let (sender, requests) = mpsc::unbounded_channel();
+                *control
+                    .lifecycle
+                    .dynamic_tun
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(sender);
+                let stop = CancellationToken::new();
+                let task = tokio::spawn(run_dynamic_tun_manager(
+                    requests,
+                    Arc::clone(&plane),
+                    Arc::clone(&state),
+                    Arc::clone(&conn_log),
+                    Arc::clone(&conn_sem),
+                    Arc::clone(&readiness),
+                    opts.gateway.clone(),
+                    opts.limits.tcp_idle_timeout,
+                    opts.limits.udp_session_idle_timeout,
+                    stop.clone(),
+                ));
+                (Some(stop), Some(task))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
     plane.attach_current_scripts();
     events.publish(
         "runtime.started",
@@ -1221,6 +1313,17 @@ async fn run_with_shutdown_source(
     };
 
     readiness.begin_shutdown();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(stop) = dynamic_tun_stop {
+            stop.cancel();
+        }
+        if let Some(task) = dynamic_tun_task
+            && let Err(error) = task.await.context("join embedded TUN manager")?
+        {
+            warn!(%error, "embedded TUN manager failed during shutdown");
+        }
+    }
     if let Err(error) = systemd.stopping() {
         warn!(%error, "failed to notify systemd that the runtime is stopping");
     }
@@ -1376,6 +1479,195 @@ fn dashboard_assets_for_plan(
         "http-api-web-dashboard is enabled but no application dashboard assets were provided"
     );
     Ok(web_dashboard.then_some(dashboard_assets).flatten())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn run_dynamic_tun_manager(
+    mut requests: mpsc::UnboundedReceiver<DynamicTunRequest>,
+    plane: Arc<ControlPlane>,
+    state: Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: Arc<ConnectionLog>,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    readiness: Arc<RuntimeReadiness>,
+    gateway_policy: GatewayConfig,
+    tcp_idle_timeout: Duration,
+    udp_idle_timeout: Duration,
+    stop: CancellationToken,
+) -> Result<()> {
+    let mut tcp: Option<TunTcpRuntime> = None;
+    let mut udp: Option<TunUdpRuntime> = None;
+    let mut dns_registration: Option<crate::runtime::dns::CaptureDnsRegistration> = None;
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            request = requests.recv() => match request {
+                Some(DynamicTunRequest::Attach { descriptor, plan, reply }) => {
+                    let result = if tcp.is_some() {
+                        Err(anyhow::anyhow!("helper TUN is already attached"))
+                    } else {
+                        start_dynamic_tun(
+                            descriptor, plan, &plane, &state, &conn_log, &semaphore,
+                            &readiness, &gateway_policy, udp_idle_timeout,
+                        ).await.map(|(next_tcp, next_udp, registration)| {
+                            tcp = Some(next_tcp);
+                            udp = Some(next_udp);
+                            dns_registration = Some(registration);
+                        })
+                    };
+                    let _ = reply.send(result);
+                }
+                Some(DynamicTunRequest::Detach { reply }) => {
+                    let result = if tcp.is_some() {
+                        plane.set_embedded_tun_gateway(None).await
+                    } else {
+                        Ok(())
+                    };
+                    let result = match result {
+                        Ok(()) => {
+                            let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+                            dns_registration = None;
+                            connections.abort_all();
+                            while connections.join_next().await.is_some() {}
+                            shutdown
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                None => break,
+            },
+            accepted = receive_tun_connection(&mut tcp) => {
+                let Some(accepted) = accepted else {
+                    warn!("hot TUN driver stopped unexpectedly");
+                    let _ = plane.set_embedded_tun_gateway(None).await;
+                    let _ = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+                    dns_registration = None;
+                    connections.abort_all();
+                    while connections.join_next().await.is_some() {}
+                    continue;
+                };
+                track_tun_connection(
+                    &mut connections, accepted, &state, &conn_log, tcp_idle_timeout,
+                );
+            }
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(result) = completed {
+                    log_connection_result(result);
+                }
+            }
+        }
+    }
+    let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+    drop(dns_registration);
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    shutdown
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn start_dynamic_tun(
+    descriptor: std::os::fd::OwnedFd,
+    plan: crate::runtime::EmbeddedTunPlan,
+    plane: &Arc<ControlPlane>,
+    state: &Arc<ArcSwap<RuntimeSnapshot>>,
+    conn_log: &Arc<ConnectionLog>,
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    readiness: &Arc<RuntimeReadiness>,
+    gateway_policy: &GatewayConfig,
+    udp_idle_timeout: Duration,
+) -> Result<(
+    TunTcpRuntime,
+    TunUdpRuntime,
+    crate::runtime::dns::CaptureDnsRegistration,
+)> {
+    let config = plan.device_config()?;
+    let binding =
+        crate::runtime::outbound::InterfaceBinding::new(&plan.physical_interface, false, false)?;
+    let capture_dns = Arc::new(crate::runtime::dns::CaptureDnsContext::capture(binding).await?);
+    let registration =
+        crate::runtime::dns::CaptureDnsRegistration::register(Arc::clone(&capture_dns))?;
+    let gateway = GatewayRuntimeConfig::new(
+        gateway_policy.clone(),
+        std::iter::once(config.ipv4_address.address().into())
+            .chain(config.ipv6_address.map(|address| address.address().into())),
+    )
+    .with_tun(Some(config.clone()))
+    .with_outbound_interface(Some(binding))
+    .with_helper_tun_plan(Some(plan))
+    .with_capture_dns(Some(capture_dns));
+    let device = TunDevice::adopt_utun(config, descriptor)?;
+    readiness.set_expected_capture(2);
+    let mut tcp = match TunTcpRuntime::start(
+        device,
+        Arc::clone(semaphore),
+        Arc::clone(state),
+        readiness.capture_guard(),
+    ) {
+        Ok(tcp) => tcp,
+        Err(error) => {
+            readiness.set_expected_capture(0);
+            return Err(error);
+        }
+    };
+    let udp_io = match tcp.take_udp_io() {
+        Ok(io) => io,
+        Err(error) => {
+            let _ = tcp.shutdown().await;
+            readiness.set_expected_capture(0);
+            return Err(error);
+        }
+    };
+    let mut udp = TunUdpRuntime::start(
+        udp_io,
+        Arc::clone(state),
+        Arc::clone(conn_log),
+        Arc::clone(semaphore),
+        udp_idle_timeout,
+        readiness.capture_guard(),
+    );
+    if let Err(error) = plane.set_embedded_tun_gateway(Some(gateway)).await {
+        let _ = udp.stop_accepting().await;
+        let _ = tcp.stop_accepting().await;
+        let _ = udp.shutdown().await;
+        let _ = tcp.shutdown().await;
+        readiness.set_expected_capture(0);
+        return Err(error);
+    }
+    Ok((tcp, udp, registration))
+}
+
+#[cfg(target_os = "macos")]
+async fn stop_dynamic_tun(
+    tcp: &mut Option<TunTcpRuntime>,
+    udp: &mut Option<TunUdpRuntime>,
+    readiness: &RuntimeReadiness,
+) -> Result<()> {
+    let mut first_error = None;
+    if let Some(runtime) = tcp.as_mut()
+        && let Err(error) = runtime.stop_accepting().await
+    {
+        first_error = Some(error);
+    }
+    if let Some(runtime) = udp.as_mut()
+        && let Err(error) = runtime.stop_accepting().await
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(runtime) = udp.take()
+        && let Err(error) = runtime.shutdown().await
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(runtime) = tcp.take()
+        && let Err(error) = runtime.shutdown().await
+    {
+        first_error.get_or_insert(error);
+    }
+    readiness.set_expected_capture(0);
+    first_error.map_or(Ok(()), Err)
 }
 
 fn capture_outbound_interface(

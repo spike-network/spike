@@ -1,6 +1,6 @@
 //! Stable C ABI for hosting the runtime in a native application process.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
@@ -747,6 +747,75 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
             set_error(error_out, error);
             ptr::null_mut()
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Attach a helper-owned TUN to an already running embedded runtime.
+/// # Safety
+/// `runtime` is a live runtime pointer, `plan_json` is a NUL-terminated UTF-8
+/// string, and `tun_descriptor` remains open until this call returns. The
+/// descriptor is borrowed; Core owns a CLOEXEC duplicate.
+pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
+    runtime: *mut SpikeRuntime,
+    plan_json: *const c_char,
+    tun_descriptor: std::os::fd::RawFd,
+) -> *mut c_char {
+    #[cfg(target_os = "macos")]
+    {
+        response((|| {
+            let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
+            ensure!(
+                tun_descriptor >= 0,
+                "helper-managed TUN descriptor is invalid"
+            );
+            let json = unsafe { parse_c_string(plan_json, "plan_json") }?;
+            let plan: spike_core::runtime::EmbeddedTunPlan =
+                serde_json::from_str(json).context("parse helper TUN plan")?;
+            let descriptor = unsafe { BorrowedFd::borrow_raw(tun_descriptor) }
+                .try_clone_to_owned()
+                .context("duplicate helper-managed TUN descriptor")?;
+            runtime.executor.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    runtime.control.attach_helper_tun(descriptor, plan),
+                )
+                .await
+                .context("attaching helper TUN timed out")?
+            })?;
+            Ok(json!({ "attached": true }))
+        })())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (runtime, plan_json, tun_descriptor);
+        response::<Value>(Err(anyhow!("hot helper TUN is supported only on macOS")))
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Detach a helper-owned TUN without stopping explicit proxy listeners.
+/// # Safety
+/// `runtime` is a live runtime pointer returned by `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
+    runtime: *mut SpikeRuntime,
+) -> *mut c_char {
+    #[cfg(target_os = "macos")]
+    {
+        response((|| {
+            let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
+            runtime.executor.block_on(async {
+                tokio::time::timeout(Duration::from_secs(60), runtime.control.detach_helper_tun())
+                    .await
+                    .context("detaching helper TUN timed out")?
+            })?;
+            Ok(json!({ "attached": false }))
+        })())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = runtime;
+        response::<Value>(Err(anyhow!("hot helper TUN is supported only on macOS")))
     }
 }
 

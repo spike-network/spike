@@ -23,6 +23,10 @@ SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
  */
 SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_descriptor, char **error_out);
 
+/* BORROWS the descriptor for this call; Core owns a CLOEXEC duplicate. */
+char *spike_runtime_attach_helper_tun(SpikeRuntime *runtime, const char *plan_json, int tun_descriptor);
+char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
+
 
 /* Plan preparation does not alter system routes, interfaces, or DNS.
  * Returns the standard {ok,result,error} envelope; release with spike_string_free.
