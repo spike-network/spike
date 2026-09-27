@@ -1,5 +1,7 @@
 use super::{ControlClientArgs, raw_requested, report_control_error};
 use anyhow::Result;
+#[cfg(target_os = "macos")]
+use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
@@ -15,6 +17,12 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+};
 
 type JsonRequest = Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>>;
 
@@ -744,6 +752,10 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                 "off" | "false" | "disable" | "disabled" => false,
                 _ => anyhow::bail!("feature state must be on or off"),
             };
+            #[cfg(target_os = "macos")]
+            if name == "enhanced_mode" && uses_local_mac_app(&query.client) {
+                return run_mac_enhanced_mode(enabled, query);
+            }
             let label = name.clone();
             run_value(
                 query,
@@ -763,6 +775,68 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                     )
                 },
             )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn uses_local_mac_app(args: &super::ControlClientArgs) -> bool {
+    let defaults = super::CLIENT_DEFAULTS.lock().unwrap();
+    defaults.remote.is_none()
+        && !defaults.password_stdin
+        && args.client_config.is_none()
+        && args.url.is_none()
+        && args.socket.is_none()
+        && args.bearer.is_none()
+        && args.basic.is_none()
+}
+
+#[cfg(target_os = "macos")]
+fn run_mac_enhanced_mode(enabled: bool, query: QueryArgs) -> Result<ExitCode> {
+    let result = (|| -> Result<Value> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let path = PathBuf::from(home).join("Library/Caches/Spike/HostControl/command.sock");
+        let mut stream = UnixStream::connect(&path)
+            .with_context(|| format!("connect to Spike Mac host at {}", path.display()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        serde_json::to_writer(
+            &mut stream,
+            &json!({
+                "command": "set_enhanced_mode", "enabled": enabled
+            }),
+        )?;
+        stream.write_all(b"\n")?;
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response)?;
+        ensure!(
+            !response.is_empty(),
+            "Spike Mac closed the host control connection"
+        );
+        let value: Value = serde_json::from_str(&response)?;
+        ensure!(
+            value["ok"] == true,
+            "{}",
+            value["error"].as_str().unwrap_or("Enhanced Mode failed")
+        );
+        ensure!(
+            value["enabled"] == enabled,
+            "Spike Mac returned a mismatched Enhanced Mode state"
+        );
+        Ok(json!({"ok": true, "name": "enhanced_mode", "enabled": enabled}))
+    })();
+    match result {
+        Ok(value) => {
+            if raw_requested(query.json) {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("enhanced_mode: {}", if enabled { "on" } else { "off" });
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            eprintln!("Enhanced Mode update failed: {error:#}");
+            Ok(ExitCode::from(super::CONTROL_EXIT_ERROR))
         }
     }
 }

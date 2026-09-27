@@ -1074,13 +1074,15 @@ mod tests {
                 error: None,
             })
             .unwrap();
-        assert!(runtime
-            .executor
-            .block_on(task)
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("requested false"));
+        assert!(
+            runtime
+                .executor
+                .block_on(task)
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("requested false")
+        );
 
         runtime.control.shutdown();
         runtime.join();
