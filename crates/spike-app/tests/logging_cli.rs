@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
-    Arc,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
@@ -18,6 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
 const AUTH_SECRET: &str = "secret";
 const QUERY_SECRET: &str = "query-secret";
+
+static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn serial_runtime() -> MutexGuard<'static, ()> {
+    RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 struct OriginServer {
     address: SocketAddr,
@@ -348,6 +356,7 @@ impl Drop for LoggedRuntime {
 
 #[test]
 fn occupied_candidate_does_not_mistake_another_runtime_for_its_child() {
+    let _guard = serial_runtime();
     let other = LoggedRuntime::start(None, "info");
     let runtime = LoggedRuntime::start_with_first_address(
         None,
@@ -369,6 +378,7 @@ fn occupied_candidate_does_not_mistake_another_runtime_for_its_child() {
 #[test]
 #[should_panic(expected = "Spike startup failed on attempt 1:")]
 fn non_bind_startup_failure_is_not_retried() {
+    let _guard = serial_runtime();
     LoggedRuntime::start_with_options(
         None,
         "info",
@@ -380,6 +390,7 @@ fn non_bind_startup_failure_is_not_retried() {
 
 #[test]
 fn unused_origin_can_be_dropped_without_waiting_for_a_request() {
+    let _guard = serial_runtime();
     let (finished, completion) = mpsc::channel();
     let origin = OriginServer::start();
     let cleanup = std::thread::spawn(move || {
@@ -392,6 +403,7 @@ fn unused_origin_can_be_dropped_without_waiting_for_a_request() {
 
 #[test]
 fn json_logs_are_parseable_contextual_and_redacted() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start(Some("json"), "info");
     runtime.request(origin.address);
@@ -446,6 +458,7 @@ fn json_logs_are_parseable_contextual_and_redacted() {
 
 #[test]
 fn text_logging_remains_the_default_compatible_format() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start(None, "info");
     runtime.request(origin.address);
@@ -466,6 +479,7 @@ fn text_logging_remains_the_default_compatible_format() {
 
 #[test]
 fn text_logs_keep_one_chain_field_on_relay_events() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start(None, "verbose");
     runtime.connect_request(origin.address);
@@ -485,6 +499,7 @@ fn text_logs_keep_one_chain_field_on_relay_events() {
 
 #[test]
 fn text_logs_render_unicode_and_report_the_route_chain() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     // "outbound connected" is debug-level; use verbose to capture it.
     let runtime = LoggedRuntime::start_with_group(None, "verbose", "▶️ YouTube");
@@ -508,6 +523,7 @@ fn text_logs_render_unicode_and_report_the_route_chain() {
 
 #[test]
 fn warning_only_json_logs_keep_pre_route_context_fields() {
+    let _guard = serial_runtime();
     let runtime = LoggedRuntime::start(Some("json"), "warning");
     runtime.invalid_request();
     let logs = runtime.finish();
@@ -525,6 +541,7 @@ fn warning_only_json_logs_keep_pre_route_context_fields() {
 
 #[test]
 fn log_level_overrides_rust_log_and_profile() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start_with_options(
         None,
@@ -545,6 +562,7 @@ fn log_level_overrides_rust_log_and_profile() {
 
 #[test]
 fn loglevel_alias_overrides_rust_log_and_profile() {
+    let _guard = serial_runtime();
     let origin = OriginServer::start();
     let runtime = LoggedRuntime::start_with_options(
         None,
