@@ -310,6 +310,7 @@ impl ControlPlane {
             provider_refresh: Some(self.provider_refresh_status()),
             network_change: Some(self.network_change_status()),
             outbound: Some(self.outbound()),
+            features: self.feature_states(),
         }
     }
 

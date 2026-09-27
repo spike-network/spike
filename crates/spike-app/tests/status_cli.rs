@@ -18,7 +18,10 @@ const STATUS_BODY: &str = r#"{
   "leaves": 4,
   "rules": 6,
   "geoip_loaded": false,
-  "dns_servers": ["1.1.1.1:53"]
+  "dns_servers": ["1.1.1.1:53"],
+  "features": [
+    {"name":"mitm","label":"MitM","enabled":true,"mutable":true,"available":true}
+  ]
 }"#;
 
 const STATUS_WITH_REFRESH_BODY: &str = r#"{
@@ -31,6 +34,10 @@ const STATUS_WITH_REFRESH_BODY: &str = r#"{
   "rules": 6,
   "geoip_loaded": false,
   "dns_servers": ["1.1.1.1:53"],
+  "features": [
+    {"name":"mitm","label":"MitM","enabled":true,"mutable":true,"available":true},
+    {"name":"scripting","label":"Scripting","enabled":false,"mutable":true,"available":false}
+  ],
   "gateway": {
     "forwarding_enabled": true,
     "interfaces": ["eth0"],
@@ -232,6 +239,8 @@ fn status_supports_bearer_auth_and_json_output() {
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["profile"], "/etc/spike/profile.conf");
     assert_eq!(json["rules"], 6);
+    assert_eq!(json["features"][0]["name"], "mitm");
+    assert_eq!(json["features"][0]["enabled"], true);
 
     let request = server.finish();
     assert!(
@@ -264,6 +273,11 @@ fn status_queries_the_real_authenticated_runtime_endpoint() {
     assert_eq!(status["schema_version"], 1);
     assert_eq!(status["ok"], true);
     assert_eq!(status["profile"], runtime.profile.display().to_string());
+    assert!(
+        status["features"]
+            .as_array()
+            .is_some_and(|features| { features.iter().any(|feature| feature["name"] == "mitm") })
+    );
     let listeners = status["listeners"]
         .as_array()
         .expect("status.listeners should be present");
@@ -348,6 +362,11 @@ fn status_supports_basic_auth_and_text_output() {
         "{text}"
     );
     assert!(text.contains("dns_servers: 1.1.1.1:53\n"), "{text}");
+    assert!(text.contains("feature mitm: on\n"), "{text}");
+    assert!(
+        text.contains("feature scripting: off (unavailable)\n"),
+        "{text}"
+    );
     assert!(text.contains("gateway_forwarding: true\n"), "{text}");
     assert!(text.contains("gateway_interfaces: eth0\n"), "{text}");
     assert!(

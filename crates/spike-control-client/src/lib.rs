@@ -1677,6 +1677,7 @@ mod tests {
             provider_refresh: None,
             network_change: None,
             outbound: None,
+            features: Vec::new(),
         })
         .unwrap()
     }

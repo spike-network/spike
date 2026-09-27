@@ -233,6 +233,9 @@ pub struct ControlStatusPayload<G> {
     pub network_change: Option<ControlNetworkChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<ControlOutbound>,
+    /// Feature snapshot captured alongside the status response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<ControlFeature>,
 }
 
 /// Default wire status used by the standalone client.
@@ -1894,6 +1897,7 @@ mod tests {
         );
         assert!(status.revision.is_none());
         assert!(status.listeners.is_empty());
+        assert!(status.features.is_empty());
 
         let explicit: ControlStatusPayload<ControlGatewayPlan> = status;
         assert_eq!(explicit.profile, "profile.conf");

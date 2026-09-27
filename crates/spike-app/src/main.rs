@@ -4133,6 +4133,18 @@ fn print_control_status(status: &ControlStatus) {
     if let Some(outbound) = &status.outbound {
         print_control_outbound(outbound);
     }
+    for feature in &status.features {
+        println!(
+            "feature {}: {}{}",
+            feature.name,
+            if feature.enabled { "on" } else { "off" },
+            if feature.available {
+                ""
+            } else {
+                " (unavailable)"
+            }
+        );
+    }
     println!(
         "dns_servers: {}",
         if status.dns_servers.is_empty() {
