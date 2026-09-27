@@ -666,45 +666,45 @@ pub(super) fn run_proxy_runtime_status(
 
 pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
-        FeatureCmd::List(query) => run_value(
-            query,
-            runtime_dir,
-            |client| client.get_json("features"),
-            |value| {
-                value["features"].as_array().map_or_else(
-                    || value.to_string(),
-                    |features| {
-                        features
-                            .iter()
-                            .map(|feature| {
-                                format!(
-                                    "{}\t{}\t{}\t{}",
-                                    feature["name"].as_str().unwrap_or("?"),
-                                    if feature["enabled"].as_bool().unwrap_or(false) {
-                                        "on"
-                                    } else {
-                                        "off"
-                                    },
-                                    if feature["mutable"].as_bool().unwrap_or(false) {
-                                        "mutable"
-                                    } else {
-                                        "fixed"
-                                    },
-                                    if feature["available"].as_bool().unwrap_or(false) {
-                                        "available"
-                                    } else {
-                                        "unavailable"
-                                    },
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                )
-            },
-        ),
+        FeatureCmd::List(query) => {
+            let local_host = local_mac_host_control(&query);
+            run_value(
+                query,
+                runtime_dir,
+                |client| client.get_json("features"),
+                move |value| {
+                    value["features"].as_array().map_or_else(
+                        || value.to_string(),
+                        |features| {
+                            features
+                                .iter()
+                                .map(|feature| {
+                                    format!(
+                                        "{}\t{}\t{}\t{}",
+                                        feature["name"].as_str().unwrap_or("?"),
+                                        if feature["enabled"].as_bool().unwrap_or(false) {
+                                            "on"
+                                        } else {
+                                            "off"
+                                        },
+                                        feature_changeability(feature, local_host),
+                                        if feature["available"].as_bool().unwrap_or(false) {
+                                            "available"
+                                        } else {
+                                            "unavailable"
+                                        },
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        },
+                    )
+                },
+            )
+        }
         FeatureCmd::Get { name, query } => {
             let name = canonical_feature_name(&name);
+            let local_host = local_mac_host_control(&query);
             run_value(
                 query,
                 runtime_dir,
@@ -731,11 +731,7 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                         } else {
                             "off"
                         },
-                        if value["mutable"].as_bool().unwrap_or(false) {
-                            "mutable"
-                        } else {
-                            "fixed"
-                        },
+                        feature_changeability(value, local_host),
                         if value["available"].as_bool().unwrap_or(false) {
                             "available"
                         } else {
@@ -776,6 +772,31 @@ pub(super) fn run_feature(command: FeatureCmd, runtime_dir: &Path) -> Result<Exi
                 },
             )
         }
+    }
+}
+
+fn local_mac_host_control(query: &QueryArgs) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        uses_local_mac_app(&query.client)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = query;
+        false
+    }
+}
+
+fn feature_changeability(feature: &Value, local_host: bool) -> &'static str {
+    if feature["mutable"].as_bool().unwrap_or(false) {
+        "mutable"
+    } else if local_host
+        && feature["name"] == "enhanced_mode"
+        && feature["available"].as_bool().unwrap_or(false)
+    {
+        "host-managed"
+    } else {
+        "fixed"
     }
 }
 
@@ -2033,4 +2054,21 @@ fn format_rate(bytes: u64) -> String {
         (bytes as f64, "B/s")
     };
     format!("{value:.1} {unit}")
+}
+
+#[cfg(test)]
+mod feature_label_tests {
+    use super::feature_changeability;
+    use serde_json::json;
+
+    #[test]
+    fn enhanced_mode_label_distinguishes_local_host_from_core_api() {
+        let enhanced = json!({"name": "enhanced_mode", "mutable": false, "available": true});
+        assert_eq!(feature_changeability(&enhanced, true), "host-managed");
+        assert_eq!(feature_changeability(&enhanced, false), "fixed");
+        let unavailable = json!({"name": "enhanced_mode", "mutable": false, "available": false});
+        assert_eq!(feature_changeability(&unavailable, true), "fixed");
+        let system_proxy = json!({"name": "system_proxy", "mutable": true, "available": true});
+        assert_eq!(feature_changeability(&system_proxy, true), "mutable");
+    }
 }
