@@ -82,6 +82,10 @@ impl RuntimeReadiness {
         RuntimeComponentGuard::activate(Arc::clone(&self.capture))
     }
 
+    pub(crate) fn set_expected_capture(&self, expected: usize) {
+        self.capture.set_expected(expected);
+    }
+
     pub(crate) fn mark_serving(&self) {
         self.phase.store(PHASE_SERVING, Ordering::Release);
     }
@@ -159,5 +163,26 @@ mod tests {
         assert_eq!(readiness.snapshot().phase, RuntimePhase::ShuttingDown);
         drop(capture);
         assert_eq!(readiness.snapshot().capture.active, 0);
+    }
+
+    #[test]
+    fn tracks_capture_attached_after_startup_and_detached_without_stopping_listeners() {
+        let readiness = RuntimeReadiness::new(1, 0);
+        let _listener = readiness.listener_guard();
+        readiness.mark_serving();
+        assert_eq!(readiness.snapshot().capture, ComponentCounts { expected: 0, active: 0 });
+
+        readiness.set_expected_capture(2);
+        let tcp = readiness.capture_guard();
+        let udp = readiness.capture_guard();
+        assert_eq!(readiness.snapshot().capture, ComponentCounts { expected: 2, active: 2 });
+
+        readiness.set_expected_capture(0);
+        drop(tcp);
+        drop(udp);
+        let snapshot = readiness.snapshot();
+        assert_eq!(snapshot.phase, RuntimePhase::Serving);
+        assert_eq!(snapshot.listeners, ComponentCounts { expected: 1, active: 1 });
+        assert_eq!(snapshot.capture, ComponentCounts { expected: 0, active: 0 });
     }
 }

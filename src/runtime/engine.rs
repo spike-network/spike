@@ -771,8 +771,9 @@ async fn run_with_shutdown_source(
     };
     let readiness = RuntimeReadiness::new(
         addrs.len() + mtproto_listener_count + port_forwarding_listener_count,
-        expected_capture_tasks,
+        0,
     );
+    readiness.set_expected_capture(expected_capture_tasks);
     let systemd = crate::runtime::systemd::SystemdNotifier::from_env();
     let conn_log = ConnectionLog::new_with_events(
         200,
