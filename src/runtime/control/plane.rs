@@ -2655,9 +2655,15 @@ impl ControlPlane {
                 &snap.profile,
                 snap.engine.table(),
                 &self.directories.cache_dir,
-                snap.general.geoip_maxmind_url.as_deref(),
+                (
+                    snap.general.geoip_maxmind_url.as_deref(),
+                    snap.geoip.loaded(),
+                ),
+                (
+                    snap.general.asn_maxmind_url.as_deref(),
+                    snap.geoip.asn_database_info().is_some(),
+                ),
                 !snap.general.disable_geoip_db_auto_update,
-                snap.geoip.loaded(),
             );
             Arc::get_mut(&mut snap)
                 .context("provider refresh candidate snapshot is unexpectedly shared")?

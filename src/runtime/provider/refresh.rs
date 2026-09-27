@@ -38,9 +38,9 @@ impl ProviderRefreshPlan {
         profile: &Profile,
         table: &PolicyTable,
         cache_root: &std::path::Path,
-        geoip_url: Option<&str>,
+        country: (Option<&str>, bool),
+        asn: (Option<&str>, bool),
         geoip_auto_update: bool,
-        geoip_loaded: bool,
     ) -> Self {
         let policy_cache = cache_root.join("policy-path");
         let mut plan = Self::default();
@@ -69,11 +69,24 @@ impl ProviderRefreshPlan {
             plan.consider(remaining, interval);
         }
 
-        if geoip_auto_update && geoip_url.is_some_and(|url| !url.is_empty()) {
+        if geoip_auto_update && country.0.is_some_and(|url| !url.is_empty()) {
             plan.geoip_provider = true;
-            let remaining = if geoip_loaded {
+            let remaining = if country.1 {
                 crate::runtime::geoip::cache_refresh_after(
                     &crate::runtime::geoip::db_path(cache_root),
+                    crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
+                )
+            } else {
+                Duration::ZERO
+            };
+            plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
+        }
+
+        if geoip_auto_update && asn.0.is_some_and(|url| !url.is_empty()) {
+            plan.geoip_provider = true;
+            let remaining = if asn.1 {
+                crate::runtime::geoip::cache_refresh_after(
+                    &crate::runtime::geoip::asn_db_path(cache_root),
                     crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
                 )
             } else {
@@ -509,8 +522,14 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
 
         let cache_root = std::env::temp_dir().join("spike-provider-refresh-plan-test");
-        let plan =
-            ProviderRefreshPlan::from_profile(&profile, &table, &cache_root, None, false, false);
+        let plan = ProviderRefreshPlan::from_profile(
+            &profile,
+            &table,
+            &cache_root,
+            (None, false),
+            (None, false),
+            false,
+        );
 
         assert!(plan.enabled());
         assert_eq!(plan.policy_providers, 1);
@@ -534,8 +553,14 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
         let cache_root = std::env::temp_dir().join("spike-provider-disabled-refresh-test");
 
-        let plan =
-            ProviderRefreshPlan::from_profile(&profile, &table, &cache_root, None, false, false);
+        let plan = ProviderRefreshPlan::from_profile(
+            &profile,
+            &table,
+            &cache_root,
+            (None, false),
+            (None, false),
+            false,
+        );
         assert!(!plan.enabled());
         assert_eq!(plan.ruleset_providers, 1);
         assert_eq!(plan.next_refresh_after, None);
@@ -663,9 +688,9 @@ mod tests {
             &profile,
             &table,
             &cache_root,
-            Some("https://geoip.invalid/country.mmdb"),
+            (Some("https://geoip.invalid/country.mmdb"), false),
+            (None, false),
             true,
-            false,
         );
 
         assert!(plan.enabled());
@@ -675,5 +700,35 @@ mod tests {
             plan.interval,
             Some(crate::runtime::geoip::GEOIP_REFRESH_INTERVAL)
         );
+    }
+
+    #[test]
+    fn missing_asn_cache_schedules_background_refresh() {
+        let profile = parse_str(
+            "[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let cache_root = std::env::temp_dir().join(format!(
+            "spike-asn-refresh-plan-{:032x}",
+            rand::random::<u128>()
+        ));
+
+        let plan = ProviderRefreshPlan::from_profile(
+            &profile,
+            &table,
+            &cache_root,
+            (None, false),
+            (Some("https://geoip.invalid/asn.mmdb"), false),
+            true,
+        );
+
+        assert!(plan.enabled());
+        assert!(plan.geoip_provider);
+        assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
     }
 }

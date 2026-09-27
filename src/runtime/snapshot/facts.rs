@@ -120,7 +120,11 @@ fn reload_category_fingerprint(
 fn sensitive_general_reload_key(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
-        "encrypted-dns-server" | "geoip-maxmind-url" | "proxy-test-url" | "internet-test-url"
+        "encrypted-dns-server"
+            | "geoip-maxmind-url"
+            | "asn-maxmind-url"
+            | "proxy-test-url"
+            | "internet-test-url"
     )
 }
 

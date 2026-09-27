@@ -324,6 +324,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         None => {
             geoip::load_geoip(
                 general.geoip_maxmind_url.as_deref(),
+                general.asn_maxmind_url.as_deref(),
                 general.disable_geoip_db_auto_update,
                 &directories.cache_dir,
                 options.refresh_geoip,
@@ -337,9 +338,12 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         &profile,
         engine.table(),
         cache_root,
-        general.geoip_maxmind_url.as_deref(),
+        (general.geoip_maxmind_url.as_deref(), geoip.loaded()),
+        (
+            general.asn_maxmind_url.as_deref(),
+            geoip.asn_database_info().is_some(),
+        ),
         !general.disable_geoip_db_auto_update,
-        geoip.loaded(),
     );
     engine.attach_runtime_router(&router, &geoip);
 

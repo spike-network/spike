@@ -519,6 +519,7 @@ pub struct GeneralSettings {
     /// Default DNS round-trip endpoint for UDP relay health checks.
     pub proxy_test_udp: Option<UdpProbeTarget>,
     pub geoip_maxmind_url: Option<String>,
+    pub asn_maxmind_url: Option<String>,
     pub disable_geoip_db_auto_update: bool,
     pub always_real_ip: HostList,
     pub dns_server: Option<String>,
@@ -578,6 +579,7 @@ impl Default for GeneralSettings {
             icmp_forwarding: true,
             proxy_test_udp: None,
             geoip_maxmind_url: None,
+            asn_maxmind_url: None,
             disable_geoip_db_auto_update: false,
             always_real_ip: HostList::default(),
             dns_server: None,
@@ -786,6 +788,9 @@ impl GeneralSettings {
                 },
                 "geoip-maxmind-url" => {
                     s.geoip_maxmind_url = Some(v.to_string());
+                }
+                "asn-maxmind-url" => {
+                    s.asn_maxmind_url = Some(v.to_string());
                 }
                 "disable-geoip-db-auto-update" => {
                     if let Some(b) = parse_bool(v) {
@@ -1006,6 +1011,23 @@ mod tests {
     use crate::runtime::outbound::{BlockQuicMode, Outbound};
     use crate::runtime::policy::LeafPolicy;
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn asn_database_url_is_loaded_from_general_settings() {
+        let profile = parse_str(
+            "[General]\nasn-maxmind-url = https://example.test/asn.mmdb\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let settings = GeneralSettings::from_profile(&profile);
+        assert_eq!(
+            settings.asn_maxmind_url.as_deref(),
+            Some("https://example.test/asn.mmdb")
+        );
+    }
 
     #[test]
     fn verbose_captures_debug_logs_from_workspace_crates_only() {

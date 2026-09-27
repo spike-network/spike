@@ -163,6 +163,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("show-error-page-for-reject", CapabilityStatus::Active),
     registered("full-header-mode", CapabilityStatus::Partial),
     registered("geoip-maxmind-url", CapabilityStatus::Active),
+    registered("asn-maxmind-url", CapabilityStatus::Active),
     registered("disable-geoip-db-auto-update", CapabilityStatus::Active),
     registered(
         "udp-policy-not-supported-behaviour",
@@ -1149,7 +1150,7 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "controls explicit HTTP proxy error bodies",
         ),
-        "geoip-maxmind-url" | "disable-geoip-db-auto-update" => classified(
+        "geoip-maxmind-url" | "asn-maxmind-url" | "disable-geoip-db-auto-update" => classified(
             CapabilityStatus::Active,
             "configures MaxMind database loading",
         ),

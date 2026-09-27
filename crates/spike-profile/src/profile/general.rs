@@ -221,6 +221,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         platform: GeneralPlatform::All,
     },
     GeneralKeySpec {
+        name: "asn-maxmind-url",
+        kind: GeneralValueKind::String,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
         name: "disable-geoip-db-auto-update",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::All,

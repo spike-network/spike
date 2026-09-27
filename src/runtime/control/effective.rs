@@ -211,6 +211,8 @@ pub struct EffectiveRuntime {
     pub test_timeout_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geoip_database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asn_database: Option<String>,
     pub geoip_auto_update: bool,
 }
 
@@ -791,6 +793,10 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         test_timeout_ms: duration_ms(general.test_timeout),
         geoip_database: general
             .geoip_maxmind_url
+            .as_deref()
+            .map(display_resource_if_url),
+        asn_database: general
+            .asn_maxmind_url
             .as_deref()
             .map(display_resource_if_url),
         geoip_auto_update: !general.disable_geoip_db_auto_update,

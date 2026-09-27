@@ -154,6 +154,7 @@ pub fn asn_db_path(cache_root: &Path) -> PathBuf {
 /// Load geoip: env path → cache path → optional download from URL.
 pub async fn load_geoip(
     maxmind_url: Option<&str>,
+    asn_url: Option<&str>,
     disable_auto_update: bool,
     cache_root: &Path,
     refresh_if_due: bool,
@@ -161,8 +162,9 @@ pub async fn load_geoip(
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Result<Arc<GeoDb>> {
     let path = db_path(cache_root);
+    let asn_path = asn_db_path(cache_root);
     let cached = path.is_file().then(|| GeoDb::open(&path)).transpose();
-    let cached = match cached {
+    let mut cached = match cached {
         Ok(cached) => cached,
         Err(error) => {
             warn!(%error, "geoip open failed");
@@ -178,7 +180,7 @@ pub async fn load_geoip(
         && (force_refresh || refresh_due)
     {
         match download_db(url, &path, fetch_policy).await {
-            Ok(db) => return Ok(GeoDb::with_asn_path(db, &asn_db_path(cache_root))),
+            Ok(db) => cached = Some(db),
             Err(error) => {
                 warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "geoip download failed");
                 return Err(error).context("refresh geoip database");
@@ -186,17 +188,24 @@ pub async fn load_geoip(
         }
     }
 
+    if refresh_if_due
+        && !disable_auto_update
+        && let Some(url) = asn_url.filter(|url| !url.is_empty())
+        && (force_refresh || cache_refresh_after(&asn_path, GEOIP_REFRESH_INTERVAL).is_zero())
+        && let Err(error) = download_db(url, &asn_path, fetch_policy).await
+    {
+        warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "ASN database download failed");
+        return Err(error).context("refresh ASN database");
+    }
+
     if let Some(cached) = cached {
-        return Ok(GeoDb::with_asn_path(cached, &asn_db_path(cache_root)));
+        return Ok(GeoDb::with_asn_path(cached, &asn_path));
     }
 
     warn!(
         "geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)"
     );
-    Ok(GeoDb::with_asn_path(
-        GeoDb::empty(),
-        &asn_db_path(cache_root),
-    ))
+    Ok(GeoDb::with_asn_path(GeoDb::empty(), &asn_path))
 }
 
 async fn download_db(
@@ -306,6 +315,7 @@ mod tests {
             std::time::Duration::from_millis(100),
             load_geoip(
                 Some(&url),
+                None,
                 false,
                 &root,
                 false,
