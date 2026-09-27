@@ -131,7 +131,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(first["schema_version"], 1);
     assert_eq!(first["revision"], 1);
     assert_eq!(first["name"], "cached.test");
-    assert_eq!(first["qtype"], "A");
+    assert_eq!(first["qtype"], "ALL");
     assert_eq!(first["mode"], "real");
     assert_eq!(first["source"], "static-host");
     assert_eq!(first["cached"], false);
