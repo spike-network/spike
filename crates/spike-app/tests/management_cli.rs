@@ -203,6 +203,58 @@ fn remote_endpoint_reads_password_from_stdin_without_exposing_it_in_arguments() 
 }
 
 #[test]
+fn global_remote_and_password_stdin_work_before_the_command() {
+    let api = MockApi::start(vec![
+        r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),
+    ]);
+    let authority = api.url.strip_prefix("http://").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args([
+            "--remote",
+            authority,
+            "--password-stdin",
+            "summary",
+            "--raw",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"secret\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["interfaces"], serde_json::json!(["en0"]));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("GET /spike/summary HTTP/1.1"));
+    assert!(request.contains("Bearer secret"));
+}
+
+#[test]
+fn global_remote_rejects_conflicting_connection_options() {
+    let output = run(&[
+        "--remote",
+        "127.0.0.1:6153",
+        "summary",
+        "--url",
+        "http://127.0.0.1:6153",
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--remote cannot be combined"));
+
+    let output = run(&["--password-stdin", "summary", "--bearer", "another-secret"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--password-stdin cannot be combined")
+    );
+}
+
+#[test]
 fn dump_summary_is_an_alias_for_top_level_summary() {
     let body = r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#;
     let api = MockApi::start(vec![body.into(), body.into()]);

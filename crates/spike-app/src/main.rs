@@ -30,6 +30,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -45,6 +46,16 @@ const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
 const CONTROL_EXIT_ERROR: u8 = 5;
 const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
 static RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
+static CLIENT_DEFAULTS: Mutex<ClientDefaults> = Mutex::new(ClientDefaults {
+    remote: None,
+    password_stdin: false,
+});
+
+#[derive(Clone)]
+struct ClientDefaults {
+    remote: Option<String>,
+    password_stdin: bool,
+}
 
 fn raw_requested(local_json: bool) -> bool {
     local_json || RAW_OUTPUT.load(Ordering::Relaxed)
@@ -67,6 +78,12 @@ struct Cli {
     /// Output raw JSON instead of the human-readable command format
     #[arg(long, global = true)]
     raw: bool,
+    /// Connect to a remote Spike control API at HOST:PORT (IPv6 uses [address]:port)
+    #[arg(short = 'r', long, global = true, value_name = "HOST:PORT")]
+    remote: Option<String>,
+    /// Read the control API password from the first line of standard input
+    #[arg(long, global = true)]
+    password_stdin: bool,
     /// Check whether a profile is valid
     #[arg(short = 'c', long = "check", value_name = "PATH")]
     check: Option<PathBuf>,
@@ -739,7 +756,7 @@ struct ControlClientArgs {
     client_config: Option<PathBuf>,
     /// Use the private connection published by Spike for Mac
     #[cfg(target_os = "macos")]
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["client_config", "url", "remote", "socket", "bearer", "basic", "password_stdin"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["client_config", "url", "socket", "bearer", "basic"])]
     app_connection: Option<PathBuf>,
     /// Require this supervisor startup generation in the private client file
     #[arg(long, requires = "client_config")]
@@ -752,18 +769,12 @@ struct ControlClientArgs {
         conflicts_with = "socket"
     )]
     url: Option<String>,
-    /// Connect to a remote Spike control API at HOST:PORT (IPv6 uses [address]:port)
-    #[arg(short = 'r', long, value_name = "HOST:PORT", conflicts_with_all = ["client_config", "url", "socket"])]
-    remote: Option<String>,
     /// Use a Unix control socket (default: runtime/control.sock)
     #[arg(long, value_name = "PATH", num_args = 0..=1)]
     socket: Option<Option<PathBuf>>,
     /// Authenticate with an HTTP Bearer token
     #[arg(long, value_name = "TOKEN", conflicts_with = "basic")]
     bearer: Option<SecretValue>,
-    /// Read the control API password from the first line of standard input
-    #[arg(long, conflicts_with_all = ["client_config", "bearer", "basic"])]
-    password_stdin: bool,
     /// Authenticate with HTTP Basic (`USERNAME:PASSWORD`)
     #[arg(long, value_name = "USERNAME:PASSWORD", conflicts_with = "bearer")]
     basic: Option<BasicCredentials>,
@@ -774,6 +785,31 @@ struct ControlClientArgs {
 
 impl ControlClientArgs {
     fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
+        let defaults = CLIENT_DEFAULTS.lock().unwrap().clone();
+        #[cfg(target_os = "macos")]
+        let app_connection_requested = self.app_connection.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let app_connection_requested = false;
+        if defaults.remote.is_some()
+            && (self.client_config.is_some()
+                || self.url.is_some()
+                || self.socket.is_some()
+                || app_connection_requested)
+        {
+            return Err(ControlClientError::Configuration(
+                "--remote cannot be combined with a local connection option".into(),
+            ));
+        }
+        if defaults.password_stdin
+            && (self.client_config.is_some()
+                || self.bearer.is_some()
+                || self.basic.is_some()
+                || app_connection_requested)
+        {
+            return Err(ControlClientError::Configuration(
+                "--password-stdin cannot be combined with another credential source".into(),
+            ));
+        }
         let timeout = Duration::from_secs(self.timeout.unwrap_or(5));
         if let Some(path) = self.client_config {
             #[cfg(unix)]
@@ -797,11 +833,11 @@ impl ControlClientArgs {
                     .is_some_and(|name| name == "spike-cli");
                 if !bundled_cli
                     || self.url.is_some()
-                    || self.remote.is_some()
+                    || defaults.remote.is_some()
                     || self.socket.is_some()
                     || self.bearer.is_some()
                     || self.basic.is_some()
-                    || self.password_stdin
+                    || defaults.password_stdin
                 {
                     return None;
                 }
@@ -814,7 +850,7 @@ impl ControlClientArgs {
                 return ControlApiClient::from_mac_app_connection(&path, timeout);
             }
         }
-        let remote = self
+        let remote = defaults
             .remote
             .as_ref()
             .map(|host| {
@@ -836,7 +872,7 @@ impl ControlClientArgs {
                 Ok(url.to_string().trim_end_matches('/').to_owned())
             })
             .transpose()?;
-        let stdin_password = if self.password_stdin {
+        let stdin_password = if defaults.password_stdin {
             use std::io::BufRead;
             let mut password = String::new();
             std::io::stdin()
@@ -1710,6 +1746,10 @@ fn run() -> Result<ExitCode> {
 
 fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
     RAW_OUTPUT.store(cli.raw, Ordering::Relaxed);
+    *CLIENT_DEFAULTS.lock().unwrap() = ClientDefaults {
+        remote: cli.remote.clone(),
+        password_stdin: cli.password_stdin,
+    };
     let directory_args = cli.directories.clone();
     let directories = cli.directories.resolve()?;
     let command = match (cli.check, cli.command) {
