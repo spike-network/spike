@@ -225,6 +225,30 @@ fn dump_summary_is_an_alias_for_top_level_summary() {
 }
 
 #[test]
+fn global_raw_works_before_and_after_nested_commands() {
+    let body = r#"{"ok":true,"interfaces":["en0"],"routers":[],"dns_servers":[],"warnings":[]}"#;
+    let api = MockApi::start(vec![body.into(), body.into(), body.into(), body.into()]);
+    for args in [
+        vec!["--raw", "summary", "--url", &api.url],
+        vec!["summary", "--raw", "--url", &api.url],
+        vec!["--raw", "dump", "summary", "--url", &api.url],
+        vec!["dump", "summary", "--raw", "--url", &api.url],
+    ] {
+        let output = run(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["interfaces"], serde_json::json!(["en0"]));
+    }
+    for request in api.finish() {
+        assert!(request.starts_with("GET /spike/summary HTTP/1.1"));
+    }
+}
+
+#[test]
 fn remote_endpoint_uses_password_environment_fallback() {
     let api = MockApi::start(vec![
         r#"{"ok":true,"interfaces":[],"routers":[],"dns_servers":[],"warnings":[]}"#.into(),

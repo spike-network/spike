@@ -1,4 +1,4 @@
-use super::{ControlClientArgs, report_control_error};
+use super::{ControlClientArgs, raw_requested, report_control_error};
 use anyhow::Result;
 use clap::Args;
 use serde_json::{Value, json};
@@ -12,8 +12,8 @@ pub(super) struct DiagnosticsArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Emit one JSON event per line
-    #[arg(long, visible_alias = "json")]
-    raw: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 struct Reporter {
@@ -67,7 +67,7 @@ pub(super) fn run(args: DiagnosticsArgs, runtime_dir: &Path) -> Result<ExitCode>
         Err(error) => return Ok(report_control_error(error)),
     };
     let mut report = Reporter {
-        raw: args.raw,
+        raw: raw_requested(args.json),
         failures: 0,
     };
 

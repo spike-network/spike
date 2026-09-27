@@ -30,6 +30,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 mod diagnostics_cli;
@@ -43,6 +44,11 @@ const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
 const CONTROL_EXIT_ERROR: u8 = 5;
 const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
+static RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn raw_requested(local_json: bool) -> bool {
+    local_json || RAW_OUTPUT.load(Ordering::Relaxed)
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -58,6 +64,9 @@ const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
 struct Cli {
     #[command(flatten)]
     directories: DirectoryArgs,
+    /// Output raw JSON instead of the human-readable command format
+    #[arg(long, global = true)]
+    raw: bool,
     /// Check whether a profile is valid
     #[arg(short = 'c', long = "check", value_name = "PATH")]
     check: Option<PathBuf>,
@@ -167,7 +176,7 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-plan report as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Recover journaled Linux capture resources after an abnormal exit
@@ -176,7 +185,7 @@ enum Commands {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Print the stable capture-recovery report as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Render the IPv4 nftables and policy-routing transparent-proxy plan
@@ -204,7 +213,7 @@ enum Commands {
         #[command(flatten)]
         gateway: GatewayArgs,
         /// Print the stable tproxy-plan report as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Diagnose local prerequisites for a Linux runtime deployment
@@ -237,7 +246,7 @@ enum Commands {
         #[arg(long, value_name = "PID", hide = true)]
         allow_listener_owner_pid: Option<u32>,
         /// Print the stable diagnostic report as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Print the redacted effective runtime configuration as JSON
@@ -297,14 +306,14 @@ enum Commands {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable status object as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Show application, Core, CLI, and controller protocol versions
     Version {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Transactionally reload a running Spike instance
@@ -312,7 +321,7 @@ enum Commands {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable reload result as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
         /// Compile and classify the candidate without changing the runtime
         #[arg(long)]
@@ -335,7 +344,7 @@ enum Commands {
         id: u64,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Query or clear DNS state in a running instance
@@ -383,7 +392,7 @@ enum Commands {
         group: String,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Inspect, validate, or switch profiles in the running instance
@@ -396,7 +405,7 @@ enum Commands {
         name: String,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Force an update of the active managed profile
@@ -436,7 +445,7 @@ enum Commands {
         level: LogLevelArg,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Follow live runtime measurements
@@ -1168,7 +1177,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Show one runtime group and its current selection
@@ -1177,7 +1186,7 @@ enum GroupCmd {
         group: String,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Select a group member, or use `auto` to clear a manual override
@@ -1188,7 +1197,7 @@ enum GroupCmd {
         member: String,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Select one member in a running group
@@ -1203,7 +1212,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Clear a manual choice and resume the group's configured/automatic behavior
@@ -1216,7 +1225,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Probe every member in a running group, or one optional member
@@ -1228,7 +1237,7 @@ enum GroupCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print a stable JSON object
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1259,7 +1268,7 @@ struct ThroughputStartArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print JSON; followed tests emit one object per line
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1291,7 +1300,7 @@ struct TestPolicyBandwidthArgs {
     interval: u64,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1304,7 +1313,7 @@ struct TestPolicyArgs {
     target: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1314,7 +1323,7 @@ struct TestPolicyUdpArgs {
     policy: String,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1327,7 +1336,7 @@ struct TestPolicyNatTypeArgs {
     server: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1340,7 +1349,7 @@ struct TestPolicyExternalIpArgs {
     target: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1362,7 +1371,7 @@ enum NetworkTestCmd {
 struct NetworkProbeArgs {
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1373,7 +1382,7 @@ struct NetworkExternalIpArgs {
     target: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1384,7 +1393,7 @@ struct NetworkNatTypeArgs {
     server: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1395,7 +1404,7 @@ struct TestAllPoliciesArgs {
     target: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1410,7 +1419,7 @@ enum ThroughputCmd {
         id: u64,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// List recent throughput tasks
@@ -1419,7 +1428,7 @@ enum ThroughputCmd {
         limit: usize,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Cancel a queued or running throughput task
@@ -1427,7 +1436,7 @@ enum ThroughputCmd {
         id: u64,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1439,7 +1448,7 @@ enum PolicyCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable policy inventory as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1468,7 +1477,7 @@ enum OutboundCmd {
     Get {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Switch to direct, global, or rule mode
@@ -1480,7 +1489,7 @@ enum OutboundCmd {
         policy: Option<String>,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1491,7 +1500,7 @@ enum GlobalPolicyCmd {
     Get {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Select a policy without changing the active outbound mode
@@ -1499,7 +1508,7 @@ enum GlobalPolicyCmd {
         policy: String,
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1511,7 +1520,7 @@ enum ConnectionCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable connection snapshot as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Poll connection snapshots until interrupted or `--count` is reached
@@ -1530,7 +1539,7 @@ enum ConnectionCmd {
         #[arg(long, default_value_t = 0)]
         count: usize,
         /// Emit one compact JSON object per line
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
     /// Request cancellation of one live connection ID
@@ -1540,7 +1549,7 @@ enum ConnectionCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable kill result as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1575,7 +1584,7 @@ enum DnsCmd {
         #[command(flatten)]
         client: ControlClientArgs,
         /// Print the stable DNS flush result as JSON
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1599,7 +1608,7 @@ struct DnsResolveArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print the DNS result as JSON
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1609,7 +1618,7 @@ enum FlushCmd {
     Dns {
         #[command(flatten)]
         client: ControlClientArgs,
-        #[arg(long, visible_alias = "raw")]
+        #[arg(long)]
         json: bool,
     },
 }
@@ -1681,7 +1690,7 @@ struct RuleMatchArgs {
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print the stable route explanation as JSON
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     json: bool,
 }
 
@@ -1700,6 +1709,7 @@ fn run() -> Result<ExitCode> {
 }
 
 fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
+    RAW_OUTPUT.store(cli.raw, Ordering::Relaxed);
     let directory_args = cli.directories.clone();
     let directories = cli.directories.resolve()?;
     let command = match (cli.check, cli.command) {
@@ -1861,7 +1871,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 }
             };
             let report = CapturePlanReport::compile(&profile);
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_capture_plan_report(&report);
@@ -1874,7 +1884,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         }
         Commands::CaptureRecover { file, json } => {
             let report = spike_core::runtime::recover_linux_capture(&file, &directories.state_dir)?;
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_capture_recovery_report(&report);
@@ -1922,7 +1932,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &gateway,
                 uid.unwrap_or_else(current_effective_uid),
             );
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_tproxy_plan_report(&report);
@@ -1958,7 +1968,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 gateway,
                 allow_listener_owner_pid,
             }));
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_doctor_report(&report);
@@ -2160,7 +2170,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 .and_then(|client| client.status())
             {
                 Ok(status) => {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string_pretty(&status)?);
                     } else {
                         print_control_status(&status);
@@ -2186,7 +2196,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             if preview {
                 match client.preview_reload() {
                     Ok(result) => {
-                        if json {
+                        if raw_requested(json) {
                             println!("{}", serde_json::to_string_pretty(&result)?);
                         } else {
                             print_control_reload_preview(&result);
@@ -2202,7 +2212,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             } else {
                 match client.reload() {
                     Ok(reload) => {
-                        if json {
+                        if raw_requested(json) {
                             println!("{}", serde_json::to_string_pretty(&reload)?);
                         } else {
                             print_control_reload(&reload);
@@ -2365,7 +2375,7 @@ fn run_policy_command(command: PolicyCmd, directories: &RuntimeDirectories) -> R
             .and_then(|client| client.policies())
         {
             Ok(policies) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&policies)?);
                 } else {
                     print_control_policies(&policies);
@@ -2427,7 +2437,7 @@ fn run_test_policy_udp(
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .context("UDP policy test response is missing `ok`")?;
-    if args.json {
+    if raw_requested(args.json) {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
         println!("policy: {}", args.policy);
@@ -2479,7 +2489,7 @@ fn print_nat_type_result(response: &serde_json::Value, json: bool) -> Result<Exi
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .context("NAT test response is missing `ok`")?;
-    if json {
+    if raw_requested(json) {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
         if let Some(policy) = response.get("policy").and_then(serde_json::Value::as_str) {
@@ -2624,7 +2634,7 @@ fn run_network_test(command: NetworkTestCmd, directories: &RuntimeDirectories) -
             let ok = response["ok"]
                 .as_bool()
                 .context("router test response is missing `ok`")?;
-            if args.json {
+            if raw_requested(args.json) {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 if let Some(router) = response["router"].as_str() {
@@ -2650,7 +2660,7 @@ fn print_dns_test_result(response: &serde_json::Value, json: bool, kind: &str) -
     let ok = response["ok"]
         .as_bool()
         .context("DNS test response is missing `ok`")?;
-    if json {
+    if raw_requested(json) {
         println!("{}", serde_json::to_string_pretty(response)?);
     } else {
         let delays = response["delay"]
@@ -2685,7 +2695,7 @@ fn print_external_ip_result(response: &serde_json::Value, json: bool) -> Result<
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .context("external IP test response is missing `ok`")?;
-    if json {
+    if raw_requested(json) {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
         if let Some(policy) = response.get("policy").and_then(serde_json::Value::as_str) {
@@ -2742,7 +2752,7 @@ fn print_policy_test_result(response: &serde_json::Value, json: bool) -> Result<
         .get("ok")
         .and_then(serde_json::Value::as_bool)
         .context("policy test response is missing `ok`")?;
-    if json {
+    if raw_requested(json) {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
         let results = response
@@ -2797,7 +2807,7 @@ fn run_outbound_command(
         });
     match result {
         Ok(outbound) => {
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&outbound)?);
             } else {
                 print_control_outbound(&outbound);
@@ -2829,7 +2839,7 @@ fn run_global_policy_command(
             });
     match result {
         Ok(outbound) => {
-            if json {
+            if raw_requested(json) {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -2896,7 +2906,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             .and_then(|client| client.groups())
         {
             Ok(groups) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&groups)?);
                 } else {
                     print_control_groups(&groups);
@@ -2923,7 +2933,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
                 })
             }) {
             Ok(group) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&group)?);
                 } else {
                     println!("group: {}", group.name);
@@ -2948,7 +2958,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             .and_then(|client| client.select_group_with_options(&group, &member, !keep_active))
         {
             Ok(selection) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&selection)?);
                 } else {
                     print_control_group_selection(&selection);
@@ -2967,7 +2977,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             .and_then(|client| client.clear_group_selection_with_options(&group, !keep_active))
         {
             Ok(selection) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&selection)?);
                 } else {
                     print_control_group_selection(&selection);
@@ -2986,7 +2996,7 @@ fn run_group_command(command: GroupCmd, directories: &RuntimeDirectories) -> Res
             .and_then(|client| client.test_group(&group, member.as_deref()))
         {
             Ok(test) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&test)?);
                 } else {
                     print_control_group_test(&test);
@@ -3036,7 +3046,7 @@ fn run_throughput_command(
             .and_then(|client| client.throughput_tests(limit))
         {
             Ok(tasks) => {
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string_pretty(&tasks)?);
                 } else {
                     for task in &tasks.tasks {
@@ -3157,7 +3167,7 @@ fn throughput_exit_code(task: &ControlThroughputTestTask) -> ExitCode {
 }
 
 fn print_throughput_task(task: &ControlThroughputTestTask, json: bool) -> Result<()> {
-    if json {
+    if raw_requested(json) {
         println!("{}", serde_json::to_string(task)?);
     } else {
         print_control_throughput_task(task);
@@ -3176,7 +3186,7 @@ fn run_connection_command(
                 .and_then(|client| client.connections())
             {
                 Ok(connections) => {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string_pretty(&connections)?);
                     } else {
                         print_control_connections(&connections);
@@ -3203,7 +3213,7 @@ fn run_connection_command(
                     Err(error) => return Ok(report_control_error(error)),
                 };
                 poll += 1;
-                if json {
+                if raw_requested(json) {
                     println!("{}", serde_json::to_string(&connections)?);
                 } else {
                     println!("poll: {poll}");
@@ -3224,7 +3234,7 @@ fn run_connection_command(
                 .and_then(|client| client.kill_connection(id))
             {
                 Ok(killed) => {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string_pretty(&killed)?);
                     } else {
                         print_control_connection_kill(&killed);
@@ -3247,7 +3257,7 @@ fn run_dns_command(command: DnsCmd, directories: &RuntimeDirectories) -> Result<
                 .and_then(|client| client.flush_dns())
             {
                 Ok(flushed) => {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string_pretty(&flushed)?);
                     } else {
                         print_control_dns_flush(&flushed);
@@ -3295,7 +3305,7 @@ fn run_dns_resolve(
             client.query_dns(&name, qtype.as_str(), client_mode, interface.as_deref())
         }) {
         Ok(query) => {
-            if json {
+            if raw_requested(json) {
                 let mut value = serde_json::to_value(&query)?;
                 if !show_trace {
                     value
@@ -3469,7 +3479,7 @@ fn run_rule_command(command: RuleCmd, directories: &RuntimeDirectories) -> Resul
                 .and_then(|client| client.explain_route(&request))
             {
                 Ok(explanation) => {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string_pretty(&explanation)?);
                     } else {
                         print_control_route_explanation(&explanation);
@@ -3818,7 +3828,7 @@ fn list_profile_groups(
 
     let mut names: Vec<_> = table.groups.keys().cloned().collect();
     names.sort();
-    if json {
+    if raw_requested(json) {
         let groups: Vec<_> = names
             .iter()
             .map(|name| {

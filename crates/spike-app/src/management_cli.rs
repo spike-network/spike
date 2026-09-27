@@ -1,4 +1,4 @@
-use super::{ControlClientArgs, report_control_error};
+use super::{ControlClientArgs, raw_requested, report_control_error};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ pub(super) struct QueryArgs {
     #[command(flatten)]
     pub(super) client: ControlClientArgs,
     /// Print the complete response as JSON
-    #[arg(long, visible_alias = "raw")]
+    #[arg(long)]
     pub(super) json: bool,
 }
 
@@ -308,7 +308,7 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                 Ok(performance) => performance,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&performance)?);
             } else {
                 println!("revision: {}", performance.revision);
@@ -341,7 +341,7 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
             if unused {
                 usage.rules.retain(|rule| rule.hits == 0);
             }
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&usage)?);
             } else {
                 println!("hits\tid\trule");
@@ -360,7 +360,7 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                 Ok(result) => result,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
                 println!("query: {}", result.query);
@@ -543,12 +543,12 @@ pub(super) fn run_device(command: DeviceCmd, runtime_dir: &Path) -> Result<ExitC
             eprintln!("device not found: {mac}");
             return Ok(ExitCode::FAILURE);
         };
-        if query.json {
+        if raw_requested(query.json) {
             println!("{}", serde_json::to_string_pretty(device)?);
         } else {
             println!("{}\t{}\t{}", device.mac_address, device.name, device.source);
         }
-    } else if query.json {
+    } else if raw_requested(query.json) {
         println!("{}", serde_json::to_string_pretty(&devices)?);
     } else if devices.devices.is_empty() {
         println!("no known devices");
@@ -590,7 +590,7 @@ pub(super) fn run_proxy_runtime_status(
             .policies
             .retain(|policy| policy.tailscale.is_some() || policy.wireguard.is_some());
     }
-    if args.query.json {
+    if raw_requested(args.query.json) {
         println!("{}", serde_json::to_string_pretty(&policies)?);
     } else if policies.policies.is_empty() {
         println!("no policies with protocol runtime status");
@@ -1010,7 +1010,7 @@ pub(super) fn run_set(args: SetArgs, runtime_dir: &Path) -> Result<ExitCode> {
             }
         }
     }
-    if args.query.json {
+    if raw_requested(args.query.json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1175,7 +1175,7 @@ pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode>
         Ok(lookup) => lookup,
         Err(error) => return Ok(report_control_error(error)),
     };
-    if args.query.json {
+    if raw_requested(args.query.json) {
         println!("{}", serde_json::to_string_pretty(&lookup)?);
     } else {
         println!("ip: {}", lookup.ip);
@@ -1236,7 +1236,7 @@ pub(super) fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode>
                 Ok(result) => result,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
                 println!("policy: {}", result.policy);
@@ -1342,7 +1342,7 @@ fn run_value(
         .and_then(|client| request(&client))
     {
         Ok(value) => {
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("{}", describe(&value));
@@ -1404,7 +1404,7 @@ pub(super) fn run_version(
         "platform_arch": status.platform_arch,
         "device_model": status.device_model,
     });
-    if json_output {
+    if raw_requested(json_output) {
         println!("{}", serde_json::to_string_pretty(&version)?);
     } else {
         for (label, key) in [
@@ -1525,7 +1525,7 @@ pub(super) fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitC
                 eprintln!("module task belongs to a different runtime namespace");
                 return Ok(ExitCode::from(1));
             }
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&task)?);
             } else {
                 println!(
@@ -1590,7 +1590,7 @@ fn change_modules(args: ModuleChangeArgs, runtime_dir: &Path, enabled: bool) -> 
             }
         }
     }
-    if args.query.json {
+    if raw_requested(args.query.json) {
         println!("{}", serde_json::to_string_pretty(&task)?);
     } else {
         println!("module update {}: {:?}", task.id, task.status);
@@ -1672,7 +1672,7 @@ pub(super) fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<E
                     task = next;
                 }
             }
-            if query.json {
+            if raw_requested(query.json) {
                 println!("{}", serde_json::to_string_pretty(&task)?);
             } else {
                 println!("resource update {}: {:?}", task.id, task.status);
@@ -1715,7 +1715,7 @@ pub(super) fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<E
                 eprintln!("resource task belongs to a different runtime namespace");
                 return Ok(ExitCode::from(1));
             }
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&task)?);
             } else {
                 println!(
@@ -1782,7 +1782,7 @@ pub(super) fn run_set_log_level(
         client.post_json_body::<Value, _>("logs/level", &json!({"level": level}))
     }) {
         Ok(value) => {
-            if json_output {
+            if raw_requested(json_output) {
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("log level: {}", value["level"].as_str().unwrap_or(level));
@@ -1805,7 +1805,7 @@ pub(super) fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 Ok(logs) => logs,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            if json {
+            if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&logs)?);
             } else {
                 for entry in logs.entries {
@@ -1846,7 +1846,7 @@ pub(super) fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 namespace = logs.event_namespace;
                 after = logs.next_sequence;
                 for entry in logs.entries {
-                    if json {
+                    if raw_requested(json) {
                         println!("{}", serde_json::to_string(&entry)?);
                     } else {
                         println!("{}\t{}\t{}", entry.level, entry.target, entry.message);
@@ -1904,7 +1904,7 @@ pub(super) fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCod
                     .saturating_mul(1_000)
                     .checked_div(elapsed_ms)
                     .unwrap_or(0);
-                if json {
+                if raw_requested(json) {
                     println!(
                         "{}",
                         json!({
