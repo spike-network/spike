@@ -1588,6 +1588,9 @@ struct DnsResolveArgs {
     /// Apply the client-facing fake-IP behavior used by DNS hijack
     #[arg(long = "client")]
     client_mode: bool,
+    /// Force the DNS pipeline to use this network interface
+    #[arg(long, conflicts_with = "client_mode")]
+    interface: Option<String>,
     #[command(flatten)]
     client: ControlClientArgs,
     /// Print the DNS result as JSON
@@ -3261,13 +3264,15 @@ fn run_dns_resolve(
         name,
         qtype,
         client_mode,
+        interface,
         client,
         json,
     } = args;
     match client
         .into_client(&directories.runtime_dir)
-        .and_then(|client| client.query_dns(&name, qtype.as_str(), client_mode))
-    {
+        .and_then(|client| {
+            client.query_dns(&name, qtype.as_str(), client_mode, interface.as_deref())
+        }) {
         Ok(query) => {
             if json {
                 let mut value = serde_json::to_value(&query)?;
@@ -3692,6 +3697,9 @@ fn print_control_dns_query(query: &ControlDnsQuery, show_trace: bool) {
     }
     if let Some(server) = &query.server {
         println!("server: {server}");
+    }
+    if let Some(interface) = &query.interface {
+        println!("interface: {interface}");
     }
     println!(
         "addresses: {}",

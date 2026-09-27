@@ -245,11 +245,22 @@ pub(crate) async fn parse_doh_body(
 }
 
 pub(crate) fn dns_http_client(skip_cert_verify: bool, interface: Option<&str>) -> reqwest::Client {
+    dns_http_client_with_resolution(skip_cert_verify, interface, None)
+}
+
+pub(crate) fn dns_http_client_with_resolution(
+    skip_cert_verify: bool,
+    interface: Option<&str>,
+    resolution: Option<(&str, &[SocketAddr])>,
+) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(QUERY_TIMEOUT)
         .pool_max_idle_per_host(4);
     if let Some(interface) = interface {
-        builder = builder.interface(interface);
+        builder = builder.no_proxy().interface(interface);
+    }
+    if let Some((host, addresses)) = resolution {
+        builder = builder.resolve_to_addrs(host, addresses);
     }
     // Preconfigure rustls with bundled webpki roots: reqwest's default
     // rustls path loads the system CA store and fails where it does not
@@ -480,6 +491,7 @@ pub(crate) async fn connect_doh3_direct(
     port: u16,
     skip_cert_verify: bool,
     resolved_addresses: ResolvedAddresses,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
 ) -> Result<Arc<Doh3Session>> {
     let addresses = resolved_addresses
         .addresses()
@@ -491,7 +503,8 @@ pub(crate) async fn connect_doh3_direct(
     let mut last_error = None;
     for address in addresses {
         let peer = SocketAddr::new(*address, port);
-        match connect_doh3_session(host, peer, skip_cert_verify, None).await {
+        let socket = direct_quic_socket(peer, interface)?;
+        match connect_doh3_session(host, peer, skip_cert_verify, socket).await {
             Ok(session) => return Ok(Arc::new(session)),
             Err(error) => last_error = Some(error),
         }
@@ -579,6 +592,7 @@ pub(crate) async fn connect_doq_direct(
     port: u16,
     skip_cert_verify: bool,
     resolved_addresses: ResolvedAddresses,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
 ) -> Result<Arc<DoqSession>> {
     let addresses = resolved_addresses
         .addresses()
@@ -590,13 +604,29 @@ pub(crate) async fn connect_doq_direct(
     let mut last_error = None;
     for address in addresses {
         let peer = SocketAddr::new(*address, port);
-        match connect_doq_session(host, peer, skip_cert_verify, None).await {
+        let socket = direct_quic_socket(peer, interface)?;
+        match connect_doq_session(host, peer, skip_cert_verify, socket).await {
             Ok(session) => return Ok(Arc::new(session)),
             Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoQ endpoint candidate was tried")))
         .with_context(|| format!("connect DoQ endpoint {host}:{port}"))
+}
+
+fn direct_quic_socket(
+    peer: SocketAddr,
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+) -> Result<Option<Arc<dyn quinn::AsyncUdpSocket>>> {
+    let Some(interface) = interface else {
+        return Ok(None);
+    };
+    let socket = spike_transport::bind_udp_socket_std(
+        peer.is_ipv6(),
+        DialOptions::default().with_interface(Some(interface)),
+    )?;
+    let runtime = quinn::default_runtime().context("no async runtime for bound DNS QUIC")?;
+    Ok(Some(runtime.wrap_udp_socket(socket)?))
 }
 
 pub(crate) async fn connect_doq_session(

@@ -523,7 +523,7 @@ impl SpikeRuntime {
                         "AAAA" => 28,
                         _ => anyhow::bail!("DNS query type must be A or AAAA"),
                     };
-                    serde_json::to_value(plane.query_dns(&name, qtype, client_mode).await?)
+                    serde_json::to_value(plane.query_dns(&name, qtype, client_mode, None).await?)
                         .context("serialize DNS query")
                 }
                 RuntimeRequest::FlushDns => {

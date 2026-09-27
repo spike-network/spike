@@ -48,6 +48,8 @@ impl EncryptedUpstream {
 
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
+    /// Set only on an isolated CLI diagnostic resolver.
+    pub(crate) diagnostic_interface: Option<crate::runtime::outbound::InterfaceBinding>,
     /// Resolver state captured before the helper redirects the host's DNS.
     /// Reused, not rediscovered, by every profile reload in this runtime.
     pub(crate) capture_dns: Option<Arc<super::capture::CaptureDnsContext>>,
@@ -87,6 +89,7 @@ pub struct DnsConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
+            diagnostic_interface: None,
             servers: Vec::new(),
             failed_servers: Vec::new(),
             encrypted: Vec::new(),
@@ -129,6 +132,7 @@ impl DnsConfig {
         // A global always-real-ip list is the profile-compatible redir-host mode.
         let fake_ip_enabled = !hijack.rules.is_empty() && !general.always_real_ip.covers_all();
         Self {
+            diagnostic_interface: None,
             read_etc_hosts: general.read_etc_hosts,
             ipv6: general.ipv6,
             skip_cert_verify: general.encrypted_dns_skip_cert_verify,

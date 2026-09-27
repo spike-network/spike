@@ -266,7 +266,12 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
-        let http = dns_http_client(cfg.skip_cert_verify, None);
+        let http = dns_http_client(
+            cfg.skip_cert_verify,
+            cfg.diagnostic_interface
+                .as_ref()
+                .map(|binding| binding.name()),
+        );
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
             cfg,
@@ -842,6 +847,30 @@ impl DnsResolver {
         Ok(diagnostic)
     }
 
+    pub(crate) async fn query_diagnostic_on_interface(
+        &self,
+        name: &str,
+        qtype: u16,
+        interface: &str,
+    ) -> Result<DnsQueryDiagnostic> {
+        let binding = crate::runtime::outbound::InterfaceBinding::new(interface, false, false)?;
+        #[cfg(unix)]
+        {
+            let name = std::ffi::CString::new(binding.name())?;
+            // SAFETY: `name` remains valid for the synchronous OS lookup.
+            if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 {
+                bail!("DNS interface `{interface}` is unavailable");
+            }
+        }
+        #[cfg(not(unix))]
+        bail!("interface-bound DNS lookup is unsupported on this platform");
+        let mut cfg = self.cfg.clone();
+        cfg.diagnostic_interface = Some(binding);
+        cfg.follow_outbound = false;
+        let isolated = Self::new_inner(cfg, self.outbound.clone());
+        isolated.query_diagnostic(name, qtype, false).await
+    }
+
     async fn query_diagnostic_inner(
         &self,
         name: &str,
@@ -1029,8 +1058,13 @@ impl DnsResolver {
         self.doq_pool.retain(|_| false);
         self.doh3_pool.retain(|_| false);
         self.outbound_dns_pool.clear();
-        self.http
-            .store(Arc::new(dns_http_client(self.cfg.skip_cert_verify, None)));
+        self.http.store(Arc::new(dns_http_client(
+            self.cfg.skip_cert_verify,
+            self.cfg
+                .diagnostic_interface
+                .as_ref()
+                .map(|binding| binding.name()),
+        )));
         cache_entries_removed
     }
 
@@ -1981,7 +2015,9 @@ impl DnsResolver {
     }
 
     async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
-        if self.cfg.follow_outbound || self.cfg.capture_dns.is_some() {
+        if self.cfg.diagnostic_interface.is_none()
+            && (self.cfg.follow_outbound || self.cfg.capture_dns.is_some())
+        {
             return self.exchange_encrypted_via_outbound(up, query).await;
         }
         match up {
@@ -1990,7 +2026,28 @@ impl DnsResolver {
             }
             EncryptedUpstream::Doh { url } => {
                 let safe_url = redact_dns_endpoint(url);
-                let http = self.http.load_full();
+                let http = if let Some(binding) = self.cfg.diagnostic_interface {
+                    let endpoint = reqwest::Url::parse(url).context("parse DoH URL")?;
+                    let host = endpoint.host_str().context("DoH URL has no host")?;
+                    let port = endpoint
+                        .port_or_known_default()
+                        .context("DoH URL has no port")?;
+                    let resolved = self.bootstrap_endpoint_addresses(host, port).await;
+                    let addresses = resolved
+                        .addresses()
+                        .filter(|addresses| !addresses.is_empty())
+                        .context("DoH endpoint has no addresses on the requested interface")?
+                        .iter()
+                        .map(|address| SocketAddr::new(*address, port))
+                        .collect::<Vec<_>>();
+                    Arc::new(dns_http_client_with_resolution(
+                        self.cfg.skip_cert_verify,
+                        Some(binding.name()),
+                        Some((host, &addresses)),
+                    ))
+                } else {
+                    self.http.load_full()
+                };
                 let mut resp = http
                     .post(url)
                     .header("content-type", "application/dns-message")
@@ -2036,6 +2093,7 @@ impl DnsResolver {
                         ipv6: self.cfg.ipv6,
                         read_etc_hosts: self.cfg.read_etc_hosts,
                         timeout: QUERY_TIMEOUT,
+                        interface: self.cfg.diagnostic_interface,
                         ..DialOptions::default()
                     },
                     resolved_addresses,
@@ -2348,7 +2406,14 @@ impl DnsResolver {
         };
         self.doh3_exchange_cached(key, &url, query, || async {
             let resolved_addresses = self.bootstrap_endpoint_addresses(&host, port).await;
-            connect_doh3_direct(&host, port, self.cfg.skip_cert_verify, resolved_addresses).await
+            connect_doh3_direct(
+                &host,
+                port,
+                self.cfg.skip_cert_verify,
+                resolved_addresses,
+                self.cfg.diagnostic_interface,
+            )
+            .await
         })
         .await
     }
@@ -2518,7 +2583,14 @@ impl DnsResolver {
         };
         self.doq_exchange_cached(key, query, || async {
             let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
-            connect_doq_direct(host, port, self.cfg.skip_cert_verify, resolved_addresses).await
+            connect_doq_direct(
+                host,
+                port,
+                self.cfg.skip_cert_verify,
+                resolved_addresses,
+                self.cfg.diagnostic_interface,
+            )
+            .await
         })
         .await
     }
@@ -2864,6 +2936,14 @@ impl DnsResolver {
             .await
         {
             return addresses;
+        }
+        if let Some(binding) = self.cfg.diagnostic_interface {
+            return self
+                .resolve_system_bound(&host, self.cfg.ipv6, binding)
+                .await
+                .ok()
+                .and_then(|addresses| usable_endpoint_addresses(addresses, self.cfg.ipv6))
+                .unwrap_or_else(|| ResolvedAddresses::resolved([]));
         }
         if self.cfg.capture_dns.is_some() {
             return self

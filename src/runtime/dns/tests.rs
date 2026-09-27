@@ -1121,6 +1121,39 @@ async fn tcp_dns_follow_outbound_uses_dns_protocol_rule() {
 }
 
 #[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_binds_doh3_socket() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+    let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doh3_queries(endpoint, 1));
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doh3 {
+            url: format!("h3://doh3.test:{port}/dns-query"),
+        }],
+        encrypted_configured: true,
+        skip_cert_verify: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("doh3.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic_on_interface("bound-doh3.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.55".parse::<IpAddr>().unwrap()]
+    );
+    let (names, _endpoint, _connection, _h3) = server.await.unwrap();
+    assert_eq!(names, ["bound-doh3.test"]);
+}
+
+#[tokio::test]
 async fn doh3_posts_dns_messages_and_reuses_one_connection() {
     let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
     let port = endpoint.local_addr().unwrap().port();
@@ -1189,6 +1222,39 @@ async fn doh3_follow_outbound_uses_doh3_protocol_rule() {
         .unwrap()
         .unwrap();
     assert_eq!(names, ["doh3-policy.test"]);
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_binds_doq_socket() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+    let endpoint = encrypted_quic_test_endpoint("doq.test", b"doq");
+    let port = endpoint.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_doq_queries(endpoint, 1));
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doq {
+            host: "doq.test".into(),
+            port,
+        }],
+        encrypted_configured: true,
+        skip_cert_verify: true,
+        read_etc_hosts: false,
+        static_hosts: HashMap::from([("doq.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]),
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic_on_interface("bound-doq.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.54".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(server.await.unwrap(), ["bound-doq.test"]);
 }
 
 #[tokio::test]
@@ -1476,6 +1542,158 @@ async fn invalid_only_encrypted_config_never_leaks_to_plain_dns() {
 }
 
 #[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_binds_configured_plain_dns() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
+        assert_eq!(
+            parse_dns_question(&query[..length]).unwrap().name,
+            "bound-udp.test"
+        );
+        let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 43));
+        upstream.send_to(&response, peer).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![address],
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic_on_interface("bound-udp.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "plain");
+    assert_eq!(result.server, Some(address.to_string()));
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.43".parse::<IpAddr>().unwrap()]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_bootstraps_doh_hostname_on_same_interface() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+
+    let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let bootstrap_task = tokio::spawn(serve_bootstrap_query(bootstrap, "doh.test"));
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = doh.local_addr().unwrap().port();
+    let doh_task = tokio::spawn(async move {
+        let (mut stream, _) = doh.accept().await.unwrap();
+        let query = read_http_request(&mut stream).await;
+        assert_eq!(parse_dns_question(&query).unwrap().name, "target.test");
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 44));
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![bootstrap_address],
+        encrypted: vec![EncryptedUpstream::Doh {
+            url: format!("http://doh.test:{port}/dns-query"),
+        }],
+        encrypted_configured: true,
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic_on_interface("target.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.44".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(bootstrap_task.await.unwrap(), "doh.test");
+    doh_task.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_keeps_configured_doh_and_rejects_missing_interface() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = doh.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = doh.accept().await.unwrap();
+        let query = read_http_request(&mut stream).await;
+        assert_eq!(parse_dns_question(&query).unwrap().name, "bound.test");
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 42));
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doh {
+            url: format!("http://127.0.0.1:{port}/dns-query"),
+        }],
+        encrypted_configured: true,
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+
+    let error = resolver
+        .query_diagnostic_on_interface("bound.test", 1, "spike-missing-if")
+        .await
+        .err()
+        .expect("missing interface must be rejected");
+    assert!(error.to_string().contains("unavailable"));
+    let result = resolver
+        .query_diagnostic_on_interface("bound.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.server,
+        Some(format!("http://127.0.0.1:{port}/dns-query"))
+    );
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.42".parse::<IpAddr>().unwrap()]
+    );
+    assert!(!result.cached);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn doh_endpoint_bootstrap_is_plain_but_target_query_follows_rules() {
     let bootstrap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let bootstrap_address = bootstrap.local_addr().unwrap();
@@ -1729,6 +1947,44 @@ async fn dot_bootstrap_queries_both_address_families() {
         query_elapsed < Duration::from_secs(1),
         "dual-stack bootstrap took {query_elapsed:?}"
     );
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn diagnostic_interface_binds_dot_socket() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Dot {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            sni: "dot.test".into(),
+        }],
+        encrypted_configured: true,
+        skip_cert_verify: true,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let result = resolver
+        .query_diagnostic_on_interface("bound-dot.test", 1, interface)
+        .await
+        .unwrap();
+    assert_eq!(result.source, "encrypted");
+    assert_eq!(
+        result.addresses,
+        vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]

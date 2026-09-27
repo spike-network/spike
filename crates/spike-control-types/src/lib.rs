@@ -1506,6 +1506,8 @@ pub struct ControlDnsQuery {
     pub cache_ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     pub addresses: Vec<String>,
     pub steps: Vec<ControlDnsStep>,
 }

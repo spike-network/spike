@@ -383,6 +383,11 @@ impl DnsResolver {
         name: &str,
         ipv6: bool,
     ) -> Result<AddressAnswer> {
+        if let Some(binding) = self.cfg.diagnostic_interface {
+            let mut answer = query_udp_on_interface(server, name, ipv6, binding).await?;
+            answer.server = Some(server.to_string());
+            return Ok(answer);
+        }
         let mut answer = match &self.cfg.capture_dns {
             Some(context) => {
                 context
@@ -407,6 +412,14 @@ impl DnsResolver {
     }
 
     pub(super) async fn system_addresses(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
+        if let Some(binding) = self.cfg.diagnostic_interface {
+            let addresses = self.resolve_system_bound(name, ipv6, binding).await?;
+            return Ok(AddressAnswer {
+                ips: addresses,
+                ttl: None,
+                server: Some("system".to_owned()),
+            });
+        }
         match &self.cfg.capture_dns {
             Some(context) => context.system_addresses(name, ipv6).await,
             None => query_system_addresses(name, ipv6).await,
@@ -425,6 +438,9 @@ impl DnsResolver {
         name: &str,
         ipv6: bool,
     ) -> Result<AddressAnswer> {
+        if self.cfg.diagnostic_interface.is_some() {
+            return self.system_addresses(name, ipv6).await;
+        }
         if self
             .cfg
             .capture_dns
@@ -449,6 +465,24 @@ impl DnsResolver {
         host: &str,
         ipv6: bool,
     ) -> Option<ResolvedAddresses> {
+        if self.cfg.diagnostic_interface.is_some() {
+            use futures_util::{StreamExt, stream::FuturesUnordered};
+            let mut attempts = servers
+                .into_iter()
+                .map(|server| async move {
+                    self.query_plain(server, host, ipv6)
+                        .await
+                        .ok()
+                        .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6))
+                })
+                .collect::<FuturesUnordered<_>>();
+            while let Some(result) = attempts.next().await {
+                if result.is_some() {
+                    return result;
+                }
+            }
+            return None;
+        }
         if self.cfg.capture_dns.is_none() {
             return query_endpoint_address_tier(servers, host, ipv6).await;
         }
@@ -482,12 +516,12 @@ impl DnsResolver {
     }
 
     pub(super) fn capture_direct_options(&self, host: &str) -> Result<DialOptions> {
-        let interface = self
+        let interface = self.cfg.diagnostic_interface.or(self
             .cfg
             .capture_dns
             .as_ref()
             .map(|context| context.direct_binding(host.parse().ok()))
-            .transpose()?;
+            .transpose()?);
         Ok(DialOptions {
             ipv6: self.cfg.ipv6,
             read_etc_hosts: self.cfg.read_etc_hosts,

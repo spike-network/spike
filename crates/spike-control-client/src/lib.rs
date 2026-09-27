@@ -914,6 +914,7 @@ impl<G> ControlApiClientImpl<G> {
         name: &str,
         qtype: &str,
         client_mode: bool,
+        interface: Option<&str>,
     ) -> Result<ControlDnsQuery, ControlClientError> {
         let qtype = if qtype.eq_ignore_ascii_case("A") {
             "A"
@@ -936,12 +937,14 @@ impl<G> ControlApiClientImpl<G> {
                 "name": name,
                 "qtype": qtype,
                 "client": client_mode,
+                "interface": interface,
             }),
         )?;
         if query.schema_version != CONTROL_DNS_SCHEMA_VERSION
             || query.name != expected_name
             || !query.qtype.eq_ignore_ascii_case(qtype)
             || query.mode != if client_mode { "client" } else { "real" }
+            || query.interface.as_deref() != interface
             || query.source.is_empty()
             || query.ok != !query.addresses.is_empty()
             || query.steps.is_empty()

@@ -3464,9 +3464,20 @@ impl ControlPlane {
         name: &str,
         qtype: u16,
         client_mode: bool,
+        interface: Option<&str>,
     ) -> Result<crate::runtime::ControlDnsQuery> {
         let snap = self.state.load_full();
-        let diagnostic = snap.dns.query_diagnostic(name, qtype, client_mode).await?;
+        let diagnostic = match interface {
+            Some(interface) => {
+                if client_mode {
+                    anyhow::bail!("interface cannot be combined with client fake-IP mode");
+                }
+                snap.dns
+                    .query_diagnostic_on_interface(name, qtype, interface)
+                    .await?
+            }
+            None => snap.dns.query_diagnostic(name, qtype, client_mode).await?,
+        };
         let addresses = diagnostic
             .addresses
             .into_iter()
@@ -3484,6 +3495,7 @@ impl ControlPlane {
             elapsed_ms: diagnostic.elapsed_ms,
             cache_ttl_secs: diagnostic.cache_ttl_secs,
             server: diagnostic.server,
+            interface: interface.map(str::to_owned),
             addresses,
             steps: diagnostic.steps,
         })

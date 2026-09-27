@@ -1992,7 +1992,18 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
         },
         None => false,
     };
-    match state.plane.query_dns(name, qtype, client_mode).await {
+    let interface = match value.get("interface") {
+        Some(value) => match value.as_str() {
+            Some(value) => Some(value),
+            None => return control_error(StatusCode::BAD_REQUEST, "interface must be a string"),
+        },
+        None => None,
+    };
+    match state
+        .plane
+        .query_dns(name, qtype, client_mode, interface)
+        .await
+    {
         Ok(query) => control_json(StatusCode::OK, query),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
