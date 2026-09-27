@@ -274,6 +274,7 @@ pub(crate) fn cache_refresh_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn empty_db_no_country() {
@@ -298,6 +299,73 @@ mod tests {
         assert!(db.asn_database_info().is_none());
         assert!(db.asn("8.8.8.8".parse().unwrap()).is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn country_and_asn_databases_are_queried_independently() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let db = GeoDb::open(&fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let db = GeoDb::with_asn_path(db, &fixtures.join("GeoLite2-ASN-Test.mmdb"));
+
+        assert_eq!(
+            db.country_code("2.125.160.216".parse().unwrap()).as_deref(),
+            Some("GB")
+        );
+        assert_eq!(db.asn("1.0.0.1".parse().unwrap()), Some(15169));
+        assert_eq!(
+            db.aso("1.0.0.1".parse().unwrap()).as_deref(),
+            Some("Google Inc.")
+        );
+        assert_eq!(db.database_info().unwrap().0, "GeoLite2-Country");
+        assert_eq!(db.asn_database_info().unwrap().0, "GeoLite2-ASN");
+    }
+
+    #[tokio::test]
+    async fn asn_database_download_is_used_for_lookups() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let root = std::env::temp_dir().join(format!(
+            "spike-asn-download-{:032x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::copy(fixtures.join("GeoLite2-Country-Test.mmdb"), db_path(&root)).unwrap();
+
+        let bytes = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/asn.mmdb", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        });
+
+        let db = load_geoip(
+            None,
+            Some(&url),
+            false,
+            &root,
+            true,
+            false,
+            &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            db.country_code("2.125.160.216".parse().unwrap()).as_deref(),
+            Some("GB")
+        );
+        assert_eq!(db.asn("1.0.0.1".parse().unwrap()), Some(15169));
+        assert!(asn_db_path(&root).is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
