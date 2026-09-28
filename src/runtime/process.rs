@@ -185,9 +185,45 @@ fn is_same_host(ip: IpAddr) -> bool {
     {
         return true;
     }
-    match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces.iter().any(|iface| ip_equivalent(iface.ip(), ip)),
-        Err(_) => false,
+    local_addresses()
+        .iter()
+        .any(|local| ip_equivalent(*local, ip))
+}
+
+/// Interface addresses are re-read at most this often on the accept path.
+const LOCAL_ADDRESS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+type LocalAddressCache = std::sync::Mutex<Option<(std::time::Instant, Arc<[IpAddr]>)>>;
+
+fn local_addresses() -> Arc<[IpAddr]> {
+    static CACHE: LocalAddressCache = std::sync::Mutex::new(None);
+    cached_local_addresses(&CACHE, std::time::Instant::now(), || {
+        if_addrs::get_if_addrs()
+            .ok()
+            .map(|interfaces| interfaces.iter().map(|iface| iface.ip()).collect())
+    })
+}
+
+/// Enumeration failures are not cached so the next peer retries.
+fn cached_local_addresses(
+    cache: &LocalAddressCache,
+    now: std::time::Instant,
+    load: impl FnOnce() -> Option<Arc<[IpAddr]>>,
+) -> Arc<[IpAddr]> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((loaded_at, addresses)) = cache.as_ref()
+        && now.saturating_duration_since(*loaded_at) < LOCAL_ADDRESS_TTL
+    {
+        return addresses.clone();
+    }
+    match load() {
+        Some(addresses) => {
+            *cache = Some((now, addresses.clone()));
+            addresses
+        }
+        None => Arc::from([]),
     }
 }
 
@@ -1175,5 +1211,28 @@ mod tests {
         assert_eq!(process.pid, Some(std::process::id()));
         assert_eq!(metadata.current().pid, Some(std::process::id()));
         assert!(metadata.recorded().is_some());
+    }
+
+    #[test]
+    fn local_addresses_are_cached_briefly_and_failures_retry() {
+        let cache = LocalAddressCache::new(None);
+        let start = std::time::Instant::now();
+        let loads = std::cell::Cell::new(0);
+        let load = |ip: &str| {
+            loads.set(loads.get() + 1);
+            Some(Arc::from([ip.parse::<IpAddr>().unwrap()]))
+        };
+
+        assert!(cached_local_addresses(&cache, start, || None).is_empty());
+        let first = cached_local_addresses(&cache, start, || load("192.0.2.1"));
+        let cached =
+            cached_local_addresses(&cache, start + LOCAL_ADDRESS_TTL / 2, || load("192.0.2.2"));
+        assert_eq!(first, cached);
+        assert_eq!(loads.get(), 1);
+
+        let refreshed =
+            cached_local_addresses(&cache, start + LOCAL_ADDRESS_TTL, || load("192.0.2.2"));
+        assert_eq!(&*refreshed, &["192.0.2.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(loads.get(), 2);
     }
 }
