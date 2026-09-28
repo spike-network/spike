@@ -641,7 +641,7 @@ pub struct ControlTrafficTotals {
     pub download_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlTrafficPeriod {
     pub started_at_unix: u64,
     pub totals: ControlTrafficTotals,
@@ -676,6 +676,8 @@ pub struct ControlTrafficOverview {
     pub sampled_at_unix_ms: u64,
     pub session: ControlTrafficTotals,
     pub today: ControlTrafficPeriod,
+    #[serde(default)]
+    pub week: ControlTrafficPeriod,
     pub month: ControlTrafficPeriod,
     pub direct: ControlTrafficTotals,
     pub proxied: ControlTrafficTotals,

@@ -53,8 +53,12 @@ struct TrafficRankValue {
 struct PersistedTrafficHistory {
     schema_version: u32,
     day_started_at_unix: u64,
+    #[serde(default)]
+    week_started_at_unix: u64,
     month_started_at_unix: u64,
     today: TrafficRankValue,
+    #[serde(default)]
+    week: TrafficRankValue,
     month: TrafficRankValue,
     direct: TrafficRankValue,
     proxied: TrafficRankValue,
@@ -79,8 +83,10 @@ impl Default for PersistedTrafficHistory {
         Self {
             schema_version: TRAFFIC_HISTORY_SCHEMA_VERSION,
             day_started_at_unix: 0,
+            week_started_at_unix: 0,
             month_started_at_unix: 0,
             today: TrafficRankValue::default(),
+            week: TrafficRankValue::default(),
             month: TrafficRankValue::default(),
             direct: TrafficRankValue::default(),
             proxied: TrafficRankValue::default(),
@@ -120,12 +126,12 @@ impl TrafficHistory {
 
     fn observe_totals(&self, snapshot: TrafficMetricsSnapshot) {
         let now_seconds = snapshot.sampled_at_unix_ms / 1_000;
-        let (day_start, month_start) = traffic_period_starts(now_seconds);
+        let (day_start, week_start, month_start) = traffic_period_starts(now_seconds);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        roll_traffic_periods(&mut state, day_start, month_start);
+        roll_traffic_periods(&mut state, day_start, week_start, month_start);
         let upload = snapshot
             .upload_bytes_total
             .saturating_sub(state.last_runtime_upload);
@@ -138,6 +144,7 @@ impl TrafficHistory {
             return;
         }
         add_traffic(&mut state.today, upload, download);
+        add_traffic(&mut state.week, upload, download);
         add_traffic(&mut state.month, upload, download);
         let bucket_start = now_seconds - (now_seconds % TRAFFIC_HISTORY_BUCKET_SECONDS);
         if let Some(bucket) = state
@@ -208,12 +215,12 @@ impl TrafficHistory {
 
     fn snapshot(&self, session: TrafficMetricsSnapshot) -> crate::runtime::ControlTrafficOverview {
         let now_seconds = session.sampled_at_unix_ms / 1_000;
-        let (day_start, month_start) = traffic_period_starts(now_seconds);
+        let (day_start, week_start, month_start) = traffic_period_starts(now_seconds);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        roll_traffic_periods(&mut state, day_start, month_start);
+        roll_traffic_periods(&mut state, day_start, week_start, month_start);
         crate::runtime::ControlTrafficOverview {
             schema_version: crate::runtime::CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION,
             ok: true,
@@ -222,6 +229,10 @@ impl TrafficHistory {
             today: crate::runtime::ControlTrafficPeriod {
                 started_at_unix: state.day_started_at_unix,
                 totals: control_rank_totals(&state.today),
+            },
+            week: crate::runtime::ControlTrafficPeriod {
+                started_at_unix: state.week_started_at_unix,
+                totals: control_rank_totals(&state.week),
             },
             month: crate::runtime::ControlTrafficPeriod {
                 started_at_unix: state.month_started_at_unix,
@@ -269,7 +280,7 @@ impl TrafficHistory {
     }
 }
 
-fn traffic_period_starts(now_seconds: u64) -> (u64, u64) {
+fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
     use chrono::{Datelike, TimeZone};
     let now = chrono::Local
         .timestamp_opt(i64::try_from(now_seconds).unwrap_or(i64::MAX), 0)
@@ -279,17 +290,29 @@ fn traffic_period_starts(now_seconds: u64) -> (u64, u64) {
         .from_local_datetime(&now.date_naive().and_hms_opt(0, 0, 0).unwrap())
         .earliest()
         .unwrap();
+    let week_date =
+        now.date_naive() - chrono::Duration::days(i64::from(now.weekday().num_days_from_monday()));
+    let week = chrono::Local
+        .from_local_datetime(&week_date.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .unwrap();
     let month = chrono::Local
         .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
         .earliest()
         .unwrap();
     (
         u64::try_from(day.timestamp()).unwrap_or(0),
+        u64::try_from(week.timestamp()).unwrap_or(0),
         u64::try_from(month.timestamp()).unwrap_or(0),
     )
 }
 
-fn roll_traffic_periods(state: &mut PersistedTrafficHistory, day_start: u64, month_start: u64) {
+fn roll_traffic_periods(
+    state: &mut PersistedTrafficHistory,
+    day_start: u64,
+    week_start: u64,
+    month_start: u64,
+) {
     if state.day_started_at_unix != day_start {
         state.day_started_at_unix = day_start;
         state.today = TrafficRankValue::default();
@@ -299,6 +322,19 @@ fn roll_traffic_periods(state: &mut PersistedTrafficHistory, day_start: u64, mon
         state.devices.clear();
         state.domains.clear();
         state.policies.clear();
+    }
+    if state.week_started_at_unix != week_start {
+        state.week = TrafficRankValue::default();
+        if state.week_started_at_unix == 0 {
+            for bucket in state
+                .history
+                .iter()
+                .filter(|bucket| bucket.started_at_unix >= week_start)
+            {
+                add_traffic(&mut state.week, bucket.upload_bytes, bucket.download_bytes);
+            }
+        }
+        state.week_started_at_unix = week_start;
     }
     if state.month_started_at_unix != month_start {
         state.month_started_at_unix = month_start;
@@ -2336,6 +2372,7 @@ mod auth_tests {
             ..TrafficMetricsSnapshot::default()
         });
         assert_eq!(overview.today.totals.upload_bytes, 1_000);
+        assert_eq!(overview.week.totals.upload_bytes, 1_000);
         assert_eq!(overview.month.totals.download_bytes, 4_000);
         assert_eq!(overview.direct.download_bytes, 600);
         assert_eq!(overview.proxied.upload_bytes, 100);
@@ -2368,9 +2405,88 @@ mod auth_tests {
             ..TrafficMetricsSnapshot::default()
         });
         assert_eq!(overview.today.totals.upload_bytes, 25);
+        assert_eq!(overview.week.totals.upload_bytes, 25);
         assert_eq!(overview.today.totals.download_bytes, 75);
         assert_eq!(overview.history.len(), 1);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn traffic_history_rolls_week_at_local_monday() {
+        use chrono::TimeZone;
+
+        let sunday = chrono::Local
+            .with_ymd_and_hms(2024, 2, 18, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let monday = chrono::Local
+            .with_ymd_and_hms(2024, 2, 19, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let history = TrafficHistory::default();
+        history.observe_totals(TrafficMetricsSnapshot {
+            upload_bytes_total: 100,
+            download_bytes_total: 200,
+            sampled_at_unix_ms: sunday,
+            ..TrafficMetricsSnapshot::default()
+        });
+        history.observe_totals(TrafficMetricsSnapshot {
+            upload_bytes_total: 130,
+            download_bytes_total: 260,
+            sampled_at_unix_ms: monday,
+            ..TrafficMetricsSnapshot::default()
+        });
+
+        let overview = history.snapshot(TrafficMetricsSnapshot {
+            sampled_at_unix_ms: monday,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.week.totals.upload_bytes, 30);
+        assert_eq!(overview.week.totals.download_bytes, 60);
+        assert_eq!(overview.month.totals.download_bytes, 260);
+        assert_eq!(
+            overview.week.started_at_unix,
+            traffic_period_starts(monday / 1_000).1
+        );
+    }
+
+    #[test]
+    fn traffic_history_backfills_week_from_legacy_buckets() {
+        let now = 1_700_000_000_u64;
+        let week_start = traffic_period_starts(now).1;
+        let mut legacy = PersistedTrafficHistory::default();
+        legacy
+            .history
+            .push_back(crate::runtime::ControlTrafficHistoryBucket {
+                started_at_unix: week_start.saturating_sub(60),
+                upload_bytes: 100,
+                download_bytes: 200,
+            });
+        legacy
+            .history
+            .push_back(crate::runtime::ControlTrafficHistoryBucket {
+                started_at_unix: now,
+                upload_bytes: 30,
+                download_bytes: 60,
+            });
+        let mut json = serde_json::to_value(legacy).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("week_started_at_unix");
+        object.remove("week");
+        let restored = serde_json::from_value(json).unwrap();
+        let history = TrafficHistory {
+            state: StdMutex::new(restored),
+            ..TrafficHistory::default()
+        };
+
+        let overview = history.snapshot(TrafficMetricsSnapshot {
+            sampled_at_unix_ms: now * 1_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.week.totals.upload_bytes, 30);
+        assert_eq!(overview.week.totals.download_bytes, 60);
     }
 
     fn traffic_connection(
