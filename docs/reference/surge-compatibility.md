@@ -196,7 +196,7 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 | ✅ 生效 | `http-api-web-dashboard` | 在 API 根路径和 `/assets/*` 提供内嵌的 spike-web 薄客户端；业务能力仍来自同一 Control API，不把 GUI 作为独立产品面 |
 | ✅ 生效 | `proxy-restricted-to-lan` | 将显式代理入站限制为 loopback / 私网来源；公开 bind 没有该限制且没有 `--proxy-auth` 时启动前 fail-closed |
 | ✅ 生效 | `show-error-page`, `show-error-page-for-reject` | 控制显式 HTTP 入站的错误响应 body |
-| ✅ 生效 | `geoip-maxmind-url`, `disable-geoip-db-auto-update` | 加载/控制 MaxMind MMDB 下载 |
+| ✅ 生效 | `geoip-maxmind-url`, `asn-maxmind-url`, `disable-geoip-db-auto-update` | 加载/控制 MaxMind 国家与 ASN MMDB 下载 |
 | ✅ 生效 | `allow-wifi-access`, `wifi-access-http-port`, `wifi-access-socks5-port`, `wifi-access-http-auth` | 在 Linux 上作为额外 LAN 监听使用；Profile auth 是 Wi-Fi HTTP 回退，CLI `--proxy-auth` 可统一覆盖 HTTP、SOCKS5、mixed 与 LAN listener |
 | ✅ 生效 | `read-etc-hosts` | DNS 查询优先读取系统 hosts 文件 |
 | ✅ 生效 | `use-local-host-item-for-proxy` | 开启后，命中 `[Host]` IP 地址映射的代理请求会随机选择一个符合当前 IP family 设置的地址，在线协议中以该 IP 作为最终目标；规则匹配和 group 选择仍使用原始域名。alias、`server:` 与 script 映射不参与，关闭时仍将原域名交给远端解析 |
