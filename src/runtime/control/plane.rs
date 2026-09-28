@@ -918,18 +918,18 @@ impl ControlPlane {
     }
 
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
-        let (sequence, mut live, mut recent) = self.conn_log.snapshot().await;
-        self.conn_log
-            .http_capture()
-            .filter_memory_connections(&mut live, &mut recent)
-            .await;
-        crate::runtime::ControlConnections {
-            schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
-            ok: true,
-            sequence,
-            live,
-            recent,
-        }
+        self.connections_after(None).await
+    }
+
+    /// With a current `recent_after` cursor, `recent` carries only connections
+    /// finished since that cursor and `recent_ids` lists the full recent order.
+    pub async fn connections_after(
+        &self,
+        recent_after: Option<&str>,
+    ) -> crate::runtime::ControlConnections {
+        let snapshot = self.conn_log.snapshot_shared().await;
+        let filter = self.conn_log.http_capture().memory_filter().await;
+        connections_view(snapshot, &filter, recent_after)
     }
 
     pub async fn http_capture_status(&self) -> crate::runtime::ControlHttpCaptureStatus {
@@ -4261,6 +4261,146 @@ fn profile_comparison(
         .header("original", "effective")
         .to_string();
     (changes, diff)
+}
+
+fn connections_view(
+    snapshot: crate::runtime::stats::ConnectionSnapshot,
+    filter: &crate::runtime::ControlHttpCaptureFilter,
+    recent_after: Option<&str>,
+) -> crate::runtime::ControlConnections {
+    use crate::runtime::http_capture::connection_filter_allows;
+
+    let recent_cursor = snapshot.recent_cursor();
+    let newer = recent_after.and_then(|cursor| snapshot.recent_newer_than(cursor));
+    let mut live = snapshot.live;
+    live.retain(|connection| connection_filter_allows(filter, connection));
+    let visible = snapshot
+        .recent
+        .into_iter()
+        .enumerate()
+        .filter(|(_, connection)| connection_filter_allows(filter, connection));
+    let (recent, recent_ids) = match newer {
+        Some(newer) => {
+            let mut ids = Vec::new();
+            let mut recent = Vec::new();
+            for (index, connection) in visible {
+                ids.push(connection.id);
+                if index < newer {
+                    recent.push(Arc::unwrap_or_clone(connection));
+                }
+            }
+            (recent, Some(ids))
+        }
+        None => (
+            visible
+                .map(|(_, connection)| Arc::unwrap_or_clone(connection))
+                .collect(),
+            None,
+        ),
+    };
+    crate::runtime::ControlConnections {
+        schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+        ok: true,
+        sequence: snapshot.sequence,
+        live,
+        recent,
+        recent_cursor: Some(recent_cursor),
+        recent_ids,
+    }
+}
+
+#[cfg(test)]
+mod connections_view_tests {
+    use super::*;
+    use crate::runtime::ControlHttpCaptureFilter;
+    use crate::runtime::stats::ConnectionLog;
+
+    async fn finish(log: &Arc<ConnectionLog>, host: &str, kind: &str) -> u64 {
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                host.into(),
+                443,
+                "DIRECT".into(),
+                kind,
+            )
+            .await;
+        let id = connection.id();
+        log.finish(id, true, None).await;
+        id
+    }
+
+    fn ids(connections: &[crate::runtime::ControlConnection]) -> Vec<u64> {
+        connections.iter().map(|connection| connection.id).collect()
+    }
+
+    #[tokio::test]
+    async fn recent_cursor_returns_only_newly_finished_connections() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let first = finish(&log, "a.test", "connect").await;
+        let full = connections_view(log.snapshot_shared().await, &filter, None);
+        assert_eq!(ids(&full.recent), vec![first]);
+        assert!(full.recent_ids.is_none());
+        let cursor = full.recent_cursor.unwrap();
+
+        let unchanged = connections_view(log.snapshot_shared().await, &filter, Some(&cursor));
+        assert!(unchanged.recent.is_empty());
+        assert_eq!(unchanged.recent_ids, Some(vec![first]));
+        assert_eq!(unchanged.recent_cursor.as_deref(), Some(cursor.as_str()));
+
+        let second = finish(&log, "b.test", "connect").await;
+        let delta = connections_view(log.snapshot_shared().await, &filter, Some(&cursor));
+        assert_eq!(ids(&delta.recent), vec![second]);
+        assert_eq!(delta.recent_ids, Some(vec![second, first]));
+    }
+
+    #[tokio::test]
+    async fn foreign_or_future_cursors_fall_back_to_full_recent() {
+        let log = ConnectionLog::new(16);
+        let other = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let id = finish(&log, "a.test", "connect").await;
+        let foreign = connections_view(other.snapshot_shared().await, &filter, None)
+            .recent_cursor
+            .unwrap();
+        let current = connections_view(log.snapshot_shared().await, &filter, None)
+            .recent_cursor
+            .unwrap();
+        let (epoch, _) = current.split_once('-').unwrap();
+        let future = format!("{epoch}-99");
+
+        for cursor in [foreign.as_str(), future.as_str(), "garbage"] {
+            let view = connections_view(log.snapshot_shared().await, &filter, Some(cursor));
+            assert_eq!(ids(&view.recent), vec![id], "cursor {cursor}");
+            assert!(view.recent_ids.is_none(), "cursor {cursor}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_ids_follow_the_memory_filter() {
+        let log = ConnectionLog::new(16);
+        let tcp = finish(&log, "a.test", "connect").await;
+        let cursor = connections_view(
+            log.snapshot_shared().await,
+            &ControlHttpCaptureFilter::default(),
+            None,
+        )
+        .recent_cursor
+        .unwrap();
+        let udp = finish(&log, "b.test", "udp").await;
+        let hide_udp = ControlHttpCaptureFilter {
+            hide_udp: true,
+            ..Default::default()
+        };
+
+        let view = connections_view(log.snapshot_shared().await, &hide_udp, Some(&cursor));
+        assert!(view.recent.is_empty());
+        assert_eq!(view.recent_ids, Some(vec![tcp]));
+        let full = connections_view(log.snapshot_shared().await, &hide_udp, None);
+        assert_eq!(ids(&full.recent), vec![tcp]);
+        assert_ne!(udp, tcp);
+    }
 }
 
 #[cfg(test)]

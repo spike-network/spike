@@ -430,14 +430,8 @@ impl HttpCaptureStore {
             && ordered_host_patterns_allow(&state.settings.auto_mitm_hostnames, host)
     }
 
-    pub(crate) async fn filter_memory_connections(
-        &self,
-        live: &mut Vec<crate::runtime::ControlConnection>,
-        recent: &mut Vec<crate::runtime::ControlConnection>,
-    ) {
-        let filter = self.state.read().await.settings.memory_filter.clone();
-        live.retain(|connection| connection_filter_allows(&filter, connection));
-        recent.retain(|connection| connection_filter_allows(&filter, connection));
+    pub(crate) async fn memory_filter(&self) -> ControlHttpCaptureFilter {
+        self.state.read().await.settings.memory_filter.clone()
     }
 
     pub(crate) async fn record_request_body(
@@ -664,7 +658,7 @@ fn validate_settings(settings: &ControlHttpCaptureSettings) -> Result<()> {
     Ok(())
 }
 
-fn connection_filter_allows(
+pub(crate) fn connection_filter_allows(
     filter: &ControlHttpCaptureFilter,
     connection: &crate::runtime::ControlConnection,
 ) -> bool {

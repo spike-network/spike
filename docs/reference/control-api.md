@@ -57,6 +57,21 @@ requires host-managed proxy cleanup or a Core restart, so `POST /spike/features`
 rejects these names instead of applying a partial change. A headless runtime
 reports both as unavailable.
 
+## Connection snapshots
+
+`GET /spike/connections` returns every live connection and the bounded recent
+list, newest first, after applying the HTTP capture memory filter. Each response
+includes an opaque `recent_cursor`. Pollers can pass it back as
+`GET /spike/connections?recent_after=<cursor>`: `live` stays complete, `recent`
+then contains only connections finished since the cursor, and `recent_ids`
+lists the IDs of the complete recent list in order. Finished records never
+change, so clients rebuild the list from `recent_ids`, reusing records they
+already hold. When a cursor comes from another Core process or cannot be used,
+the response omits `recent_ids` and `recent` is complete. A client that cannot
+find every listed ID locally, for example after the memory filter widened,
+should request the full list again. The embedded runtime accepts the same
+cursor as `{"command":"connections","recent_after":"<cursor>"}`.
+
 ## HTTP capture sessions
 
 `features.http_capture = 1` advertises the process-local HTTP capture pipeline.

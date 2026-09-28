@@ -1478,6 +1478,13 @@ pub struct ControlConnections {
     pub sequence: u64,
     pub live: Vec<ControlConnection>,
     pub recent: Vec<ControlConnection>,
+    /// Pass back as `recent_after` to receive only newly finished connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_cursor: Option<String>,
+    /// Full recent order when `recent` holds only connections finished after
+    /// the requested cursor; absent when `recent` is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_ids: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1631,8 +1631,17 @@ fn append_prometheus_histogram(
     );
 }
 
-async fn control_connections(State(state): State<ControlApiState>) -> Response {
-    control_json(StatusCode::OK, state.plane.connections().await)
+async fn control_connections(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let recent_after = query
+        .as_deref()
+        .and_then(|query| query_param(query, "recent_after"));
+    control_json(
+        StatusCode::OK,
+        state.plane.connections_after(recent_after).await,
+    )
 }
 
 async fn control_http_capture_status(State(state): State<ControlApiState>) -> Response {

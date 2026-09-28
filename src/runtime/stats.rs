@@ -1021,9 +1021,38 @@ pub struct ConnectionLog {
     // lock while readers wait. This is separate from connection admission.
     snapshot_permits: tokio::sync::Semaphore,
     max_recent: usize,
+    // Distinguishes recent cursors issued by different logs or processes.
+    epoch: u64,
     events: Option<Arc<RuntimeEventLog>>,
     runtime_metrics: Arc<RuntimeMetrics>,
     http_capture: Arc<crate::runtime::http_capture::HttpCaptureStore>,
+}
+
+/// Live connections plus shared, immutable recent records.
+pub(crate) struct ConnectionSnapshot {
+    pub sequence: u64,
+    pub live: Vec<ControlConnection>,
+    /// Newest first; finished records never change.
+    pub recent: Vec<Arc<ControlConnection>>,
+    /// Connections this log has moved into `recent` so far.
+    pub finished: u64,
+    pub epoch: u64,
+}
+
+impl ConnectionSnapshot {
+    pub(crate) fn recent_cursor(&self) -> String {
+        format!("{:x}-{}", self.epoch, self.finished)
+    }
+
+    /// Number of leading `recent` records finished after `cursor`, or `None`
+    /// when the cursor belongs to another log and the reader needs a full list.
+    pub(crate) fn recent_newer_than(&self, cursor: &str) -> Option<usize> {
+        let (epoch, finished) = cursor.split_once('-')?;
+        let epoch = u64::from_str_radix(epoch, 16).ok()?;
+        let finished = finished.parse::<u64>().ok()?;
+        (epoch == self.epoch && finished <= self.finished)
+            .then(|| usize::try_from(self.finished - finished).unwrap_or(usize::MAX))
+    }
 }
 
 impl ConnectionLog {
@@ -1061,6 +1090,10 @@ impl ConnectionLog {
         runtime_metrics: Arc<RuntimeMetrics>,
         capture_path: PathBuf,
     ) -> Arc<Self> {
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             snapshot_permits: tokio::sync::Semaphore::new(2),
@@ -1071,6 +1104,7 @@ impl ConnectionLog {
                 ..Default::default()
             }),
             max_recent: max_recent.max(16),
+            epoch: started.wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             events,
             runtime_metrics,
             http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
@@ -1501,6 +1535,27 @@ impl ConnectionLog {
         let live = materialize_live_connections(live);
         let recent = recent.into_iter().map(|record| (*record).clone()).collect();
         (sequence, live, recent)
+    }
+
+    pub(crate) async fn snapshot_shared(&self) -> ConnectionSnapshot {
+        let _permit = self
+            .snapshot_permits
+            .acquire()
+            .await
+            .expect("snapshot semaphore closed");
+        let state = self.state.read().await;
+        let sequence = state.sequence;
+        let finished = state.finished_total;
+        let live = snapshot_live_connections(&state);
+        let recent = state.recent.iter().cloned().collect();
+        drop(state);
+        ConnectionSnapshot {
+            sequence,
+            live: materialize_live_connections(live),
+            recent,
+            finished,
+            epoch: self.epoch,
+        }
     }
 
     pub(crate) async fn snapshot_live(&self) -> (u64, Vec<ControlConnection>) {

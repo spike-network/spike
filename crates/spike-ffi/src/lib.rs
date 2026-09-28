@@ -130,7 +130,10 @@ enum RuntimeRequest {
     Groups,
     Profiles,
     Providers,
-    Connections,
+    Connections {
+        #[serde(default)]
+        recent_after: Option<String>,
+    },
     HttpCaptureStatus,
     HttpCaptureRecords,
     HttpCaptureRecord {
@@ -400,8 +403,10 @@ impl SpikeRuntime {
                 })),
                 RuntimeRequest::Providers => serde_json::to_value(plane.list_providers())
                     .context("serialize external resources"),
-                RuntimeRequest::Connections => serde_json::to_value(plane.connections().await)
-                    .context("serialize runtime connections"),
+                RuntimeRequest::Connections { recent_after } => {
+                    serde_json::to_value(plane.connections_after(recent_after.as_deref()).await)
+                        .context("serialize runtime connections")
+                }
                 RuntimeRequest::HttpCaptureStatus => {
                     serde_json::to_value(plane.http_capture_status().await)
                         .context("serialize HTTP capture status")
@@ -1335,6 +1340,23 @@ mod tests {
         assert!(matches!(
             records,
             RuntimeRequest::ScriptLog { script: Some(script), limit: 20 } if script == "Refresh"
+        ));
+    }
+
+    #[test]
+    fn request_contract_accepts_optional_recent_cursor() {
+        let full: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"connections"}"#).expect("connections parses");
+        assert!(matches!(
+            full,
+            RuntimeRequest::Connections { recent_after: None }
+        ));
+        let delta: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"connections","recent_after":"1f-3"}"#)
+                .expect("connections cursor parses");
+        assert!(matches!(
+            delta,
+            RuntimeRequest::Connections { recent_after: Some(cursor) } if cursor == "1f-3"
         ));
     }
 
