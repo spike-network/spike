@@ -11,9 +11,10 @@
 
 use crate::runtime::capture::gateway::GatewayClientScope;
 use crate::runtime::router::RequestMeta;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
@@ -42,7 +43,7 @@ impl TransportProtocol {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ProcessMetadata {
     pub pid: Option<u32>,
     pub uid: Option<u32>,
@@ -51,6 +52,34 @@ pub(crate) struct ProcessMetadata {
     pub cgroup: Option<String>,
     pub container: Option<String>,
     pub lookup: String,
+    /// Background lookup that routing did not wait for.
+    pub(crate) deferred: Option<DeferredProcessLookup>,
+}
+
+impl PartialEq for ProcessMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.uid == other.uid
+            && self.name == other.name
+            && self.path == other.path
+            && self.cgroup == other.cgroup
+            && self.container == other.container
+            && self.lookup == other.lookup
+    }
+}
+
+impl Eq for ProcessMetadata {}
+
+#[derive(Clone)]
+pub(crate) struct DeferredProcessLookup(Shared<BoxFuture<'static, ProcessMetadata>>);
+
+impl std::fmt::Debug for DeferredProcessLookup {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeferredProcessLookup")
+            .field("resolved", &self.0.peek().is_some())
+            .finish()
+    }
 }
 
 impl ProcessMetadata {
@@ -61,10 +90,55 @@ impl ProcessMetadata {
         }
     }
 
+    fn pending(lookup: DeferredProcessLookup) -> Self {
+        Self {
+            lookup: "pending".into(),
+            deferred: Some(lookup),
+            ..Self::default()
+        }
+    }
+
+    /// The finished background result, or this value when none is pending.
+    pub(crate) fn current(&self) -> &Self {
+        self.deferred
+            .as_ref()
+            .and_then(|deferred| deferred.0.peek())
+            .unwrap_or(self)
+    }
+
     pub(crate) fn apply_to_request(&self, meta: &mut RequestMeta) {
-        meta.process_name.clone_from(&self.name);
-        meta.process_path.clone_from(&self.path);
-        meta.process_cgroup.clone_from(&self.cgroup);
+        let current = self.current();
+        meta.process_name.clone_from(&current.name);
+        meta.process_path.clone_from(&current.path);
+        meta.process_cgroup.clone_from(&current.cgroup);
+    }
+
+    /// Metadata to record now; `None` while a background lookup is pending.
+    pub(crate) fn recorded(&self) -> Option<crate::runtime::ControlProcessMetadata> {
+        let current = self.current();
+        (current.deferred.is_none()).then(|| current.control())
+    }
+
+    /// Fill in a connection recorded before its background lookup finished.
+    pub(crate) fn backfill(
+        &self,
+        conn_log: &Arc<crate::runtime::stats::ConnectionLog>,
+        id: u64,
+        recorded: &Option<crate::runtime::ControlProcessMetadata>,
+    ) {
+        let Some(deferred) = self.deferred.clone() else {
+            return;
+        };
+        if recorded.is_some() {
+            return;
+        }
+        let conn_log = Arc::clone(conn_log);
+        tokio::spawn(async move {
+            let metadata = deferred.0.await;
+            conn_log
+                .set_process_metadata(id, Some(metadata.control()))
+                .await;
+        });
     }
 
     pub(crate) fn control(&self) -> crate::runtime::ControlProcessMetadata {
@@ -80,7 +154,7 @@ impl ProcessMetadata {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProcessMetadataResolver {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     permits: Arc<Semaphore>,
@@ -118,14 +192,54 @@ fn is_same_host(ip: IpAddr) -> bool {
 }
 
 impl ProcessMetadataResolver {
-    pub(crate) async fn resolve_peer(
+    /// Resolve an accepted same-host peer without delaying unrelated routing.
+    pub(crate) async fn resolve_peer_for_routing(
         &self,
+        observed_by_rules: bool,
         protocol: TransportProtocol,
         source: SocketAddr,
         destination: SocketAddr,
     ) -> ProcessMetadata {
-        self.resolve(protocol, source, destination, lookup_scope(source))
-            .await
+        self.resolve_for_routing(
+            observed_by_rules,
+            protocol,
+            source,
+            destination,
+            lookup_scope(source),
+        )
+        .await
+    }
+
+    /// Wait only when a rule can observe the result. Otherwise scan in the
+    /// background while the socket is still open and let callers backfill
+    /// the connection record, keeping the scan off the first-byte path.
+    pub(crate) async fn resolve_for_routing(
+        &self,
+        observed_by_rules: bool,
+        protocol: TransportProtocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+        scope: GatewayClientScope,
+    ) -> ProcessMetadata {
+        if observed_by_rules
+            || scope == GatewayClientScope::Forwarded
+            || cfg!(not(any(target_os = "linux", target_os = "macos")))
+        {
+            return self.resolve(protocol, source, destination, scope).await;
+        }
+        let resolver = self.clone();
+        let worker =
+            tokio::spawn(
+                async move { resolver.resolve(protocol, source, destination, scope).await },
+            );
+        let lookup = async move {
+            worker
+                .await
+                .unwrap_or_else(|_| ProcessMetadata::unknown("worker_failed"))
+        }
+        .boxed()
+        .shared();
+        ProcessMetadata::pending(DeferredProcessLookup(lookup))
     }
 
     pub(crate) async fn resolve(
@@ -391,6 +505,7 @@ fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata 
         cgroup,
         container,
         lookup: "matched".into(),
+        deferred: None,
     }
 }
 
@@ -746,6 +861,7 @@ fn macos_process_metadata(pid: u32) -> ProcessMetadata {
         cgroup: None,
         container: None,
         lookup: "matched".into(),
+        deferred: None,
     }
 }
 
@@ -939,11 +1055,13 @@ mod tests {
     #[test]
     fn same_host_resolver_skips_remote_clients() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let metadata = runtime.block_on(ProcessMetadataResolver::default().resolve_peer(
-            TransportProtocol::Tcp,
-            "192.0.2.10:1234".parse().unwrap(),
-            "127.0.0.1:1080".parse().unwrap(),
-        ));
+        let metadata =
+            runtime.block_on(ProcessMetadataResolver::default().resolve_peer_for_routing(
+                true,
+                TransportProtocol::Tcp,
+                "192.0.2.10:1234".parse().unwrap(),
+                "127.0.0.1:1080".parse().unwrap(),
+            ));
         assert_eq!(metadata.lookup, "forwarded");
         assert!(metadata.pid.is_none());
     }
@@ -999,14 +1117,63 @@ mod tests {
         let _accepted = listener.accept().unwrap();
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let metadata = runtime.block_on(ProcessMetadataResolver::default().resolve_peer(
-            TransportProtocol::Tcp,
-            source,
-            destination,
-        ));
+        let metadata =
+            runtime.block_on(ProcessMetadataResolver::default().resolve_peer_for_routing(
+                true,
+                TransportProtocol::Tcp,
+                source,
+                destination,
+            ));
         assert_eq!(metadata.lookup, "matched");
         assert_eq!(metadata.pid, Some(std::process::id()));
         assert!(metadata.name.is_some());
         assert!(metadata.path.is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn unobserved_lookup_is_deferred_and_backfills_the_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(destination).unwrap();
+        let source = stream.local_addr().unwrap();
+        let _accepted = listener.accept().unwrap();
+
+        let metadata = ProcessMetadataResolver::default()
+            .resolve_peer_for_routing(false, TransportProtocol::Tcp, source, destination)
+            .await;
+        assert_eq!(metadata.lookup, "pending");
+
+        let log = crate::runtime::stats::ConnectionLog::new(16);
+        let connection = log
+            .start(
+                source.to_string(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        let recorded = metadata.recorded();
+        log.set_process_metadata(connection.id(), recorded.clone())
+            .await;
+        metadata.backfill(&log, connection.id(), &recorded);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let process = loop {
+            let (_, live) = log.snapshot_live().await;
+            if let Some(process) = live[0].process.clone() {
+                break process;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "process was not backfilled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(process.lookup, "matched");
+        assert_eq!(process.pid, Some(std::process::id()));
+        assert_eq!(metadata.current().pid, Some(std::process::id()));
+        assert!(metadata.recorded().is_some());
     }
 }

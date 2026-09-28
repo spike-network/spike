@@ -47,7 +47,7 @@ pub(crate) async fn handle_connection(
                 .use_local_host_item_for_proxy
                 .then(|| dns.local_proxy_target(&config.target_host))
                 .flatten(),
-            process: Some(process.control()),
+            process: process.recorded(),
             client: None,
         },
         None => {
@@ -65,7 +65,7 @@ pub(crate) async fn handle_connection(
                 &dns,
                 &geoip,
                 meta,
-                Some(process.control()),
+                process.recorded(),
                 None,
             )
             .await
@@ -86,6 +86,7 @@ pub(crate) async fn handle_connection(
     conn_log
         .set_process_metadata(id, route.process.clone())
         .await;
+    process.backfill(&conn_log, id, &route.process);
     activity.bind(id, connection.activity_marker());
     record_data_plane_request(&conn_log, id, &route, &config.target_host).await;
 

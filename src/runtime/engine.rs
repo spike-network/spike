@@ -1857,7 +1857,12 @@ fn track_connection(
                 let local = socket.local_addr().unwrap_or(peer);
                 let process = snap
                     .process_metadata
-                    .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                    .resolve_peer_for_routing(
+                        snap.router.observes_process(),
+                        crate::runtime::process::TransportProtocol::Tcp,
+                        peer,
+                        local,
+                    )
                     .await;
                 if let Err(e) = crate::runtime::inbound::mtproto::handle_connection(
                     socket,
@@ -1881,9 +1886,14 @@ fn track_connection(
             let local = socket.local_addr().unwrap_or(peer);
             let process = snap
                 .process_metadata
-                .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                .resolve_peer_for_routing(
+                    snap.router.observes_process(),
+                    crate::runtime::process::TransportProtocol::Tcp,
+                    peer,
+                    local,
+                )
                 .await;
-            let error_process = local_process_for_error_log(&process);
+            let error_process = process.clone();
             if let Err(e) = inbound::handle_connection(
                 socket,
                 peer,
@@ -1902,7 +1912,9 @@ fn track_connection(
             )
             .await
             {
-                if let Some((process_pid, process_cmd)) = error_process {
+                if let Some((process_pid, process_cmd)) =
+                    local_process_for_error_log(error_process.current())
+                {
                     error!(
                         %peer,
                         %local,
@@ -1956,7 +1968,12 @@ fn track_port_forward_connection(
             let local = socket.local_addr().unwrap_or(peer);
             let process = snap
                 .process_metadata
-                .resolve_peer(crate::runtime::process::TransportProtocol::Tcp, peer, local)
+                .resolve_peer_for_routing(
+                    snap.router.observes_process(),
+                    crate::runtime::process::TransportProtocol::Tcp,
+                    peer,
+                    local,
+                )
                 .await;
             if let Err(error) = inbound::port_forwarding::handle_connection(
                 socket,
@@ -2150,7 +2167,8 @@ where
     let dns_target = dns.transparent_target(source.ip(), destination.ip()).await;
     let host = dns_target.host.clone();
     let (process, mut client_metadata) = tokio::join!(
-        process_resolver.resolve(
+        process_resolver.resolve_for_routing(
+            router.observes_process(),
             crate::runtime::process::TransportProtocol::Tcp,
             source,
             destination,
@@ -2179,7 +2197,7 @@ where
         &dns,
         &geoip,
         meta,
-        Some(process.control()),
+        process.recorded(),
         Some(client_metadata.control()),
     )
     .await;
@@ -2198,6 +2216,7 @@ where
     conn_log
         .set_process_metadata(connection_id, route.process.clone())
         .await;
+    process.backfill(&conn_log, connection_id, &route.process);
     conn_log
         .set_client_metadata(connection_id, route.client.clone())
         .await;

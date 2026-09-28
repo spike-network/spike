@@ -451,7 +451,7 @@ async fn handle_client_udp(
             host: route.leaf_name.clone(),
             port: 0,
             kind: "socks5-udp-session",
-            process: Some(ctx.process.control()),
+            process: ctx.process.recorded(),
             client: None,
         },
         UdpSessionRoute {

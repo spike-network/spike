@@ -1347,7 +1347,7 @@ pub async fn handle_connection(
         &dns,
         &geoip,
         meta,
-        Some(process.control()),
+        process.recorded(),
         None,
     )
     .await;
@@ -1367,6 +1367,7 @@ pub async fn handle_connection(
     conn_log
         .set_process_metadata(cid, route.process.clone())
         .await;
+    process.backfill(&conn_log, cid, &route.process);
     activity.bind(cid, connection.activity_marker());
     // The display `host` carries an annotated label (`… (Telegram DC n …)`);
     // retests must re-resolve with the bare dial host instead.

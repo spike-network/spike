@@ -216,6 +216,17 @@ impl Router {
         self.temporary_rules.load().entries.len()
     }
 
+    /// Whether routing must wait for process metadata before matching.
+    pub(crate) fn observes_process(&self) -> bool {
+        self.compiled.observes_process
+            || self
+                .temporary_rules
+                .load()
+                .matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.observes_process())
+    }
+
     pub(crate) fn record_rule_use(&self, detail: &MatchDetail) {
         if let Some(hits) = &detail.temporary_rule_hits {
             hits.fetch_add(1, Ordering::Relaxed);

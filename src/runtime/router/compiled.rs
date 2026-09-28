@@ -31,6 +31,8 @@ pub(super) struct CompiledRules {
     /// indexes. Matching merges these with the lowest indexed hit, preserving
     /// first-rule ordering without scanning irrelevant exact matchers.
     pub(super) unindexed_rules: Vec<usize>,
+    /// Whether any rule can observe process metadata while matching.
+    pub(super) observes_process: bool,
 }
 
 impl CompiledRules {
@@ -122,6 +124,9 @@ impl CompiledRules {
                 (!compiled.pre_matching && !is_indexed_rule(&compiled.matcher)).then_some(idx)
             })
             .collect();
+        let observes_process = rules
+            .iter()
+            .any(|compiled| rule_observes_process(&compiled.matcher));
         Self {
             rules,
             pre_matching_rules,
@@ -132,6 +137,7 @@ impl CompiledRules {
             cidr,
             first_resolving_cidr_rule,
             unindexed_rules,
+            observes_process,
         }
     }
 
@@ -1047,6 +1053,35 @@ fn cond_depends_on_destination_ip(cond: &MatchCond) -> bool {
             children.iter().any(cond_depends_on_destination_ip)
         }
         MatchCond::Not { child } => cond_depends_on_destination_ip(child),
+        _ => false,
+    }
+}
+
+/// SCRIPT rules receive `processPath`, so they count as process consumers.
+fn rule_observes_process(rule: &MatchRule) -> bool {
+    match rule {
+        MatchRule::ProcessName { .. }
+        | MatchRule::ProcessPath { .. }
+        | MatchRule::ProcessCgroup { .. }
+        | MatchRule::Script { .. } => true,
+        MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
+            children.iter().any(cond_observes_process)
+        }
+        MatchRule::Not { child, .. } => cond_observes_process(child),
+        _ => false,
+    }
+}
+
+fn cond_observes_process(cond: &MatchCond) -> bool {
+    match cond {
+        MatchCond::ProcessName { .. }
+        | MatchCond::ProcessPath { .. }
+        | MatchCond::ProcessCgroup { .. }
+        | MatchCond::Script { .. } => true,
+        MatchCond::And { children } | MatchCond::Or { children } => {
+            children.iter().any(cond_observes_process)
+        }
+        MatchCond::Not { child } => cond_observes_process(child),
         _ => false,
     }
 }

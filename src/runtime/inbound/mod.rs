@@ -292,7 +292,7 @@ impl InboundCtx {
             &self.dns,
             &self.geoip,
             meta,
-            Some(self.process.control()),
+            self.process.recorded(),
             None,
         )
         .await
@@ -308,9 +308,11 @@ impl InboundCtx {
         kind: &str,
     ) -> TrackedConnection {
         let connection = conn_log.start(peer, host, port, policy, kind).await;
+        let recorded = self.process.recorded();
         conn_log
-            .set_process_metadata(connection.id(), Some(self.process.control()))
+            .set_process_metadata(connection.id(), recorded.clone())
             .await;
+        self.process.backfill(conn_log, connection.id(), &recorded);
         connection
     }
 }

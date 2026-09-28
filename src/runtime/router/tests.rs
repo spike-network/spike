@@ -2590,3 +2590,39 @@ fn always_capture_session_is_attached_to_the_matching_rule_detail() {
     );
     assert_eq!(ordinary.always_capture, None);
 }
+
+#[test]
+fn process_observation_covers_nested_script_and_temporary_rules() {
+    assert!(!router("[Rule]\nDOMAIN,example.test,REJECT\nFINAL,DIRECT\n").observes_process());
+    for rule in [
+        "PROCESS-NAME,curl,REJECT",
+        "PROCESS-PATH,/usr/bin/curl,REJECT",
+        "AND,((DOMAIN,example.test),(NOT,((PROCESS-NAME,curl)))),REJECT",
+        "SCRIPT,classify,REJECT",
+    ] {
+        assert!(
+            router(&format!("[Rule]\n{rule}\nFINAL,DIRECT\n")).observes_process(),
+            "{rule}"
+        );
+    }
+
+    let profile = parse_str(
+        "[Rule]\nDOMAIN,example.test,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    router
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 1,
+                rule: "PROCESS-NAME,curl,DIRECT".into(),
+            }],
+            1,
+            &profile,
+        )
+        .unwrap();
+    assert!(router.observes_process());
+    router.replace_temporary_rules(vec![], 1, &profile).unwrap();
+    assert!(!router.observes_process());
+}
