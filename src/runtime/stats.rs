@@ -1521,6 +1521,7 @@ impl ConnectionLog {
         }
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub async fn snapshot(&self) -> (u64, Vec<ControlConnection>, Vec<ControlConnection>) {
         let _permit = self
             .snapshot_permits
