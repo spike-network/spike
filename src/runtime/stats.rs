@@ -621,6 +621,17 @@ impl RuntimeMetrics {
         self.traffic_history.observe_totals(self.traffic_snapshot());
     }
 
+    /// Records traffic observed since the last sample and persists history.
+    /// Shutdown calls this after the connection drain, once the periodic
+    /// sampler has stopped.
+    pub(crate) async fn flush_traffic_history(&self, sampled_at_unix_ms: u64) {
+        self.traffic_history.observe_totals(TrafficMetricsSnapshot {
+            sampled_at_unix_ms,
+            ..self.traffic_snapshot()
+        });
+        self.traffic_history.flush().await;
+    }
+
     pub(crate) fn latency_snapshot(&self) -> RuntimeLatencyMetricsSnapshot {
         RuntimeLatencyMetricsSnapshot {
             outbound_connect: self.outbound_connect.snapshot(),
@@ -663,7 +674,7 @@ fn bytes_per_second(current: u64, previous: u64, elapsed_ms: u128) -> u64 {
     u64::try_from(delta.saturating_mul(1_000) / elapsed_ms).unwrap_or(u64::MAX)
 }
 
-fn unix_time_millis() -> u64 {
+pub(crate) fn unix_time_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
@@ -2408,6 +2419,43 @@ mod auth_tests {
         assert_eq!(overview.week.totals.upload_bytes, 25);
         assert_eq!(overview.today.totals.download_bytes, 75);
         assert_eq!(overview.history.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn final_traffic_flush_persists_unsampled_totals_and_connections() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-traffic-final-flush-{}-{}",
+            std::process::id(),
+            unix_time_millis()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("traffic.json");
+        let metrics = RuntimeMetrics::new_persistent(path.clone()).await;
+        metrics.add_upload_bytes(10);
+        metrics.add_download_bytes(20);
+        metrics.flush_traffic_history(1_700_000_000_000).await;
+        metrics.add_upload_bytes(30);
+        metrics.add_download_bytes(140);
+        metrics.record_finished_connection(&traffic_connection(
+            1,
+            "DIRECT",
+            "direct.example",
+            40,
+            160,
+        ));
+
+        metrics.flush_traffic_history(1_700_000_000_500).await;
+
+        let restored = TrafficHistory::open(path).await;
+        let overview = restored.snapshot(TrafficMetricsSnapshot {
+            sampled_at_unix_ms: 1_700_000_001_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.today.totals.upload_bytes, 40);
+        assert_eq!(overview.today.totals.download_bytes, 160);
+        assert_eq!(overview.direct.download_bytes, 160);
+        assert_eq!(overview.rankings.domains[0].label, "direct.example");
         std::fs::remove_dir_all(directory).unwrap();
     }
 

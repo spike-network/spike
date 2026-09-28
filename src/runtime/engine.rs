@@ -1444,6 +1444,10 @@ async fn run_with_shutdown_source(
         deadline_seconds = shutdown_grace.as_secs_f64(),
         "shutdown connection drain complete"
     );
+    conn_log
+        .runtime_metrics()
+        .flush_traffic_history(crate::runtime::stats::unix_time_millis())
+        .await;
     crate::runtime::outbound::external::shutdown_processes();
     crate::runtime::outbound::tailscale::shutdown_sessions();
     if let Some(runtime) = tun_udp_runtime {
