@@ -1060,19 +1060,16 @@ impl SsStream {
             if self.rx_raw.len() < len_frame_size {
                 return Ok(());
             }
-            let mut len_ct = self.rx_raw[..len_frame_size].to_vec();
+            let mut len_be = [0u8; LEN_SIZE];
+            len_be.copy_from_slice(&self.rx_raw[..LEN_SIZE]);
+            let mut tag = [0u8; TAG_LEN];
+            tag.copy_from_slice(&self.rx_raw[LEN_SIZE..len_frame_size]);
             self.rx_raw.advance(len_frame_size);
             let dec = self.dec.ready_mut()?;
             let n = dec.next_nonce();
-            dec.open_in_place(n, &mut len_ct)
+            dec.open_detached(n, &mut len_be, &tag)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if len_ct.len() != LEN_SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "ss bad length plaintext",
-                ));
-            }
-            let plen = u16::from_be_bytes([len_ct[0], len_ct[1]]) as usize;
+            let plen = u16::from_be_bytes(len_be) as usize;
             if plen > self.max_payload {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1349,22 +1346,6 @@ impl AeadCipher {
         }
     }
 
-    /// Decrypts `frame` (ciphertext || tag) in place and returns the
-    /// plaintext prefix.
-    fn open_in_place(&mut self, counter: u64, frame: &mut Vec<u8>) -> Result<()> {
-        use aes_gcm::aead::AeadInOut;
-        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
-        let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
-        let result = match self {
-            Self::Aes128(c, _) => c.decrypt_in_place(&nonce, b"", frame),
-            Self::Aes192(c, _) => c.decrypt_in_place(&nonce, b"", frame),
-            Self::Aes256(c, _) => c.decrypt_in_place(&nonce, b"", frame),
-            Self::ChaCha(c, _) => c.decrypt_in_place(&nonce, b"", frame),
-            Self::XChaCha(c, _) => c.decrypt_in_place(&xnonce, b"", frame),
-        };
-        result.map_err(|_| anyhow::anyhow!("decrypt failed"))
-    }
-
     /// Decrypts `body` in place against a detached trailing `tag`, so a
     /// frame can be decrypted directly inside the caller's receive buffer.
     fn open_detached(&mut self, counter: u64, body: &mut [u8], tag: &[u8]) -> Result<()> {
@@ -1384,18 +1365,17 @@ impl AeadCipher {
         result.map_err(|_| anyhow::anyhow!("decrypt failed"))
     }
 
-    /// Encrypts `buffer` in place, appending the authentication tag, so a
-    /// frame can be built in one growable buffer without extra copies.
-    fn seal_in_place_buf(&mut self, counter: u64, buffer: &mut Vec<u8>) -> Result<()> {
+    /// Encrypts `body` in place and returns its detached authentication tag.
+    fn seal_detached(&mut self, counter: u64, body: &mut [u8]) -> Result<aes_gcm::Tag> {
         use aes_gcm::aead::AeadInOut;
         let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce_bytes(counter));
         let xnonce = chacha20poly1305::XNonce::from(xnonce_bytes(counter));
         let result = match self {
-            Self::Aes128(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
-            Self::Aes192(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
-            Self::Aes256(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
-            Self::ChaCha(c, _) => c.encrypt_in_place(&nonce, b"", buffer),
-            Self::XChaCha(c, _) => c.encrypt_in_place(&xnonce, b"", buffer),
+            Self::Aes128(c, _) => c.encrypt_inout_detached(&nonce, b"", body.into()),
+            Self::Aes192(c, _) => c.encrypt_inout_detached(&nonce, b"", body.into()),
+            Self::Aes256(c, _) => c.encrypt_inout_detached(&nonce, b"", body.into()),
+            Self::ChaCha(c, _) => c.encrypt_inout_detached(&nonce, b"", body.into()),
+            Self::XChaCha(c, _) => c.encrypt_inout_detached(&xnonce, b"", body.into()),
         };
         result.map_err(|_| anyhow::anyhow!("encrypt failed"))
     }
@@ -1420,32 +1400,33 @@ fn encrypt_chunk(enc: &mut AeadCipher, payload: &[u8], max_payload: usize) -> Re
     if payload.len() > max_payload {
         bail!("ss payload too large");
     }
-    let len_be = (payload.len() as u16).to_be_bytes();
-    let n0 = enc.next_nonce();
-    let enc_len = enc.seal(n0, &len_be)?;
-    let n1 = enc.next_nonce();
-    let enc_payload = enc.seal(n1, payload)?;
-    let mut out = Vec::with_capacity(enc_len.len() + enc_payload.len());
-    out.extend_from_slice(&enc_len);
-    out.extend_from_slice(&enc_payload);
+    let mut out = Vec::new();
+    encrypt_chunk_into(enc, payload, &mut out)?;
     Ok(out)
 }
 
-/// Appends one encrypted chunk (length frame + payload frame) to `out`.
-/// Each frame is sealed in place in its own buffer, avoiding the extra
-/// concatenation buffer the two-`seal` path needed.
+/// Appends one encrypted chunk (length frame + payload frame) to `out`,
+/// sealing both frames directly inside `out` without temporary buffers.
 fn encrypt_chunk_into(enc: &mut AeadCipher, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let mut len_frame = Vec::with_capacity(LEN_SIZE + TAG_LEN);
-    len_frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    let n0 = enc.next_nonce();
-    enc.seal_in_place_buf(n0, &mut len_frame)?;
-    out.extend_from_slice(&len_frame);
+    let start = out.len();
+    out.reserve(LEN_SIZE + payload.len() + 2 * TAG_LEN);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    let result = seal_appended(enc, out, start).and_then(|()| {
+        let body = out.len();
+        out.extend_from_slice(payload);
+        seal_appended(enc, out, body)
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
 
-    let mut payload_frame = Vec::with_capacity(payload.len() + TAG_LEN);
-    payload_frame.extend_from_slice(payload);
-    let n1 = enc.next_nonce();
-    enc.seal_in_place_buf(n1, &mut payload_frame)?;
-    out.extend_from_slice(&payload_frame);
+/// Seals `out[body..]` in place with the next nonce and appends its tag.
+fn seal_appended(enc: &mut AeadCipher, out: &mut Vec<u8>, body: usize) -> Result<()> {
+    let n = enc.next_nonce();
+    let tag = enc.seal_detached(n, &mut out[body..])?;
+    out.extend_from_slice(&tag);
     Ok(())
 }
 
