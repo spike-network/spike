@@ -16,6 +16,8 @@ const MAX_PAYLOAD: usize = 0x3FFF;
 const MAX_PAYLOAD_2022: usize = 0xFFFF;
 const TAG_LEN: usize = 16;
 const LEN_SIZE: usize = 2;
+/// Longest SOCKS-style address: type, length, 255-byte domain and port.
+const MAX_ADDR_LEN: usize = 1 + 1 + 255 + 2;
 const SS2022_UDP_TIMESTAMP_TOLERANCE_SECS: u64 = 30;
 const SS2022_UDP_SERVER_SESSION_CAPACITY: usize = 16;
 const SS2022_UDP_SERVER_SESSION_RETENTION: Duration = Duration::from_secs(61);
@@ -1390,6 +1392,24 @@ fn xnonce_bytes(counter: u64) -> [u8; 24] {
     n
 }
 
+/// Encrypts `out[body..]` in place under `nonce` and appends the tag, so a
+/// packet's header, plaintext and tag share one buffer.
+fn seal_appending<C: aes_gcm::aead::AeadInOut>(
+    cipher: &C,
+    nonce: &[u8],
+    out: &mut Vec<u8>,
+    body: usize,
+) -> Result<()> {
+    let nonce = nonce
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid AEAD nonce length"))?;
+    let tag = cipher
+        .encrypt_inout_detached(nonce, b"", (&mut out[body..]).into())
+        .map_err(|_| anyhow::anyhow!("encrypt failed"))?;
+    out.extend_from_slice(&tag);
+    Ok(())
+}
+
 fn nonce_bytes(counter: u64) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[..8].copy_from_slice(&counter.to_le_bytes());
@@ -1457,6 +1477,12 @@ fn hkdf_sha1_ss(ikm: &[u8], salt: &[u8], out_len: usize) -> Result<Vec<u8>> {
 
 pub fn encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    write_addr(&mut out, host, port)?;
+    Ok(out)
+}
+
+/// Appends the SOCKS-style address of `host:port` to `out`.
+fn write_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         out.push(0x01);
         out.extend_from_slice(&ip.octets());
@@ -1473,7 +1499,7 @@ pub fn encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
         out.extend_from_slice(hb);
     }
     out.extend_from_slice(&port.to_be_bytes());
-    Ok(out)
+    Ok(())
 }
 
 pub fn parse_addr(buf: &[u8]) -> Result<(String, u16, usize)> {
@@ -1669,24 +1695,21 @@ impl Ss2022UdpSession {
             None
         };
 
-        let mut body = Vec::with_capacity(32 + payload.len());
-        body.push(0u8); // client
-        body.extend_from_slice(&ts.to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes()); // no padding
-        body.extend_from_slice(&encode_addr(host, port)?);
-        body.extend_from_slice(payload);
-
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&sep[4..16]);
-        let ct = self.seal_cipher.seal(&nonce, &body)?;
-        self.packet_id = self.packet_id.wrapping_add(1);
-
-        let mut out = Vec::with_capacity(16 + eih.map(|_| 16).unwrap_or(0) + ct.len());
+        let mut out = Vec::with_capacity(32 + 32 + MAX_ADDR_LEN + payload.len() + TAG_LEN);
         out.extend_from_slice(&enc_sep);
         if let Some(eih) = eih {
             out.extend_from_slice(&eih);
         }
-        out.extend_from_slice(&ct);
+        let body = out.len();
+        out.push(0u8); // client
+        out.extend_from_slice(&ts.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // no padding
+        write_addr(&mut out, host, port)?;
+        out.extend_from_slice(payload);
+
+        self.seal_cipher
+            .seal_appending(&sep[4..16], &mut out, body)?;
+        self.packet_id = self.packet_id.wrapping_add(1);
         Ok(out)
     }
 
@@ -1739,21 +1762,18 @@ impl Ss2022UdpSession {
         let mut nonce = [0u8; 24];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
 
-        let mut body = Vec::with_capacity(48 + payload.len());
-        body.extend_from_slice(&self.session_id);
-        body.extend_from_slice(&self.packet_id.to_be_bytes());
-        body.push(0u8);
-        body.extend_from_slice(&ts.to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes());
-        body.extend_from_slice(&encode_addr(host, port)?);
-        body.extend_from_slice(payload);
-
-        let ct = self.seal_cipher.seal(&nonce, &body)?;
-        self.packet_id = self.packet_id.wrapping_add(1);
-
-        let mut out = Vec::with_capacity(24 + ct.len());
+        let mut out = Vec::with_capacity(24 + 32 + MAX_ADDR_LEN + payload.len() + TAG_LEN);
         out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(&self.session_id);
+        out.extend_from_slice(&self.packet_id.to_be_bytes());
+        out.push(0u8);
+        out.extend_from_slice(&ts.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        write_addr(&mut out, host, port)?;
+        out.extend_from_slice(payload);
+
+        self.seal_cipher.seal_appending(&nonce, &mut out, 24)?;
+        self.packet_id = self.packet_id.wrapping_add(1);
         Ok(out)
     }
 
@@ -1914,33 +1934,19 @@ impl Ss2022UdpCipher {
         }
     }
 
+    #[cfg(test)]
     fn seal(&self, nonce: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        use aes_gcm::aead::Aead;
+        let mut out = plain.to_vec();
+        self.seal_appending(nonce, &mut out, 0)?;
+        Ok(out)
+    }
+
+    /// Encrypts `out[body..]` in place and appends the tag.
+    fn seal_appending(&self, nonce: &[u8], out: &mut Vec<u8>, body: usize) -> Result<()> {
         match self {
-            Self::Aes128(c) => c
-                .encrypt(
-                    nonce
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
-                    plain,
-                )
-                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
-            Self::Aes256(c) => c
-                .encrypt(
-                    nonce
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid AES-GCM nonce length"))?,
-                    plain,
-                )
-                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
-            Self::XChaCha(c) => c
-                .encrypt(
-                    nonce
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid XChaCha20 nonce length"))?,
-                    plain,
-                )
-                .map_err(|_| anyhow::anyhow!("ss2022 seal")),
+            Self::Aes128(c) => seal_appending(c.as_ref(), nonce, out, body),
+            Self::Aes256(c) => seal_appending(c.as_ref(), nonce, out, body),
+            Self::XChaCha(c) => seal_appending(c.as_ref(), nonce, out, body),
         }
     }
 
@@ -1993,53 +1999,57 @@ impl SsAead2017Udp {
 
     /// AEAD-2017 UDP: salt || AEAD(addr||payload) with zero nonce.
     pub fn seal(&self, host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
-        use aes_gcm::aead::{Aead, KeyInit};
+        use aes_gcm::aead::KeyInit;
         let key_len = self.method.key_len();
         let salt_len = self.method.salt_len();
-        let mut salt = vec![0u8; salt_len];
-        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
-        let subkey = hkdf_sha1_ss(&self.master, &salt, key_len)?;
-        let mut plain = encode_addr(host, port)?;
-        plain.extend_from_slice(payload);
-        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from([0u8; 12]);
-        let xnonce = chacha20poly1305::XNonce::from([0u8; 24]);
-        let ct = match self.method {
-            SsMethod::Aes128Gcm => {
-                let c = aes_gcm::Aes128Gcm::new_from_slice(&subkey)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(&nonce, plain.as_slice())
-                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-            }
-            SsMethod::Aes192Gcm => {
-                let c = aes_gcm::AesGcm::<aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
+        let mut salt = [0u8; 32];
+        let salt = &mut salt[..salt_len];
+        rand::Rng::fill_bytes(&mut rand::rng(), salt);
+        let subkey = hkdf_sha1_ss(&self.master, salt, key_len)?;
+        let mut packet = Vec::with_capacity(salt_len + MAX_ADDR_LEN + payload.len() + TAG_LEN);
+        packet.extend_from_slice(salt);
+        write_addr(&mut packet, host, port)?;
+        packet.extend_from_slice(payload);
+        let nonce = [0u8; 24];
+        let body = salt_len;
+        match self.method {
+            SsMethod::Aes128Gcm => seal_appending(
+                &aes_gcm::Aes128Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?,
+                &nonce[..12],
+                &mut packet,
+                body,
+            )?,
+            SsMethod::Aes192Gcm => seal_appending(
+                &aes_gcm::AesGcm::<aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(
                     &subkey,
                 )
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(&nonce, plain.as_slice())
-                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-            }
-            SsMethod::Aes256Gcm => {
-                let c = aes_gcm::Aes256Gcm::new_from_slice(&subkey)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(&nonce, plain.as_slice())
-                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-            }
-            SsMethod::Chacha20IetfPoly1305 => {
-                let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(&nonce, plain.as_slice())
-                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-            }
-            SsMethod::XChacha20IetfPoly1305 => {
-                let c = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                c.encrypt(&xnonce, plain.as_slice())
-                    .map_err(|_| anyhow::anyhow!("ss udp seal"))?
-            }
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                &nonce[..12],
+                &mut packet,
+                body,
+            )?,
+            SsMethod::Aes256Gcm => seal_appending(
+                &aes_gcm::Aes256Gcm::new_from_slice(&subkey).map_err(|e| anyhow::anyhow!("{e}"))?,
+                &nonce[..12],
+                &mut packet,
+                body,
+            )?,
+            SsMethod::Chacha20IetfPoly1305 => seal_appending(
+                &chacha20poly1305::ChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                &nonce[..12],
+                &mut packet,
+                body,
+            )?,
+            SsMethod::XChacha20IetfPoly1305 => seal_appending(
+                &chacha20poly1305::XChaCha20Poly1305::new_from_slice(&subkey)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                &nonce,
+                &mut packet,
+                body,
+            )?,
             _ => bail!("ss aead2017 method"),
-        };
-        let mut packet = salt;
-        packet.extend_from_slice(&ct);
+        }
         Ok(packet)
     }
 
