@@ -1,16 +1,12 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const APP_MANIFEST: &str = include_str!("../crates/spike-app/Cargo.toml");
 const BUILD_SCRIPT: &str = include_str!("../crates/spike-app/build.rs");
 
 #[test]
-fn revision_tracking_includes_extracted_state_crate_sources() {
-    for input in ["crates/spike-state/Cargo.toml", "crates/spike-state/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
+fn state_crate_depends_only_on_profile() {
     let manifest = include_str!("../crates/spike-state/Cargo.toml");
     assert!(manifest.contains("spike-profile = { path = \"../spike-profile\" }"));
     for forbidden in ["spike-core", "spike-app", "spike-transport", "build ="] {
@@ -19,6 +15,71 @@ fn revision_tracking_includes_extracted_state_crate_sources() {
             "state must not depend on {forbidden}"
         );
     }
+}
+
+#[test]
+fn revision_tracking_covers_every_local_crate_linked_into_the_binary() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let watched = string_array(BUILD_SCRIPT, "BINARY_INPUTS");
+    let dirty = string_array(BUILD_SCRIPT, "DIRTY_BINARY_INPUTS");
+    let crates = linked_local_crates(root, &root.join("crates/spike-app"));
+    assert!(crates.len() > 2, "no local crates found: {crates:?}");
+    for dir in crates {
+        let required = if dir.is_empty() {
+            vec!["Cargo.toml".to_owned(), "src".to_owned()]
+        } else {
+            vec![format!("{dir}/Cargo.toml"), format!("{dir}/src")]
+        };
+        for inputs in [&watched, &dirty] {
+            let covered = inputs.contains(&dir.as_str())
+                || required.iter().all(|path| inputs.contains(&path.as_str()));
+            assert!(covered, "revision tracking misses {dir:?} in {inputs:?}");
+        }
+    }
+}
+
+fn string_array<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+    let start = source
+        .find(&format!("const {name}: &[&str] = &["))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let body = &source[start..];
+    body[body.find('[').unwrap()..body.find("];").unwrap()]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .collect()
+}
+
+/// Local crates reachable through normal (non-dev, non-build) path dependencies,
+/// as paths relative to the workspace root (`""` for the root package).
+fn linked_local_crates(root: &Path, start: &Path) -> BTreeSet<String> {
+    let root = root.canonicalize().unwrap();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![start.canonicalize().unwrap()];
+    while let Some(dir) = pending.pop() {
+        let relative = dir
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        if !seen.insert(relative) {
+            continue;
+        }
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let mut linked = false;
+        for line in manifest.lines().map(str::trim) {
+            if line.starts_with('[') {
+                linked = line.ends_with("dependencies]")
+                    && !line.ends_with("dev-dependencies]")
+                    && !line.ends_with("build-dependencies]");
+            } else if linked && let Some((_, rest)) = line.split_once("path = \"") {
+                let path = rest.split('"').next().unwrap();
+                pending.push(dir.join(path).canonicalize().unwrap());
+            }
+        }
+    }
+    seen
 }
 
 #[test]
@@ -51,91 +112,4 @@ fn app_uses_the_workspace_version_and_disables_core_defaults() {
     assert!(MANIFEST.contains("[workspace.package]\nversion = \""));
     assert!(APP_MANIFEST.contains("version.workspace = true"));
     assert!(APP_MANIFEST.contains("spike-core = { path = \"../..\", default-features = false }"));
-}
-
-#[test]
-fn revision_tracking_includes_extracted_control_crate_sources() {
-    for input in [
-        "crates/spike-control-types/Cargo.toml",
-        "crates/spike-control-types/src",
-        "crates/spike-control-client/Cargo.toml",
-        "crates/spike-control-client/src",
-        "crates/spike-transport/Cargo.toml",
-        "crates/spike-transport/src",
-    ] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_shadowsocks_crate_sources() {
-    for input in [
-        "crates/spike-shadowsocks/Cargo.toml",
-        "crates/spike-shadowsocks/src",
-    ] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_vmess_crate_sources() {
-    for input in ["crates/spike-vmess/Cargo.toml", "crates/spike-vmess/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_snell_crate_sources() {
-    for input in ["crates/spike-snell/Cargo.toml", "crates/spike-snell/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_trojan_crate_sources() {
-    for input in ["crates/spike-trojan/Cargo.toml", "crates/spike-trojan/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_anytls_crate_sources() {
-    for input in ["crates/spike-anytls/Cargo.toml", "crates/spike-anytls/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
-}
-
-#[test]
-fn revision_tracking_includes_extracted_quic_crate_sources() {
-    for input in ["crates/spike-quic/Cargo.toml", "crates/spike-quic/src"] {
-        assert_eq!(
-            BUILD_SCRIPT.matches(input).count(),
-            2,
-            "watch and dirty inputs must include {input}"
-        );
-    }
 }
