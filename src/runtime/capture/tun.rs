@@ -5,7 +5,7 @@ use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use anyhow::{Context, ensure};
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(test)]
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -88,11 +88,39 @@ mod packet_tunnel_socket_tests {
         let read = device.read_frame(&mut buffer).unwrap();
         assert_eq!(&buffer[..read], incoming);
         let outgoing = [0x60, 0, 0, 0];
-        assert_eq!(device.write_frame(&outgoing).unwrap(), outgoing.len());
+        device
+            .write_packet(device.packet_framing(), &outgoing)
+            .unwrap();
         let read =
             unsafe { libc::read(client.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
         assert_eq!(&buffer[..read as usize], outgoing);
         let _ = std::fs::remove_file(client_path);
+    }
+
+    #[test]
+    fn utun_packet_write_prepends_the_address_family_in_one_frame() {
+        let mut sockets = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sockets.as_mut_ptr()) },
+            0
+        );
+        let peer = unsafe { OwnedFd::from_raw_fd(sockets[1]) };
+        let device = TunDevice {
+            config: TunDeviceConfig::default(),
+            file: unsafe { std::fs::File::from_raw_fd(sockets[0]) },
+            created: false,
+            framing: TunPacketFraming::Utun,
+            platform: "test",
+        };
+        let packet = [0x60, 0, 0, 0];
+        device
+            .write_packet(TunPacketFraming::Utun, &packet)
+            .unwrap();
+        let mut buffer = [0_u8; 64];
+        let read =
+            unsafe { libc::read(peer.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(read, 8);
+        assert_eq!(TunPacketFraming::Utun.decode(&buffer[..8]).unwrap(), packet);
     }
 
     fn connect_datagram(path: &std::path::Path, client_path: &std::path::Path) -> OwnedFd {
@@ -439,6 +467,7 @@ impl TunPacketFraming {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
         let (header, header_len) = self.header(packet)?;
         if header_len == 0 {
@@ -650,18 +679,49 @@ impl TunDevice {
         }
     }
 
+    /// Writes `packet` as one frame, sending the framing header from a
+    /// separate buffer so the packet is not copied.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn write_frame(&self, frame: &[u8]) -> std::io::Result<usize> {
+    pub(crate) fn write_packet(
+        &self,
+        framing: TunPacketFraming,
+        packet: &[u8],
+    ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
-        // SAFETY: the immutable slice is valid for `packet.len()` bytes, and
-        // the descriptor remains owned by `self` for the duration of the call.
-        let written = unsafe { libc::write(self.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+        let (header, header_len) = framing.header(packet)?;
+        let buffers = [
+            libc::iovec {
+                iov_base: header.as_ptr().cast_mut().cast(),
+                iov_len: header_len,
+            },
+            libc::iovec {
+                iov_base: packet.as_ptr().cast_mut().cast(),
+                iov_len: packet.len(),
+            },
+        ];
+        let buffers = &buffers[usize::from(header_len == 0)..];
+        // SAFETY: both iovecs point into live slices of the stated lengths,
+        // and the kernel only reads them. The descriptor remains owned by
+        // `self` for the duration of the call.
+        let written = unsafe {
+            libc::writev(
+                self.as_raw_fd(),
+                buffers.as_ptr(),
+                buffers.len() as libc::c_int,
+            )
+        };
         if written < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(written as usize)
+            return Err(std::io::Error::last_os_error());
         }
+        let expected = header_len + packet.len();
+        if written as usize != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("short TUN frame write: wrote {written} of {expected} bytes"),
+            ));
+        }
+        Ok(())
     }
 }
 

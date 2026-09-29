@@ -14,6 +14,7 @@ use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -1815,10 +1816,18 @@ impl Drop for TunTcpStream {
     }
 }
 
+/// Packet buffers kept for reuse; enough for a full transmit burst.
+const MAX_POOLED_PACKET_BUFFERS: usize = 128;
+/// Pooled buffers may exceed the MTU up to this size before being dropped.
+const MIN_POOLED_PACKET_CAPACITY: usize = 4096;
+
 struct QueueDevice {
     mtu: usize,
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
+    /// Buffers of consumed or written packets, reused so steady traffic
+    /// does not allocate per packet.
+    pool: RefCell<Vec<Vec<u8>>>,
 }
 
 impl QueueDevice {
@@ -1827,12 +1836,34 @@ impl QueueDevice {
             mtu,
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            pool: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Returns an empty buffer, reusing a pooled one when available.
+    fn take_buffer(&self) -> Vec<u8> {
+        self.pool.borrow_mut().pop().unwrap_or_default()
+    }
+
+    fn recycle(&self, buffer: Vec<u8>) {
+        recycle_packet_buffer(&self.pool, buffer, self.mtu);
+    }
+}
+
+fn recycle_packet_buffer(pool: &RefCell<Vec<Vec<u8>>>, mut buffer: Vec<u8>, mtu: usize) {
+    // Oversized buffers, such as reassembled fragments, are not worth keeping.
+    let mut pool = pool.borrow_mut();
+    if pool.len() < MAX_POOLED_PACKET_BUFFERS
+        && buffer.capacity() != 0
+        && buffer.capacity() <= mtu.saturating_mul(2).max(MIN_POOLED_PACKET_CAPACITY)
+    {
+        buffer.clear();
+        pool.push(buffer);
     }
 }
 
 impl phy::Device for QueueDevice {
-    type RxToken<'a> = QueueRxToken;
+    type RxToken<'a> = QueueRxToken<'a>;
     type TxToken<'a> = QueueTxToken<'a>;
 
     fn receive(
@@ -1842,11 +1873,17 @@ impl phy::Device for QueueDevice {
         if self.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
             return None;
         }
+        let mtu = self.mtu;
         self.rx.pop_front().map(|packet| {
             (
-                QueueRxToken { packet },
+                QueueRxToken {
+                    packet,
+                    pool: &self.pool,
+                    mtu,
+                },
                 QueueTxToken {
                     queue: &mut self.tx,
+                    pool: &self.pool,
                 },
             )
         })
@@ -1855,6 +1892,7 @@ impl phy::Device for QueueDevice {
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
         (self.tx.len() < MAX_DEVICE_PACKET_QUEUE).then_some(QueueTxToken {
             queue: &mut self.tx,
+            pool: &self.pool,
         })
     }
 
@@ -1867,21 +1905,26 @@ impl phy::Device for QueueDevice {
     }
 }
 
-struct QueueRxToken {
+struct QueueRxToken<'a> {
     packet: Vec<u8>,
+    pool: &'a RefCell<Vec<Vec<u8>>>,
+    mtu: usize,
 }
 
-impl phy::RxToken for QueueRxToken {
+impl phy::RxToken for QueueRxToken<'_> {
     fn consume<R, F>(self, operation: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        operation(&self.packet)
+        let result = operation(&self.packet);
+        recycle_packet_buffer(self.pool, self.packet, self.mtu);
+        result
     }
 }
 
 struct QueueTxToken<'a> {
     queue: &'a mut VecDeque<Vec<u8>>,
+    pool: &'a RefCell<Vec<Vec<u8>>>,
 }
 
 impl phy::TxToken for QueueTxToken<'_> {
@@ -1889,7 +1932,8 @@ impl phy::TxToken for QueueTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut packet = vec![0; length];
+        let mut packet = self.pool.borrow_mut().pop().unwrap_or_default();
+        packet.resize(length, 0);
         let result = operation(&mut packet);
         self.queue.push_back(packet);
         result
@@ -3009,6 +3053,12 @@ pub mod bench {
                 self.read_buffer[..header_len].copy_from_slice(&header[..header_len]);
                 self.read_buffer[header_len..len].copy_from_slice(&packet);
                 self.client_device.pool.borrow_mut().push(packet);
+                let buffer = self
+                    .shared
+                    .lock()
+                    .expect("lock TUN loopback stack")
+                    .device
+                    .take_buffer();
                 TunPacketIngress {
                     shared: &self.shared,
                     semaphore: &self.semaphore,
@@ -3018,31 +3068,23 @@ pub mod bench {
                     ipv6_fragments: &mut self.ipv6_fragments,
                     accepting: true,
                 }
-                .enqueue_frame(self.framing, &self.read_buffer[..len])
+                .enqueue_frame(self.framing, &self.read_buffer[..len], buffer)
                 .expect("TUN ingress");
             }
             let (accepted, _) = poll_stack(&self.shared).expect("poll TUN stack");
             if let Some(connection) = accepted.into_iter().next() {
                 self.server = Some(connection);
             }
-            loop {
-                let Some(packet) = self
-                    .shared
-                    .lock()
-                    .expect("lock TUN loopback stack")
-                    .device
-                    .tx
-                    .pop_front()
-                else {
-                    break;
-                };
-                let frame = self.framing.encode(&packet).expect("TUN egress frame");
-                // Model the kernel: it copies the written frame out.
-                let delivered = self.framing.decode(&frame).expect("TUN egress decode");
-                let mut buffer = pooled(&self.client_device.pool, delivered.len());
-                buffer.copy_from_slice(delivered);
+            let mut state = self.shared.lock().expect("lock TUN loopback stack");
+            while let Some(packet) = state.device.tx.pop_front() {
+                // Model the kernel: it gathers the header and packet and copies them out.
+                self.framing.header(&packet).expect("TUN egress frame");
+                let mut buffer = pooled(&self.client_device.pool, packet.len());
+                buffer.copy_from_slice(&packet);
                 self.client_device.rx.push_back(buffer);
+                state.device.recycle(packet);
             }
+            drop(state);
             let now = self.client_now();
             self.client
                 .poll(now, &mut self.client_device, &mut self.client_sockets);
@@ -3073,9 +3115,12 @@ impl TunPacketIngress<'_> {
         self,
         framing: crate::runtime::capture::tun::TunPacketFraming,
         frame: &[u8],
+        mut buffer: Vec<u8>,
     ) -> Result<()> {
         let packet = framing.decode(frame).context("decode TUN packet frame")?;
-        self.enqueue(packet.to_vec())
+        buffer.clear();
+        buffer.extend_from_slice(packet);
+        self.enqueue(buffer)
     }
 
     fn enqueue(self, packet: Vec<u8>) -> Result<()> {
@@ -3288,6 +3333,9 @@ async fn run_tun_driver(
         mut commands,
     } = channels;
     let mut read_buffer = vec![0; framing.read_buffer_len(mtu)];
+    // Ingress copies into, and egress returns, buffers from the device pool.
+    let mut ingress_buffer = Vec::new();
+    let mut written_buffer = None;
     let mut accepting = true;
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
@@ -3324,6 +3372,12 @@ async fn run_tun_driver(
         }
         let (can_read, can_enqueue_udp_reply) = {
             let mut state = shared.lock()?;
+            if let Some(buffer) = written_buffer.take() {
+                state.device.recycle(buffer);
+            }
+            if ingress_buffer.capacity() == 0 {
+                ingress_buffer = state.device.take_buffer();
+            }
             if !udp_priority
                 && pending_udp_outbound.is_some()
                 && state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
@@ -3378,26 +3432,17 @@ async fn run_tun_driver(
             }
             readiness = device.writable(), if outbound.is_some() && write_ready => {
                 let packet = outbound.expect("writable branch requires an outbound packet");
-                let frame = framing.encode(packet).context("encode TUN packet frame")?;
                 let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
-                match readiness.try_io(|inner| inner.get_ref().write_frame(&frame)) {
-                    Ok(Ok(written)) if written == frame.len() => {
+                match readiness.try_io(|inner| inner.get_ref().write_packet(framing, packet)) {
+                    Ok(Ok(())) => {
                         let class = egress_class.expect("writable branch requires a packet class");
-                        match class {
-                            TunEgressClass::Tcp => {
-                                pending_fifo_outbound.take();
-                            }
-                            TunEgressClass::Udp => {
-                                pending_udp_outbound.take();
-                            }
-                        }
+                        written_buffer = match class {
+                            TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                            TunEgressClass::Udp => pending_udp_outbound.take(),
+                        };
                         egress_scheduler.record_sent(class);
                         write_retry.reset();
                     }
-                    Ok(Ok(written)) => bail!(
-                        "short {platform} TUN frame write: wrote {written} of {} bytes",
-                        frame.len()
-                    ),
                     Ok(Err(error)) => {
                         let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
                             return Err(error).with_context(|| format!("write {platform} TUN packet"));
@@ -3435,7 +3480,7 @@ async fn run_tun_driver(
                             ipv6_fragments: &mut ipv6_fragments,
                             accepting,
                         }
-                        .enqueue_frame(framing, &read_buffer[..read])?;
+                        .enqueue_frame(framing, &read_buffer[..read], std::mem::take(&mut ingress_buffer))?;
                         read_retry.reset();
                     }
                     Ok(Err(error)) => {
@@ -4295,6 +4340,33 @@ mod tests {
         let mut invalid = tcp_packet(0x02);
         invalid[22..24].copy_from_slice(&0u16.to_be_bytes());
         assert!(parse_ipv4_tcp_packet(&invalid).is_err());
+    }
+
+    #[test]
+    fn queue_device_reuses_packet_buffers_up_to_a_bound() {
+        let mut device = QueueDevice::new(1500);
+        device.rx.push_back(Vec::with_capacity(1500));
+        let (rx, tx) = phy::Device::receive(&mut device, SmolInstant::ZERO).unwrap();
+        let received = phy::RxToken::consume(rx, |packet| packet.as_ptr());
+        phy::TxToken::consume(tx, 40, |packet| packet.fill(1));
+        let sent = device.tx.pop_front().unwrap();
+        assert_eq!(
+            sent.as_ptr(),
+            received,
+            "transmit reuses the consumed buffer"
+        );
+        assert_eq!(sent, [1; 40]);
+
+        device.recycle(Vec::with_capacity(MIN_POOLED_PACKET_CAPACITY * 2));
+        assert!(
+            device.pool.borrow().is_empty(),
+            "oversized buffers are dropped"
+        );
+        for _ in 0..=MAX_POOLED_PACKET_BUFFERS {
+            device.recycle(Vec::with_capacity(1500));
+        }
+        assert_eq!(device.pool.borrow().len(), MAX_POOLED_PACKET_BUFFERS);
+        assert!(device.take_buffer().is_empty());
     }
 
     #[test]
