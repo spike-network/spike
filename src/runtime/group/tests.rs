@@ -1981,28 +1981,6 @@ async fn suppress_background_probe(engine: &PolicyEngine, group: &str) {
         .insert(group.to_string(), Instant::now());
 }
 
-#[test]
-fn rtt_order() {
-    let members = vec![
-        ("A".into(), Some(50), true),
-        ("B".into(), Some(20), true),
-        ("C".into(), Some(10), false),
-        ("D".into(), None, true),
-    ];
-    let order = order_by_rtt(&members);
-    assert_eq!(order[0], "B");
-    assert_eq!(order[1], "A");
-    assert!(order.contains(&"D".to_string()));
-    assert!(!order.contains(&"C".to_string()));
-}
-
-#[test]
-fn sticky_stable() {
-    let i1 = sticky_index("example.com", 3);
-    let i2 = sticky_index("example.com", 3);
-    assert_eq!(i1, i2);
-}
-
 #[tokio::test]
 async fn fallback_current_selection_tracks_first_alive_member() {
     let engine = engine_from_profile(

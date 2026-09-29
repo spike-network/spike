@@ -442,25 +442,5 @@ impl ProbeBatchTestHook {
     }
 }
 
-/// Pure helpers for unit tests.
-#[cfg(test)]
-pub fn order_by_rtt(members: &[(String, Option<u64>, bool)]) -> Vec<String> {
-    let mut v: Vec<_> = members
-        .iter()
-        .filter(|(_, _, alive)| *alive)
-        .map(|(m, rtt, _)| (m.clone(), rtt.unwrap_or(u64::MAX / 4)))
-        .collect();
-    v.sort_by_key(|(_, rtt)| *rtt);
-    v.into_iter().map(|(m, _)| m).collect()
-}
-
-#[cfg(test)]
-pub fn sticky_index(host: &str, n: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    (fnv_hash(host) as usize) % n
-}
-
 #[cfg(test)]
 mod tests;
