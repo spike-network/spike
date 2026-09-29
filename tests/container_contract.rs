@@ -2,12 +2,21 @@
 
 const DOCKERFILE: &str = include_str!("../Dockerfile");
 const DOCKERIGNORE: &str = include_str!("../.dockerignore");
+const CI: &str = include_str!("../.github/workflows/ci.yml");
 
 fn build_arg(name: &str) -> &str {
     DOCKERFILE
         .lines()
         .find_map(|line| line.strip_prefix(&format!("ARG {name}=")))
         .unwrap_or_else(|| panic!("missing Dockerfile ARG {name}"))
+}
+
+/// The toolchain CI builds and tests with; the image must ship the same one.
+fn ci_rust_toolchain() -> &'static str {
+    CI.lines()
+        .find_map(|line| line.split_once("rustup toolchain install "))
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .expect("CI does not install a pinned Rust toolchain")
 }
 
 fn assert_pinned_image(reference: &str, expected_tag: &str) {
@@ -30,7 +39,10 @@ fn base_images_and_release_build_are_reproducibly_pinned() {
         .and_then(|line| line.strip_prefix("# syntax="))
         .expect("missing pinned Dockerfile frontend");
     assert_pinned_image(syntax, "docker/dockerfile:1.7");
-    assert_pinned_image(build_arg("RUST_IMAGE"), "rust:1.97.1-slim-bookworm");
+    assert_pinned_image(
+        build_arg("RUST_IMAGE"),
+        &format!("rust:{}-slim-bookworm", ci_rust_toolchain()),
+    );
     assert_pinned_image(build_arg("RUNTIME_IMAGE"), "debian:bookworm-20260713-slim");
     assert!(DOCKERFILE.contains("cargo build --locked --release"));
     assert!(DOCKERFILE.contains("ENV SPIKE_BUILD_GIT_COMMIT=${REVISION}"));
