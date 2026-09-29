@@ -380,7 +380,7 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Active explicit proxy and TCP forwarding listeners for `/status`.
+    /// Active explicit proxy, MTProto, and TCP forwarding listeners for `/status`.
     pub fn listeners(&self) -> Vec<crate::runtime::ControlListener> {
         let snap = self.state.load();
         let plan = self
@@ -396,6 +396,14 @@ impl ControlPlane {
                 address: address.to_string(),
             })
             .collect();
+        if let Some(mtproto) = snap.mtproto.as_ref()
+            && let Ok(address) = mtproto.config.listen_addr()
+        {
+            listeners.push(crate::runtime::ControlListener {
+                kind: "mtproto".into(),
+                address: address.to_string(),
+            });
+        }
         listeners.extend(snap.port_forwarding.iter().map(|config| {
             crate::runtime::ControlListener {
                 kind: "port-forward".into(),

@@ -378,16 +378,18 @@ fn environment_overrides_wifi_and_mtproto_profile_values() {
     let profile_wifi_port = profile_wifi_reservation.local_addr().unwrap().port();
     let profile_mtproto_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let profile_mtproto_port = profile_mtproto_reservation.local_addr().unwrap().port();
-    let ports = reserve_distinct_ports(3);
+    let ports = reserve_distinct_ports(4);
     let http_port = ports[0];
     let environment_wifi_port = ports[1];
     let environment_mtproto_port = ports[2];
+    let api_port = ports[3];
     let profile = root.0.join("wifi-mtproto-env.conf");
     fs::write(
         &profile,
         format!(
             "[General]\n\
              loglevel = error\n\
+             http-api = test-secret@127.0.0.1:{api_port}\n\
              http-listen = 127.0.0.1:{http_port}\n\
              allow-wifi-access = false\n\
              wifi-access-http-port = {profile_wifi_port}\n\
@@ -410,6 +412,25 @@ fn environment_overrides_wifi_and_mtproto_profile_values() {
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, http_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_wifi_port));
     runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, environment_mtproto_port));
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, api_port));
+    spike_core::runtime::ensure_rustls_provider();
+    let status: Value = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{api_port}/spike/status"))
+        .bearer_auth("test-secret")
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .map(|body| serde_json::from_slice(&body).unwrap())
+        .unwrap();
+    assert!(status["listeners"].as_array().unwrap().iter().any(|listener| {
+        listener["kind"] == "mtproto"
+            && listener["address"] == format!("127.0.0.1:{environment_mtproto_port}")
+    }));
     drop(profile_wifi_reservation);
     drop(profile_mtproto_reservation);
 }
