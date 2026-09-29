@@ -858,7 +858,7 @@ impl DockerService {
         }
         command.arg(&spec.image.reference).args(&spec.command);
 
-        let output = command.output().context("run Docker reference service")?;
+        let output = run_container(&mut command, &container_name)?;
         ensure_command_success("docker run", &output)?;
         let container_id = String::from_utf8(output.stdout)
             .context("Docker returned a non-UTF-8 container id")?
@@ -1262,6 +1262,28 @@ where
         .args(args)
         .output()
         .context("execute Docker CLI")
+}
+
+/// Docker picks ephemeral host ports without seeing sockets other host
+/// processes hold, so a publish can collide with one; another attempt gets a
+/// different port.
+const DOCKER_RUN_ATTEMPTS: usize = 3;
+
+fn run_container(command: &mut Command, container_name: &str) -> Result<Output> {
+    let mut attempt = 1;
+    loop {
+        let output = command.output().context("run Docker reference service")?;
+        if output.status.success()
+            || attempt == DOCKER_RUN_ATTEMPTS
+            || !String::from_utf8_lossy(&output.stderr).contains("address already in use")
+        {
+            return Ok(output);
+        }
+        // The failed run leaves a created container that still holds the name.
+        let removed = docker_output(["rm", "--force", container_name])?;
+        ensure_command_success("docker rm after a port conflict", &removed)?;
+        attempt += 1;
+    }
 }
 
 fn ensure_command_success(operation: &str, output: &Output) -> Result<()> {
