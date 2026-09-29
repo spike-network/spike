@@ -6,7 +6,7 @@ const RELEASE: &str = include_str!("../.github/workflows/release.yml");
 #[test]
 fn actions_use_the_current_rust_toolchain() {
     for workflow in [CI, INTEROP, PERFORMANCE, RELEASE] {
-        assert!(workflow.contains("1.98.0"));
+        assert!(workflow.contains("1.98.1"));
         assert!(!workflow.contains("1.97.1"));
     }
 }
