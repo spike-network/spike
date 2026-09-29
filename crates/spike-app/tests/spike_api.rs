@@ -222,6 +222,34 @@ fn response_json(response: reqwest::blocking::Response) -> Value {
 }
 
 #[test]
+fn environment_reports_core_routing_and_feature_state() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let environment = response_json(
+        client
+            .get(format!("{}/spike/environment", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    );
+    assert_eq!(environment["ok"], true);
+    assert_eq!(environment["schema_version"], 1);
+    assert_eq!(environment["outbound"]["mode"], "rule");
+    assert_eq!(environment["group_selection"]["Select"], "A");
+    assert!(environment["features"].is_object());
+    assert_eq!(
+        environment["profile_revision"],
+        environment["group_revision"]
+    );
+}
+
+#[test]
 fn policy_test_uses_profile_url_when_omitted() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

@@ -180,6 +180,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/api", get(control_api_info))
         .route("/ready", get(control_readiness))
         .route("/status", get(control_status))
+        .route("/environment", get(control_environment))
         .route(
             "/security/bans",
             get(control_security_bans).delete(control_security_bans_clear),
@@ -947,6 +948,36 @@ async fn control_features(State(state): State<ControlApiState>) -> Response {
             ok: true,
             features: state.plane.feature_states(),
         },
+    )
+}
+
+async fn control_environment(State(state): State<ControlApiState>) -> Response {
+    let status = state.plane.status();
+    let outbound = state.plane.outbound();
+    let groups = state.plane.list_groups().await;
+    let group_selection = groups
+        .groups
+        .into_iter()
+        .filter_map(|group| group.selected.map(|selected| (group.name, selected)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let features = state
+        .plane
+        .feature_states()
+        .into_iter()
+        .map(|feature| (feature.name, feature.enabled))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    control_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "schema_version": 1,
+            "ok": true,
+            "profile": status.profile,
+            "profile_revision": status.revision,
+            "outbound": outbound,
+            "group_revision": groups.revision,
+            "group_selection": group_selection,
+            "features": features,
+        }),
     )
 }
 
