@@ -269,24 +269,6 @@ impl SystemDnsSnapshot {
     }
 
     #[cfg(test)]
-    pub(super) fn search_names(&self, name: &str, physical: &str) -> Result<Vec<String>> {
-        let normalized = name.trim_end_matches('.').to_ascii_lowercase();
-        if name.ends_with('.') || normalized.contains('.') {
-            return Ok(vec![normalized]);
-        }
-        let resolver = self.resolver(&normalized, physical)?;
-        let mut names = Vec::new();
-        for suffix in &resolver.search {
-            let candidate = format!("{normalized}.{suffix}");
-            if candidate.len() <= 253 && !names.contains(&candidate) {
-                names.push(candidate);
-            }
-        }
-        names.push(normalized);
-        Ok(names)
-    }
-
-    #[cfg(test)]
     pub(super) fn is_multicast(&self, name: &str, physical: &str) -> bool {
         self.resolver(name, physical).is_ok_and(|r| r.multicast)
     }
@@ -295,6 +277,26 @@ impl SystemDnsSnapshot {
         self.resolver(".", physical)
             .is_ok_and(|r| !r.multicast && !r.endpoints.is_empty())
     }
+}
+
+/// Names to query for `name`: a relative single-label name tries each search
+/// domain before itself; dotted or absolute names are queried as given.
+pub(super) fn search_names<'a>(
+    name: &str,
+    resolver: impl FnOnce(&str) -> Result<&'a SystemResolver>,
+) -> Result<Vec<String>> {
+    let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+    if name.ends_with('.') || normalized.contains('.') {
+        return Ok(vec![normalized]);
+    }
+    let mut names = resolver(&normalized)?
+        .search
+        .iter()
+        .map(|suffix| format!("{normalized}.{suffix}"))
+        .filter(|candidate| candidate.len() <= 253)
+        .collect::<Vec<_>>();
+    names.push(normalized);
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -346,10 +348,13 @@ DNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 203.0.113.
     fn preserves_search_domains_and_absolute_names() {
         let view = SystemDnsSnapshot::parse(CONFIG).unwrap();
         assert_eq!(
-            view.search_names("printer", "en0").unwrap(),
+            search_names("printer", |name| view.resolver(name, "en0")).unwrap(),
             ["printer.corp.example", "printer"]
         );
-        assert_eq!(view.search_names("printer.", "en0").unwrap(), ["printer"]);
+        assert_eq!(
+            search_names("printer.", |name| view.resolver(name, "en0")).unwrap(),
+            ["printer"]
+        );
     }
 
     #[test]

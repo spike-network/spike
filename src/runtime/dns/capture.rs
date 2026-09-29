@@ -3,7 +3,7 @@
 //! System resolver configuration is immutable for this runtime generation.
 //! Every unicast socket, including UDP-to-TCP fallback, has an explicit outlet.
 
-use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream};
+use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream, search_names};
 use super::*;
 use crate::runtime::outbound::InterfaceBinding;
 use std::ffi::CString;
@@ -233,20 +233,7 @@ impl CaptureDnsContext {
             // A unicast request must never re-enter mDNSResponder's new stub.
             return query_system_addresses(name, ipv6).await;
         }
-        let normalized = name.trim_end_matches('.').to_ascii_lowercase();
-        let candidates = if name.ends_with('.') || normalized.contains('.') {
-            vec![normalized]
-        } else {
-            let resolver = self.selected_resolver(&normalized)?;
-            let mut names = resolver
-                .search
-                .iter()
-                .map(|suffix| format!("{normalized}.{suffix}"))
-                .filter(|candidate| candidate.len() <= 253)
-                .collect::<Vec<_>>();
-            names.push(normalized);
-            names
-        };
+        let candidates = search_names(name, |name| self.selected_resolver(name))?;
         let mut answered = false;
         for name in candidates {
             let resolver = self.selected_resolver(&name)?;
