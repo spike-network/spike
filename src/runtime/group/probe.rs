@@ -1218,11 +1218,9 @@ pub(super) async fn probe_udp_policy_at_port(
             .find_leaf(&member)
             .context("UDP probe policy is not a leaf")?
             .clone();
+        let route = probe_route_identity(engine.table(), &member, None)
+            .context("UDP probe policy is not a leaf")?;
         let state = engine.state.read().await;
-        let route = ProbeRouteIdentity {
-            leaf: policy_identity_key(&member),
-            underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
-        };
         ProbeTarget {
             network_epoch: state.network_epoch,
             transport_revision: state.probe_route_revision(&route),
