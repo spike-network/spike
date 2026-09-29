@@ -1748,6 +1748,7 @@ impl ControlPlane {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) async fn set_embedded_tun_gateway(
         &self,
         config: Option<GatewayRuntimeConfig>,
