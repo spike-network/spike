@@ -7,7 +7,10 @@ import {
   validateControlApiInfo,
 } from "../lib/control-api-contract.ts";
 
-const fixtureUrl = new URL("./fixtures/control-api-v1.json", import.meta.url);
+const fixtureUrl = new URL(
+  "../../tests/fixtures/control-api-v1.json",
+  import.meta.url,
+);
 
 test("accepts the native Control API v1 fixture", async () => {
   const fixture = JSON.parse(await readFile(fixtureUrl, "utf8"));

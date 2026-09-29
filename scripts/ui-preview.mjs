@@ -62,7 +62,7 @@ http
           connections: fixture.connections,
           capabilities: JSON.parse(
             readFileSync(
-              resolve(root, "ui/tests/fixtures/control-api-v1.json"),
+              resolve(root, "tests/fixtures/control-api-v1.json"),
             ),
           ),
           outbound: { mode: "rule" },
