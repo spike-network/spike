@@ -5108,30 +5108,23 @@ impl PolicyEngine {
             .await
     }
 
+    /// Resolves `member` as a probe of `group` would, without the rest of
+    /// the group's membership.
     #[cfg(test)]
     pub(in crate::runtime::group) async fn direct_probe_target(
         &self,
         group: &GroupDef,
         member: &str,
     ) -> Result<ProbeTarget> {
-        let (route, leaf) = self.resolve_probe_leaf(group, member)?;
-        let path = vec![group.name.clone(), member.to_string()];
-        let validation_error = self
-            .table
-            .validate_probe_leaf_underlying(member, leaf.underlying.as_deref(), &path)
-            .err()
-            .map(|error| probe_error_detail(&error));
-        let state = self.state.read().await;
-        Ok(ProbeTarget {
-            member: member.to_string(),
-            leaf,
-            transport_revision: state.probe_route_revision(&route),
-            automatic_transport_revision: state.automatic_probe_route_revision(&route),
-            route,
-            network_epoch: state.network_epoch,
-            paths: vec![path],
-            validation_error,
-        })
+        let mut targets = self
+            .expand_group_probe_targets(group, vec![member.to_string()])
+            .await?;
+        anyhow::ensure!(
+            targets.len() == 1,
+            "probe target `{member}` expands to {} leaves",
+            targets.len()
+        );
+        Ok(targets.remove(0))
     }
 
     pub(in crate::runtime::group) async fn probe_member_unlimited(
@@ -5718,66 +5711,6 @@ impl PolicyEngine {
             .collect()
     }
 
-    /// Mirror leaf probe health into every group that lists `member` directly.
-    /// Parent "Test all" stores health under the parent key; nested auto groups
-    /// need the same sample under their own keys to reselect.
-    #[cfg(test)]
-    pub(in crate::runtime::group) async fn fanout_probe_health(
-        &self,
-        probe_group: &str,
-        member: &str,
-        alive: bool,
-        rtt: Option<u64>,
-    ) {
-        let Some(probe_group_def) = self.table.find_group(probe_group) else {
-            return;
-        };
-        let Ok((route, _)) = self.resolve_probe_leaf(probe_group_def, member) else {
-            return;
-        };
-        let owners = self
-            .probe_owner_names(member, &route)
-            .into_iter()
-            .filter(|owner| !owner.eq_ignore_ascii_case(probe_group))
-            .collect::<Vec<_>>();
-        if owners.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut changed = Vec::new();
-        let mut state = self.state.write().await;
-        for owner in &owners {
-            let health = state.health.entry(health_key(owner, member)).or_default();
-            let route_changed = health.alive != alive;
-            health.alive = alive;
-            health.checked_at = Some(now);
-            if alive {
-                health.fail_streak = 0;
-                if let Some(rtt) = rtt {
-                    health.rtt_ms = Some(rtt);
-                    if self
-                        .table
-                        .find_group(owner)
-                        .is_some_and(|group| group.kind == GroupKind::Smart)
-                    {
-                        health.first_data_delay_ms =
-                            Some(ewma(health.first_data_delay_ms, rtt.max(1) as f64, 0.2));
-                    }
-                }
-            } else {
-                health.fail_streak = health.fail_streak.saturating_add(1);
-            }
-            if route_changed {
-                changed.push(owner.clone());
-            }
-        }
-        drop(state);
-        self.mark_group_runtime_dirty();
-        for owner in changed {
-            self.bump_policy_generation(&owner);
-        }
-    }
-
     pub(in crate::runtime::group) fn probe_owner_names(
         &self,
         member: &str,
@@ -5787,34 +5720,6 @@ impl PolicyEngine {
             .get(&(policy_identity_key(member), route.clone()))
             .cloned()
             .unwrap_or_default()
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime::group) fn resolve_probe_leaf(
-        &self,
-        group: &GroupDef,
-        member: &str,
-    ) -> Result<(ProbeRouteIdentity, LeafPolicy)> {
-        let leaf_name = canonical_policy_name(&self.table, member)
-            .unwrap_or(member)
-            .to_string();
-        let mut leaf = self.table.find_leaf(&leaf_name).cloned().with_context(|| {
-            if self.table.find_group(member).is_some() {
-                format!("probe target `{member}` is a group; expand it before resolving its route")
-            } else {
-                format!("unknown policy `{member}`")
-            }
-        })?;
-        if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
-            && let Some(underlying) = &group.underlying
-        {
-            leaf.underlying = Some(underlying.clone());
-        }
-        let identity = ProbeRouteIdentity {
-            leaf: policy_identity_key(&leaf_name),
-            underlying_entry: leaf.underlying.as_deref().map(policy_identity_key),
-        };
-        Ok((identity, leaf))
     }
 
     pub(in crate::runtime::group) async fn mark_alive(

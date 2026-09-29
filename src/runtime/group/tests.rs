@@ -475,21 +475,30 @@ async fn nested_auto_groups_keep_manual_override_after_parent_finalize() {
         .await
         .unwrap();
 
-    // Parent-scoped probe results (as Test all stores them) plus fan-out.
-    engine.mark_dead("Parent", "Dead").await;
-    engine
-        .fanout_probe_health("Parent", "Dead", false, None)
-        .await;
-    engine.mark_alive("Parent", "Fast", Some(40)).await;
-    engine
-        .fanout_probe_health("Parent", "Fast", true, Some(40))
-        .await;
-    engine.mark_alive("Parent", "Slow", Some(200)).await;
-    engine
-        .fanout_probe_health("Parent", "Slow", true, Some(200))
-        .await;
-
+    // Record a parent "Test all" through the production probe result path.
     let parent = engine.table().find_group("Parent").unwrap().clone();
+    let targets = engine
+        .expand_group_probe_targets(&parent, parent.members.clone())
+        .await
+        .unwrap();
+    assert_eq!(targets.len(), 3);
+    for target in targets {
+        let latency_ms = match target.member.as_str() {
+            "Fast" => Some(40),
+            "Slow" => Some(200),
+            _ => None,
+        };
+        let snapshot = GroupProbeSnapshot {
+            ok: latency_ms.is_some(),
+            latency_ms,
+            checked_at_unix_ms: unix_time_ms(),
+        };
+        assert!(
+            engine
+                .record_target_probe_result(&target, snapshot, Instant::now())
+                .await
+        );
+    }
     engine.finalize_group_test(&parent).await;
 
     for group in ["NestedSmart", "NestedUrl", "NestedFallback"] {
@@ -1226,10 +1235,18 @@ C = select, Leaf, underlying-proxy=EntryA
 "#,
     );
 
-    engine.mark_alive("A", "Leaf", Some(10)).await;
-    engine
-        .fanout_probe_health("A", "Leaf", true, Some(10))
-        .await;
+    let group = engine.table().find_group("A").unwrap();
+    let target = engine.direct_probe_target(group, "Leaf").await.unwrap();
+    let snapshot = GroupProbeSnapshot {
+        ok: true,
+        latency_ms: Some(10),
+        checked_at_unix_ms: unix_time_ms(),
+    };
+    assert!(
+        engine
+            .record_target_probe_result(&target, snapshot, Instant::now())
+            .await
+    );
 
     let state = engine.state.read().await;
     assert!(state.health.contains_key(&health_key("A", "Leaf")));
@@ -1237,8 +1254,8 @@ C = select, Leaf, underlying-proxy=EntryA
     assert!(!state.health.contains_key(&health_key("B", "Leaf")));
 }
 
-#[test]
-fn probe_owner_index_covers_every_nested_leaf() {
+#[tokio::test]
+async fn probe_owner_index_covers_every_nested_leaf() {
     let engine = engine_from_profile(
         r#"
 [Proxy]
@@ -1252,14 +1269,11 @@ Parent = select, Nested
     let parent = engine.table().find_group("Parent").unwrap();
 
     for member in ["A", "B"] {
-        let (route, _) = engine.resolve_probe_leaf(parent, member).unwrap();
-        let owners = engine.probe_owner_names(member, &route);
+        let target = engine.direct_probe_target(parent, member).await.unwrap();
+        let owners = engine.probe_owner_names(member, &target.route);
         assert!(owners.iter().any(|owner| owner == "Nested"));
         assert!(owners.iter().any(|owner| owner == "Parent"));
     }
-
-    let error = engine.resolve_probe_leaf(parent, "Nested").unwrap_err();
-    assert!(error.to_string().contains("expand it before resolving"));
 }
 
 #[tokio::test]

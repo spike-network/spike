@@ -509,15 +509,15 @@ async fn nested_same_leaf_different_underlying_routes_are_not_deduplicated() {
     assert_probe_history_roundtrip(&source, &engine).await;
 }
 
-#[test]
-fn nested_probe_owner_index_preserves_inherited_underlying() {
+#[tokio::test]
+async fn nested_probe_owner_index_preserves_inherited_underlying() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=socks5,leaf.example.test,1080\nRelay=socks5,relay.example.test,1080\n\
          [Proxy Group]\nInner=select,Leaf,underlying-proxy=Relay\nOuter=url-test,Inner\n",
     );
     let inner = engine.table().find_group("Inner").unwrap();
-    let (route, _) = engine.resolve_probe_leaf(inner, "Leaf").unwrap();
-    let owners = engine.probe_owner_names("Leaf", &route);
+    let target = engine.direct_probe_target(inner, "Leaf").await.unwrap();
+    let owners = engine.probe_owner_names("Leaf", &target.route);
     assert!(owners.iter().any(|owner| owner == "Inner"));
     assert!(owners.iter().any(|owner| owner == "Outer"), "{owners:?}");
 }
