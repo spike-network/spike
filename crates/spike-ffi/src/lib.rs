@@ -1,6 +1,6 @@
 //! Stable C ABI for hosting the runtime in a native application process.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
@@ -770,7 +770,7 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
     {
         response((|| {
             let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
-            ensure!(
+            anyhow::ensure!(
                 tun_descriptor >= 0,
                 "helper-managed TUN descriptor is invalid"
             );
@@ -794,7 +794,7 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (runtime, plan_json, tun_descriptor);
-        response::<Value>(Err(anyhow!("hot helper TUN is supported only on macOS")))
+        response(Err(anyhow!("hot helper TUN is supported only on macOS")))
     }
 }
 
@@ -820,7 +820,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = runtime;
-        response::<Value>(Err(anyhow!("hot helper TUN is supported only on macOS")))
+        response(Err(anyhow!("hot helper TUN is supported only on macOS")))
     }
 }
 
