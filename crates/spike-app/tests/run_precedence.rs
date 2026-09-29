@@ -427,10 +427,16 @@ fn environment_overrides_wifi_and_mtproto_profile_values() {
         .bytes()
         .map(|body| serde_json::from_slice(&body).unwrap())
         .unwrap();
-    assert!(status["listeners"].as_array().unwrap().iter().any(|listener| {
-        listener["kind"] == "mtproto"
-            && listener["address"] == format!("127.0.0.1:{environment_mtproto_port}")
-    }));
+    assert!(
+        status["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|listener| {
+                listener["kind"] == "mtproto"
+                    && listener["address"] == format!("127.0.0.1:{environment_mtproto_port}")
+            })
+    );
     drop(profile_wifi_reservation);
     drop(profile_mtproto_reservation);
 }
