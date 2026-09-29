@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 15
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/shadowsocks
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/shadowsocks
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-shadowsocks
 
     steps:
@@ -145,7 +145,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/shadow-tls
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/shadow-tls
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-shadow-tls
 
     steps:
@@ -201,7 +201,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/ssh
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/ssh
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-ssh
 
     steps:
@@ -257,7 +257,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/wireguard
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/wireguard
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-wireguard
 
     steps:
@@ -313,7 +313,7 @@ jobs:
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/tailscale
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/tailscale
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-tailscale
 
     steps:
@@ -402,7 +402,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/external
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/external
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-external
 
     steps:
@@ -463,7 +463,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/snell
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/snell
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-snell
 
     steps:
@@ -529,7 +529,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_H2_IDLE_SECONDS: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/h2-connect
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/h2-connect
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-h2-connect
 
     steps:
@@ -607,7 +607,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/trust-tunnel
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/trust-tunnel
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-trust-tunnel
       SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS: "30"
 
@@ -689,7 +689,7 @@ jobs:
     timeout-minutes: 25
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/masque
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/masque
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-masque
 
     steps:
@@ -781,7 +781,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_TROJAN_IDLE_SECONDS: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/trojan
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/trojan
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-trojan
 
     steps:
@@ -838,7 +838,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_VMESS_IDLE_SECONDS: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/vmess
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/vmess
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-vmess
 
     steps:
@@ -895,7 +895,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/hysteria2
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/hysteria2
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-hysteria2
 
     steps:
@@ -952,7 +952,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_TUIC_HOP_CYCLES: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/tuic
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/tuic
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-tuic
 
     steps:
@@ -1008,7 +1008,7 @@ jobs:
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_ANYTLS_IDLE_SECONDS: "30"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/anytls
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/anytls
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-anytls
 
     steps:
@@ -1064,7 +1064,7 @@ jobs:
     timeout-minutes: 20
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/dns
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/dns
       SPIKE_INTEROP_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}-dns
 
     steps:
@@ -1149,7 +1149,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, groot]
     timeout-minutes: 15
     env:
-      SPIKE_INTEROP_LOG_DIR: target/interop-logs/mtproto
+      SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/mtproto
 
     steps:
       - name: Check out repository
