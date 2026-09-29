@@ -6,6 +6,7 @@ use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
+use smallvec::{SmallVec, smallvec};
 use smoltcp::iface::{
     Config as InterfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
     SocketSet,
@@ -1452,7 +1453,7 @@ async fn emit_icmp_reply(
             encode_ipv4_icmp_packet(source, client, &payload, mtu, rand::random())?
         }
         (IpAddr::V6(source), IpAddr::V6(client)) => {
-            vec![encode_ipv6_icmp_packet(source, client, &payload, mtu)?]
+            smallvec![encode_ipv6_icmp_packet(source, client, &payload, mtu)?]
         }
         _ => return Ok(()),
     };
@@ -1940,6 +1941,9 @@ impl phy::TxToken for QueueTxToken<'_> {
     }
 }
 
+/// Packets built for one reply; almost always a single unfragmented packet.
+type TunPackets = SmallVec<[Vec<u8>; 1]>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedTcpPacket {
     flow: FlowKey,
@@ -2129,7 +2133,7 @@ fn encode_ipv6_udp_reply(
     payload: &[u8],
     mtu: usize,
     fragment_id: u32,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<TunPackets> {
     let (SocketAddr::V6(source), SocketAddr::V6(destination)) = (flow.source, flow.destination)
     else {
         bail!("IPv6 UDP reply requires an IPv6 flow");
@@ -2165,9 +2169,9 @@ fn fragment_ipv6_packet_to_mtu(
     packet: Vec<u8>,
     mtu: usize,
     identification: u32,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<TunPackets> {
     if packet.len() <= mtu {
-        return Ok(vec![packet]);
+        return Ok(smallvec![packet]);
     }
     ensure!(
         packet.len() >= 40,
@@ -2184,7 +2188,7 @@ fn fragment_ipv6_packet_to_mtu(
     );
     let next_header = packet[6];
     let fragmentable = &packet[40..];
-    let mut fragments = Vec::with_capacity(fragmentable.len().div_ceil(max_fragment_payload));
+    let mut fragments = SmallVec::with_capacity(fragmentable.len().div_ceil(max_fragment_payload));
     let mut offset = 0usize;
     while offset < fragmentable.len() {
         let remaining = fragmentable.len() - offset;
@@ -2215,7 +2219,7 @@ fn encode_ipv4_udp_reply(
     payload: &[u8],
     mtu: usize,
     ipv4_id: u16,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<TunPackets> {
     let (SocketAddr::V4(source), SocketAddr::V4(destination)) = (flow.source, flow.destination)
     else {
         bail!("IPv4 UDP reply requires an IPv4 flow");
@@ -2258,12 +2262,12 @@ fn encode_ipv4_udp_reply(
         .to_be_bytes(),
     );
     if total_length <= mtu {
-        return Ok(vec![packet]);
+        return Ok(smallvec![packet]);
     }
     fragment_ipv4_packet(&packet, mtu)
 }
 
-fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
+fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<TunPackets> {
     let Some(metadata) = ipv4_fragment_metadata(packet).map_err(anyhow::Error::msg)? else {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             bail!("cannot fragment a non-IPv4 packet");
@@ -2285,7 +2289,7 @@ fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
             bail!("TUN MTU {mtu} is too small for IPv4 fragmentation");
         }
         let payload = &packet[header_len..total_len];
-        let mut fragments = Vec::with_capacity(payload.len().div_ceil(fragment_payload_len));
+        let mut fragments = SmallVec::with_capacity(payload.len().div_ceil(fragment_payload_len));
         for (index, chunk) in payload.chunks(fragment_payload_len).enumerate() {
             let offset = index * fragment_payload_len;
             let more_fragments = offset + chunk.len() < payload.len();
@@ -2487,7 +2491,7 @@ fn encode_ipv4_icmp_packet(
     payload: &[u8],
     mtu: usize,
     ipv4_id: u16,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<TunPackets> {
     if payload.len() < 8 || internet_checksum(&[payload]) != 0 {
         bail!("cannot encode a malformed ICMP message");
     }
@@ -2511,7 +2515,7 @@ fn encode_ipv4_icmp_packet(
     let checksum = internet_checksum(&[&packet[..20]]);
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
     if total_len <= mtu {
-        Ok(vec![packet])
+        Ok(smallvec![packet])
     } else {
         fragment_ipv4_packet(&packet, mtu)
     }
