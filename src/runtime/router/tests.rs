@@ -2626,3 +2626,56 @@ fn process_observation_covers_nested_script_and_temporary_rules() {
     router.replace_temporary_rules(vec![], 1, &profile).unwrap();
     assert!(!router.observes_process());
 }
+
+#[test]
+fn glob_matching_agrees_with_the_character_vector_reference() {
+    fn reference(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut i, mut j, mut star, mut match_i) = (0, 0, None, 0);
+        while j < t.len() {
+            let equal = i < p.len()
+                && (p[i] == t[j] || (ascii_case_insensitive && p[i].eq_ignore_ascii_case(&t[j])));
+            if i < p.len() && (p[i] == '?' || equal) {
+                i += 1;
+                j += 1;
+            } else if i < p.len() && p[i] == '*' {
+                star = Some(i);
+                match_i = j;
+                i += 1;
+            } else if let Some(si) = star {
+                i = si + 1;
+                match_i += 1;
+                j = match_i;
+            } else {
+                return false;
+            }
+        }
+        while i < p.len() && p[i] == '*' {
+            i += 1;
+        }
+        i == p.len()
+    }
+
+    let alphabet = ["a", "B", "é", "字", "*", "?"];
+    let mut words = vec![String::new()];
+    for _ in 0..3 {
+        let longer: Vec<String> = words
+            .iter()
+            .filter(|word| word.chars().count() == words.last().unwrap().chars().count())
+            .flat_map(|word| alphabet.iter().map(move |c| format!("{word}{c}")))
+            .collect();
+        words.extend(longer);
+    }
+    for pattern in &words {
+        for text in &words {
+            for ascii_case_insensitive in [false, true] {
+                assert_eq!(
+                    evaluate::glob_match_with_case(pattern, text, ascii_case_insensitive),
+                    reference(pattern, text, ascii_case_insensitive),
+                    "pattern {pattern:?} text {text:?} insensitive {ascii_case_insensitive}"
+                );
+            }
+        }
+    }
+}

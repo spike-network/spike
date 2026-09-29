@@ -37,38 +37,52 @@ pub(super) fn glob_match_with_case(
     text: &str,
     ascii_case_insensitive: bool,
 ) -> bool {
-    // Simple * and ? glob.
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    fn rec(p: &[char], t: &[char], ascii_case_insensitive: bool) -> bool {
-        let mut i = 0;
-        let mut j = 0;
-        let mut star = None;
-        let mut match_i = 0;
-        while j < t.len() {
-            let equal = i < p.len()
-                && (p[i] == t[j] || (ascii_case_insensitive && p[i].eq_ignore_ascii_case(&t[j])));
-            if i < p.len() && (p[i] == '?' || equal) {
-                i += 1;
-                j += 1;
-            } else if i < p.len() && p[i] == '*' {
-                star = Some(i);
-                match_i = j;
-                i += 1;
-            } else if let Some(si) = star {
-                i = si + 1;
-                match_i += 1;
-                j = match_i;
-            } else {
-                return false;
-            }
-        }
-        while i < p.len() && p[i] == '*' {
-            i += 1;
-        }
-        i == p.len()
+    // Simple * and ? glob. ASCII input, the common case, is matched on bytes
+    // without allocating.
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_units(pattern.as_bytes(), text.as_bytes(), b'*', b'?', |p, t| {
+            p == t || (ascii_case_insensitive && p.eq_ignore_ascii_case(&t))
+        });
     }
-    rec(&pat, &txt, ascii_case_insensitive)
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    glob_match_units(&pattern, &text, '*', '?', |p, t| {
+        p == t || (ascii_case_insensitive && p.eq_ignore_ascii_case(&t))
+    })
+}
+
+fn glob_match_units<T: Copy + Eq>(
+    p: &[T],
+    t: &[T],
+    any: T,
+    one: T,
+    equal: impl Fn(T, T) -> bool,
+) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    let mut star = None;
+    let mut match_i = 0;
+    while j < t.len() {
+        if i < p.len() && (p[i] == one || equal(p[i], t[j])) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == any {
+            if i + 1 == p.len() {
+                // A trailing `*` matches whatever text remains.
+                return true;
+            }
+            star = Some(i);
+            match_i = j;
+            i += 1;
+        } else if let Some(si) = star {
+            i = si + 1;
+            match_i += 1;
+            j = match_i;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&unit| unit == any)
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
