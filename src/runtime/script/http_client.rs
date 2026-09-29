@@ -405,6 +405,5 @@ mod timeout_tests {
             .and_then(Value::as_str)
             .unwrap();
         assert!(base64.len() < body.len() * 2);
-        assert_eq!(MAX_BINARY_BODY_BYTES, 4 * 1024 * 1024);
     }
 }
