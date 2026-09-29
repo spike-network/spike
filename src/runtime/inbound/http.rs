@@ -2156,24 +2156,6 @@ fn relay_task_has_snell_reply_error(
     matches!(result, Ok(Err(error)) if crate::runtime::outbound::snell::is_reply_error(error))
 }
 
-#[cfg(test)]
-fn finish_relay_tasks(
-    client_to_remote: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
-    remote_to_client: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
-) -> Result<()> {
-    let client_closed = relay_task_ended_normally(&client_to_remote);
-    finish_relay_task("client->remote", client_to_remote, false)?;
-    finish_relay_task("remote->client", remote_to_client, client_closed).map(|_| ())
-}
-
-#[cfg(test)]
-fn relay_task_ended_normally(
-    result: &std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
-) -> bool {
-    matches!(result, Ok(Ok(())))
-        || matches!(result, Ok(Err(error)) if is_expected_relay_close(error))
-}
-
 fn finish_relay_task(
     direction: &'static str,
     result: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,

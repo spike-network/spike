@@ -1122,25 +1122,23 @@ async fn relay_buffer_grows_only_for_sustained_full_reads() {
 
 #[test]
 fn relay_accepts_snell_eof_after_client_closes() {
-    let client_to_remote = Ok(Ok(()));
     let remote_to_client = Ok(Err(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         crate::runtime::outbound::snell::ReplyError::Closed,
     )));
 
-    finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    finish_relay_task("remote->client", remote_to_client, true).unwrap();
 }
 
 #[test]
 fn relay_accepts_tls_close_without_close_notify() {
-    let client_to_remote = Ok(Ok(()));
     let remote_to_client = Ok(Err(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify: \
              https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
     )));
 
-    finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    finish_relay_task("remote->client", remote_to_client, true).unwrap();
     assert!(is_expected_relay_close(&std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify"
@@ -1153,12 +1151,11 @@ fn relay_accepts_tls_close_without_close_notify() {
 
 #[test]
 fn relay_accepts_snell_rejection_after_client_closes() {
-    let client_to_remote = Ok(Ok(()));
     let remote_to_client = Ok(Err(std::io::Error::other(
         crate::runtime::outbound::snell::ReplyError::Rejected,
     )));
 
-    finish_relay_tasks(client_to_remote, remote_to_client).unwrap();
+    finish_relay_task("remote->client", remote_to_client, true).unwrap();
 }
 
 #[test]
