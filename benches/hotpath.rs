@@ -77,6 +77,44 @@ fn router_domains(c: &mut Criterion) {
     group.finish();
 }
 
+fn router_glob(c: &mut Criterion) {
+    let mut group = c.benchmark_group("router_glob");
+    let cases = [
+        (
+            "process_hit",
+            "*Helper*",
+            "Example Browser Helper (Renderer)",
+            false,
+        ),
+        (
+            "process_miss",
+            "*Updater*",
+            "Example Browser Helper (Renderer)",
+            false,
+        ),
+        (
+            "user_agent_hit",
+            "ExampleApp/*",
+            "ExampleApp/7.12.3 (iPhone; iOS 18.0; Scale/3.00) Network/1.0",
+            false,
+        ),
+        (
+            "host_case_hit",
+            "*.EXAMPLE.com",
+            "api.cdn.example.com",
+            true,
+        ),
+    ];
+    for (name, pattern, text, ascii_case_insensitive) in cases {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                router::glob_match(black_box(pattern), black_box(text), ascii_case_insensitive)
+            })
+        });
+    }
+    group.finish();
+}
+
 fn router_gateway_rules(c: &mut Criterion) {
     let mut group = c.benchmark_group("router_gateway_rules");
     for rule_count in [1_000usize, 10_000, 100_000] {
@@ -264,6 +302,7 @@ criterion_group!(
     ss_udp,
     vmess_frames,
     router_domains,
+    router_glob,
     router_gateway_rules,
     router_address_compatibility,
     policy_lookup,

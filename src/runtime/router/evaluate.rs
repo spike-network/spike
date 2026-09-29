@@ -32,7 +32,11 @@ impl MatchState {
     }
 }
 
-fn glob_match_with_case(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
+pub(super) fn glob_match_with_case(
+    pattern: &str,
+    text: &str,
+    ascii_case_insensitive: bool,
+) -> bool {
     // Simple * and ? glob.
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();

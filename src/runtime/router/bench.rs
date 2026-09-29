@@ -2,6 +2,11 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use std::net::Ipv6Addr;
 
+/// Matches a `*`/`?` glob as process-name and user-agent rules do.
+pub fn glob_match(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
+    evaluate::glob_match_with_case(pattern, text, ascii_case_insensitive)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum GatewayMatchCase {
     DomainLateHit,
