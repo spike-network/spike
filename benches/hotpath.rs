@@ -187,6 +187,21 @@ fn tun_tcp_transfer(c: &mut Criterion) {
     group.finish();
 }
 
+fn tun_udp_reply(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tun_udp_reply");
+    // One MTU-sized reply, and one that needs fragmenting.
+    for size in [1400usize, 3000] {
+        let payload = vec![0xA5u8; size];
+        group.throughput(Throughput::Bytes(size as u64));
+        for (name, ipv6) in [("ipv4", false), ("ipv6", true)] {
+            group.bench_with_input(BenchmarkId::new(name, size), &payload, |b, p| {
+                b.iter(|| tun::encode_udp_reply(black_box(p), ipv6))
+            });
+        }
+    }
+    group.finish();
+}
+
 fn connection_log_lifecycle(c: &mut Criterion) {
     let mut group = c.benchmark_group("connection_log_lifecycle");
     const CONNECTIONS_PER_WORKER: usize = 64;
@@ -256,6 +271,7 @@ criterion_group!(
     connection_log_snapshot,
     tun_flow_transitions,
     tun_tcp_transfer,
+    tun_udp_reply,
     connection_log_lifecycle,
     dns_cache_eviction,
     event_log_snapshot

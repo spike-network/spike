@@ -2714,6 +2714,28 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
 pub mod bench {
     use super::*;
 
+    /// Encodes one UDP reply for `payload` and returns the bytes produced.
+    pub fn encode_udp_reply(payload: &[u8], ipv6: bool) -> usize {
+        let flow = if ipv6 {
+            TunUdpFlow {
+                source: "[fd00::2]:40000".parse().expect("benchmark source"),
+                destination: "[2001:db8::1]:443".parse().expect("benchmark destination"),
+            }
+        } else {
+            TunUdpFlow {
+                source: "192.0.2.10:40000".parse().expect("benchmark source"),
+                destination: "198.51.100.1:443".parse().expect("benchmark destination"),
+            }
+        };
+        let packets = if ipv6 {
+            encode_ipv6_udp_reply(flow, payload, 1500, 7)
+        } else {
+            encode_ipv4_udp_reply(flow, payload, 1500, 7)
+        }
+        .expect("encode benchmark UDP reply");
+        packets.iter().map(Vec::len).sum()
+    }
+
     pub struct TunTransitionFixture {
         shared: Arc<SharedStack>,
     }
