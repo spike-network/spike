@@ -429,17 +429,25 @@ impl TunPacketFraming {
         }
     }
 
-    pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
+    /// The link header the queue expects in front of `packet`, as a buffer
+    /// and the number of its leading bytes in use.
+    pub(crate) fn header(self, packet: &[u8]) -> std::io::Result<([u8; 4], usize)> {
         match self {
-            Self::RawIp => Ok(Cow::Borrowed(packet)),
+            Self::RawIp => Ok(([0; 4], 0)),
             #[cfg(any(target_os = "macos", test))]
-            Self::Utun => {
-                let mut frame = Vec::with_capacity(packet.len().saturating_add(4));
-                frame.extend_from_slice(&packet_family(packet)?.to_be_bytes());
-                frame.extend_from_slice(packet);
-                Ok(Cow::Owned(frame))
-            }
+            Self::Utun => Ok((packet_family(packet)?.to_be_bytes(), 4)),
         }
+    }
+
+    pub(crate) fn encode(self, packet: &[u8]) -> std::io::Result<Cow<'_, [u8]>> {
+        let (header, header_len) = self.header(packet)?;
+        if header_len == 0 {
+            return Ok(Cow::Borrowed(packet));
+        }
+        let mut frame = Vec::with_capacity(packet.len().saturating_add(header_len));
+        frame.extend_from_slice(&header[..header_len]);
+        frame.extend_from_slice(packet);
+        Ok(Cow::Owned(frame))
     }
 }
 

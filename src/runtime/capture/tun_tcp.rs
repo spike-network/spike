@@ -2720,6 +2720,341 @@ pub mod bench {
                 .len()
         }
     }
+
+    /// A client smoltcp stack wired to the TUN stack through the same frame
+    /// ingress and egress path the driver uses, so bulk transfers measure the
+    /// per-packet cost without a kernel device.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub struct TunTcpLoopback {
+        shared: Arc<SharedStack>,
+        semaphore: Arc<Semaphore>,
+        udp_tx: mpsc::Sender<TunUdpDatagram>,
+        _udp_rx: mpsc::Receiver<TunUdpDatagram>,
+        icmp_tx: mpsc::Sender<TunIcmpPacket>,
+        _icmp_rx: mpsc::Receiver<TunIcmpPacket>,
+        ipv4_fragments: Ipv4FragmentReassembler,
+        ipv6_fragments: Ipv6FragmentReassembler,
+        framing: TunPacketFraming,
+        read_buffer: Vec<u8>,
+        client: Interface,
+        client_device: ClientDevice,
+        client_sockets: SocketSet<'static>,
+        client_handle: SocketHandle,
+        client_started: Instant,
+        server: Option<TunAcceptedConnection>,
+        payload: Vec<u8>,
+        sink: Vec<u8>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use crate::runtime::capture::tun::TunPacketFraming;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::{cell::RefCell, rc::Rc};
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    type BufferPool = Rc<RefCell<Vec<Vec<u8>>>>;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn pooled(pool: &BufferPool, len: usize) -> Vec<u8> {
+        let mut buffer = pool.borrow_mut().pop().unwrap_or_default();
+        buffer.clear();
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    /// The harness side reuses its buffers so only the TUN stack allocates.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct ClientDevice {
+        mtu: usize,
+        rx: VecDeque<Vec<u8>>,
+        tx: VecDeque<Vec<u8>>,
+        pool: BufferPool,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct ClientRxToken {
+        packet: Vec<u8>,
+        pool: BufferPool,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl phy::RxToken for ClientRxToken {
+        fn consume<R, F>(self, operation: F) -> R
+        where
+            F: FnOnce(&[u8]) -> R,
+        {
+            let result = operation(&self.packet);
+            self.pool.borrow_mut().push(self.packet);
+            result
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct ClientTxToken<'a> {
+        queue: &'a mut VecDeque<Vec<u8>>,
+        pool: BufferPool,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl phy::TxToken for ClientTxToken<'_> {
+        fn consume<R, F>(self, length: usize, operation: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut packet = pooled(&self.pool, length);
+            let result = operation(&mut packet);
+            self.queue.push_back(packet);
+            result
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl phy::Device for ClientDevice {
+        type RxToken<'a> = ClientRxToken;
+        type TxToken<'a> = ClientTxToken<'a>;
+
+        fn receive(
+            &mut self,
+            _timestamp: SmolInstant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let packet = self.rx.pop_front()?;
+            Some((
+                ClientRxToken {
+                    packet,
+                    pool: Rc::clone(&self.pool),
+                },
+                ClientTxToken {
+                    queue: &mut self.tx,
+                    pool: Rc::clone(&self.pool),
+                },
+            ))
+        }
+
+        fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+            Some(ClientTxToken {
+                queue: &mut self.tx,
+                pool: Rc::clone(&self.pool),
+            })
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut capabilities = DeviceCapabilities::default();
+            capabilities.max_transmission_unit = self.mtu;
+            capabilities.medium = Medium::Ip;
+            capabilities
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl TunTcpLoopback {
+        pub fn new() -> Self {
+            let config = TunDeviceConfig::default();
+            let mtu = config.mtu as usize;
+            #[cfg(target_os = "macos")]
+            let framing = TunPacketFraming::Utun;
+            #[cfg(not(target_os = "macos"))]
+            let framing = TunPacketFraming::RawIp;
+            let shared = Arc::new(SharedStack::new(&config).expect("build TUN loopback stack"));
+            let (udp_tx, udp_rx) = mpsc::channel(1);
+            let (icmp_tx, icmp_rx) = mpsc::channel(1);
+
+            let mut client_device = ClientDevice {
+                mtu,
+                rx: VecDeque::new(),
+                tx: VecDeque::new(),
+                pool: Rc::default(),
+            };
+            let mut client = Interface::new(
+                InterfaceConfig::new(HardwareAddress::Ip),
+                &mut client_device,
+                SmolInstant::ZERO,
+            );
+            client.update_ip_addrs(|addresses| {
+                addresses
+                    .push(IpCidr::new(IpAddress::v4(192, 0, 2, 10), 24))
+                    .expect("client address fits");
+            });
+            client
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(192, 0, 2, 1))
+                .expect("client default route");
+            let buffer = || tcp::SocketBuffer::new(vec![0; 1024 * 1024]);
+            let mut socket = tcp::Socket::new(buffer(), buffer());
+            socket.set_nagle_enabled(false);
+            socket
+                .connect(
+                    client.context(),
+                    (IpAddress::v4(198, 18, 0, 2), 443),
+                    40_000,
+                )
+                .expect("client connect");
+            let mut client_sockets = SocketSet::new(Vec::new());
+            let client_handle = client_sockets.add(socket);
+
+            let mut fixture = Self {
+                shared,
+                semaphore: Arc::new(Semaphore::new(1)),
+                udp_tx,
+                _udp_rx: udp_rx,
+                icmp_tx,
+                _icmp_rx: icmp_rx,
+                ipv4_fragments: Ipv4FragmentReassembler::default(),
+                ipv6_fragments: Ipv6FragmentReassembler::default(),
+                framing,
+                read_buffer: vec![0; framing.read_buffer_len(mtu)],
+                client,
+                client_device,
+                client_sockets,
+                client_handle,
+                client_started: Instant::now(),
+                server: None,
+                payload: vec![0xA5; 64 * 1024],
+                sink: vec![0; 64 * 1024],
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fixture.server.is_none() {
+                assert!(Instant::now() < deadline, "TUN loopback handshake stalled");
+                fixture.pump();
+            }
+            fixture
+        }
+
+        /// Client to TUN stack: the upload direction.
+        pub fn upload(&mut self, bytes: usize) -> usize {
+            let (mut sent, mut received) = (0, 0);
+            let mut progress = Instant::now();
+            while received < bytes {
+                let socket = self
+                    .client_sockets
+                    .get_mut::<tcp::Socket<'_>>(self.client_handle);
+                if sent < bytes && socket.can_send() {
+                    let end = (bytes - sent).min(self.payload.len());
+                    sent += socket
+                        .send_slice(&self.payload[..end])
+                        .expect("client send");
+                }
+                self.pump();
+                let handle = self.server_handle();
+                let mut state = self.shared.lock().expect("lock TUN loopback stack");
+                let socket = state.sockets.get_mut::<tcp::Socket<'_>>(handle);
+                while socket.can_recv() {
+                    let read = socket.recv_slice(&mut self.sink).expect("server receive");
+                    if read == 0 {
+                        break;
+                    }
+                    received += read;
+                    progress = Instant::now();
+                }
+                drop(state);
+                assert!(
+                    progress.elapsed() < Duration::from_secs(2),
+                    "TUN loopback upload stalled"
+                );
+            }
+            received
+        }
+
+        /// TUN stack to client: the download direction.
+        pub fn download(&mut self, bytes: usize) -> usize {
+            let (mut sent, mut received) = (0, 0);
+            let mut progress = Instant::now();
+            while received < bytes {
+                if sent < bytes {
+                    let handle = self.server_handle();
+                    let mut state = self.shared.lock().expect("lock TUN loopback stack");
+                    let socket = state.sockets.get_mut::<tcp::Socket<'_>>(handle);
+                    if socket.can_send() {
+                        let end = (bytes - sent).min(self.payload.len());
+                        sent += socket
+                            .send_slice(&self.payload[..end])
+                            .expect("server send");
+                    }
+                }
+                self.pump();
+                let socket = self
+                    .client_sockets
+                    .get_mut::<tcp::Socket<'_>>(self.client_handle);
+                while socket.can_recv() {
+                    let read = socket.recv_slice(&mut self.sink).expect("client receive");
+                    if read == 0 {
+                        break;
+                    }
+                    received += read;
+                    progress = Instant::now();
+                }
+                assert!(
+                    progress.elapsed() < Duration::from_secs(2),
+                    "TUN loopback download stalled"
+                );
+            }
+            received
+        }
+
+        fn server_handle(&self) -> SocketHandle {
+            self.server.as_ref().expect("server accepted").stream.handle
+        }
+
+        fn client_now(&self) -> SmolInstant {
+            SmolInstant::from_millis(self.client_started.elapsed().as_millis() as i64)
+        }
+
+        fn pump(&mut self) {
+            let now = self.client_now();
+            self.client
+                .poll(now, &mut self.client_device, &mut self.client_sockets);
+            while let Some(packet) = self.client_device.tx.pop_front() {
+                // Model the kernel: the packet lands in the driver's reused read buffer.
+                let (header, header_len) = self.framing.header(&packet).expect("frame header");
+                let len = header_len + packet.len();
+                self.read_buffer[..header_len].copy_from_slice(&header[..header_len]);
+                self.read_buffer[header_len..len].copy_from_slice(&packet);
+                self.client_device.pool.borrow_mut().push(packet);
+                TunPacketIngress {
+                    shared: &self.shared,
+                    semaphore: &self.semaphore,
+                    udp_tx: &self.udp_tx,
+                    icmp_tx: &self.icmp_tx,
+                    ipv4_fragments: &mut self.ipv4_fragments,
+                    ipv6_fragments: &mut self.ipv6_fragments,
+                    accepting: true,
+                }
+                .enqueue_frame(self.framing, &self.read_buffer[..len])
+                .expect("TUN ingress");
+            }
+            let (accepted, _) = poll_stack(&self.shared).expect("poll TUN stack");
+            if let Some(connection) = accepted.into_iter().next() {
+                self.server = Some(connection);
+            }
+            loop {
+                let Some(packet) = self
+                    .shared
+                    .lock()
+                    .expect("lock TUN loopback stack")
+                    .device
+                    .tx
+                    .pop_front()
+                else {
+                    break;
+                };
+                let frame = self.framing.encode(&packet).expect("TUN egress frame");
+                // Model the kernel: it copies the written frame out.
+                let delivered = self.framing.decode(&frame).expect("TUN egress decode");
+                let mut buffer = pooled(&self.client_device.pool, delivered.len());
+                buffer.copy_from_slice(delivered);
+                self.client_device.rx.push_back(buffer);
+            }
+            let now = self.client_now();
+            self.client
+                .poll(now, &mut self.client_device, &mut self.client_sockets);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Default for TunTcpLoopback {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
 }
 
 struct TunPacketIngress<'a> {
@@ -2733,6 +3068,16 @@ struct TunPacketIngress<'a> {
 }
 
 impl TunPacketIngress<'_> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn enqueue_frame(
+        self,
+        framing: crate::runtime::capture::tun::TunPacketFraming,
+        frame: &[u8],
+    ) -> Result<()> {
+        let packet = framing.decode(frame).context("decode TUN packet frame")?;
+        self.enqueue(packet.to_vec())
+    }
+
     fn enqueue(self, packet: Vec<u8>) -> Result<()> {
         let Self {
             shared,
@@ -3081,9 +3426,6 @@ async fn run_tun_driver(
                 match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
                     Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
                     Ok(Ok(read)) => {
-                        let packet = framing
-                            .decode(&read_buffer[..read])
-                            .context("decode TUN packet frame")?;
                         TunPacketIngress {
                             shared: &shared,
                             semaphore: &semaphore,
@@ -3093,7 +3435,7 @@ async fn run_tun_driver(
                             ipv6_fragments: &mut ipv6_fragments,
                             accepting,
                         }
-                        .enqueue(packet.to_vec())?;
+                        .enqueue_frame(framing, &read_buffer[..read])?;
                         read_retry.reset();
                     }
                     Ok(Err(error)) => {

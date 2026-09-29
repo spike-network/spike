@@ -175,6 +175,18 @@ fn tun_flow_transitions(c: &mut Criterion) {
     group.finish();
 }
 
+fn tun_tcp_transfer(c: &mut Criterion) {
+    const BYTES: usize = 1024 * 1024;
+    let mut group = c.benchmark_group("tun_tcp_transfer");
+    group.throughput(Throughput::Bytes(BYTES as u64));
+    let mut fixture = tun::TunTcpLoopback::new();
+    group.bench_function("upload", |b| b.iter(|| black_box(fixture.upload(BYTES))));
+    group.bench_function("download", |b| {
+        b.iter(|| black_box(fixture.download(BYTES)))
+    });
+    group.finish();
+}
+
 fn connection_log_lifecycle(c: &mut Criterion) {
     let mut group = c.benchmark_group("connection_log_lifecycle");
     const CONNECTIONS_PER_WORKER: usize = 64;
@@ -243,6 +255,7 @@ criterion_group!(
     smart_priority,
     connection_log_snapshot,
     tun_flow_transitions,
+    tun_tcp_transfer,
     connection_log_lifecycle,
     dns_cache_eviction,
     event_log_snapshot
