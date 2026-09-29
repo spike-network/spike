@@ -336,6 +336,15 @@ jobs:
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
 
+      - name: Drop an incomplete cached Go toolchain
+        shell: bash
+        run: |
+          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
+          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
+            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
+            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
+          fi
+
       - name: Install Go toolchain for the relay reference
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
         with:
@@ -538,6 +547,15 @@ jobs:
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
 
+      - name: Drop an incomplete cached Go toolchain
+        shell: bash
+        run: |
+          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
+          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
+            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
+            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
+          fi
+
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
         with:
@@ -688,6 +706,15 @@ jobs:
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
+
+      - name: Drop an incomplete cached Go toolchain
+        shell: bash
+        run: |
+          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
+          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
+            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
+            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
+          fi
 
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
