@@ -5,7 +5,7 @@ mod interop;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,7 +51,7 @@ impl SpikeProcess {
 
     async fn start_profile(profile: PathBuf) -> Self {
         let http_port = reserve_tcp_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = Command::new(interop::spike_binary())
             .args([
                 "run",
                 "--file",
@@ -104,7 +104,7 @@ impl Drop for SpikeProcess {
 #[ignore = "requires Docker; run only in the dedicated ShadowTLS interop job"]
 async fn shadow_tls_v2_v3_auth_and_tcp_interoperate() {
     let network = DockerNetwork::start("shadow-tls", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadow-tls-origin",
@@ -212,7 +212,7 @@ async fn shadow_tls_v2_v3_auth_and_tcp_interoperate() {
 #[ignore = "requires Linux and Docker; run only through the opt-in endurance runner"]
 async fn shadow_tls_chain_endurance() {
     let network = DockerNetwork::start("shadow-tls-endurance", false).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = interop::manifest_dir();
     let origin = DockerService::start(
         DockerServiceSpec::new(
             "shadow-tls-endurance-origin",
