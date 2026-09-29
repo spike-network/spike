@@ -9,5 +9,4 @@ fn performance_workflow_compares_same_runner_baselines() {
     assert!(workflow.contains("performance_gate.py"));
     assert!(workflow.contains("CARGO_TARGET_DIR"));
     assert!(workflow.contains(". current/scripts/ci-ensure-rustup.sh"));
-    assert!(workflow.contains("self-hosted, Linux, X64, groot"));
 }

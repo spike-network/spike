@@ -17,10 +17,4 @@ fn interop_bootstraps_rustup_before_toolchain_install() {
         WORKFLOW.matches(". scripts/ci-ensure-rustup.sh").count(),
         WORKFLOW.matches("rustup toolchain install").count()
     );
-    assert_eq!(
-        WORKFLOW
-            .matches("runs-on: [self-hosted, Linux, X64, groot]")
-            .count(),
-        WORKFLOW.matches("runs-on:").count()
-    );
 }

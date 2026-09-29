@@ -1,21 +1,84 @@
-const CI: &str = include_str!("../.github/workflows/ci.yml");
-const INTEROP: &str = include_str!("../.github/workflows/interop.yml");
-const PERFORMANCE: &str = include_str!("../.github/workflows/performance.yml");
-const RELEASE: &str = include_str!("../.github/workflows/release.yml");
+use std::collections::BTreeSet;
 
-#[test]
-fn actions_use_the_current_rust_toolchain() {
-    for workflow in [CI, INTEROP, PERFORMANCE, RELEASE] {
-        assert!(workflow.contains("1.98.1"));
-        assert!(!workflow.contains("1.97.1"));
-    }
+const CI: &str = include_str!("../.github/workflows/ci.yml");
+const WORKFLOWS: [(&str, &str); 4] = [
+    ("ci", CI),
+    ("interop", include_str!("../.github/workflows/interop.yml")),
+    (
+        "performance",
+        include_str!("../.github/workflows/performance.yml"),
+    ),
+    ("release", include_str!("../.github/workflows/release.yml")),
+];
+const MANIFEST: &str = include_str!("../Cargo.toml");
+const UI_PACKAGE: &str = include_str!("../ui/package.json");
+
+fn version(value: &str) -> Vec<u32> {
+    value
+        .split('.')
+        .map(|part| {
+            part.parse()
+                .unwrap_or_else(|_| panic!("bad version {value}"))
+        })
+        .collect()
+}
+
+/// Values following `marker` on any line, ignoring shell variable references.
+fn values_after<'a>(workflow: &'a str, marker: &str) -> Vec<&'a str> {
+    workflow
+        .lines()
+        .filter_map(|line| line.split_once(marker))
+        .filter_map(|(_, rest)| rest.split_whitespace().next())
+        .filter(|value| !value.starts_with(['"', '$']))
+        .collect()
 }
 
 #[test]
-fn actions_pin_node_26() {
-    for workflow in [CI, INTEROP, PERFORMANCE, RELEASE] {
-        assert!(workflow.contains("node-version: 26"));
+fn workflows_share_one_rust_toolchain_that_satisfies_the_msrv() {
+    let mut toolchains = BTreeSet::new();
+    for (name, workflow) in WORKFLOWS {
+        let found: Vec<_> = [
+            "rustup toolchain install ",
+            "rustup default ",
+            "RUSTUP_TOOLCHAIN: ",
+        ]
+        .into_iter()
+        .flat_map(|marker| values_after(workflow, marker))
+        .collect();
+        assert!(!found.is_empty(), "{name} does not pin a Rust toolchain");
+        toolchains.extend(found);
     }
+    assert_eq!(toolchains.len(), 1, "workflows disagree: {toolchains:?}");
+
+    let msrv = MANIFEST
+        .lines()
+        .find_map(|line| line.strip_prefix("rust-version = \""))
+        .and_then(|value| value.strip_suffix('"'))
+        .expect("missing rust-version");
+    let toolchain = toolchains.first().unwrap();
+    assert!(
+        version(toolchain) >= version(msrv),
+        "CI toolchain {toolchain} is older than rust-version {msrv}"
+    );
+}
+
+#[test]
+fn workflows_share_one_node_major_that_satisfies_the_dashboard_engine() {
+    let majors: BTreeSet<_> = WORKFLOWS
+        .into_iter()
+        .flat_map(|(_, workflow)| values_after(workflow, "node-version: "))
+        .collect();
+    assert_eq!(majors.len(), 1, "workflows disagree: {majors:?}");
+
+    let engine = UI_PACKAGE
+        .split_once("\"node\": \">=")
+        .and_then(|(_, rest)| rest.split('.').next())
+        .expect("missing ui engines.node");
+    let major = majors.first().unwrap();
+    assert!(
+        version(major) >= version(engine),
+        "CI Node {major} is older than the dashboard engine {engine}"
+    );
 }
 
 #[test]

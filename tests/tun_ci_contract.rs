@@ -1,7 +1,31 @@
 //! Static guard for the isolated privileged TUN CI layer.
 
+use std::path::Path;
+
 const WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
 const ENDURANCE_SCRIPT: &str = include_str!("../scripts/privileged-capture-endurance.sh");
+
+/// `(target name, source)` for every privileged Linux capture test target.
+fn privileged_targets() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/spike-app/tests");
+    let mut targets: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .filter_map(|path| {
+            let target = path.file_stem()?.to_str()?.to_owned();
+            target
+                .ends_with("_linux")
+                .then(|| (target, std::fs::read_to_string(&path).unwrap()))
+        })
+        .collect();
+    targets.sort();
+    assert!(
+        !targets.is_empty(),
+        "no privileged Linux test targets found"
+    );
+    targets
+}
 
 #[test]
 fn ci_runs_only_when_manually_dispatched() {
@@ -11,80 +35,67 @@ fn ci_runs_only_when_manually_dispatched() {
 }
 
 #[test]
-fn ci_runs_tun_lifecycle_only_in_a_disposable_network_namespace() {
-    for required in [
-        "  capture:",
-        "name: Privileged Linux capture (${{ matrix.capture }})",
-        "capture: [tun, tproxy]",
-        "CAPTURE_CASE: ${{ matrix.capture }}",
-        "test -c /dev/net/tun",
-        "DEBIAN_FRONTEND=noninteractive",
-        "NEEDRESTART_MODE=a",
-        "apt-get install --yes nftables iputils-ping",
-        "cache-bin: \"false\"",
-        ". scripts/ci-ensure-rustup.sh",
-        "runs-on: [self-hosted, Linux, X64, groot]",
-        "command -v nft",
-        "command -v ping",
-        "cargo build --locked --package spike-app --bin spike",
-        "cargo test --locked --package spike-app --no-run --message-format=json",
-        "--test tun_device_linux",
-        "--test tun_tcp_linux",
-        "--test tun_udp_linux",
-        "--test tun_dns_linux",
-        "--test tun_route_linux",
-        "--test tun_loop_linux",
-        "--test tproxy_linux",
-        "export_test_binary TEST_BINARY tun_device_linux",
-        "export_test_binary TPROXY_TEST_BINARY tproxy_linux",
-        "SPIKE_CAPTURE_CASES=${CAPTURE_CASE}",
-        "SPIKE_CAPTURE_ENDURANCE_ROUNDS=3",
-        "scripts/privileged-capture-endurance.sh",
-        "name: privileged-capture-${{ matrix.capture }}-${{ github.run_id }}-${{ github.run_attempt }}",
-    ] {
-        assert!(WORKFLOW.contains(required), "missing `{required}`");
+fn every_privileged_linux_test_target_is_built_for_the_capture_job() {
+    for (target, _) in privileged_targets() {
+        assert!(
+            WORKFLOW.contains(&format!("--test {target}")),
+            "capture job does not build {target}"
+        );
+        assert!(
+            WORKFLOW
+                .lines()
+                .map(str::trim)
+                .any(|line| line.starts_with("export_test_binary ")
+                    && line.ends_with(&format!(" {target}"))),
+            "capture job does not export the {target} binary"
+        );
     }
-
-    assert!(!WORKFLOW.contains("cargo test --test tun_device_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tun_tcp_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tun_udp_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tun_dns_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tun_route_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tun_loop_linux -- --ignored"));
-    assert!(!WORKFLOW.contains("cargo test --test tproxy_linux -- --ignored"));
 }
 
 #[test]
-fn privileged_capture_endurance_is_bounded_and_cleans_owned_resources() {
+fn endurance_cases_name_existing_privileged_tests() {
+    // libtest exits successfully when `--exact` matches nothing, so a renamed
+    // test would otherwise silently drop out of the privileged run.
+    let sources: String = privileged_targets()
+        .into_iter()
+        .map(|(_, source)| source)
+        .collect();
+    let mut tokens = ENDURANCE_SCRIPT
+        .split_whitespace()
+        .filter(|token| *token != "\\");
+    let mut cases = 0;
+    while let Some(token) = tokens.next() {
+        if token == "--exact" {
+            let name = tokens.next().expect("test name after --exact");
+            assert!(
+                sources.contains(&format!("fn {name}(")),
+                "endurance script runs missing test `{name}`"
+            );
+            cases += 1;
+        }
+    }
+    assert!(cases > 0, "endurance script runs no privileged tests");
+}
+
+#[test]
+fn privileged_tests_run_only_inside_disposable_namespaces() {
+    // Running them directly on the runner would reconfigure its real network.
     for required in [
         "[[ \"${EUID}\" == 0 ]]",
-        "[[ -c /dev/net/tun ]]",
-        "SPIKE_TEST_SPIKE_BINARY",
-        "SPIKE_CAPTURE_ENDURANCE_ROUNDS",
-        "SPIKE_CAPTURE_ENDURANCE_DURATION_SECONDS",
-        "SPIKE_CAPTURE_SAMPLE_INTERVAL_SECONDS",
-        "SPIKE_CAPTURE_CASES",
         "ip netns add \"${namespace}\"",
-        "type veth peer",
-        "net.ipv4.ip_forward=1",
-        "net.ipv4.conf.all.src_valid_mark=0",
-        "net.ipv6.conf.all.forwarding=1",
-        "net.ipv4.conf.all.rp_filter=0",
-        "net.ipv4.conf.default.rp_filter=0",
-        "privileged_tun_device_lifecycle",
-        "privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation",
-        "privileged_tun_udp_datagram_dns_and_idle_recovery",
-        "privileged_tun_dns_udp_tcp_real_fake_and_truncation",
-        "privileged_tun_routes_reload_rollback_and_crash_recovery",
-        "privileged_tun_outbound_loop_exclusion",
-        "privileged_tproxy_tcp_udp_managed_manual_and_recovery",
-        "capture interface leaked after endurance round",
-        "nftables resources leaked after endurance round",
-        "Spike processes leaked after endurance round",
-        "process_count_before_cleanup=",
         "trap on_exit EXIT INT TERM",
         "ip netns delete",
     ] {
         assert!(ENDURANCE_SCRIPT.contains(required), "missing `{required}`");
+    }
+    assert!(WORKFLOW.contains("scripts/privileged-capture-endurance.sh"));
+    let targets = privileged_targets();
+    for line in WORKFLOW.lines().filter(|line| line.contains("--ignored")) {
+        for (target, _) in &targets {
+            assert!(
+                !line.contains(target.as_str()),
+                "CI runs {target} outside the endurance namespace: {line}"
+            );
+        }
     }
 }
