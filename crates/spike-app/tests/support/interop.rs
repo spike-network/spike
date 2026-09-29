@@ -730,7 +730,7 @@ pub struct DockerService {
 }
 
 impl DockerService {
-    pub fn start(spec: DockerServiceSpec) -> Result<Self> {
+    pub fn start(mut spec: DockerServiceSpec) -> Result<Self> {
         ensure!(
             !spec.name.trim().is_empty(),
             "interop service name is empty"
@@ -765,6 +765,7 @@ impl DockerService {
         );
         validate_digest_reference(&spec.image.reference)?;
         ensure_docker_image(&spec.image)?;
+        reserve_shared_udp_ports(&mut spec);
 
         let run_id = interop_run_id();
         let sequence = SERVICE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1264,6 +1265,35 @@ where
         .context("execute Docker CLI")
 }
 
+/// Docker fails to publish one UDP container port on several host addresses
+/// when it chooses the host ports itself, so choose them before it runs.
+fn reserve_shared_udp_ports(spec: &mut DockerServiceSpec) {
+    let published = spec
+        .ports
+        .iter()
+        .chain(spec.host_ports.iter().map(|(port, _, _)| port))
+        .copied()
+        .filter(|port| port.transport == Transport::Udp)
+        .collect::<Vec<_>>();
+    let shared = |port: &PublishedPort| published.iter().filter(|other| *other == port).count() > 1;
+    let (loopback, ports): (Vec<_>, Vec<_>) = spec.ports.iter().copied().partition(shared);
+    let mut host_ports = loopback
+        .into_iter()
+        .map(|port| (port, Ipv4Addr::LOCALHOST.to_string(), reserve_udp_port()))
+        .collect::<Vec<_>>();
+    for (port, address, host_port) in std::mem::take(&mut spec.host_ports) {
+        let host_port = if host_port == 0 && shared(&port) {
+            reserve_udp_port()
+        } else {
+            host_port
+        };
+        host_ports.push((port, address, host_port));
+    }
+    // Loopback mappings stay first so `host_port` keeps resolving them.
+    spec.ports = ports;
+    spec.host_ports = host_ports;
+}
+
 /// Docker picks ephemeral host ports without seeing sockets other host
 /// processes hold, so a publish can collide with one; another attempt gets a
 /// different port.
@@ -1355,6 +1385,43 @@ mod tests {
                 "nginx:1.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn udp_ports_published_on_several_addresses_get_explicit_host_ports() {
+        let image = ReferenceImage {
+            name: "reference".to_string(),
+            version: "1".to_string(),
+            platform: "linux/amd64".to_string(),
+            reference: String::new(),
+        };
+        let mut spec = DockerServiceSpec::new("shared", image)
+            .publish(PublishedPort::tcp(80))
+            .publish(PublishedPort::udp(53))
+            .publish(PublishedPort::udp(443))
+            .publish_host(PublishedPort::udp(443), "172.18.0.1", 0)
+            .publish_host(PublishedPort::udp(8443), "172.18.0.1", 0);
+        reserve_shared_udp_ports(&mut spec);
+
+        assert_eq!(spec.ports, [PublishedPort::tcp(80), PublishedPort::udp(53)]);
+        let [loopback, gateway, single] = spec.host_ports.as_slice() else {
+            panic!("unexpected host ports: {:?}", spec.host_ports);
+        };
+        assert_eq!(
+            (loopback.0, loopback.1.as_str()),
+            (PublishedPort::udp(443), "127.0.0.1")
+        );
+        assert_eq!(
+            (gateway.0, gateway.1.as_str()),
+            (PublishedPort::udp(443), "172.18.0.1")
+        );
+        assert_ne!(loopback.2, 0);
+        assert_ne!(gateway.2, 0);
+        assert_ne!(loopback.2, gateway.2);
+        assert_eq!(
+            single,
+            &(PublishedPort::udp(8443), "172.18.0.1".to_string(), 0)
         );
     }
 
