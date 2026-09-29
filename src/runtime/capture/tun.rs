@@ -459,7 +459,10 @@ impl TunPacketFraming {
 
     /// The link header the queue expects in front of `packet`, as a buffer
     /// and the number of its leading bytes in use.
-    pub(crate) fn header(self, packet: &[u8]) -> std::io::Result<([u8; 4], usize)> {
+    pub(crate) fn header(
+        self,
+        #[cfg_attr(not(any(target_os = "macos", test)), expect(unused_variables))] packet: &[u8],
+    ) -> std::io::Result<([u8; 4], usize)> {
         match self {
             Self::RawIp => Ok(([0; 4], 0)),
             #[cfg(any(target_os = "macos", test))]
