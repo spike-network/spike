@@ -26,6 +26,7 @@ hkdf = "0.13"
 md-5 = "0.11"
 rand = "0.10"
 rc4 = "0.2"
+ring = { version = "0.17", default-features = false }
 salsa20 = "0.11"
 sha1 = "0.11"
 spike-transport = { path = "../spike-transport" }

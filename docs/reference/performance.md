@@ -232,6 +232,42 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 放大了每段成本：上传由 469.0 µs 增至 517.3 µs（+10%），下载由 447.9 µs 增至 453.8 µs
 （+1%）；上传时两种实现每 MiB 收发的数据段和 ACK 数相同。
 
+## 协议 AEAD
+
+Shadowsocks 的 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2022-blake3-aes-128-gcm`
+和 `2022-blake3-aes-256-gcm`，以及 `2022-blake3-chacha20-poly1305` 的 TCP，由 ring 加解密。ring 的
+AES-GCM 与 ChaCha20-Poly1305 是汇编实现，吞吐不受 release 的 `opt-level="s"` 影响。ring 不提供
+AES-192-GCM 和 XChaCha20-Poly1305，因此 `aes-192-gcm`、`xchacha20-ietf-poly1305` 以及
+`2022-blake3-chacha20-poly1305` 的 UDP 仍使用 RustCrypto。TCP 每个方向和 2022 UDP 每个会话只展开
+一次密钥，AEAD-2017 UDP 每个数据报用 HKDF-SHA1 派生一次子密钥。单元测试以 RustCrypto 作为独立
+参照，在多个 nonce 计数器值上核对 ring 路径的密文和解密结果，并确认篡改后的密文被拒绝。
+
+`hotpath` 的 `ss_tcp` 每次迭代加密或解密 64 个帧，负载为 1,024 或 16,383 字节；无后缀的 ID 是
+AES-128-GCM，沿用原有名称以便门禁找到基线，`_chacha20` 后缀是 ChaCha20-Poly1305。`ss_udp` 每次
+迭代处理一个 1,400 字节数据报：`seal_2017`/`open_2017` 为 AEAD-2017 `aes-128-gcm`，包含每个
+数据报的子密钥派生；`seal_2022` 为 `2022-blake3-aes-128-gcm`。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1，以及 release 的 `opt-level="s"`、fat LTO、
+单 codegen unit，并保留行号表；改动前后的 `hotpath` 二进制交替各运行三轮，下表为吞吐（MiB/s）的
+三轮中位数：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `ss_tcp/encrypt/1024` | 894.8 | 4,185.9 | 4.68 |
+| `ss_tcp/decrypt/1024` | 893.5 | 4,395.2 | 4.92 |
+| `ss_tcp/encrypt/16383` | 1,080.9 | 7,686.2 | 7.11 |
+| `ss_tcp/decrypt/16383` | 956.2 | 6,762.7 | 7.07 |
+| `ss_tcp/encrypt_chacha20/1024` | 370.9 | 1,250.8 | 3.37 |
+| `ss_tcp/decrypt_chacha20/1024` | 374.9 | 1,111.6 | 2.96 |
+| `ss_tcp/encrypt_chacha20/16383` | 582.6 | 2,040.9 | 3.50 |
+| `ss_tcp/decrypt_chacha20/16383` | 576.4 | 1,959.6 | 3.40 |
+| `ss_udp/seal_2017` | 670.7 | 2,116.5 | 3.16 |
+| `ss_udp/open_2017` | 653.2 | 1,966.2 | 3.01 |
+| `ss_udp/seal_2022` | 961.2 | 5,205.4 | 5.42 |
+
+同一项三轮之间最多相差 17%（改动前的 `ss_udp/seal_2017`），远小于前后差距。两个二进制中未改动的
+`vmess` 组作为对照，中位数相差不超过 1%。
+
 ## 构建依赖边界
 
 默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用

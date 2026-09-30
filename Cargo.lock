@@ -4114,6 +4114,7 @@ dependencies = [
  "md-5",
  "rand",
  "rc4",
+ "ring",
  "salsa20",
  "sha1",
  "spike-transport",
