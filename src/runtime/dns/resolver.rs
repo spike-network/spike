@@ -702,6 +702,20 @@ impl DnsResolver {
         self.resolve_inner(host, /*allow_fake*/ false).await
     }
 
+    /// Resolve like [`Self::resolve`], also returning until when the answer
+    /// may be reused without asking again: the cached record's expiry, or the
+    /// client TTL for an IP literal. `None` when the answer has no lifetime
+    /// yet, as on the lookup that first fills the cache without a record TTL.
+    pub(crate) async fn resolve_with_expiry(&self, host: &str) -> (Vec<IpAddr>, Option<Instant>) {
+        let resolution = self.resolve_real_with_trace(host, false).await;
+        let expires_at = if resolution.source == "literal" {
+            Some(Instant::now() + DEFAULT_CLIENT_TTL)
+        } else {
+            resolution.expires_at
+        };
+        (resolution.ips, expires_at)
+    }
+
     /// Resolve a proxy transport endpoint without applying `[Host]` items.
     ///
     /// Surge excludes proxy-server hostnames from local host mappings to avoid

@@ -1897,7 +1897,7 @@ fn requested_udp_port_is_enforced() {
 }
 
 #[tokio::test]
-async fn configured_direct_resolution_has_no_second_level_positive_cache() {
+async fn configured_direct_positive_answers_are_reused_until_flush() {
     let mut config = crate::runtime::dns::DnsConfig {
         read_etc_hosts: false,
         ..Default::default()
@@ -1907,41 +1907,32 @@ async fn configured_direct_resolution_has_no_second_level_positive_cache() {
         .insert("cached.example".into(), vec!["127.0.0.1".parse().unwrap()]);
     let resolver = DnsResolver::new(config);
     let mut cache = DirectAddressCache::default();
+    let resolve = async |cache: &mut DirectAddressCache, host: &str, port: u16| {
+        cache
+            .resolve(Some(resolver.as_ref()), host, port, DialOptions::default())
+            .await
+            .unwrap()
+    };
 
-    let first = cache
-        .resolve(
-            Some(resolver.as_ref()),
-            "CACHED.EXAMPLE.",
-            53,
-            DialOptions::default(),
-        )
-        .await
-        .unwrap();
-    let repeated = cache
-        .resolve(
-            Some(resolver.as_ref()),
-            "cached.example",
-            53,
-            DialOptions::default(),
-        )
-        .await
-        .unwrap();
-    let other_port = cache
-        .resolve(
-            Some(resolver.as_ref()),
-            "cached.example",
-            5353,
-            DialOptions::default(),
-        )
-        .await
-        .unwrap();
+    let first = resolve(&mut cache, "CACHED.EXAMPLE.", 53).await;
+    let second = resolve(&mut cache, "cached.example", 53).await;
+    let repeated = resolve(&mut cache, "cached.example", 53).await;
+    let other_port = resolve(&mut cache, "cached.example", 5353).await;
 
     assert_eq!(&*first, &["127.0.0.1:53".parse().unwrap()]);
-    assert_eq!(first.as_ref(), repeated.as_ref());
-    assert_eq!(&*other_port, &["127.0.0.1:5353".parse().unwrap()]);
+    assert_eq!(first.as_ref(), second.as_ref());
     assert!(
-        cache.entries.is_empty(),
-        "configured resolver positives must only live in DnsResolver"
+        Arc::ptr_eq(&second, &repeated),
+        "an answer the resolver has cached is reused"
+    );
+    assert_eq!(&*other_port, &["127.0.0.1:5353".parse().unwrap()]);
+
+    resolver.flush().await.expect("DNS flush succeeds");
+    let after_flush = resolve(&mut cache, "cached.example", 53).await;
+    assert_eq!(after_flush.as_ref(), repeated.as_ref());
+    assert!(
+        !Arc::ptr_eq(&repeated, &after_flush),
+        "a flush makes the next datagram ask the resolver again"
     );
 }
 
@@ -2026,6 +2017,7 @@ fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
         Arc::clone(&addresses),
         started,
         None,
+        None,
     );
     assert!(matches!(
         cache.entries[&first_key.0],
@@ -2058,6 +2050,7 @@ fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
         Arc::clone(&addresses),
         started,
         None,
+        None,
     );
     assert_eq!(cache.entry_count, 2);
     assert!(matches!(
@@ -2071,6 +2064,7 @@ fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
         negative_key.1,
         Arc::from([]),
         started,
+        None,
         None,
     );
     assert!(
@@ -2101,6 +2095,7 @@ fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
             Arc::clone(&addresses),
             started + Duration::from_millis(index as u64),
             None,
+            None,
         );
     }
     assert_eq!(cache.entry_count, MAX_DIRECT_ADDRESS_CACHE_ENTRIES);
@@ -2114,6 +2109,34 @@ fn direct_address_cache_is_ttl_bounded_and_size_bounded() {
     cache.retain_fresh(started + DIRECT_ADDRESS_CACHE_POSITIVE_TTL + Duration::from_secs(1));
     assert!(cache.entries.is_empty());
     assert_eq!(cache.entry_count, 0);
+}
+
+#[test]
+fn configured_direct_positive_ends_with_resolver_lifetime() {
+    let mut cache = DirectAddressCache::default();
+    let started = Instant::now();
+    let expires_at = started + Duration::from_secs(5);
+    let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let token = Some(resolver.cache_token());
+    cache.insert(
+        Cow::Borrowed("short.example"),
+        53,
+        vec!["192.0.2.5:53".parse().unwrap()].into(),
+        started,
+        token,
+        Some(expires_at),
+    );
+
+    let before_expiry = expires_at - Duration::from_millis(1);
+    assert!(
+        cache
+            .get("short.example", 53, before_expiry, token)
+            .is_some()
+    );
+    assert!(cache.get("short.example", 53, expires_at, token).is_none());
 }
 
 #[tokio::test]
@@ -2164,7 +2187,7 @@ async fn flush_invalidates_configured_negative_address_cache() {
         .unwrap();
 
     assert_eq!(&*recovered, &["192.0.2.44:53".parse().unwrap()]);
-    assert!(cache.entries.is_empty());
+    assert_eq!(cache.entry_count, 1);
     dns_task.await.unwrap();
 }
 
@@ -2193,7 +2216,16 @@ async fn flush_replaces_configured_positive_without_ttl_extension() {
         .await
         .unwrap();
     assert_eq!(&*first, &["192.0.2.10:53".parse().unwrap()]);
-    assert!(cache.entries.is_empty());
+    let repeated = cache
+        .resolve(
+            Some(resolver.as_ref()),
+            "moving.example",
+            53,
+            DialOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &repeated));
 
     resolver.flush().await.expect("DNS flush succeeds");
     let second = cache
@@ -2206,7 +2238,7 @@ async fn flush_replaces_configured_positive_without_ttl_extension() {
         .await
         .unwrap();
     assert_eq!(&*second, &["192.0.2.20:53".parse().unwrap()]);
-    assert!(cache.entries.is_empty());
+    assert_eq!(cache.entry_count, 1);
     dns_task.await.unwrap();
 }
 

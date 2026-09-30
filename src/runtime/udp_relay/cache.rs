@@ -41,6 +41,8 @@ pub(super) struct CachedDirectAddresses {
     addresses: Arc<[SocketAddr]>,
     resolved_at: Instant,
     pub(super) resolver_token: Option<DnsCacheToken>,
+    /// End of the resolver's own lifetime for a configured positive answer.
+    expires_at: Option<Instant>,
 }
 
 impl CachedDirectAddresses {
@@ -51,6 +53,7 @@ impl CachedDirectAddresses {
             DIRECT_ADDRESS_CACHE_POSITIVE_TTL
         };
         now.saturating_duration_since(self.resolved_at) < ttl
+            && self.expires_at.is_none_or(|expires_at| now < expires_at)
     }
 }
 
@@ -212,9 +215,9 @@ impl DirectAddressCache {
             return Ok(addresses);
         }
 
-        let addresses = tokio::time::timeout(opts.timeout, async {
+        let (addresses, expires_at) = tokio::time::timeout(opts.timeout, async {
             if let Some(binding) = opts.interface.filter(|binding| binding.dns_follow()) {
-                Ok(crate::runtime::dns::resolve_system_on_interface(
+                let addresses = crate::runtime::dns::resolve_system_on_interface(
                     host,
                     opts.ipv6_enabled(),
                     binding,
@@ -222,17 +225,20 @@ impl DirectAddressCache {
                 .await?
                 .into_iter()
                 .map(|address| SocketAddr::new(address, port))
-                .collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+                Ok((addresses, None))
             } else if let Some(resolver) = resolver {
-                Ok(resolver
-                    .resolve(host)
-                    .await
+                let (addresses, expires_at) = resolver.resolve_with_expiry(host).await;
+                let addresses = addresses
                     .into_iter()
                     .filter(|address| opts.ip_version.allows(*address, opts.ipv6))
                     .map(|address| SocketAddr::new(address, port))
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                Ok((addresses, expires_at))
             } else {
-                crate::runtime::outbound::resolve_addresses(host, port, opts).await
+                crate::runtime::outbound::resolve_addresses(host, port, opts)
+                    .await
+                    .map(|addresses| (addresses, None))
             }
         })
         .await
@@ -244,18 +250,31 @@ impl DirectAddressCache {
             .take(MAX_DIRECT_ADDRESSES_PER_DESTINATION)
             .collect::<Vec<_>>()
             .into();
+        let now = Instant::now();
         if resolver_token.is_none() || addresses.is_empty() {
             self.insert(
                 normalized_host,
                 port,
                 Arc::clone(&addresses),
-                Instant::now(),
+                now,
                 resolver_token,
+                None,
+            );
+        } else if let Some(expires_at) = expires_at.filter(|expires_at| *expires_at > now) {
+            // A configured positive answer is reused only within the lifetime
+            // the resolver gives it, and only under the same cache token, so
+            // `/dns/flush` and reloads take effect on the next datagram.
+            self.insert(
+                normalized_host,
+                port,
+                Arc::clone(&addresses),
+                now,
+                resolver_token,
+                Some(expires_at),
             );
         } else {
-            // DnsResolver already owns the authoritative positive cache. A
-            // second 60-second layer here would survive `/dns/flush` and can
-            // extend a nearly-expired resolver entry past its own lifetime.
+            // Without a lifetime, as on a stale answer being refreshed, the
+            // next datagram asks the resolver again.
             self.remove(normalized_host.as_ref(), port);
         }
         Ok(addresses)
@@ -269,10 +288,7 @@ impl DirectAddressCache {
         resolver_token: Option<DnsCacheToken>,
     ) -> Option<Arc<[SocketAddr]>> {
         self.entries.get(host)?.get(port).and_then(|cached| {
-            let source_matches = cached.resolver_token == resolver_token;
-            let configured_entry_is_negative =
-                resolver_token.is_none() || cached.addresses.is_empty();
-            (source_matches && configured_entry_is_negative && cached.is_fresh(now))
+            (cached.resolver_token == resolver_token && cached.is_fresh(now))
                 .then(|| Arc::clone(&cached.addresses))
         })
     }
@@ -284,6 +300,7 @@ impl DirectAddressCache {
         addresses: Arc<[SocketAddr]>,
         now: Instant,
         resolver_token: Option<DnsCacheToken>,
+        expires_at: Option<Instant>,
     ) {
         if self.entry_count >= MAX_DIRECT_ADDRESS_CACHE_ENTRIES {
             self.retain_fresh(now);
@@ -300,6 +317,7 @@ impl DirectAddressCache {
             addresses,
             resolved_at: now,
             resolver_token,
+            expires_at,
         };
         if let Some(ports) = self.entries.get_mut(host.as_ref()) {
             if ports.insert(port, cached) {
