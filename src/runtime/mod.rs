@@ -61,6 +61,7 @@ pub mod bench {
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;
     pub use crate::runtime::policy::bench as policy;
+    pub use crate::runtime::process::bench as process_lookup;
     pub use crate::runtime::router::bench as router;
     pub use crate::runtime::stats::bench as connection_log;
 }

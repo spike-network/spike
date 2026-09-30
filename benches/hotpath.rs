@@ -4,7 +4,8 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
-    connection_log, dns_cache, endpoint_dns, event_log, policy, router, snell, ss, tun, vmess,
+    connection_log, dns_cache, endpoint_dns, event_log, policy, process_lookup, router, snell, ss,
+    tun, vmess,
 };
 use std::hint::black_box;
 
@@ -329,6 +330,21 @@ fn endpoint_dns(c: &mut Criterion) {
     group.finish();
 }
 
+fn process_lookup_burst(c: &mut Criterion) {
+    let mut group = c.benchmark_group("process_lookup");
+    for flows in [1usize, 16, 64, 256] {
+        let fixture = process_lookup::ProcessLookupFixture::new(flows);
+        // A lookup that gives up returns early, so print how many found an
+        // owner; the timing alone would reward failing fast.
+        let matched = fixture.resolve_burst();
+        eprintln!("process_lookup/tcp_burst/{flows}: {matched}/{flows} flows matched");
+        group.bench_function(BenchmarkId::new("tcp_burst", flows), |b| {
+            b.iter(|| black_box(fixture.resolve_burst()))
+        });
+    }
+    group.finish();
+}
+
 fn event_log_snapshot(c: &mut Criterion) {
     let mut group = c.benchmark_group("event_log_snapshot");
     for size in [256usize, 4096, 16_384] {
@@ -370,6 +386,7 @@ criterion_group!(
     connection_log_lifecycle,
     dns_cache_eviction,
     endpoint_dns,
+    process_lookup_burst,
     event_log_snapshot
 );
 criterion_main!(benches);

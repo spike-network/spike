@@ -901,6 +901,81 @@ fn macos_process_metadata(pid: u32) -> ProcessMetadata {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    /// Loopback TCP flows owned by this process, looked up all at once the
+    /// way a burst of new connections does.
+    pub struct ProcessLookupFixture {
+        runtime: tokio::runtime::Runtime,
+        resolver: ProcessMetadataResolver,
+        flows: Vec<(SocketAddr, SocketAddr)>,
+        _sockets: Vec<(TcpStream, TcpStream)>,
+    }
+
+    impl ProcessLookupFixture {
+        pub fn new(flows: usize) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind lookup listener");
+            let destination = listener.local_addr().expect("lookup listener address");
+            let sockets = (0..flows)
+                .map(|_| {
+                    let client = TcpStream::connect(destination).expect("connect lookup flow");
+                    let (server, _) = listener.accept().expect("accept lookup flow");
+                    (client, server)
+                })
+                .collect::<Vec<_>>();
+            let flows = sockets
+                .iter()
+                .map(|(client, _)| {
+                    let source = client.local_addr().expect("lookup flow address");
+                    (source, destination)
+                })
+                .collect();
+            Self {
+                runtime: tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build process lookup benchmark runtime"),
+                resolver: ProcessMetadataResolver::default(),
+                flows,
+                _sockets: sockets,
+            }
+        }
+
+        /// Start every lookup together; returns how many found this process.
+        pub fn resolve_burst(&self) -> usize {
+            self.runtime.block_on(async {
+                let lookups = self
+                    .flows
+                    .iter()
+                    .map(|&(source, destination)| {
+                        let resolver = self.resolver.clone();
+                        tokio::spawn(async move {
+                            resolver
+                                .resolve(
+                                    TransportProtocol::Tcp,
+                                    source,
+                                    destination,
+                                    GatewayClientScope::Local,
+                                )
+                                .await
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut matched = 0;
+                for lookup in lookups {
+                    let metadata = lookup.await.expect("process lookup task");
+                    matched += usize::from(metadata.pid == Some(std::process::id()));
+                }
+                matched
+            })
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
