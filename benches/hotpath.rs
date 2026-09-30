@@ -10,18 +10,32 @@ use std::hint::black_box;
 
 const FRAMES: usize = 64;
 
+/// AES-128-GCM keeps the original benchmark IDs, so the regression gate still
+/// finds its baselines; ChaCha20-Poly1305 gets IDs of its own.
+const AEADS: [(&str, &str); 2] = [("aes-128-gcm", ""), ("chacha20-ietf-poly1305", "_chacha20")];
+
 fn ss_tcp(c: &mut Criterion) {
     let mut group = c.benchmark_group("ss_tcp");
-    for size in [1024usize, 0x3FFF] {
-        let payload = vec![0xA5u8; size];
-        group.throughput(Throughput::Bytes((size * FRAMES) as u64));
-        group.bench_with_input(BenchmarkId::new("encrypt", size), &payload, |b, p| {
-            b.iter(|| ss::tcp_write_frames(black_box(p), FRAMES));
-        });
-        let ciphertext = ss::tcp_ciphertext(&payload, FRAMES);
-        group.bench_with_input(BenchmarkId::new("decrypt", size), &ciphertext, |b, ct| {
-            b.iter(|| ss::tcp_decrypt_frames(black_box(ct)));
-        });
+    for (method, suffix) in AEADS {
+        for size in [1024usize, 0x3FFF] {
+            let payload = vec![0xA5u8; size];
+            group.throughput(Throughput::Bytes((size * FRAMES) as u64));
+            group.bench_with_input(
+                BenchmarkId::new(format!("encrypt{suffix}"), size),
+                &payload,
+                |b, p| {
+                    b.iter(|| ss::tcp_write_frames(method, black_box(p), FRAMES));
+                },
+            );
+            let ciphertext = ss::tcp_ciphertext(method, &payload, FRAMES);
+            group.bench_with_input(
+                BenchmarkId::new(format!("decrypt{suffix}"), size),
+                &ciphertext,
+                |b, ct| {
+                    b.iter(|| ss::tcp_decrypt_frames(method, black_box(ct)));
+                },
+            );
+        }
     }
     group.finish();
 }
@@ -49,13 +63,15 @@ fn vmess_frames(c: &mut Criterion) {
     let payload = vec![0xA5u8; 16 * 1024 - 16];
     let mut group = c.benchmark_group("vmess");
     group.throughput(Throughput::Bytes((payload.len() * FRAMES) as u64));
-    group.bench_function("encode", |b| {
-        b.iter(|| vmess::encode_frames(black_box(&payload), FRAMES));
-    });
-    let wire = vmess::wire_frames(&payload, FRAMES);
-    group.bench_function("decode", |b| {
-        b.iter(|| vmess::decode_frames(black_box(wire.clone())));
-    });
+    for (security, suffix) in AEADS {
+        group.bench_function(format!("encode{suffix}"), |b| {
+            b.iter(|| vmess::encode_frames(security, black_box(&payload), FRAMES));
+        });
+        let wire = vmess::wire_frames(security, &payload, FRAMES);
+        group.bench_function(format!("decode{suffix}"), |b| {
+            b.iter(|| vmess::decode_frames(security, black_box(wire.clone())));
+        });
+    }
     group.finish();
 }
 

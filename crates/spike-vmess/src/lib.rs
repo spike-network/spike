@@ -2715,7 +2715,6 @@ mod tests {
 #[doc(hidden)]
 pub mod bench {
     use super::*;
-    use aes_gcm::aead::Aead;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -2758,14 +2757,15 @@ pub mod bench {
     const RESP_KEY: [u8; 16] = [0x33; 16];
     const RESP_IV: [u8; 16] = [0x44; 16];
 
-    fn bench_stream(inner_data: Vec<u8>, read_state: ReadState) -> VmessStream {
+    fn bench_stream(security: &str, inner_data: Vec<u8>, read_state: ReadState) -> VmessStream {
+        let security = VmessSecurity::parse(security);
         VmessStream {
             inner: AnyStream::new(SliceIo {
                 data: inner_data,
                 pos: 0,
             }),
-            write_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x11; 16]),
-            read_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &RESP_KEY),
+            write_aead: VmessAead::new(security, &[0x11; 16]),
+            read_aead: VmessAead::new(security, &RESP_KEY),
             req_iv: [0x22; 16],
             resp_key: RESP_KEY,
             resp_iv: RESP_IV,
@@ -2786,8 +2786,8 @@ pub mod bench {
         }
     }
 
-    pub fn encode_frames(payload: &[u8], repeat: usize) -> usize {
-        let mut stream = bench_stream(Vec::new(), ReadState::Eof);
+    pub fn encode_frames(security: &str, payload: &[u8], repeat: usize) -> usize {
+        let mut stream = bench_stream(security, Vec::new(), ReadState::Eof);
         let mut total = 0;
         for _ in 0..repeat {
             total += stream
@@ -2799,21 +2799,22 @@ pub mod bench {
         total
     }
 
-    pub fn wire_frames(payload: &[u8], repeat: usize) -> Vec<u8> {
-        let aead = Aes128Gcm::new_from_slice(&RESP_KEY).unwrap();
+    pub fn wire_frames(security: &str, payload: &[u8], repeat: usize) -> Vec<u8> {
+        let aead = VmessAead::new(VmessSecurity::parse(security), &RESP_KEY);
         let mut wire = Vec::new();
         for count in 0..=repeat {
             let body: &[u8] = if count < repeat { payload } else { &[] };
             let nonce = VmessStream::aead_nonce(count as u16, &RESP_IV);
-            let ct = aead.encrypt((&nonce).into(), body).unwrap();
+            let ct = aead.encrypt(&nonce, body).unwrap();
             wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
             wire.extend_from_slice(&ct);
         }
         wire
     }
 
-    pub fn decode_frames(wire: Vec<u8>) -> usize {
+    pub fn decode_frames(security: &str, wire: Vec<u8>) -> usize {
         let mut stream = bench_stream(
+            security,
             wire,
             ReadState::ChunkLen {
                 buf: [0u8; 2],

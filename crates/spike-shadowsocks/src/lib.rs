@@ -2982,16 +2982,16 @@ pub mod bench {
         }
     }
 
-    fn bench_cipher() -> AeadCipher {
-        let method = SsMethod::Aes128Gcm;
+    fn bench_cipher(method: &str) -> AeadCipher {
+        let method = SsMethod::parse(method).unwrap();
         let master = evp_bytes_to_key(b"mock-pass", method.key_len());
         let salt = vec![7u8; method.salt_len()];
         let subkey = hkdf_sha1_ss(&master, &salt, method.key_len()).unwrap();
         AeadCipher::new(method, &subkey).unwrap()
     }
 
-    pub fn tcp_ciphertext(payload: &[u8], repeat: usize) -> Vec<u8> {
-        let mut enc = bench_cipher();
+    pub fn tcp_ciphertext(method: &str, payload: &[u8], repeat: usize) -> Vec<u8> {
+        let mut enc = bench_cipher(method);
         let mut out = Vec::new();
         for _ in 0..repeat {
             out.extend_from_slice(&encrypt_chunk(&mut enc, payload, MAX_PAYLOAD).unwrap());
@@ -3001,11 +3001,11 @@ pub mod bench {
 
     /// Drives the real stream write path (`poll_write` over a null sink),
     /// covering the in-buffer framing that production actually uses.
-    pub fn tcp_write_frames(payload: &[u8], repeat: usize) -> usize {
+    pub fn tcp_write_frames(method: &str, payload: &[u8], repeat: usize) -> usize {
         let mut stream = SsStream {
             stream: AnyStream::new(NullIo),
-            enc: bench_cipher(),
-            dec: SsDecryptor::Ready(Box::new(bench_cipher())),
+            enc: bench_cipher(method),
+            dec: SsDecryptor::Ready(Box::new(bench_cipher(method))),
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
@@ -3032,11 +3032,11 @@ pub mod bench {
         total
     }
 
-    pub fn tcp_decrypt_frames(ciphertext: &[u8]) -> usize {
+    pub fn tcp_decrypt_frames(method: &str, ciphertext: &[u8]) -> usize {
         let mut stream = SsStream {
             stream: AnyStream::new(NullIo),
-            enc: bench_cipher(),
-            dec: SsDecryptor::Ready(Box::new(bench_cipher())),
+            enc: bench_cipher(method),
+            dec: SsDecryptor::Ready(Box::new(bench_cipher(method))),
             max_payload: MAX_PAYLOAD,
             rx_raw: BytesMut::new(),
             pending_payload_len: None,
