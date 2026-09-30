@@ -284,10 +284,27 @@ fn tun_udp_reply(c: &mut Criterion) {
 }
 
 fn connection_log_lifecycle(c: &mut Criterion) {
-    let mut group = c.benchmark_group("connection_log_lifecycle");
+    connection_log_churn(
+        c,
+        "connection_log_lifecycle",
+        connection_log::ConnectionLifecycleFixture::new,
+    );
+    connection_log_churn(
+        c,
+        "connection_log_recorded",
+        connection_log::ConnectionLifecycleFixture::recorded,
+    );
+}
+
+fn connection_log_churn(
+    c: &mut Criterion,
+    name: &str,
+    fixture: fn(usize) -> connection_log::ConnectionLifecycleFixture,
+) {
+    let mut group = c.benchmark_group(name);
     const CONNECTIONS_PER_WORKER: usize = 64;
     for workers in [1usize, 8] {
-        let fixture = connection_log::ConnectionLifecycleFixture::new(workers);
+        let fixture = fixture(workers);
         group.throughput(Throughput::Elements(
             (workers * CONNECTIONS_PER_WORKER) as u64,
         ));

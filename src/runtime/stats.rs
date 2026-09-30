@@ -1734,18 +1734,35 @@ pub mod bench {
     pub struct ConnectionLifecycleFixture {
         runtime: tokio::runtime::Runtime,
         log: Arc<ConnectionLog>,
+        recorded: bool,
+        _subscriber: Option<tokio::sync::broadcast::Receiver<crate::runtime::ControlEvent>>,
     }
 
     impl ConnectionLifecycleFixture {
         pub fn new(worker_threads: usize) -> Self {
+            Self::build(worker_threads, false)
+        }
+
+        /// Journals events with one subscriber attached, as the embedded
+        /// runtime does, and records the metadata and route of a transparent
+        /// proxied connection.
+        pub fn recorded(worker_threads: usize) -> Self {
+            Self::build(worker_threads, true)
+        }
+
+        fn build(worker_threads: usize, recorded: bool) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(worker_threads)
                 .enable_all()
                 .build()
                 .expect("build connection lifecycle benchmark runtime");
+            let events = recorded.then(|| RuntimeEventLog::new(2_000));
+            let subscriber = events.as_ref().map(|events| events.subscribe());
             Self {
                 runtime,
-                log: ConnectionLog::new_inner(200, None, RuntimeMetrics::new()),
+                log: ConnectionLog::new_inner(200, events, RuntimeMetrics::new()),
+                recorded,
+                _subscriber: subscriber,
             }
         }
 
@@ -1756,6 +1773,7 @@ pub mod bench {
                 for worker in 0..workers {
                     let barrier = Arc::clone(&barrier);
                     let log = Arc::clone(&self.log);
+                    let recorded = self.recorded;
                     tasks.spawn(async move {
                         barrier.wait().await;
                         let mut checksum = 0_u64;
@@ -1769,6 +1787,9 @@ pub mod bench {
                                     "benchmark",
                                 )
                                 .await;
+                            if recorded {
+                                record_transparent_metadata(&log, tracked.id()).await;
+                            }
                             checksum = checksum.saturating_add(tracked.id());
                             log.finish(tracked.id(), true, None).await;
                         }
@@ -1782,6 +1803,58 @@ pub mod bench {
                 checksum
             })
         }
+    }
+
+    /// The records the transparent TCP path adds between start and finish.
+    async fn record_transparent_metadata(log: &ConnectionLog, id: u64) {
+        log.set_process_metadata(
+            id,
+            Some(crate::runtime::ControlProcessMetadata {
+                pid: Some(4242),
+                uid: Some(501),
+                name: Some("benchmark-app".into()),
+                path: Some("/usr/local/bin/benchmark-app".into()),
+                cgroup: None,
+                container: None,
+                lookup: "matched".into(),
+            }),
+        )
+        .await;
+        log.set_client_metadata(
+            id,
+            Some(crate::runtime::ControlClientMetadata {
+                mac_address: None,
+                device_name: None,
+                lookup: "local".into(),
+            }),
+        )
+        .await;
+        log.record_decision_trace(
+            id,
+            crate::runtime::ControlConnectionDecisionTrace {
+                rule: "DOMAIN-SUFFIX,example.test".into(),
+                rule_policy: "Proxy".into(),
+                pre_matching: false,
+                dns: crate::runtime::ControlConnectionDnsDecision {
+                    mode: "deferred".into(),
+                    addresses: Vec::new(),
+                },
+                route: crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+                    vec!["Proxy".into()],
+                    None,
+                ),
+            },
+        )
+        .await;
+        log.record_resolved_route(
+            id,
+            ResolvedRouteIdentity {
+                policy_chain: vec!["Proxy".into(), "node-a".into()],
+                node: "node-a".into(),
+            },
+            "Proxy -> node-a".into(),
+        )
+        .await;
     }
 }
 
