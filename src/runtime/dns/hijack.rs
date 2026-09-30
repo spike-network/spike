@@ -994,6 +994,41 @@ pub(crate) async fn resolve_system_on_interface(
             .system_addresses_on_interface(name, want_v6, binding)
             .await;
     }
+    query_system_servers_on_interface(name, want_v6, binding)
+        .await
+        .map(|answer| answer.ips)
+}
+
+/// Interface-bound proxy endpoint answers, keyed by the interface.
+static INTERFACE_ENDPOINTS: LazyLock<EndpointCache> = LazyLock::new(EndpointCache::default);
+
+/// Like [`resolve_system_on_interface`] for a connector dial: an answer is
+/// reused by later dials on the same interface until its TTL expires.
+pub(crate) async fn endpoint_addresses_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+) -> Result<Vec<IpAddr>> {
+    if let Some(context) = active_capture_dns() {
+        return context
+            .endpoint_addresses(name, want_v6, Some(binding))
+            .await;
+    }
+    let query = query_system_servers_on_interface(name, want_v6, binding);
+    INTERFACE_ENDPOINTS
+        .resolve(Some(binding), name, want_v6, query)
+        .await
+}
+
+pub(super) fn clear_interface_endpoints() {
+    INTERFACE_ENDPOINTS.clear();
+}
+
+async fn query_system_servers_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+) -> Result<AddressAnswer> {
     let servers = system_dns_servers()?;
     let (answer, _) = race_first_nonempty(
         servers
@@ -1001,7 +1036,7 @@ pub(crate) async fn resolve_system_on_interface(
             .map(|server| query_udp_on_interface(server, name, want_v6, binding)),
     )
     .await;
-    answer.map(|answer| answer.ips).with_context(|| {
+    answer.with_context(|| {
         format!(
             "DNS lookup for {name} on interface `{}` failed",
             binding.name()
@@ -1615,4 +1650,6 @@ pub(crate) fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
         off = next;
     }
 }
+use super::endpoint_cache::EndpointCache;
 use super::*;
+use std::sync::LazyLock;

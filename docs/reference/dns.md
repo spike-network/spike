@@ -51,6 +51,22 @@ Spike supports the following DNS configuration beyond plain UDP:
 
 Data-plane dial **always** uses real IPs (`resolve` / `resolve_one`).
 
+## Proxy endpoint resolution
+
+只携带 `DialOptions` 的 connector 在每次拨号时解析代理服务器域名（`outbound::resolve_addresses`）。字面 IP 与 `/etc/hosts`（启用时）之后按以下路径解析：
+
+| 场景 | 解析路径 | 答案复用 |
+|---|---|---|
+| 本进程承载 helper TUN | 向冻结的系统 resolver 快照发 wire 查询；dns-follow 出口使用该接口的 scoped 视图 | 按上游 TTL |
+| 无 capture，出口绑定 dns-follow 接口 | 向 `/etc/resolv.conf` 的 nameserver 发查询，socket 绑定到该接口 | 按上游 TTL |
+| 其他 | 系统 `lookup_host` | 进程内不缓存，由 OS resolver 负责 |
+
+- 复用 key 为 dns-follow 接口绑定、小写域名和是否请求 IPv6：一条链路的答案不会给绑定到另一条链路的拨号使用，仅 IPv4 的答案也不会满足双栈请求。末尾带点的绝对名与相对名分开保存，因为 search domain 只作用于后者。
+- TTL 从查询开始前计时，与 [Decision 005](../decisions/005-dns-response-lifetime.md) 的扣减规则一致。没有 TTL、TTL 为 0、查询期间已过期的答案、空答案和失败都不保存，下一次拨号重新查询。
+- helper TUN 的答案随 capture context 保存（跨 reload 仍是同一冻结快照）；无 capture 的接口绑定答案为进程级。两处各最多 1024 项，满时先淘汰已过期项，再淘汰最早过期的一项。
+- `POST /spike/dns/flush`、网络变化和系统唤醒都会清空这些答案；清空前已发出的查询不会回填。
+- 不做 single-flight：同时未命中的拨号各自查询，与此前每次拨号都查询的行为一致。
+
 ## Hijack + fake-IP
 
 - `spawn_hijack_servers` binds UDP listeners from config.  

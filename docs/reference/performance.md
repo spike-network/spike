@@ -112,6 +112,27 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
   'dns_cache_eviction|event_log_snapshot'
 ```
 
+## 代理端点解析
+
+`endpoint_dns/capture_hostname` 测量 helper TUN 下 connector 每次拨号解析代理服务器域名的开销。fixture
+注册一个冻结的系统 resolver 快照，其唯一上游是回环地址上的 UDP 服务器，对每个查询回答一条 TTL 为 300 秒
+的 A 记录。改动前每次拨号都完成一次 UDP 往返；改动后在 TTL 内复用答案，因此改动后测到的是命中路径。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的 `hotpath` 二进制
+交替各运行三轮，下表为单次解析耗时的三轮中位数：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `endpoint_dns/capture_hostname` | 144.8 µs | 202.4 ns | 716 |
+
+同一项三轮之间最多相差 10%（改动前）。回环往返不含真实网络 RTT；真实上游下，每次命中省下一次完整 DNS
+往返。首次拨号和 TTL 到期后的拨号仍需查询。只有 macOS 为该 group 提供 fixture，其他平台上它为空，因此
+门禁把它列为非必需 group。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- '^endpoint_dns/'
+```
+
 ## Connection snapshot contention
 
 `connection_contention` 是独立的并发测量 target。它在 1 万和 5 万条活跃连接下，

@@ -261,7 +261,9 @@ an abrupt process kill can lose unflushed updates. Independent runtime instances
 do not share their address space or lease state.
 
 `POST /spike/dns/flush` removes real DNS cache entries and Fake-IP domain mappings.
-It does **not** immediately make flushed Fake-IP addresses available for reuse:
+Proxy endpoint answers reused by connector dials are discarded as well but are
+not counted in the response.
+The flush does **not** immediately make flushed Fake-IP addresses available for reuse:
 anonymous reservations retain them until their previous lease expiration. These
 reservations are written synchronously before the mappings are removed, survive
 an immediate restart, and count toward the same 65,536-entry pool limit. Pool

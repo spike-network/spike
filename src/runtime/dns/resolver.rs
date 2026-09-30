@@ -1018,6 +1018,7 @@ impl DnsResolver {
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
+        self.clear_endpoint_answers();
         let fake_ip_entries_removed = {
             let mut pool = self.fake.write().await;
             let now = Instant::now();
@@ -1046,6 +1047,7 @@ impl DnsResolver {
             self.cache_epoch.fetch_add(1, Ordering::Release);
             removed
         };
+        self.clear_endpoint_answers();
         self.refreshing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

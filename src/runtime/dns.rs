@@ -17,6 +17,7 @@ mod answer;
 mod cache;
 mod capture;
 mod config;
+mod endpoint_cache;
 mod hijack;
 mod resolver;
 mod system_snapshot;

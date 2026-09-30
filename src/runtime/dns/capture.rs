@@ -3,6 +3,7 @@
 //! System resolver configuration is immutable for this runtime generation.
 //! Every unicast socket, including UDP-to-TCP fallback, has an explicit outlet.
 
+use super::endpoint_cache::EndpointCache;
 use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream, search_names};
 use super::*;
 use crate::runtime::outbound::InterfaceBinding;
@@ -14,6 +15,8 @@ pub(crate) struct CaptureDnsContext {
     system: Arc<SystemDnsSnapshot>,
     physical: InterfaceBinding,
     scoped: bool,
+    /// Shared by every scoped view; the key carries the interface scope.
+    endpoints: Arc<EndpointCache>,
 }
 
 impl CaptureDnsContext {
@@ -57,6 +60,7 @@ impl CaptureDnsContext {
                     system: Arc::new(system),
                     physical,
                     scoped: false,
+                    endpoints: Arc::default(),
                 })
             })
             .await;
@@ -80,6 +84,7 @@ impl CaptureDnsContext {
             system: Arc::new(SystemDnsSnapshot::parse(text).unwrap()),
             physical: InterfaceBinding::new("en0", false, false).unwrap(),
             scoped: false,
+            endpoints: Arc::default(),
         }
     }
 
@@ -95,20 +100,43 @@ impl CaptureDnsContext {
         }
     }
 
+    fn scoped(&self, binding: InterfaceBinding) -> Self {
+        Self {
+            system: Arc::clone(&self.system),
+            physical: binding,
+            scoped: true,
+            endpoints: Arc::clone(&self.endpoints),
+        }
+    }
+
     pub(crate) async fn system_addresses_on_interface(
         &self,
         name: &str,
         ipv6: bool,
         binding: InterfaceBinding,
     ) -> Result<Vec<IpAddr>> {
-        let view = Self {
-            system: Arc::clone(&self.system),
-            physical: binding,
-            scoped: true,
-        };
-        view.system_addresses(name, ipv6)
+        self.scoped(binding)
+            .system_addresses(name, ipv6)
             .await
             .map(|answer| answer.ips)
+    }
+
+    /// Resolve a proxy endpoint for a connector dial, reusing an earlier
+    /// answer until its TTL expires. `scope` selects a dns-follow interface's
+    /// view in place of the physical default.
+    pub(crate) async fn endpoint_addresses(
+        &self,
+        name: &str,
+        ipv6: bool,
+        scope: Option<InterfaceBinding>,
+    ) -> Result<Vec<IpAddr>> {
+        let query = async {
+            match scope {
+                Some(binding) => self.scoped(binding).system_addresses(name, ipv6).await,
+                None => self.system_addresses(name, ipv6).await,
+            }
+        };
+        self.endpoints.resolve(scope, name, ipv6, query).await
     }
 
     fn outlet(&self, endpoint: &ResolverEndpoint) -> Result<(SocketAddr, InterfaceBinding)> {
@@ -346,6 +374,15 @@ fn interface_index(name: &str) -> Result<u32> {
 }
 
 impl DnsResolver {
+    /// Endpoint answers kept outside the shared cache follow its flushes and
+    /// network changes.
+    pub(super) fn clear_endpoint_answers(&self) {
+        if let Some(context) = &self.cfg.capture_dns {
+            context.endpoints.clear();
+        }
+        clear_interface_endpoints();
+    }
+
     /// A deferred configured lookup must keep the original scoped DNS view
     /// instead of consulting /etc/resolv.conf after helper activation.
     pub(crate) async fn resolve_system_bound(
@@ -545,7 +582,8 @@ pub mod bench {
                 let mut query = [0_u8; 512];
                 while let Ok((length, peer)) = server.recv_from(&mut query).await {
                     if length >= 12 {
-                        let _ = server.send_to(&answer(&query[..length]), peer).await;
+                        let response = a_record_answer(&query[..length], 300);
+                        let _ = server.send_to(&response, peer).await;
                     }
                 }
             });
@@ -562,6 +600,7 @@ pub mod bench {
                 physical: InterfaceBinding::new(loopback, false, false)
                     .expect("benchmark loopback binding"),
                 scoped: false,
+                endpoints: Arc::default(),
             };
             let registration = CaptureDnsRegistration::register(Arc::new(context))
                 .expect("register benchmark DNS view");
@@ -588,18 +627,19 @@ pub mod bench {
             })
         }
     }
+}
 
-    /// Echo the question with one 300-second A record for 192.0.2.10.
-    fn answer(query: &[u8]) -> Vec<u8> {
-        let mut response = query.to_vec();
-        response[2] = 0x81;
-        response[3] = 0x80;
-        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
-        response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
-        response.extend_from_slice(&300_u32.to_be_bytes());
-        response.extend_from_slice(&[0x00, 0x04, 192, 0, 2, 10]);
-        response
-    }
+/// Echo the question with one A record for 192.0.2.10 lasting `ttl` seconds.
+#[cfg(any(all(test, target_os = "macos"), feature = "bench-internals"))]
+fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2] = 0x81;
+    response[3] = 0x80;
+    response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+    response.extend_from_slice(&ttl.to_be_bytes());
+    response.extend_from_slice(&[0x00, 0x04, 192, 0, 2, 10]);
+    response
 }
 
 #[cfg(test)]
@@ -614,6 +654,7 @@ mod tests {
             system: Arc::new(original),
             physical: InterfaceBinding::new("en0", false, false).unwrap(),
             scoped: false,
+            endpoints: Arc::default(),
         };
         let shared = Arc::new(context);
         let reload = Arc::clone(&shared);
@@ -687,6 +728,7 @@ mod tests {
             ),
             physical: InterfaceBinding::new("unused0", false, false).unwrap(),
             scoped: false,
+            endpoints: Arc::default(),
         };
         let query = build_query("example.test", 1).unwrap();
         let error = context
@@ -726,6 +768,7 @@ mod tests {
             ),
             physical: InterfaceBinding::new("lo0", false, false).unwrap(),
             scoped: false,
+            endpoints: Arc::default(),
         };
         let query = build_query("tcp-retry.test", 16).unwrap();
         let response = context
@@ -734,5 +777,74 @@ mod tests {
             .unwrap();
         assert_eq!(response[2] & 2, 0);
         server.await.unwrap();
+    }
+
+    /// Resolve `name` as a connector dial and return the upstream query count.
+    #[cfg(target_os = "macos")]
+    async fn dial_queries(
+        context: &CaptureDnsContext,
+        name: &str,
+        scope: Option<InterfaceBinding>,
+        queries: &std::sync::atomic::AtomicUsize,
+    ) -> usize {
+        let addresses = context.endpoint_addresses(name, false, scope).await;
+        assert_eq!(addresses.unwrap(), [IpAddr::from([192, 0, 2, 10])]);
+        queries.load(Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn endpoint_answers_are_reused_until_expiry_flush_or_network_change() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = Arc::clone(&queries);
+        tokio::spawn(async move {
+            let mut query = [0_u8; 512];
+            while let Ok((length, peer)) = server.recv_from(&mut query).await {
+                served.fetch_add(1, Ordering::SeqCst);
+                // Names under `zero.` are answered with TTL 0.
+                let ttl = if query[12..length].starts_with(b"\x04zero") {
+                    0
+                } else {
+                    300
+                };
+                let response = a_record_answer(&query[..length], ttl);
+                let _ = server.send_to(&response, peer).await;
+            }
+        });
+        let snapshot = format!("resolver #1\n nameserver[0] : 127.0.0.1\n port : {port}\n");
+        let context = Arc::new(CaptureDnsContext {
+            system: Arc::new(SystemDnsSnapshot::parse(&snapshot).unwrap()),
+            physical: InterfaceBinding::new("lo0", false, false).unwrap(),
+            scoped: false,
+            endpoints: Arc::default(),
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            capture_dns: Some(Arc::clone(&context)),
+            ..Default::default()
+        });
+        let follow = Some(InterfaceBinding::new("lo0", false, true).unwrap());
+        let name = "proxy.example.test";
+
+        assert_eq!(dial_queries(&context, name, None, &queries).await, 1);
+        assert_eq!(
+            dial_queries(&context, "Proxy.Example.Test", None, &queries).await,
+            1
+        );
+        // A dns-follow dial uses that interface's view and keeps its own answer.
+        assert_eq!(dial_queries(&context, name, follow, &queries).await, 2);
+        assert_eq!(dial_queries(&context, name, follow, &queries).await, 2);
+        for expected in [3, 4] {
+            let zero = dial_queries(&context, "zero.example.test", None, &queries).await;
+            assert_eq!(zero, expected);
+        }
+
+        resolver.flush().await.unwrap();
+        assert_eq!(dial_queries(&context, name, None, &queries).await, 5);
+        assert_eq!(dial_queries(&context, name, follow, &queries).await, 6);
+        resolver.invalidate_network_state().await;
+        assert_eq!(dial_queries(&context, name, None, &queries).await, 7);
+        assert_eq!(dial_queries(&context, name, None, &queries).await, 7);
     }
 }

@@ -386,21 +386,16 @@ pub(crate) async fn resolve_addresses(
         );
     }
     if candidates.is_empty() {
+        let dns_follow = opts.interface.filter(InterfaceBinding::dns_follow);
         // Legacy protocol connectors sometimes carry only DialOptions. While
         // this process hosts helper TUN, native lookup_host would query our
-        // own stub. Use the runtime-owned weak snapshot instead.
+        // own stub. Use the runtime-owned weak snapshot instead. Both wire
+        // paths reuse an answer until its TTL expires; lookup_host is left to
+        // the OS resolver's own cache.
         if let Some(context) = crate::runtime::dns::active_capture_dns() {
-            let addresses =
-                if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
-                    context
-                        .system_addresses_on_interface(host, opts.ipv6_enabled(), binding)
-                        .await?
-                } else {
-                    context
-                        .system_addresses(host, opts.ipv6_enabled())
-                        .await?
-                        .ips
-                };
+            let addresses = context
+                .endpoint_addresses(host, opts.ipv6_enabled(), dns_follow)
+                .await?;
             let candidates = order_dial_candidates(
                 addresses
                     .into_iter()
@@ -413,9 +408,9 @@ pub(crate) async fn resolve_addresses(
             }
             return Ok(candidates); // never fall back to the managed OS resolver
         }
-        if let Some(binding) = opts.interface.filter(InterfaceBinding::dns_follow) {
+        if let Some(binding) = dns_follow {
             candidates = order_dial_candidates(
-                crate::runtime::dns::resolve_system_on_interface(
+                crate::runtime::dns::endpoint_addresses_on_interface(
                     host,
                     opts.ipv6_enabled(),
                     binding,
