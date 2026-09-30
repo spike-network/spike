@@ -417,10 +417,16 @@ impl ConnectionActivity {
     }
 
     fn record_elapsed_us(&self, elapsed_us: u64) {
+        use std::sync::atomic::Ordering;
         // Client and remote halves mark the same connection concurrently. A
         // delayed older call must not overwrite a newer activity timestamp.
-        self.last_activity_us
-            .fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+        // Reading first skips the write when the other half already stored a
+        // time at least as new, so the halves don't pull the line from each
+        // other on every chunk.
+        if elapsed_us > self.last_activity_us.load(Ordering::Relaxed) {
+            self.last_activity_us
+                .fetch_max(elapsed_us, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn add_upload_bytes(&self, bytes: usize) {

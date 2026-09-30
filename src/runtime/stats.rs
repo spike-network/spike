@@ -783,11 +783,14 @@ pub(crate) struct ConnectionActivityMarker {
     runtime_metrics: Arc<RuntimeMetrics>,
 }
 
+/// The upload and download relay halves each add to their own byte counter
+/// for every chunk, so the two counters sit on separate cache lines, apart
+/// from the rarely written activity time and first-byte flag.
 #[derive(Debug)]
 struct ConnectionCounters {
     last_activity_millis: AtomicU64,
-    upload_bytes: AtomicU64,
-    download_bytes: AtomicU64,
+    upload_bytes: CacheLineCounter,
+    download_bytes: CacheLineCounter,
     first_remote_byte_recorded: std::sync::atomic::AtomicBool,
 }
 
@@ -796,8 +799,8 @@ impl ConnectionActivityMarker {
         Self {
             counters: Arc::new(ConnectionCounters {
                 last_activity_millis: AtomicU64::new(monotonic_millis()),
-                upload_bytes: AtomicU64::new(0),
-                download_bytes: AtomicU64::new(0),
+                upload_bytes: CacheLineCounter::default(),
+                download_bytes: CacheLineCounter::default(),
                 first_remote_byte_recorded: std::sync::atomic::AtomicBool::new(false),
             }),
             started: Instant::now(),
@@ -810,9 +813,12 @@ impl ConnectionActivityMarker {
     }
 
     fn record_activity_millis(&self, activity_millis: u64) {
-        self.counters
-            .last_activity_millis
-            .fetch_max(activity_millis, Ordering::Relaxed);
+        // Both relay directions mark every chunk, mostly within the same
+        // millisecond; only a newer time needs the atomic write.
+        let last_activity = &self.counters.last_activity_millis;
+        if activity_millis > last_activity.load(Ordering::Relaxed) {
+            last_activity.fetch_max(activity_millis, Ordering::Relaxed);
+        }
     }
 
     fn idle_for(&self) -> Duration {
@@ -825,21 +831,23 @@ impl ConnectionActivityMarker {
     pub(crate) fn add_upload_bytes(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.runtime_metrics.add_upload_bytes(bytes);
-        saturating_atomic_add(&self.counters.upload_bytes, bytes);
+        saturating_atomic_add(&self.counters.upload_bytes.0, bytes);
     }
 
     pub(crate) fn add_download_bytes(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.runtime_metrics.add_download_bytes(bytes);
-        saturating_atomic_add(&self.counters.download_bytes, bytes);
+        saturating_atomic_add(&self.counters.download_bytes.0, bytes);
     }
 
     pub(crate) fn record_first_remote_byte(&self) {
-        if self
-            .counters
-            .first_remote_byte_recorded
-            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+        // Called for every remote read; after the first one a plain load
+        // answers without the compare-and-swap taking the line exclusively.
+        let recorded = &self.counters.first_remote_byte_recorded;
+        if !recorded.load(Ordering::Relaxed)
+            && recorded
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
         {
             self.runtime_metrics
                 .first_remote_byte
@@ -849,8 +857,8 @@ impl ConnectionActivityMarker {
 
     fn bytes(&self) -> (u64, u64) {
         (
-            self.counters.upload_bytes.load(Ordering::Relaxed),
-            self.counters.download_bytes.load(Ordering::Relaxed),
+            self.counters.upload_bytes.0.load(Ordering::Relaxed),
+            self.counters.download_bytes.0.load(Ordering::Relaxed),
         )
     }
 }
@@ -2544,10 +2552,12 @@ mod auth_tests {
         marker
             .counters
             .upload_bytes
+            .0
             .store(u64::MAX - 2, Ordering::Relaxed);
         marker
             .counters
             .download_bytes
+            .0
             .store(u64::MAX - 2, Ordering::Relaxed);
         metrics.add_upload_bytes(u64::MAX - 2);
         metrics.add_download_bytes(u64::MAX - 2);
