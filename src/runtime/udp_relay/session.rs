@@ -45,6 +45,18 @@ impl UdpSessionHandle {
             .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))
     }
 
+    /// A handle whose packets queue on `tx` with no session task behind it.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub(crate) fn detached(tx: mpsc::Sender<UdpSessionPacket>) -> Self {
+        Self {
+            tx: Some(tx),
+            stop: None,
+            task: None,
+            suppress_smart_failure: Arc::new(AtomicBool::new(false)),
+            tracking: None,
+        }
+    }
+
     pub(crate) async fn shutdown(mut self) {
         let Some(reaping) = self.take_reaping(true, false) else {
             return;

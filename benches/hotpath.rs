@@ -5,7 +5,7 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
     connection_log, dns_cache, endpoint_dns, event_log, policy, process_lookup, router, snell, ss,
-    tun, vmess,
+    transparent_udp, tun, vmess,
 };
 use std::hint::black_box;
 
@@ -283,6 +283,22 @@ fn tun_udp_reply(c: &mut Criterion) {
     group.finish();
 }
 
+/// One iteration hands one datagram of an established TUN/TPROXY flow to the
+/// session table and takes it off the session queue.
+fn transparent_udp_packet(c: &mut Criterion) {
+    let mut group = c.benchmark_group("transparent_udp_packet");
+    for (name, route) in [
+        ("direct", transparent_udp::FlowRoute::Direct),
+        ("group", transparent_udp::FlowRoute::Group),
+    ] {
+        let mut fixture = transparent_udp::EstablishedFlowFixture::new(route);
+        group.bench_function(name, |b| {
+            b.iter_custom(|packets| fixture.forward(packets));
+        });
+    }
+    group.finish();
+}
+
 fn connection_log_lifecycle(c: &mut Criterion) {
     connection_log_churn(
         c,
@@ -418,6 +434,7 @@ criterion_group!(
     tun_flow_transitions,
     tun_tcp_transfer,
     tun_udp_reply,
+    transparent_udp_packet,
     connection_log_lifecycle,
     traffic_accounting,
     dns_cache_eviction,

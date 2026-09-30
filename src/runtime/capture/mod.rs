@@ -14,6 +14,10 @@ pub(crate) mod tun_tcp;
 pub(crate) mod tun_udp;
 mod udp_session_table;
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use udp_session_table::bench as udp_session_bench;
+
 use crate::profile::{Entry, Profile};
 use serde::Serialize;
 use std::collections::BTreeMap;

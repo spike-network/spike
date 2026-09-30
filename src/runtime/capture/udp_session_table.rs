@@ -272,22 +272,21 @@ impl TransparentUdpSessionTable {
             |session| retire_session(reapers, session),
         );
         let port = flow.destination.port();
-        if let Some((fresh, protocol, previous, host)) = self.sessions.get(&flow).map(|session| {
+        if let Some(session) = self.sessions.get(&flow) {
+            let route = &session.route;
             let fresh = snapshot
                 .engine
-                .policy_generation_by_key(&session.route.identity.policy)
-                .is_some_and(|generation| session.route.is_fresh(snapshot.revision, generation));
-            (
-                fresh,
-                session.route.protocol,
-                session.route.clone(),
-                session.route.host.clone(),
-            )
-        }) {
-            if !fresh && !self.pending.contains_key(&flow) {
+                .policy_generation_by_key(&route.identity.policy)
+                .is_some_and(|generation| route.is_fresh(snapshot.revision, generation));
+            let host = route.host.clone();
+            // Only a refresh needs its own copy of the route. Copying it for
+            // every packet would allocate each identity string and group
+            // choice per datagram of an established flow.
+            let previous = (!fresh && !self.pending.contains_key(&flow)).then(|| route.clone());
+            if let Some(previous) = previous {
                 let _ = self.spawn_establish(
                     flow,
-                    protocol,
+                    previous.protocol,
                     snapshot,
                     conn_log,
                     semaphore,
@@ -772,6 +771,10 @@ pub(crate) fn prune_closed_sessions<K, V>(
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,6 +1080,72 @@ mod tests {
                 ),
                 "the PROCESS-NAME rule must see the scanned process"
             );
+            runtime.close().await;
+        }
+
+        #[tokio::test]
+        async fn established_flow_refreshes_a_stale_route_once_and_keeps_sending() {
+            let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+            let snapshot = &runtime.snapshot;
+            let conn_log = ConnectionLog::new(16);
+            let semaphore = Arc::new(Semaphore::new(1));
+            let flow = TransparentUdpFlow {
+                source: "127.0.0.1:40000".parse().unwrap(),
+                destination: "192.0.2.1:9".parse().unwrap(),
+            };
+            let mut route = route_state();
+            route.identity.revision = snapshot.revision;
+            route.identity.policy = policy_identity_key("DIRECT");
+            route.root_generation = snapshot.engine.policy_generation("DIRECT").unwrap();
+            let (tx, mut packets) = mpsc::channel(4);
+            let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+            table.sessions.insert(
+                flow,
+                ManagedSession {
+                    route,
+                    outbound: UdpSessionHandle::detached(tx),
+                    replies: None,
+                },
+            );
+            let send = |table: &mut TransparentUdpSessionTable, payload: &[u8]| {
+                table
+                    .handle_datagram(
+                        flow,
+                        payload.to_vec(),
+                        Arc::clone(snapshot),
+                        &conn_log,
+                        &semaphore,
+                        Duration::from_secs(30),
+                        GatewayClientScope::Local,
+                    )
+                    .unwrap();
+            };
+
+            send(&mut table, b"fresh");
+            assert!(table.pending.is_empty() && table.establishing.is_empty());
+            assert_eq!(
+                packets.try_recv().unwrap(),
+                ("example.com".to_string(), 9, b"fresh".to_vec())
+            );
+
+            table.sessions.get_mut(&flow).unwrap().route.resolved_at =
+                Instant::now() - UDP_ROUTE_CACHE_TTL;
+            send(&mut table, b"stale");
+            send(&mut table, b"again");
+            assert!(table.pending.contains_key(&flow));
+            assert_eq!(
+                table.establishing.len(),
+                1,
+                "a pending refresh covers later packets of the stale route"
+            );
+            for payload in [b"stale", b"again"] {
+                assert_eq!(
+                    packets.try_recv().unwrap(),
+                    ("example.com".to_string(), 9, payload.to_vec()),
+                    "the current session keeps carrying packets during the refresh"
+                );
+            }
+            table.shutdown().await;
             runtime.close().await;
         }
     }

@@ -1153,7 +1153,7 @@ impl ConnectionSnapshot {
 }
 
 impl ConnectionLog {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn new(max_recent: usize) -> Arc<Self> {
         Self::new_inner(max_recent, None, RuntimeMetrics::new())
     }
