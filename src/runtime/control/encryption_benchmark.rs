@@ -1,6 +1,8 @@
-use aes_gcm::aead::consts::U12;
-use aes_gcm::aead::{AeadCore, AeadInOut, KeyInit, Nonce, Tag};
 use anyhow::{Result, anyhow};
+use ring::aead::{
+    AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
+    Tag, UnboundKey,
+};
 use serde::Serialize;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -36,16 +38,11 @@ struct CipherMeasurement {
 }
 
 pub(super) fn measure(size_mib: u16) -> Result<serde_json::Value> {
-    let aes128 = aes_gcm::Aes128Gcm::new_from_slice(&[0x42; 16])
-        .map_err(|_| anyhow!("initialize AES-128-GCM benchmark"))?;
-    let aes256 = aes_gcm::Aes256Gcm::new_from_slice(&[0x42; 32])
-        .map_err(|_| anyhow!("initialize AES-256-GCM benchmark"))?;
-    let chacha = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&[0x42; 32])
-        .map_err(|_| anyhow!("initialize ChaCha20-Poly1305 benchmark"))?;
+    // ring is what the protocol data paths use for these three ciphers.
     let measurements = [
-        measure_cipher("aes-128-gcm", aes128, size_mib)?,
-        measure_cipher("aes-256-gcm", aes256, size_mib)?,
-        measure_cipher("chacha20-poly1305", chacha, size_mib)?,
+        measure_cipher("aes-128-gcm", &AES_128_GCM, size_mib)?,
+        measure_cipher("aes-256-gcm", &AES_256_GCM, size_mib)?,
+        measure_cipher("chacha20-poly1305", &CHACHA20_POLY1305, size_mib)?,
     ];
     Ok(serde_json::json!({
         "ok": measurements.iter().all(|measurement| measurement.verified),
@@ -54,23 +51,26 @@ pub(super) fn measure(size_mib: u16) -> Result<serde_json::Value> {
     }))
 }
 
-fn measure_cipher<C>(algorithm: &'static str, cipher: C, size_mib: u16) -> Result<CipherMeasurement>
-where
-    C: AeadInOut + AeadCore<NonceSize = U12>,
-{
+fn measure_cipher(
+    algorithm: &'static str,
+    aead: &'static Algorithm,
+    size_mib: u16,
+) -> Result<CipherMeasurement> {
+    let key = UnboundKey::new(aead, &[0x42; 32][..aead.key_len()])
+        .map_err(|_| anyhow!("initialize {algorithm} benchmark"))?;
+    let cipher = LessSafeKey::new(key);
     let mut payload = vec![0x5a; MIB];
     let mut encrypted_for = Duration::ZERO;
     let mut decrypted_for = Duration::ZERO;
     let mut nonce_counter = 0_u64;
     let mut verified = true;
     for _ in 0..size_mib {
-        let mut tags = Vec::<Tag<C>>::with_capacity(MIB / CHUNK_BYTES);
+        let mut tags = Vec::<Tag>::with_capacity(MIB / CHUNK_BYTES);
         let started = Instant::now();
         for chunk in payload.chunks_mut(CHUNK_BYTES) {
-            let nonce = nonce_for::<C>(nonce_counter);
             tags.push(
                 cipher
-                    .encrypt_inout_detached(&nonce, &[], chunk.into())
+                    .seal_in_place_separate_tag(nonce_for(nonce_counter), Aad::empty(), chunk)
                     .map_err(|_| anyhow!("{algorithm} encryption failed"))?,
             );
             nonce_counter += 1;
@@ -79,10 +79,10 @@ where
 
         let first_nonce = nonce_counter - tags.len() as u64;
         let started = Instant::now();
-        for (index, (chunk, tag)) in payload.chunks_mut(CHUNK_BYTES).zip(tags.iter()).enumerate() {
-            let nonce = nonce_for::<C>(first_nonce + index as u64);
+        for (index, (chunk, tag)) in payload.chunks_mut(CHUNK_BYTES).zip(tags).enumerate() {
+            let nonce = nonce_for(first_nonce + index as u64);
             cipher
-                .decrypt_inout_detached(&nonce, &[], chunk.into(), tag)
+                .open_in_place_separate_tag(nonce, Aad::empty(), tag, chunk, 0..)
                 .map_err(|_| anyhow!("{algorithm} decryption failed"))?;
         }
         decrypted_for += started.elapsed();
@@ -102,10 +102,10 @@ where
     })
 }
 
-fn nonce_for<C: AeadCore<NonceSize = U12>>(counter: u64) -> Nonce<C> {
-    let mut nonce = Nonce::<C>::default();
+fn nonce_for(counter: u64) -> Nonce {
+    let mut nonce = [0; NONCE_LEN];
     nonce[4..].copy_from_slice(&counter.to_be_bytes());
-    nonce
+    Nonce::assume_unique_for_key(nonce)
 }
 
 fn throughput_mib_per_s(bytes: u64, elapsed: Duration) -> f64 {

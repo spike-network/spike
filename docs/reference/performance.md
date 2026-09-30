@@ -307,6 +307,9 @@ AEAD 实现。单元测试以 RustCrypto 为参照，核对 v1–v3 的加解密
 同一项三轮之间最多相差 5.1%（改动前的 `snell/v4_decode`）。未改动的 `ss_tcp/encrypt/16383` 作为对照，
 中位数相差 1%。
 
+控制 API 的 `POST /spike/benchmarks/encryption` 同样用 ring 测量 AES-128-GCM、AES-256-GCM 和
+ChaCha20-Poly1305，报告的是数据路径所用实现在当前机器上的吞吐。
+
 ## 构建依赖边界
 
 默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用
