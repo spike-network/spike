@@ -22,11 +22,13 @@ const MAX_LOG_FIELDS: usize = 64;
 const MAX_LOG_VALUE_BYTES: usize = 2048;
 const MAX_LOG_MESSAGE_BYTES: usize = 4096;
 
+/// Published events are immutable: the journal, broadcast subscribers, and the
+/// publisher share one allocation instead of each holding a deep copy.
 #[derive(Debug)]
 struct EventState {
     sequence: u64,
-    recent_events: VecDeque<ControlEvent>,
-    recent_logs: VecDeque<ControlEvent>,
+    recent_events: VecDeque<Arc<ControlEvent>>,
+    recent_logs: VecDeque<Arc<ControlEvent>>,
     evicted_events_through: u64,
     evicted_logs_through: u64,
 }
@@ -35,7 +37,7 @@ struct EventState {
 pub(crate) struct RuntimeEventLog {
     namespace: String,
     state: Mutex<EventState>,
-    sender: broadcast::Sender<ControlEvent>,
+    sender: broadcast::Sender<Arc<ControlEvent>>,
     max_recent: usize,
 }
 
@@ -57,50 +59,51 @@ impl RuntimeEventLog {
         })
     }
 
-    pub(crate) fn publish<T>(&self, kind: impl Into<String>, data: T) -> ControlEvent
+    pub(crate) fn publish<T>(&self, kind: impl Into<String>, data: T) -> Arc<ControlEvent>
     where
         T: Serialize,
     {
         let data = serde_json::to_value(data).unwrap_or(Value::Null);
         let kind = kind.into();
         let metadata = classify_event(&kind, &data);
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.sequence = state.sequence.saturating_add(1);
-            let event = ControlEvent {
-                event_namespace: self.namespace.clone(),
-                sequence: state.sequence,
-                occurred_at_unix_ms: unix_time_ms(),
-                kind,
-                category: metadata.category.into(),
-                severity: metadata.severity.into(),
-                summary: metadata.summary.into(),
-                action: metadata.action.map(|(target, label)| ControlEventAction {
-                    target: target.into(),
-                    label: label.into(),
-                }),
-                data,
-            };
-            if event.kind == "log" {
-                state.recent_logs.push_back(event.clone());
-                while state.recent_logs.len() > self.max_recent {
-                    if let Some(evicted) = state.recent_logs.pop_front() {
-                        state.evicted_logs_through = evicted.sequence;
-                    }
-                }
-            } else {
-                state.recent_events.push_back(event.clone());
-                while state.recent_events.len() > self.max_recent {
-                    if let Some(evicted) = state.recent_events.pop_front() {
-                        state.evicted_events_through = evicted.sequence;
-                    }
+        let mut event = ControlEvent {
+            event_namespace: self.namespace.clone(),
+            sequence: 0,
+            occurred_at_unix_ms: 0,
+            kind,
+            category: metadata.category.into(),
+            severity: metadata.severity.into(),
+            summary: metadata.summary.into(),
+            action: metadata.action.map(|(target, label)| ControlEventAction {
+                target: target.into(),
+                label: label.into(),
+            }),
+            data,
+        };
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.sequence = state.sequence.saturating_add(1);
+        event.sequence = state.sequence;
+        event.occurred_at_unix_ms = unix_time_ms();
+        let event = Arc::new(event);
+        if event.kind == "log" {
+            state.recent_logs.push_back(Arc::clone(&event));
+            while state.recent_logs.len() > self.max_recent {
+                if let Some(evicted) = state.recent_logs.pop_front() {
+                    state.evicted_logs_through = evicted.sequence;
                 }
             }
-            // Publish in sequence order: concurrent producers must not let a
-            // newer broadcast overtake an older event after releasing the lock.
-            let _ = self.sender.send(event.clone());
-            event
+        } else {
+            state.recent_events.push_back(Arc::clone(&event));
+            while state.recent_events.len() > self.max_recent {
+                if let Some(evicted) = state.recent_events.pop_front() {
+                    state.evicted_events_through = evicted.sequence;
+                }
+            }
         }
+        // Publish in sequence order: concurrent producers must not let a
+        // newer broadcast overtake an older event after releasing the lock.
+        let _ = self.sender.send(Arc::clone(&event));
+        event
     }
 
     pub(crate) fn publish_log(
@@ -147,7 +150,7 @@ impl RuntimeEventLog {
                     })
             })
             .take(limit.clamp(1, 1_000))
-            .cloned()
+            .map(|event| ControlEvent::clone(event))
             .collect::<Vec<_>>();
         events.reverse();
         ControlEvents {
@@ -239,8 +242,16 @@ impl RuntimeEventLog {
                 && category.is_none_or(|category| event.category == category)
                 && severity.is_none_or(|severity| event.severity == severity)
         };
-        let events = state.recent_events.range(event_start..).filter(matches);
-        let logs = state.recent_logs.range(log_start..).filter(matches);
+        let events = state
+            .recent_events
+            .range(event_start..)
+            .map(Arc::as_ref)
+            .filter(matches);
+        let logs = state
+            .recent_logs
+            .range(log_start..)
+            .map(Arc::as_ref)
+            .filter(matches);
         // Initial reads select the latest page backwards; cursor reads select
         // the first page forwards. Neither path sorts or allocates all matches.
         let (mut events, has_more) = if after == 0 {
@@ -321,7 +332,7 @@ impl RuntimeEventLog {
             .into_iter()
             .skip(start)
             .take(limit)
-            .cloned()
+            .map(|event| ControlEvent::clone(event))
             .collect::<Vec<_>>();
         let next_sequence = if has_more {
             events.last().map_or(after, |event| event.sequence)
@@ -344,7 +355,7 @@ impl RuntimeEventLog {
         let events = self.snapshot(after, limit, Some("log"));
         let entries = events
             .events
-            .into_iter()
+            .iter()
             .filter_map(control_log_entry_from_event)
             .collect();
         ControlLogs {
@@ -359,7 +370,7 @@ impl RuntimeEventLog {
         }
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<ControlEvent>> {
         self.sender.subscribe()
     }
 
@@ -571,13 +582,13 @@ struct LogPayload {
     fields: BTreeMap<String, Value>,
 }
 
-pub(crate) fn control_log_entry_from_event(event: ControlEvent) -> Option<ControlLogEntry> {
+pub(crate) fn control_log_entry_from_event(event: &ControlEvent) -> Option<ControlLogEntry> {
     if event.kind != "log" {
         return None;
     }
-    let payload: LogPayload = serde_json::from_value(event.data).ok()?;
+    let payload = LogPayload::deserialize(&event.data).ok()?;
     Some(ControlLogEntry {
-        event_namespace: event.event_namespace,
+        event_namespace: event.event_namespace.clone(),
         sequence: event.sequence,
         occurred_at_unix_ms: event.occurred_at_unix_ms,
         level: payload.level,
@@ -780,6 +791,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn journal_and_subscribers_share_events_until_eviction() {
+        let journal = super::RuntimeEventLog::new(64);
+        let mut receiver = journal.subscribe();
+        let event = journal.publish("fixture", serde_json::json!({ "value": 1 }));
+        let received = receiver.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&event, &received));
+        assert!(Arc::ptr_eq(
+            &event,
+            journal.state.lock().unwrap().recent_events.back().unwrap()
+        ));
+        drop(received);
+        for _ in 0..64 {
+            journal.publish("fixture", serde_json::json!({}));
+        }
+        assert_eq!(Arc::strong_count(&event), 1);
+    }
+
     use super::*;
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -902,7 +931,10 @@ mod tests {
             );
         }
         let retained_operation = log.snapshot(0, 10, Some("runtime.reloaded"));
-        assert_eq!(retained_operation.events, vec![operation]);
+        assert_eq!(
+            retained_operation.events,
+            vec![ControlEvent::clone(&operation)]
+        );
         assert!(!retained_operation.truncated);
 
         for value in 0..70 {

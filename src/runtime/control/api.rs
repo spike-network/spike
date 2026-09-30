@@ -1868,7 +1868,7 @@ enum ControlStreamMode {
 }
 
 struct ControlStreamState {
-    receiver: tokio::sync::broadcast::Receiver<crate::runtime::ControlEvent>,
+    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
     floor: u64,
     kind: Option<String>,
     mode: ControlStreamMode,
@@ -1912,7 +1912,7 @@ fn control_stream(
     let backlog = snapshot
         .events
         .into_iter()
-        .filter_map(move |event| sse_event(event, mode))
+        .filter_map(move |event| sse_event(&event, mode))
         .map(Ok::<_, Infallible>);
     let live = stream::unfold(
         ControlStreamState {
@@ -1932,7 +1932,7 @@ fn control_stream(
                         if state.kind.as_deref().is_some_and(|kind| event.kind != kind) {
                             continue;
                         }
-                        if let Some(event) = sse_event(event, state.mode) {
+                        if let Some(event) = sse_event(&event, state.mode) {
                             return Some((Ok::<_, Infallible>(event), state));
                         }
                     }
@@ -1965,14 +1965,14 @@ fn control_stream(
     .into_response()
 }
 
-fn sse_event(event: crate::runtime::ControlEvent, mode: ControlStreamMode) -> Option<SseEvent> {
+fn sse_event(event: &crate::runtime::ControlEvent, mode: ControlStreamMode) -> Option<SseEvent> {
     let id = event.sequence.to_string();
     match mode {
         ControlStreamMode::Events => Some(
             SseEvent::default()
                 .event(event.kind.clone())
                 .id(id)
-                .data(serde_json::to_string(&event).ok()?),
+                .data(serde_json::to_string(event).ok()?),
         ),
         ControlStreamMode::Logs => {
             let entry = crate::runtime::control::events::control_log_entry_from_event(event)?;

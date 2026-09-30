@@ -179,6 +179,35 @@ cargo bench --locked --features bench-internals --bench connection_contention
 该测量用于同机比较 connection snapshot 读取对生命周期写入的争用，不是产品使用
 示例，也不构成跨硬件性能承诺。
 
+## 连接记录与事件日志
+
+`connection_log_lifecycle/<W>` 和 `connection_log_recorded/<W>` 在 W 个 worker 上并发运行 W 个任务，每个任务
+依次建立并结束 64 条连接。前者不挂事件日志，只测连接表；后者像嵌入式 runtime 一样挂上 2,000 条事件日志和一个
+广播订阅者，并在建立与结束之间写入透明代理连接的进程、客户端、决策路径和最终路由。每条连接因此发布
+`connection.started`、`connection.process-resolved`、`connection.client-resolved` 和 `connection.finished` 四条事件。
+
+改动前，每条事件在日志锁内深拷贝两份，事件日志和广播各存一份，发布者再持有原件，三份各自释放。改动后三者共享
+同一个不可变的 `Arc<ControlEvent>`。事件在加锁前构造，锁内只分配序号和时间戳、入队并广播。序号与广播顺序、保留
+上限、淘汰游标、分页、SSE 和 FFI 输出都不变。广播 ring 中还没被所有订阅者读走的事件也不再单独占一份内存。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的 `hotpath` 二进制交替
+各运行三轮，下表为每批连接总耗时的三轮中位数：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `connection_log_lifecycle/1` | 44.81 µs | 44.16 µs | 1.0 |
+| `connection_log_lifecycle/8` | 551.6 µs | 553.3 µs | 1.0 |
+| `connection_log_recorded/1` | 767.1 µs | 369.3 µs | 2.1 |
+| `connection_log_recorded/8` | 7.848 ms | 4.085 ms | 1.9 |
+
+同一项三轮之间最多相差 7%。例外是改动前 `connection_log_recorded/8` 的一轮慢了 30%，它不影响中位数。单 worker
+下，每条带记录的连接从约 12.0 µs 降到 5.8 µs。基准里的订阅者不读取事件；真实订阅者（例如 SSE 客户端）读取时，
+仍要各自把事件序列化一次。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
+```
+
 ## TUN 包驱动
 
 `tun_driver` 在 AF_UNIX 数据报 socket pair 上运行真实的 `run_tun_driver`：一端作为 raw IP
