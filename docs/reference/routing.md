@@ -38,7 +38,7 @@ Runtime matcher: `src/runtime/router.rs`.
 | url | absolute-form | — | — |
 | process name/path/cgroup | — | — | — |
 
-TUN/TPROXY 的本机 TCP/UDP flow 额外通过四元组定位 `/proc/net/{tcp,udp}{,6}` socket inode，再解析 PID、UID、executable 和 cgroup。查找由 4 个 blocking worker 限流且总预算 100 ms；转发客户端、权限不足、歧义、超时和查无结果都作为显式 unknown 原因写入 `/connections`，不会阻塞或改变普通规则求值。容器 ID 只从常见 cgroup scope 做 12 字符非敏感摘要，不读取容器 runtime socket。
+TUN/TPROXY 的本机 TCP/UDP flow 额外通过四元组定位 `/proc/net/{tcp,udp}{,6}` socket inode，再解析 PID、UID、executable 和 cgroup。查找由 4 个 blocking worker 限流且总预算 100 ms；转发客户端、权限不足、歧义、超时和查无结果都作为显式 unknown 原因写入 `/connections`，不会阻塞或改变普通规则求值。规则里没有 `PROCESS-NAME`、`PROCESS-PATH`、`PROCESS-CGROUP` 或 `SCRIPT` 条件时，新的 TCP 连接和 UDP flow 不等待查找，先按其余条件路由；查找在后台完成后补写 `/connections[].process`，补写前该字段为空。容器 ID 只从常见 cgroup scope 做 12 字符非敏感摘要，不读取容器 runtime socket。
 
 TUN/TPROXY 的 forwarded client 另在显式 gateway interface 上以 netlink 查询 neighbor table。查询使用 4 个 blocking worker、100 ms 总预算、4096 项缓存，正/负结果分别保留 30/2 秒并在网络变化时清空；只接收 source IP、interface、可达 NUD state 与 6-byte link address 都一致的唯一结果。`MAC-ADDRESS` 使用大写冒号格式精确匹配，未知值不会被伪造成规则命中；Control API 在 `client.mac_address` 和 `client.lookup` 暴露相同快照。
 

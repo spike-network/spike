@@ -52,7 +52,7 @@ impl TransportProtocol {
 
 /// A flow to attribute, as seen from its client socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LookupFlow {
+pub(crate) struct LookupFlow {
     protocol: TransportProtocol,
     source: SocketAddr,
     destination: SocketAddr,
@@ -208,6 +208,21 @@ impl Default for ProcessMetadataResolver {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl ProcessMetadataResolver {
+    /// Answers lookups with `scan` instead of the system's sockets.
+    pub(crate) fn scripted(
+        scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>,
+        timeout: Duration,
+    ) -> Self {
+        let mut queue = LookupQueue::new(scan);
+        queue.timeout = timeout;
+        Self {
+            queue: Arc::new(queue),
+        }
+    }
+}
+
 /// Lookups waiting for a scan. A scan only answers lookups queued before it
 /// started, which a scan of its own would have seen too, so sharing one
 /// changes no result.
@@ -217,6 +232,7 @@ struct LookupQueue {
     waiting: std::sync::Mutex<Vec<WaitingLookup>>,
     scanners: Arc<Semaphore>,
     scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>,
+    timeout: Duration,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -234,6 +250,7 @@ impl LookupQueue {
             waiting: std::sync::Mutex::default(),
             scanners: Arc::new(Semaphore::new(PROCESS_LOOKUP_CONCURRENCY)),
             scan,
+            timeout: PROCESS_LOOKUP_TIMEOUT,
         }
     }
 
@@ -263,12 +280,12 @@ impl LookupQueue {
             let queue = Arc::clone(self);
             tokio::task::spawn_blocking(move || queue.drain(permit));
         }
-        match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, scan_started).await {
+        match tokio::time::timeout(self.timeout, scan_started).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return ProcessMetadata::unknown("worker_failed"),
             Err(_) => return ProcessMetadata::unknown("busy"),
         }
-        match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, answer).await {
+        match tokio::time::timeout(self.timeout, answer).await {
             Ok(Ok(metadata)) => metadata,
             Ok(Err(_)) => ProcessMetadata::unknown("worker_failed"),
             Err(_) => ProcessMetadata::unknown("timeout"),

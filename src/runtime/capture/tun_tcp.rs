@@ -739,6 +739,19 @@ pub(crate) struct TunPacketSink {
 }
 
 impl TunPacketSink {
+    /// A sink whose packets go to the returned receiver instead of a device.
+    #[cfg(test)]
+    pub(crate) fn for_test(mtu: usize) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (packets, written) = mpsc::channel(64);
+        let sink = Self {
+            packets,
+            mtu,
+            next_ipv4_id: Arc::new(AtomicU16::new(0)),
+            next_ipv6_id: Arc::new(AtomicU32::new(0)),
+        };
+        (sink, written)
+    }
+
     pub(crate) fn max_udp_payload(&self) -> usize {
         usize::from(u16::MAX).saturating_sub(48)
     }

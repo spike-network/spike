@@ -159,6 +159,9 @@ cargo bench --locked --features bench-internals --bench hotpath -- '^endpoint_dn
 等满 100 ms 后报告 `busy`，所以这一行的改动前耗时被超时截断，倍数不代表同等工作量。单条查询仍是一次完整
 扫描，扫描本身的开销随宿主进程数和 socket 数增长。上表只有 macOS 数据，Linux 批量路径还没有同类基线。
 
+规则不读取进程信息时，TUN/TPROXY 的新 UDP flow 与 TCP 连接一样不等待查询，首包不再承担一次扫描（上表单条
+约 1.4 ms，扫描饱和时最多两段 100 ms 等待）。查询在后台完成后补写连接记录。
+
 ```bash
 cargo bench --locked --features bench-internals --bench hotpath -- '^process_lookup/'
 ```

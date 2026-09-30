@@ -534,7 +534,8 @@ async fn establish_session(
         .map(|gateway| gateway.plan().interfaces.as_slice())
         .unwrap_or_default();
     let (process, mut client_metadata) = tokio::join!(
-        snapshot.process_metadata.resolve(
+        snapshot.process_metadata.resolve_for_routing(
+            snapshot.router.observes_process(),
             crate::runtime::process::TransportProtocol::Udp,
             source,
             destination,
@@ -565,7 +566,7 @@ async fn establish_session(
         &snapshot.dns,
         &snapshot.geoip,
         meta,
-        Some(process.control()),
+        process.recorded(),
         Some(client_metadata.control()),
     )
     .await;
@@ -920,5 +921,163 @@ mod tests {
         )
         .await;
         assert!(outcome.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod process_lookup {
+        use super::*;
+        use crate::runtime::capture::gateway::GatewayClientScope;
+        use crate::runtime::process::{LookupFlow, ProcessMetadata, ProcessMetadataResolver};
+        use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static SCAN_RELEASED: AtomicBool = AtomicBool::new(false);
+
+        fn immediate_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+            let app = ProcessMetadata {
+                pid: Some(4242),
+                name: Some("scripted-app".into()),
+                lookup: "matched".into(),
+                ..ProcessMetadata::default()
+            };
+            vec![app; flows.len()]
+        }
+
+        /// Holds the scan until the test releases it, as a slow socket table would.
+        fn gated_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !SCAN_RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            immediate_scan(flows)
+        }
+
+        struct ScriptedRuntime {
+            root: std::path::PathBuf,
+            stores: RuntimeStores,
+            snapshot: Arc<RuntimeSnapshot>,
+        }
+
+        impl ScriptedRuntime {
+            async fn new(rules: &str, scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>) -> Self {
+                let root = std::env::temp_dir()
+                    .join(format!("spike-udp-establish-{:x}", rand::random::<u64>()));
+                std::fs::create_dir_all(&root).unwrap();
+                let profile = root.join("profile.conf");
+                std::fs::write(&profile, rules).unwrap();
+                let directories = crate::runtime::RuntimeDirectories {
+                    cache_dir: root.join("cache"),
+                    state_dir: root.join("state"),
+                    runtime_dir: root.join("run"),
+                };
+                directories.prepare().unwrap();
+                let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+                let mut snapshot = load_snapshot(
+                    &profile,
+                    Vec::new(),
+                    &stores,
+                    &directories,
+                    None,
+                    &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+                    None,
+                    false,
+                    None,
+                    &crate::runtime::stats::RuntimeMetrics::new(),
+                )
+                .await
+                .unwrap();
+                Arc::get_mut(&mut snapshot)
+                    .expect("snapshot is not shared yet")
+                    .process_metadata = Arc::new(ProcessMetadataResolver::scripted(
+                    scan,
+                    Duration::from_secs(30),
+                ));
+                Self {
+                    root,
+                    stores,
+                    snapshot,
+                }
+            }
+
+            async fn establish(&self, conn_log: &Arc<ConnectionLog>) -> EstablishOutcome {
+                let (sink, _written) = TunPacketSink::for_test(1500);
+                let establish = establish_session(
+                    TransparentUdpCapture::Tun(sink),
+                    TransparentUdpFlow {
+                        source: "127.0.0.1:40000".parse().unwrap(),
+                        destination: "192.0.2.1:9".parse().unwrap(),
+                    },
+                    "UDP",
+                    Arc::clone(&self.snapshot),
+                    Arc::clone(conn_log),
+                    Arc::new(Semaphore::new(1)),
+                    Duration::from_secs(30),
+                    None,
+                    GatewayClientScope::Local,
+                    b"ping".to_vec(),
+                );
+                tokio::time::timeout(Duration::from_secs(5), establish)
+                    .await
+                    .expect("establishing waited for the process scan")
+                    .unwrap()
+            }
+
+            async fn close(self) {
+                self.stores.fake_ip.prepare_retirement().await.commit();
+                std::fs::remove_dir_all(self.root).unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn unobserved_process_lookup_does_not_hold_a_new_flow() {
+            let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", gated_scan).await;
+            assert!(!runtime.snapshot.router.observes_process());
+            let conn_log = ConnectionLog::new(16);
+            let EstablishOutcome::Session(_, session, replies) = runtime.establish(&conn_log).await
+            else {
+                panic!("a DIRECT flow must open a session");
+            };
+            let (_, live) = conn_log.snapshot_live().await;
+            assert!(live[0].process.is_none(), "the scan is still held");
+
+            SCAN_RELEASED.store(true, Ordering::Release);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let recorded = loop {
+                let (_, live) = conn_log.snapshot_live().await;
+                if let Some(process) = live[0].process.clone() {
+                    break process;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "process was not backfilled"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(recorded.pid, Some(4242));
+            assert_eq!(recorded.name.as_deref(), Some("scripted-app"));
+            session.shutdown().await;
+            if let Some(replies) = replies {
+                replies.abort();
+            }
+            runtime.close().await;
+        }
+
+        #[tokio::test]
+        async fn process_rules_see_the_lookup_before_routing_a_new_flow() {
+            let runtime = ScriptedRuntime::new(
+                "[Rule]\nPROCESS-NAME,scripted-app,REJECT\nFINAL,DIRECT\n",
+                immediate_scan,
+            )
+            .await;
+            let conn_log = ConnectionLog::new(16);
+            assert!(
+                matches!(
+                    runtime.establish(&conn_log).await,
+                    EstablishOutcome::Blocked
+                ),
+                "the PROCESS-NAME rule must see the scanned process"
+            );
+            runtime.close().await;
+        }
     }
 }
