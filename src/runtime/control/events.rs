@@ -63,7 +63,12 @@ impl RuntimeEventLog {
     where
         T: Serialize,
     {
-        let data = serde_json::to_value(data).unwrap_or(Value::Null);
+        self.publish_value(kind, event_data(data))
+    }
+
+    /// Publishes a payload already built by [`event_data`], so callers can
+    /// serialize borrowed fields before moving them elsewhere.
+    pub(crate) fn publish_value(&self, kind: impl Into<String>, data: Value) -> Arc<ControlEvent> {
         let kind = kind.into();
         let metadata = classify_event(&kind, &data);
         let mut event = ControlEvent {
@@ -580,6 +585,11 @@ struct LogPayload {
     target: String,
     message: String,
     fields: BTreeMap<String, Value>,
+}
+
+/// Event payload JSON; data that cannot be represented publishes `null`.
+pub(crate) fn event_data(data: impl Serialize) -> Value {
+    serde_json::to_value(data).unwrap_or(Value::Null)
 }
 
 pub(crate) fn control_log_entry_from_event(event: &ControlEvent) -> Option<ControlLogEntry> {

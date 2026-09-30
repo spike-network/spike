@@ -1,7 +1,7 @@
 //! In-process connection log for observability.
 
 use crate::runtime::ControlConnection;
-use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::control::events::{RuntimeEventLog, event_data};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1013,6 +1013,31 @@ pub(crate) struct ShutdownConnectionSnapshot {
     pub(crate) cancelled_idle: usize,
 }
 
+/// Lifecycle event payloads borrow the values the connection record takes
+/// ownership of, so each payload is serialized once without cloning them.
+#[derive(Serialize)]
+struct ConnectionStartedEvent<'a> {
+    id: u64,
+    peer: &'a str,
+    host: &'a str,
+    port: u16,
+    policy: &'a str,
+    kind: &'a str,
+    started_unix_ms: u128,
+}
+
+#[derive(Serialize)]
+struct ConnectionProcessEvent<'a> {
+    id: u64,
+    process: Option<&'a crate::runtime::ControlProcessMetadata>,
+}
+
+#[derive(Serialize)]
+struct ConnectionClientEvent<'a> {
+    id: u64,
+    client: Option<&'a crate::runtime::ControlClientMetadata>,
+}
+
 #[derive(Debug)]
 pub struct ConnectionLog {
     next_id: AtomicU64,
@@ -1137,6 +1162,17 @@ impl ConnectionLog {
         let (cancellation, receiver) = watch::channel(ConnectionCancellation::None);
         let activity = ConnectionActivityMarker::new(Arc::clone(&self.runtime_metrics));
         let finished = Arc::new(AtomicBool::new(false));
+        let started_event = self.events.as_ref().map(|_| {
+            event_data(ConnectionStartedEvent {
+                id,
+                peer: &peer,
+                host: &host,
+                port,
+                policy: &policy,
+                kind,
+                started_unix_ms,
+            })
+        });
         let mut state = self.state.write().await;
         state.live.insert(
             id,
@@ -1144,10 +1180,10 @@ impl ConnectionLog {
                 id,
                 view: Arc::new(ControlConnection {
                     id,
-                    peer: peer.clone(),
+                    peer,
                     host: host.clone(),
                     port,
-                    policy: policy.clone(),
+                    policy,
                     kind: kind.to_owned(),
                     ok: true,
                     error: None,
@@ -1162,7 +1198,7 @@ impl ConnectionLog {
                     http: None,
                     decision_trace: None,
                 }),
-                dial_host: host.clone(),
+                dial_host: host,
                 resolved_leaf: String::new(),
                 resolved_chain: String::new(),
                 resolved_route: None,
@@ -1183,19 +1219,8 @@ impl ConnectionLog {
         }
         state.sequence = state.sequence.saturating_add(1);
         drop(state);
-        if let Some(events) = &self.events {
-            events.publish(
-                "connection.started",
-                serde_json::json!({
-                    "id": id,
-                    "peer": peer,
-                    "host": host,
-                    "port": port,
-                    "policy": policy,
-                    "kind": kind,
-                    "started_unix_ms": started_unix_ms,
-                }),
-            );
+        if let (Some(events), Some(data)) = (&self.events, started_event) {
+            events.publish_value("connection.started", data);
         }
         TrackedConnection {
             id,
@@ -1212,17 +1237,19 @@ impl ConnectionLog {
         id: u64,
         process: Option<crate::runtime::ControlProcessMetadata>,
     ) {
-        let event_process = process.clone();
+        let event = self.events.as_ref().map(|_| {
+            event_data(ConnectionProcessEvent {
+                id,
+                process: process.as_ref(),
+            })
+        });
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).process = process;
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
-            if let Some(events) = &self.events {
-                events.publish(
-                    "connection.process-resolved",
-                    serde_json::json!({ "id": id, "process": event_process }),
-                );
+            if let (Some(events), Some(data)) = (&self.events, event) {
+                events.publish_value("connection.process-resolved", data);
             }
         }
     }
@@ -1232,17 +1259,19 @@ impl ConnectionLog {
         id: u64,
         client: Option<crate::runtime::ControlClientMetadata>,
     ) {
-        let event_client = client.clone();
+        let event = self.events.as_ref().map(|_| {
+            event_data(ConnectionClientEvent {
+                id,
+                client: client.as_ref(),
+            })
+        });
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).client = client;
             state.sequence = state.sequence.saturating_add(1);
             drop(state);
-            if let Some(events) = &self.events {
-                events.publish(
-                    "connection.client-resolved",
-                    serde_json::json!({ "id": id, "client": event_client }),
-                );
+            if let (Some(events), Some(data)) = (&self.events, event) {
+                events.publish_value("connection.client-resolved", data);
             }
         }
     }
@@ -2192,6 +2221,89 @@ mod auth_tests {
         let (_, live, recent) = log.snapshot().await;
         assert!(live.is_empty());
         assert_eq!(recent[0].process.as_ref().unwrap().lookup, "matched");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_events_publish_connection_metadata() {
+        let events = RuntimeEventLog::new(64);
+        let mut receiver = events.subscribe();
+        let log = ConnectionLog::new_inner(16, Some(Arc::clone(&events)), RuntimeMetrics::new());
+        let connection = log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "tun-tcp",
+            )
+            .await;
+        let id = connection.id();
+        let started_unix_ms = log.snapshot().await.1[0].started_unix_ms;
+        log.set_process_metadata(
+            id,
+            Some(crate::runtime::ControlProcessMetadata {
+                pid: Some(42),
+                uid: None,
+                name: Some("mock-client".into()),
+                path: None,
+                cgroup: None,
+                container: None,
+                lookup: "matched".into(),
+            }),
+        )
+        .await;
+        log.set_process_metadata(id, None).await;
+        log.set_client_metadata(
+            id,
+            Some(crate::runtime::ControlClientMetadata {
+                mac_address: None,
+                device_name: None,
+                lookup: "local".into(),
+            }),
+        )
+        .await;
+        log.finish(id, true, None).await;
+        // Metadata that arrives after the connection finished is not published.
+        log.set_client_metadata(id, None).await;
+
+        let mut published = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            published.push((event.kind.clone(), event.data.clone()));
+        }
+        assert_eq!(published.len(), 5, "{published:?}");
+        assert_eq!(
+            published[..4],
+            [
+                (
+                    "connection.started".to_owned(),
+                    serde_json::json!({
+                        "id": id,
+                        "peer": "127.0.0.1:10000",
+                        "host": "example.test",
+                        "port": 443,
+                        "policy": "DIRECT",
+                        "kind": "tun-tcp",
+                        "started_unix_ms": started_unix_ms,
+                    }),
+                ),
+                (
+                    "connection.process-resolved".to_owned(),
+                    serde_json::json!({
+                        "id": id,
+                        "process": { "pid": 42, "name": "mock-client", "lookup": "matched" },
+                    }),
+                ),
+                (
+                    "connection.process-resolved".to_owned(),
+                    serde_json::json!({ "id": id, "process": null }),
+                ),
+                (
+                    "connection.client-resolved".to_owned(),
+                    serde_json::json!({ "id": id, "client": { "lookup": "local" } }),
+                ),
+            ]
+        );
+        assert_eq!(published[4].0, "connection.finished");
     }
 
     #[tokio::test]

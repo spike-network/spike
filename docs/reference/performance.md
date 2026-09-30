@@ -204,6 +204,23 @@ cargo bench --locked --features bench-internals --bench connection_contention
 下，每条带记录的连接从约 12.0 µs 降到 5.8 µs。基准里的订阅者不读取事件；真实订阅者（例如 SSE 客户端）读取时，
 仍要各自把事件序列化一次。
 
+随后一步处理 `connection.started`、`connection.process-resolved` 和 `connection.client-resolved` 的载荷。改动前，建立
+连接和写入元数据时先克隆地址、策略名和进程或客户端元数据，没有事件日志也照样克隆。有事件日志时再用这些副本
+组装一份 JSON，发布时又整体转换一次，载荷因此构建两次。改动后三条事件使用借用这些字段的带类型结构，在取连接表
+锁之前只序列化一次，字段不再克隆。没有事件日志时不序列化。事件字段、取值和 JSON 输出不变。这一步前后的二进制
+按同样方式交替各运行三轮：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `connection_log_lifecycle/1` | 44.41 µs | 41.50 µs | 1.07 |
+| `connection_log_lifecycle/8` | 552.0 µs | 535.4 µs | 1.03 |
+| `connection_log_recorded/1` | 351.8 µs | 291.1 µs | 1.21 |
+| `connection_log_recorded/8` | 3.826 ms | 3.294 ms | 1.16 |
+
+同一项三轮之间最多相差 4%，`connection_log_lifecycle/8` 的差距与此相当。此表的改动前与上表的改动后是同一个
+二进制，但属于另一次测量，两次相差约 5%，所以两张表只宜各自比较。单 worker 下，每条带记录的连接从约 5.5 µs
+降到 4.5 µs。
+
 ```bash
 cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
 ```
