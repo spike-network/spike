@@ -52,6 +52,7 @@ default = ["jq-rewrite", "scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
 bench-internals = [
   "spike-shadowsocks/bench-internals",
+  "spike-snell/bench-internals",
   "spike-vmess/bench-internals",
 ]
 jq-rewrite = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std"]

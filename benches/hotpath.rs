@@ -4,7 +4,7 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
-    connection_log, dns_cache, event_log, policy, router, ss, tun, vmess,
+    connection_log, dns_cache, event_log, policy, router, snell, ss, tun, vmess,
 };
 use std::hint::black_box;
 
@@ -72,6 +72,32 @@ fn vmess_frames(c: &mut Criterion) {
             b.iter(|| vmess::decode_frames(security, black_box(wire.clone())));
         });
     }
+    group.finish();
+}
+
+fn snell_frames(c: &mut Criterion) {
+    // One max-size v4/v5 frame per write; v6 splits each write into records
+    // sized by its PSK-derived profile.
+    let payload = vec![0xA5u8; 0x3FFF];
+    let bytes = payload.len() * FRAMES;
+    let mut group = c.benchmark_group("snell");
+    group.throughput(Throughput::Bytes(bytes as u64));
+    group.bench_function("v4_encode", |b| {
+        b.iter(|| snell::v4::encode_frames(black_box(&payload), FRAMES));
+    });
+    let wire = snell::v4::wire_frames(&payload, FRAMES);
+    assert_eq!(snell::v4::decode_frames(wire.clone()), bytes);
+    group.bench_function("v4_decode", |b| {
+        b.iter(|| snell::v4::decode_frames(black_box(wire.clone())));
+    });
+    group.bench_function("v6_encode", |b| {
+        b.iter(|| snell::v6::encode_records(black_box(&payload), FRAMES));
+    });
+    let wire = snell::v6::wire_records(&payload, FRAMES);
+    assert_eq!(snell::v6::decode_records(wire.clone()), bytes);
+    group.bench_function("v6_decode", |b| {
+        b.iter(|| snell::v6::decode_records(black_box(wire.clone())));
+    });
     group.finish();
 }
 
@@ -317,6 +343,7 @@ criterion_group!(
     ss_tcp,
     ss_udp,
     vmess_frames,
+    snell_frames,
     router_domains,
     router_glob,
     router_gateway_rules,

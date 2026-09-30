@@ -11,6 +11,7 @@
     "event_log_snapshot": { "max_regression_pct": 20.0, "required": false },
     "ss_tcp": { "max_regression_pct": 20.0 },
     "ss_udp": { "max_regression_pct": 20.0 },
-    "vmess": { "max_regression_pct": 20.0 }
+    "vmess": { "max_regression_pct": 20.0 },
+    "snell": { "max_regression_pct": 20.0, "required": false }
   }
 }

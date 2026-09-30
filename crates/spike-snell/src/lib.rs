@@ -3,6 +3,9 @@
 //! Physical dialing, optional obfuscation, routing, and reuse lifecycle stay
 //! in `spike-core`; this crate owns the wire protocol implementations.
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench;
 mod legacy;
 mod v4_v5;
 pub mod v6;

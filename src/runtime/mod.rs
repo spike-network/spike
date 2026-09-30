@@ -56,6 +56,7 @@ pub mod bench {
     pub use crate::runtime::capture::tun_tcp::bench as tun;
     pub use crate::runtime::control::events::bench as event_log;
     pub use crate::runtime::dns::cache_bench as dns_cache;
+    pub use crate::runtime::outbound::snell::bench as snell;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;
     pub use crate::runtime::policy::bench as policy;

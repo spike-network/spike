@@ -6,6 +6,9 @@ mod profile;
 mod record;
 
 pub use client::{SnellV6Client, V6Conn, V6UdpConn, build_tcp_reader, parse_reply};
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use record::bench;
 pub use record::{RecordReader, RecordWriter};
 
 pub(crate) const HEADER_VERSION: u8 = 0x04;

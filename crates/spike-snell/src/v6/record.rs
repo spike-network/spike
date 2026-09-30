@@ -533,3 +533,61 @@ impl ShapedWriter {
         Ok(())
     }
 }
+
+#[cfg(feature = "bench-internals")]
+pub mod bench {
+    use super::*;
+    use crate::bench::{MemoryIo, ready};
+    use crate::v6::profile::new_profile;
+    use std::sync::{Arc, LazyLock};
+
+    const KEY: [u8; 16] = [0x11; 16];
+    static PROFILE: LazyLock<Profile> = LazyLock::new(|| new_profile(b"bench-psk"));
+
+    /// Default-mode writer whose salt block is already on the wire, so every
+    /// record is a steady-state record.
+    fn writer(io: MemoryIo) -> ShapedWriter {
+        let (_, write) = tokio::io::split(AnyStream::new(io));
+        ShapedWriter {
+            salt_sent: true,
+            ..ShapedWriter::new(write, PROFILE.clone(), [0; SALT_LEN], KEY)
+        }
+    }
+
+    fn write_all(writer: &mut ShapedWriter, payload: &[u8], writes: usize) -> usize {
+        for _ in 0..writes {
+            ready(writer.write_bytes(payload)).unwrap();
+        }
+        payload.len() * writes
+    }
+
+    /// Writes `payload` `writes` times; the profile splits each write into
+    /// records and pads them.
+    pub fn encode_records(payload: &[u8], writes: usize) -> usize {
+        write_all(&mut writer(MemoryIo::sink()), payload, writes)
+    }
+
+    /// The wire `encode_records` produces, as input for `decode_records`.
+    pub fn wire_records(payload: &[u8], writes: usize) -> Arc<[u8]> {
+        let (io, wire) = MemoryIo::recorder();
+        write_all(&mut writer(io), payload, writes);
+        Arc::from(wire.lock().unwrap().as_slice())
+    }
+
+    /// Reads records from `wire` until EOF.
+    pub fn decode_records(wire: Arc<[u8]>) -> usize {
+        let (read, _) = tokio::io::split(AnyStream::new(MemoryIo::source(wire)));
+        let mut reader = ShapedReader {
+            upstream: read,
+            psk: Vec::new(),
+            profile: PROFILE.clone(),
+            aead: Some(V6Aead::new(&KEY)),
+            seq: 0,
+        };
+        let mut total = 0;
+        while let Some(record) = ready(reader.read_record()).unwrap() {
+            total += record.len();
+        }
+        total
+    }
+}

@@ -472,3 +472,83 @@ impl AsyncWrite for SnellConn {
         Pin::new(&mut writer.raw).poll_shutdown(cx)
     }
 }
+
+#[cfg(feature = "bench-internals")]
+pub mod bench {
+    use super::*;
+    use crate::bench::MemoryIo;
+    use std::sync::Arc;
+    use std::task::Waker;
+
+    const KEY: [u8; 16] = [0x11; 16];
+
+    /// A stream past its handshake: both directions share `KEY`, the salts are
+    /// exchanged and the reply byte is consumed, so every frame is a
+    /// steady-state frame without padding.
+    fn keyed_conn(io: MemoryIo) -> SnellConn {
+        let (read, write) = tokio::io::split(AnyStream::new(io));
+        SnellConn {
+            reader: Some(SnellReader {
+                raw: read,
+                psk: Vec::new(),
+                aead: Some(aead(&KEY).unwrap()),
+                nonce: [0; NONCE_SIZE],
+            }),
+            writer: Some(SnellWriter {
+                raw: write,
+                aead: aead(&KEY).unwrap(),
+                nonce: [0; NONCE_SIZE],
+                salt: [0; SALT_SIZE],
+                salt_sent: true,
+                initial_padding: 0,
+            }),
+            read_future: None,
+            write_future: None,
+            write_plain: None,
+            r_plain: Vec::new(),
+            r_plain_pos: 0,
+            reply_done: true,
+            read_eof: false,
+        }
+    }
+
+    fn write_frames(conn: &mut SnellConn, payload: &[u8], frames: usize) -> usize {
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut written = 0;
+        for _ in 0..frames {
+            match Pin::new(&mut *conn).poll_write(&mut cx, payload) {
+                Poll::Ready(Ok(n)) => written += n,
+                other => panic!("in-memory bench write did not complete: {other:?}"),
+            }
+        }
+        written
+    }
+
+    /// Writes `frames` payloads through the stream's `AsyncWrite`.
+    pub fn encode_frames(payload: &[u8], frames: usize) -> usize {
+        write_frames(&mut keyed_conn(MemoryIo::sink()), payload, frames)
+    }
+
+    /// The wire `encode_frames` produces, as input for `decode_frames`.
+    pub fn wire_frames(payload: &[u8], frames: usize) -> Arc<[u8]> {
+        let (io, wire) = MemoryIo::recorder();
+        write_frames(&mut keyed_conn(io), payload, frames);
+        Arc::from(wire.lock().unwrap().as_slice())
+    }
+
+    /// Reads `wire` through the stream's `AsyncRead` until EOF.
+    pub fn decode_frames(wire: Arc<[u8]>) -> usize {
+        let mut conn = keyed_conn(MemoryIo::source(wire));
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut total = 0;
+        loop {
+            let mut read = ReadBuf::new(&mut buf);
+            match Pin::new(&mut conn).poll_read(&mut cx, &mut read) {
+                Poll::Ready(Ok(())) if read.filled().is_empty() => return total,
+                Poll::Ready(Ok(())) => total += read.filled().len(),
+                other => panic!("in-memory bench read did not complete: {other:?}"),
+            }
+        }
+    }
+}

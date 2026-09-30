@@ -10,6 +10,8 @@ repository = "https://github.com/spike-network/spike"
 
 [features]
 default = []
+# Exposes private framing/crypto hot paths for criterion benches only.
+bench-internals = []
 # Exposes raw framing only for core's protocol fixture tests.
 test-support = []
 

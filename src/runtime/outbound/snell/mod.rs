@@ -6,6 +6,8 @@
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result};
 
+#[cfg(feature = "bench-internals")]
+pub use spike_snell::bench;
 pub use spike_snell::{
     SnellConn, SnellLegacyConn, dial_snell_over, encode_quic_proxy_envelope, is_reply_error,
 };
