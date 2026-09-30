@@ -4,7 +4,7 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
-    connection_log, dns_cache, event_log, policy, router, snell, ss, tun, vmess,
+    connection_log, dns_cache, endpoint_dns, event_log, policy, router, snell, ss, tun, vmess,
 };
 use std::hint::black_box;
 
@@ -316,6 +316,19 @@ fn dns_cache_eviction(c: &mut Criterion) {
     group.finish();
 }
 
+fn endpoint_dns(c: &mut Criterion) {
+    // Only macOS hosts a captured system resolver for helper TUN.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let fixture = endpoint_dns::CaptureEndpointFixture::start();
+    let mut group = c.benchmark_group("endpoint_dns");
+    group.bench_function("capture_hostname", |b| {
+        b.iter(|| black_box(fixture.resolve()))
+    });
+    group.finish();
+}
+
 fn event_log_snapshot(c: &mut Criterion) {
     let mut group = c.benchmark_group("event_log_snapshot");
     for size in [256usize, 4096, 16_384] {
@@ -356,6 +369,7 @@ criterion_group!(
     tun_udp_reply,
     connection_log_lifecycle,
     dns_cache_eviction,
+    endpoint_dns,
     event_log_snapshot
 );
 criterion_main!(benches);

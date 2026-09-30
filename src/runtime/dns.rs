@@ -29,6 +29,9 @@ pub(crate) use transports::*;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub use cache::bench as cache_bench;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use capture::bench as endpoint_bench;
 
 pub(crate) use answer::parse_address_response;
 use cache::*;

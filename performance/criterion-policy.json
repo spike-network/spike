@@ -8,6 +8,7 @@
     "policy_lookup": { "max_regression_pct": 15.0, "required": false },
     "smart_priority": { "max_regression_pct": 15.0, "required": false },
     "dns_cache_eviction": { "max_regression_pct": 20.0, "required": false },
+    "endpoint_dns": { "max_regression_pct": 20.0, "required": false },
     "event_log_snapshot": { "max_regression_pct": 20.0, "required": false },
     "ss_tcp": { "max_regression_pct": 20.0 },
     "ss_udp": { "max_regression_pct": 20.0 },

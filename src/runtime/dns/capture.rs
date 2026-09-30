@@ -519,6 +519,89 @@ impl DnsResolver {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::*;
+
+    /// A registered helper-TUN DNS view whose only upstream is a loopback
+    /// server answering every query with one A record.
+    pub struct CaptureEndpointFixture {
+        runtime: tokio::runtime::Runtime,
+        _registration: CaptureDnsRegistration,
+    }
+
+    impl CaptureEndpointFixture {
+        pub fn start() -> Self {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build endpoint DNS benchmark runtime");
+            let server = runtime
+                .block_on(UdpSocket::bind("127.0.0.1:0"))
+                .expect("bind benchmark DNS server");
+            let port = server.local_addr().expect("benchmark DNS address").port();
+            runtime.spawn(async move {
+                let mut query = [0_u8; 512];
+                while let Ok((length, peer)) = server.recv_from(&mut query).await {
+                    if length >= 12 {
+                        let _ = server.send_to(&answer(&query[..length]), peer).await;
+                    }
+                }
+            });
+            let snapshot = format!("resolver #1\n nameserver[0] : 127.0.0.1\n port : {port}\n");
+            let loopback = if cfg!(target_os = "macos") {
+                "lo0"
+            } else {
+                "lo"
+            };
+            let context = CaptureDnsContext {
+                system: Arc::new(
+                    SystemDnsSnapshot::parse(&snapshot).expect("parse benchmark DNS snapshot"),
+                ),
+                physical: InterfaceBinding::new(loopback, false, false)
+                    .expect("benchmark loopback binding"),
+                scoped: false,
+            };
+            let registration = CaptureDnsRegistration::register(Arc::new(context))
+                .expect("register benchmark DNS view");
+            Self {
+                runtime,
+                _registration: registration,
+            }
+        }
+
+        /// Resolve a proxy endpoint the way a connector's dial does.
+        pub fn resolve(&self) -> usize {
+            self.runtime.block_on(async {
+                crate::runtime::outbound::resolve_addresses(
+                    "proxy.bench.test",
+                    443,
+                    DialOptions {
+                        read_etc_hosts: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("resolve benchmark endpoint")
+                .len()
+            })
+        }
+    }
+
+    /// Echo the question with one 300-second A record for 192.0.2.10.
+    fn answer(query: &[u8]) -> Vec<u8> {
+        let mut response = query.to_vec();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        response.extend_from_slice(&300_u32.to_be_bytes());
+        response.extend_from_slice(&[0x00, 0x04, 192, 0, 2, 10]);
+        response
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
