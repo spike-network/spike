@@ -4192,6 +4192,7 @@ dependencies = [
  "hmac 0.13.0",
  "md-5",
  "rand",
+ "ring",
  "sha2",
  "spike-transport",
  "tokio",

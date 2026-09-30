@@ -4,11 +4,11 @@
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherEncrypt, KeyInit as AesKeyInit};
-use aes_gcm::{Aes128Gcm, aead::Aead};
 use anyhow::{Result, bail};
-use chacha20poly1305::ChaCha20Poly1305;
 use md5::{Digest as Md5Digest, Md5};
 use rand::Rng;
+use ring::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::error::Unspecified;
 use sha2::Sha256;
 use spike_transport::{AnyStream, finish_pending_write};
 use std::io;
@@ -27,7 +27,8 @@ const SEC_LEGACY: u8 = 0x01;
 const SEC_AES128_GCM: u8 = 0x03;
 const SEC_CHACHA20: u8 = 0x04;
 const OPT_S: u8 = 0x01; // standard format
-const MAX_BODY_PLAINTEXT: usize = 0x3fff - 16;
+const TAG_LEN: usize = 16;
+const MAX_BODY_PLAINTEXT: usize = 0x3fff - TAG_LEN;
 const MAX_LEGACY_BODY_PLAINTEXT: usize = 0x3fff - 4;
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
@@ -156,15 +157,7 @@ async fn dial_vmess_over_cmd(
         &cmd_key,
         &[b"VMess Header AEAD Nonce_Length", &auth_id, &header_nonce],
     );
-    let len_aead = Aes128Gcm::new_from_slice(&len_key).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let len_ct = len_aead
-        .encrypt(
-            (&len_iv).into(),
-            aes_gcm::aead::Payload {
-                msg: &len_be,
-                aad: &auth_id,
-            },
-        )
+    let len_ct = seal_header(&len_key, &len_iv, &auth_id, &len_be)
         .map_err(|e| anyhow::anyhow!("vmess len seal: {e}"))?;
 
     // Header AEAD
@@ -176,15 +169,7 @@ async fn dial_vmess_over_cmd(
         &cmd_key,
         &[b"VMess Header AEAD Nonce", &auth_id, &header_nonce],
     );
-    let hdr_aead = Aes128Gcm::new_from_slice(&hdr_key).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let hdr_ct = hdr_aead
-        .encrypt(
-            (&hdr_iv).into(),
-            aes_gcm::aead::Payload {
-                msg: &header,
-                aad: &auth_id,
-            },
-        )
+    let hdr_ct = seal_header(&hdr_key, &hdr_iv, &auth_id, &header)
         .map_err(|e| anyhow::anyhow!("vmess header seal: {e}"))?;
 
     let mut req = Vec::with_capacity(16 + 18 + 8 + hdr_ct.len());
@@ -214,8 +199,8 @@ async fn dial_vmess_over_cmd(
 
     Ok(AnyStream::new(VmessStream {
         inner: stream,
-        write_aead: VmessAead::new(security, &req_key),
-        read_aead: VmessAead::new(security, &resp_body_key),
+        write_aead: VmessAead::new(security, &req_key)?,
+        read_aead: VmessAead::new(security, &resp_body_key)?,
         req_iv,
         resp_key: resp_body_key,
         resp_iv: resp_body_iv,
@@ -824,35 +809,72 @@ struct CombinedIoWake {
 }
 
 /// Body AEAD built once per stream; the per-frame nonce is the only input
-/// that changes between frames.
-enum VmessAead {
-    Aes(Box<Aes128Gcm>),
-    Chacha(Box<ChaCha20Poly1305>),
-}
+/// that changes between frames. Both ciphers run on ring's assembly: AES-128-GCM
+/// on the AES and carry-less multiply instructions, ChaCha20-Poly1305 on the
+/// vector unit.
+struct VmessAead(LessSafeKey);
 
 impl VmessAead {
-    fn new(security: VmessSecurity, key: &[u8; 16]) -> Self {
-        match security {
-            VmessSecurity::Aes128Gcm => Self::Aes(Box::new(Aes128Gcm::new(key.into()))),
+    fn new(security: VmessSecurity, key: &[u8; 16]) -> Result<Self> {
+        let key = match security {
+            VmessSecurity::Aes128Gcm => UnboundKey::new(&AES_128_GCM, key),
             VmessSecurity::Chacha20Poly1305 => {
-                Self::Chacha(Box::new(ChaCha20Poly1305::new((&chacha_key(key)).into())))
+                UnboundKey::new(&CHACHA20_POLY1305, &chacha_key(key))
             }
         }
+        .map_err(|_| anyhow::anyhow!("vmess body key"))?;
+        Ok(Self(LessSafeKey::new(key)))
     }
 
-    fn encrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
-        match self {
-            Self::Aes(aead) => aead.encrypt(nonce.into(), data),
-            Self::Chacha(aead) => aead.encrypt(nonce.into(), data),
-        }
+    /// Encrypts `out[body..]` in place and appends the tag.
+    fn seal_appending(
+        &self,
+        nonce: &[u8; 12],
+        out: &mut Vec<u8>,
+        body: usize,
+    ) -> Result<(), Unspecified> {
+        let nonce = Nonce::assume_unique_for_key(*nonce);
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[body..])?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
-    fn decrypt(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>, aes_gcm::Error> {
-        match self {
-            Self::Aes(aead) => aead.decrypt(nonce.into(), data),
-            Self::Chacha(aead) => aead.decrypt(nonce.into(), data),
-        }
+    /// Decrypts a ciphertext-and-tag frame in place and returns the plaintext
+    /// length; the plaintext is the frame's prefix.
+    fn open_in_place(&self, nonce: &[u8; 12], frame: &mut [u8]) -> Result<usize, Unspecified> {
+        let nonce = Nonce::assume_unique_for_key(*nonce);
+        Ok(self.0.open_in_place(nonce, Aad::empty(), frame)?.len())
     }
+}
+
+/// Seals a one-off AES-128-GCM request header field.
+fn seal_header(
+    key: &[u8; 16],
+    iv: &[u8; 12],
+    aad: &[u8],
+    msg: &[u8],
+) -> Result<Vec<u8>, Unspecified> {
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key)?);
+    let mut out = msg.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(*iv), Aad::from(aad), &mut out)?;
+    Ok(out)
+}
+
+/// Opens a one-off AES-128-GCM response header field.
+fn open_header(key: &[u8; 16], iv: &[u8; 12], ciphertext: &[u8]) -> Result<Vec<u8>, Unspecified> {
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key)?);
+    let mut plaintext = ciphertext.to_vec();
+    let len = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(*iv),
+            Aad::empty(),
+            &mut plaintext,
+        )?
+        .len();
+    plaintext.truncate(len);
+    Ok(plaintext)
 }
 
 impl std::task::Wake for CombinedIoWake {
@@ -959,14 +981,14 @@ impl VmessStream {
 
     fn encode_frame(&mut self, data: &[u8], kind: PendingFrameKind) -> io::Result<PendingFrame> {
         let nonce = Self::checked_aead_nonce(self.write_count, &self.req_iv)?;
-        let ct = self
-            .write_aead
-            .encrypt(&nonce, data)
+        let ct_len = data.len() + TAG_LEN;
+        let mut wire = Vec::with_capacity(2 + ct_len);
+        wire.extend_from_slice(&(ct_len as u16).to_be_bytes());
+        wire.extend_from_slice(data);
+        self.write_aead
+            .seal_appending(&nonce, &mut wire, 2)
             .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?;
         self.write_count += 1;
-        let mut wire = Vec::with_capacity(2 + ct.len());
-        wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
-        wire.extend_from_slice(&ct);
         Ok(PendingFrame {
             wire,
             offset: 0,
@@ -1128,12 +1150,9 @@ impl VmessStream {
                         Poll::Ready(Ok(())) => {
                             let rlen_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
                             let rlen_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
-                            let rlen_aead = Aes128Gcm::new_from_slice(&rlen_key)
-                                .map_err(|e| io::Error::other(format!("{e}")))?;
-                            let rlen_pt =
-                                rlen_aead.decrypt((&rlen_iv).into(), buf.as_ref()).map_err(
-                                    |e| io::Error::other(format!("vmess resp len open: {e}")),
-                                )?;
+                            let rlen_pt = open_header(&rlen_key, &rlen_iv, buf).map_err(|e| {
+                                io::Error::other(format!("vmess resp len open: {e}"))
+                            })?;
                             if rlen_pt.len() < 2 {
                                 return Err(io::Error::other("vmess resp len short"));
                             }
@@ -1153,14 +1172,9 @@ impl VmessStream {
                         Poll::Ready(Ok(())) => {
                             let rh_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Key"]);
                             let rh_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header IV"]);
-                            let rh_aead = Aes128Gcm::new_from_slice(&rh_key)
-                                .map_err(|e| io::Error::other(format!("{e}")))?;
-                            let resp_pt =
-                                rh_aead
-                                    .decrypt((&rh_iv).into(), buf.as_ref())
-                                    .map_err(|e| {
-                                        io::Error::other(format!("vmess resp header open: {e}"))
-                                    })?;
+                            let resp_pt = open_header(&rh_key, &rh_iv, buf).map_err(|e| {
+                                io::Error::other(format!("vmess resp header open: {e}"))
+                            })?;
                             if resp_pt.is_empty() || resp_pt[0] != self.resp_header {
                                 return Err(io::Error::other("vmess response header mismatch"));
                             }
@@ -1201,10 +1215,14 @@ impl VmessStream {
                         Poll::Ready(Ok(())) if *filled < buf.len() => {}
                         Poll::Ready(Ok(())) => {
                             let nonce = Self::checked_aead_nonce(self.read_count, &self.resp_iv)?;
-                            let pt = self
+                            let len = self
                                 .read_aead
-                                .decrypt(&nonce, buf.as_ref())
+                                .open_in_place(&nonce, buf)
                                 .map_err(|e| io::Error::other(format!("vmess open: {e}")))?;
+                            // The frame buffer becomes the chunk: no second
+                            // allocation or copy for the plaintext.
+                            let mut pt = std::mem::take(buf);
+                            pt.truncate(len);
                             self.read_count += 1;
                             self.read_state = if pt.is_empty() {
                                 ReadState::Eof
@@ -1571,6 +1589,10 @@ fn append_addr(out: &mut Vec<u8>, host: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // RustCrypto stays in the tests as a reference independent of ring.
+    use aes_gcm::Aes128Gcm;
+    use aes_gcm::aead::Aead;
+    use chacha20poly1305::ChaCha20Poly1305;
     use std::collections::VecDeque;
     use std::sync::{
         Arc, Mutex,
@@ -1769,8 +1791,8 @@ mod tests {
         (
             VmessStream {
                 inner: AnyStream::new(inner),
-                write_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x11; 16]),
-                read_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x33; 16]),
+                write_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x11; 16]).unwrap(),
+                read_aead: VmessAead::new(VmessSecurity::Aes128Gcm, &[0x33; 16]).unwrap(),
                 req_iv: [0x22; 16],
                 resp_key: [0x33; 16],
                 resp_iv: [0x44; 16],
@@ -2331,6 +2353,71 @@ mod tests {
     }
 
     #[test]
+    fn chacha_frames_match_the_reference_implementation() {
+        let (mut stream, ..) = test_stream([], None, None);
+        stream.write_aead = VmessAead::new(VmessSecurity::Chacha20Poly1305, &[0x11; 16]).unwrap();
+        let reference = ChaCha20Poly1305::new((&chacha_key(&[0x11; 16])).into());
+        for (count, payload) in [&b"first"[..], b"second"].into_iter().enumerate() {
+            let wire = stream
+                .encode_frame(payload, PendingFrameKind::Data)
+                .unwrap()
+                .wire;
+            assert_eq!(
+                usize::from(u16::from_be_bytes([wire[0], wire[1]])),
+                wire.len() - 2
+            );
+            let nonce = VmessStream::aead_nonce(count as u16, &stream.req_iv);
+            assert_eq!(
+                reference.decrypt((&nonce).into(), &wire[2..]).unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aead_response_header_and_chacha_frames_decode() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (mut stream, ..) = test_stream([], None, None);
+        stream.inner = AnyStream::new(client);
+        stream.read_aead =
+            VmessAead::new(VmessSecurity::Chacha20Poly1305, &stream.resp_key).unwrap();
+        stream.resp_header = 0x7a;
+        stream.read_state = ReadState::RespLen {
+            buf: [0u8; 18],
+            filled: 0,
+        };
+
+        // The server side is sealed with RustCrypto, independent of ring.
+        let header = [0x7a, 0, 0, 0];
+        let len_key = kdf16(&stream.resp_key, &[b"AEAD Resp Header Len Key"]);
+        let len_iv = kdf12(&stream.resp_iv, &[b"AEAD Resp Header Len IV"]);
+        let mut wire = Aes128Gcm::new_from_slice(&len_key)
+            .unwrap()
+            .encrypt((&len_iv).into(), &(header.len() as u16).to_be_bytes()[..])
+            .unwrap();
+        let header_key = kdf16(&stream.resp_key, &[b"AEAD Resp Header Key"]);
+        let header_iv = kdf12(&stream.resp_iv, &[b"AEAD Resp Header IV"]);
+        wire.extend(
+            Aes128Gcm::new_from_slice(&header_key)
+                .unwrap()
+                .encrypt((&header_iv).into(), &header[..])
+                .unwrap(),
+        );
+        let body = ChaCha20Poly1305::new((&chacha_key(&stream.resp_key)).into());
+        for (count, chunk) in [&b"pong"[..], b""].into_iter().enumerate() {
+            let nonce = VmessStream::aead_nonce(count as u16, &stream.resp_iv);
+            let ciphertext = body.encrypt((&nonce).into(), chunk).unwrap();
+            wire.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&ciphertext);
+        }
+        server.write_all(&wire).await.unwrap();
+
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"pong");
+    }
+
+    #[test]
     fn aead_eof_and_read_errors_are_sticky() {
         let (mut eof_stream, _, _, _) = test_stream([], None, None);
         let aead = Aes128Gcm::new_from_slice(&eof_stream.resp_key).unwrap();
@@ -2764,8 +2851,8 @@ pub mod bench {
                 data: inner_data,
                 pos: 0,
             }),
-            write_aead: VmessAead::new(security, &[0x11; 16]),
-            read_aead: VmessAead::new(security, &RESP_KEY),
+            write_aead: VmessAead::new(security, &[0x11; 16]).unwrap(),
+            read_aead: VmessAead::new(security, &RESP_KEY).unwrap(),
             req_iv: [0x22; 16],
             resp_key: RESP_KEY,
             resp_iv: RESP_IV,
@@ -2800,14 +2887,15 @@ pub mod bench {
     }
 
     pub fn wire_frames(security: &str, payload: &[u8], repeat: usize) -> Vec<u8> {
-        let aead = VmessAead::new(VmessSecurity::parse(security), &RESP_KEY);
+        let aead = VmessAead::new(VmessSecurity::parse(security), &RESP_KEY).unwrap();
         let mut wire = Vec::new();
         for count in 0..=repeat {
             let body: &[u8] = if count < repeat { payload } else { &[] };
             let nonce = VmessStream::aead_nonce(count as u16, &RESP_IV);
-            let ct = aead.encrypt(&nonce, body).unwrap();
-            wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
-            wire.extend_from_slice(&ct);
+            wire.extend_from_slice(&((body.len() + TAG_LEN) as u16).to_be_bytes());
+            let start = wire.len();
+            wire.extend_from_slice(body);
+            aead.seal_appending(&nonce, &mut wire, start).unwrap();
         }
         wire
     }

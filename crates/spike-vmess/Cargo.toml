@@ -15,17 +15,18 @@ bench-internals = []
 
 [dependencies]
 aes = "0.9"
-aes-gcm = { version = "0.11", features = ["aes"] }
 anyhow = "1"
-chacha20poly1305 = "0.11"
 crc32fast = "1"
 hmac = "0.13"
 md-5 = "0.11"
 rand = "0.10"
+ring = { version = "0.17", default-features = false }
 sha2 = "0.11"
 spike-transport = { path = "../spike-transport" }
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
 [dev-dependencies]
+aes-gcm = { version = "0.11", features = ["aes"] }
+chacha20poly1305 = "0.11"
 hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
