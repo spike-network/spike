@@ -625,7 +625,7 @@ impl TunDevice {
     /// returns the other end, so the packet driver can run without creating
     /// an interface.
     #[cfg(all(
-        feature = "bench-internals",
+        any(test, feature = "bench-internals"),
         any(target_os = "linux", target_os = "macos")
     ))]
     pub(crate) fn datagram_pair(

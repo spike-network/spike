@@ -3378,6 +3378,10 @@ async fn run_tun_driver(
     tokio::pin!(driver_sleep);
     tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
     loop {
+        // Queue readiness never draws on Tokio's coop budget, so without this
+        // a queue that stays ready would keep the driver running and starve
+        // the relay tasks it wakes.
+        tokio::task::consume_budget().await;
         let now = Instant::now();
         ipv4_fragments.prune_expired(now);
         ipv6_fragments.prune_expired(now);
@@ -4405,6 +4409,51 @@ mod tests {
             device.tx.push_back(vec![0]);
         }
         assert!(phy::Device::transmit(&mut device, SmolInstant::ZERO).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn driver_yields_to_tasks_it_wakes_during_a_packet_burst() {
+        // More than one task poll's coop budget, and fewer than the relay
+        // channel holds, so every datagram is queued rather than dropped.
+        const BURST: usize = 200;
+        let config = TunDeviceConfig::default();
+        let mtu = config.mtu as usize;
+        let (device, client) = TunDevice::datagram_pair(config.clone()).unwrap();
+        device.enable_nonblocking_io().unwrap();
+        let packet = udp_packet(b"burst");
+        for _ in 0..BURST {
+            client.send(&packet).unwrap();
+        }
+        let (accepted, _accepted) = mpsc::unbounded_channel();
+        let (udp_incoming, mut datagrams) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (_replies, udp_outbound) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (icmp_incoming, _icmp) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (_commands, commands) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(run_tun_driver(
+            device,
+            Arc::new(SharedStack::new(&config).unwrap()),
+            Arc::new(Semaphore::new(1)),
+            || true,
+            DriverChannels {
+                accepted,
+                udp_incoming,
+                udp_outbound,
+                icmp_incoming,
+                commands,
+            },
+            mtu,
+        ));
+
+        datagrams.recv().await.unwrap();
+        // The first datagram woke this task; the rest were forwarded before
+        // the driver let it run.
+        let forwarded = datagrams.len() + 1;
+        driver.abort();
+        assert!(
+            forwarded < BURST,
+            "the driver forwarded all {forwarded} datagrams before yielding"
+        );
     }
 
     #[cfg(target_os = "macos")]
