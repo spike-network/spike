@@ -131,7 +131,10 @@ cargo bench --locked --features bench-internals --bench connection_contention
 包队列交给驱动，另一端由独立线程上的 smoltcp 客户端栈读写，不创建网卡，也不改路由。
 驱动运行在 2 个 worker 的 Tokio runtime 中，使用默认的 UDP 优先调度。每轮先建立
 0、1,024 或 4,096 条空闲流和一条活动流；空闲流在驱动侧保持 established 但不再收发，
-用于暴露驱动每次唤醒都按流付出的成本。预热 0.5 秒后测量 2 秒，每轮输出一行 JSON：
+用于暴露驱动每次唤醒都按流付出的成本。客户端随后丢弃自己一侧的空闲 socket，不发送
+FIN 或 RST，并把活动 socket 移入新的 `SocketSet`：smoltcp 移除 socket 后仍保留空槽，
+每次轮询都要扫描，否则客户端自身的按流成本会混入结果。预热 0.5 秒后测量 2 秒，每轮
+输出一行 JSON：
 
 - `download`/`upload`：活动流上的单向 TCP 批量传输，报告接收方收到的 payload 吞吐；
 - `echo`：一次只有一个 64 字节请求在途，另报告平均往返时间；

@@ -296,7 +296,6 @@ struct Client {
     interface: Interface,
     device: ClientDevice,
     sockets: SocketSet<'static>,
-    idle: Vec<SocketHandle>,
     active: SocketHandle,
     started: Instant,
     buffer: Vec<u8>,
@@ -345,15 +344,13 @@ impl Client {
                 .expect("client connect");
             sockets.add(socket)
         };
-        let idle = (0..idle_flows as u16)
-            .map(|index| {
-                connect(
-                    1024,
-                    FIRST_IDLE_CLIENT_PORT + index,
-                    FIRST_IDLE_SERVER_PORT + index,
-                )
-            })
-            .collect();
+        for index in 0..idle_flows as u16 {
+            connect(
+                1024,
+                FIRST_IDLE_CLIENT_PORT + index,
+                FIRST_IDLE_SERVER_PORT + index,
+            );
+        }
         // Connected last, so it follows every idle flow on the driver side.
         let active = connect(1024 * 1024, ACTIVE_CLIENT_PORT, ACTIVE_SERVER_PORT);
         Self {
@@ -362,7 +359,6 @@ impl Client {
             interface,
             device,
             sockets,
-            idle,
             active,
             started: Instant::now(),
             buffer: vec![0xA5; 64 * 1024],
@@ -409,9 +405,11 @@ impl Client {
     /// Drops the client half of the idle flows without a FIN or RST, so the
     /// driver side stays established and silent.
     fn forget_idle_flows(&mut self) {
-        for handle in self.idle.drain(..) {
-            self.sockets.remove(handle);
-        }
+        // A removed socket leaves a slot that every poll still scans, so the
+        // active socket moves to a set of its own.
+        let active = self.sockets.remove(self.active);
+        self.sockets = SocketSet::new(Vec::with_capacity(1));
+        self.active = self.sockets.add(active);
     }
 
     fn now(&self) -> SmolInstant {
