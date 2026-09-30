@@ -874,7 +874,7 @@ pub(crate) async fn open_udp_session(
                             activity.mark();
                             activity.add_download_bytes(payload.len());
                             activity.record_first_remote_byte();
-                            reply_sink.send(&host, port, &payload).await?;
+                            reply_sink.send_owned(host, port, payload).await?;
                         }
                         _ = idle.restart() => {
                             if rx.is_empty() {
@@ -1486,6 +1486,25 @@ fn encode_socks5_udp(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
         v.extend_from_slice(&port.to_be_bytes());
         v
     }));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Same packet as `encode_socks5_udp` for the text form of `source`.
+fn encode_socks5_udp_from(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + 1 + 16 + 2 + payload.len());
+    out.extend_from_slice(&[0, 0, 0]);
+    match source.ip() {
+        IpAddr::V4(ip) => {
+            out.push(0x01);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&source.port().to_be_bytes());
     out.extend_from_slice(payload);
     out
 }

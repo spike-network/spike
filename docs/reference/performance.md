@@ -424,6 +424,15 @@ cargo bench --locked --features bench-internals --bench hotpath -- '^transparent
 | `ip` | 1276 ns | 1244 ns | 约 9.1 µs |
 | `static_host` | 1366 ns | 1334 ns | 约 9.1 µs |
 
+回包方向，DIRECT 会话原来把来源地址格式化成字符串交给回包出口，channel 出口再复制一份 host 和 payload。
+外层策略会话从出站协议收到的回包本来就是自有的 host 和 payload，交给 TUN 流的 channel 时也要再复制一次。
+改动后，已持有的回包直接移交给 channel；DIRECT 会话只在 channel 出口格式化一次来源地址，SOCKS5 出口直接按
+IP 编码，TPROXY 出口不格式化。TUN 的 DIRECT 流每个回包从三次 host 分配、两次 payload 复制减为各一次。
+
+分配次数由计数分配器统计，含基准每次发送时复制 host 和 payload 的两次。基准只经过内层会话，每个数据报往返的
+堆分配从 15 次减为 14 次，用户态时间 1248 ns 对 1242 ns，在波动范围内；外层会话省下的一次 host 分配和一次
+payload 复制不在基准覆盖范围内。
+
 ```bash
 cargo bench --locked --features bench-internals --bench hotpath -- '^udp_direct_session/'
 ```

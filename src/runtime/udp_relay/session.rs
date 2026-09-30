@@ -444,39 +444,98 @@ pub(crate) enum UdpReplySink {
 impl UdpReplySink {
     pub(super) async fn send(&self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
         match self {
-            Self::Socks5 { socket, client } => {
-                let packet = encode_socks5_udp(host, port, payload);
-                match socket.try_send_to(&packet, *client) {
-                    Ok(written) if written == packet.len() => {}
-                    Ok(written) => bail!(
-                        "short SOCKS5 UDP reply: wrote {written} of {} bytes",
-                        packet.len()
-                    ),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        debug!(%host, port, "dropping SOCKS5 UDP reply because the socket is full");
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            Self::Socks5 { socket, client } => send_socks5_reply(
+                socket,
+                *client,
+                &encode_socks5_udp(host, port, payload),
+                &host,
+                port,
+            ),
             Self::Channel(sender) => {
-                match sender.try_send((host.to_string(), port, payload.to_vec())) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        debug!(%host, port, "dropping UDP reply because the bounded channel is full");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        bail!("udp reply channel closed");
-                    }
-                }
+                send_channel_reply(sender, (host.to_string(), port, payload.to_vec()))
             }
+            Self::Transparent(socket) => send_transparent_reply(socket, payload, &host, port),
+        }
+    }
+
+    /// Sends a reply the session already owns. A channel sink takes the host
+    /// and payload as they are instead of copying them.
+    pub(super) async fn send_owned(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Channel(sender) => send_channel_reply(sender, (host, port, payload)),
+            _ => self.send(&host, port, &payload).await,
+        }
+    }
+
+    /// Sends a reply from a socket address. Only a channel sink carries the
+    /// source as text; the others never format it.
+    pub(super) async fn send_from(&self, source: SocketAddr, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Socks5 { socket, client } => send_socks5_reply(
+                socket,
+                *client,
+                &encode_socks5_udp_from(source, payload),
+                &source.ip(),
+                source.port(),
+            ),
+            Self::Channel(sender) => send_channel_reply(
+                sender,
+                (source.ip().to_string(), source.port(), payload.to_vec()),
+            ),
             Self::Transparent(socket) => {
-                if !socket.try_send(payload)? {
-                    debug!(%host, port, "dropping transparent UDP reply because the socket is full");
-                }
+                send_transparent_reply(socket, payload, &source.ip(), source.port())
             }
         }
-        Ok(())
     }
+}
+
+fn send_socks5_reply(
+    socket: &UdpSocket,
+    client: SocketAddr,
+    packet: &[u8],
+    host: &dyn std::fmt::Display,
+    port: u16,
+) -> Result<()> {
+    match socket.try_send_to(packet, client) {
+        Ok(written) if written == packet.len() => {}
+        Ok(written) => bail!(
+            "short SOCKS5 UDP reply: wrote {written} of {} bytes",
+            packet.len()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            debug!(%host, port, "dropping SOCKS5 UDP reply because the socket is full");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn send_channel_reply(
+    sender: &mpsc::Sender<UdpSessionPacket>,
+    reply: UdpSessionPacket,
+) -> Result<()> {
+    match sender.try_send(reply) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full((host, port, _))) => {
+            debug!(%host, port, "dropping UDP reply because the bounded channel is full");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            bail!("udp reply channel closed");
+        }
+    }
+    Ok(())
+}
+
+fn send_transparent_reply(
+    socket: &TproxyUdpReplySocket,
+    payload: &[u8],
+    host: &dyn std::fmt::Display,
+    port: u16,
+) -> Result<()> {
+    if !socket.try_send(payload)? {
+        debug!(%host, port, "dropping transparent UDP reply because the socket is full");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -509,5 +568,42 @@ mod reply_sink_tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("channel closed"));
+    }
+
+    #[tokio::test]
+    async fn owned_and_source_replies_match_text_replies() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let sink = UdpReplySink::Channel(sender);
+        let source: SocketAddr = "[2001:db8::1]:5353".parse().unwrap();
+
+        sink.send_owned("owned.example.test".into(), 53, vec![1])
+            .await
+            .unwrap();
+        sink.send_from(source, &[2]).await.unwrap();
+
+        assert_eq!(
+            receiver.recv().await.unwrap(),
+            ("owned.example.test".into(), 53, vec![1])
+        );
+        assert_eq!(
+            receiver.recv().await.unwrap(),
+            ("2001:db8::1".into(), 5353, vec![2])
+        );
+    }
+
+    #[test]
+    fn socks5_reply_from_source_matches_text_encoding() {
+        for source in [
+            "192.0.2.7:53",
+            "[2001:db8::7]:443",
+            "[::ffff:192.0.2.7]:8080",
+        ] {
+            let source: SocketAddr = source.parse().unwrap();
+            assert_eq!(
+                encode_socks5_udp_from(source, b"payload"),
+                encode_socks5_udp(&source.ip().to_string(), source.port(), b"payload"),
+                "{source}"
+            );
+        }
     }
 }

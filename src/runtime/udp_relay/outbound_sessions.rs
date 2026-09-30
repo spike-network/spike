@@ -594,7 +594,7 @@ pub(super) async fn run_outbound_session(
                     }
                     reply = datagram.recv() => {
                         let (host, port, payload) = reply?;
-                        reply_sink.send(&host, port, &payload).await?;
+                        reply_sink.send_owned(host, port, payload).await?;
                     }
                     _ = idle.restart() => {
                         if rx.is_empty() {
@@ -824,7 +824,7 @@ async fn session_anytls(
                     Ok(packet) => packet,
                     Err(error) => break Err(error),
                 };
-                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
                 }
             }
@@ -959,7 +959,7 @@ async fn session_vmess(
                 let Some((host, port, payload)) = reply else {
                     break Err(anyhow::anyhow!("VMess UDP reply channel closed"));
                 };
-                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
                 }
             }
@@ -1159,7 +1159,7 @@ async fn session_h2_connect_udp(
                 let Some((host, port, payload)) = reply else {
                     break Err(anyhow::anyhow!("h2 CONNECT-UDP reply channel closed"));
                 };
-                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
                 }
             }
@@ -1317,7 +1317,7 @@ async fn session_masque_connect_udp(
                 let Some((host, port, payload)) = reply else {
                     break Err(anyhow::anyhow!("MASQUE CONNECT-UDP reply channel closed"));
                 };
-                if let Err(error) = reply_sink.send(&host, port, &payload).await {
+                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
                 }
             }
@@ -1413,9 +1413,7 @@ pub(super) async fn session_direct(
             }
             r = recv_direct_udp(&ipv4, ipv6.as_ref(), &mut receive_buf) => {
                 let (n, src) = r?;
-                reply_sink
-                    .send(&src.ip().to_string(), src.port(), &receive_buf[..n])
-                    .await?;
+                reply_sink.send_from(src, &receive_buf[..n]).await?;
             }
             _ = idle.restart() => {
                 if rx.is_empty() {
@@ -1571,7 +1569,7 @@ async fn session_ss(
                 let (n, _) = r?;
                 match crypto.open(&buf[..n]) {
                     Ok((h, p, data)) => {
-                        reply_sink.send(&h, p, &data).await?;
+                        reply_sink.send_owned(h, p, data).await?;
                     }
                     Err(e) => debug!(error = %e, "ss udp open"),
                 }
@@ -1610,7 +1608,7 @@ async fn session_ss_over_policy(
                 let (_host, _port, packet) = reply?;
                 match crypto.open(&packet) {
                     Ok((host, port, data)) => {
-                        reply_sink.send(&host, port, &data).await?;
+                        reply_sink.send_owned(host, port, data).await?;
                     }
                     Err(error) => debug!(error = %error, "ss udp underlying open"),
                 }
@@ -1993,7 +1991,7 @@ async fn session_snell_v5_auto_quic_proxy(
                 let Some((host, port, payload)) = reply else {
                     bail!("snell v5 UDP transports stopped unexpectedly");
                 };
-                reply_sink.send(&host, port, &payload).await?;
+                reply_sink.send_owned(host, port, payload).await?;
             }
             completed = transports.join_next(), if !transports.is_empty() => {
                 match completed {
@@ -2235,7 +2233,7 @@ async fn session_snell_udp_over_tcp(
                     Ok(n) => {
                         let (host, port, payload) = parse_snell_udp_reply(&buf[..n])
                             .context("decode Snell UDP-over-TCP reply")?;
-                        reply_sink.send(&host, port, &payload).await?;
+                        reply_sink.send_owned(host, port, payload).await?;
                     }
                 }
             }
@@ -2368,7 +2366,7 @@ async fn session_trojan(
             r = crate::runtime::outbound::trojan::read_udp_packet(&mut rd) => {
                 match r {
                     Ok((h, p, data)) => {
-                        reply_sink.send(&h, p, &data).await?;
+                        reply_sink.send_owned(h, p, data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "trojan udp read");
@@ -2412,7 +2410,7 @@ async fn session_hy2(
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
-                        reply_sink.send(&h, p, &data).await?;
+                        reply_sink.send_owned(h, p, data).await?;
                     }
                     Err(e) => {
                         debug!(error = ?e, "hy2 udp recv");
@@ -2456,7 +2454,7 @@ async fn session_tuic(
             r = conn.recv() => {
                 match r {
                     Ok((h, p, data)) => {
-                        reply_sink.send(&h, p, &data).await?;
+                        reply_sink.send_owned(h, p, data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "tuic udp recv");
@@ -2506,7 +2504,7 @@ async fn session_snell_v6(
             r = conn.recv_packet() => {
                 match r {
                     Ok((h, p, data)) => {
-                        reply_sink.send(&h, p, &data).await?;
+                        reply_sink.send_owned(h, p, data).await?;
                     }
                     Err(e) => {
                         debug!(error = %e, "snell v6 udp recv");
