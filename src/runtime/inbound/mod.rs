@@ -262,7 +262,7 @@ pub(crate) fn base_meta(
         src_port: Some(peer.port()),
         in_port: Some(in_port),
         protocol: Some(protocol.to_ascii_uppercase()),
-        network_ssid: std::env::var("SPIKE_SSID").ok().filter(|s| !s.is_empty()),
+        network_ssid: crate::runtime::network::launch_ssid(),
         ..Default::default()
     }
 }

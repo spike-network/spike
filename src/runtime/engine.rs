@@ -2184,9 +2184,7 @@ where
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
         protocol: Some("TCP".into()),
-        network_ssid: std::env::var("SPIKE_SSID")
-            .ok()
-            .filter(|value| !value.is_empty()),
+        network_ssid: crate::runtime::network::launch_ssid(),
         ..Default::default()
     };
     process.apply_to_request(&mut meta);

@@ -266,6 +266,19 @@ fn capture() -> NetworkSnapshot {
     }
 }
 
+/// `SPIKE_SSID` as given at launch, for per-request metadata. The runtime
+/// never changes its own environment, so it is read once instead of on every
+/// new connection.
+pub(crate) fn launch_ssid() -> Option<String> {
+    static SSID: OnceLock<Option<String>> = OnceLock::new();
+    SSID.get_or_init(|| {
+        std::env::var("SPIKE_SSID")
+            .ok()
+            .filter(|value| !value.is_empty())
+    })
+    .clone()
+}
+
 fn env_value(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
