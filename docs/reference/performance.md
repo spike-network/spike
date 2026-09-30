@@ -133,6 +133,36 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 cargo bench --locked --features bench-internals --bench hotpath -- '^endpoint_dns/'
 ```
 
+## 进程元数据查询
+
+`process_lookup/tcp_burst/<N>` 同时为本进程持有的 N 条回环 TCP 连接查询所属进程，模拟一批新连接同时进入
+进程规则。查询放弃时会提前返回，所以基准先输出命中本进程的条数，避免把失败误读为变快。
+
+改动前每次查询独占一次完整扫描：macOS 遍历全部进程的 socket，Linux 读取 `/proc/net/*` 并遍历
+`/proc/<pid>/fd`。最多 4 个扫描并发，其余查询排队。改动后查询进入等待队列，空闲扫描一次取走队列里的全部
+查询，扫描完按各自 flow 作答，再回头处理扫描期间新到的查询。Linux 对整批 flow 只读一次 socket 表、只遍历
+一次 `/proc/<pid>/fd`。一次扫描只回答开始前已排队的查询，这些查询各自扫描也会看到同样的系统状态，因此
+匹配、歧义和权限判定不变。并发上限仍为 4，两段 100 ms 等待也不变：等不到扫描报告 `busy`，等不到结果报告
+`timeout`。等待队列上限 4096 项，满时先清理已放弃的查询，仍满则立即报告 `busy`。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，系统约 780 个进程。改动前后的
+`hotpath` 二进制交替各运行三轮，下表为一批查询总耗时的三轮中位数：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `process_lookup/tcp_burst/1` | 1.437 ms | 1.448 ms | 1.0 |
+| `process_lookup/tcp_burst/16` | 10.68 ms | 2.287 ms | 4.7 |
+| `process_lookup/tcp_burst/64` | 42.30 ms | 4.165 ms | 10.2 |
+| `process_lookup/tcp_burst/256` | 104.3 ms | 5.892 ms | 17.7 |
+
+同一项三轮之间最多相差 4%。改动后每轮全部命中。改动前 256 条的一批每轮只有 132–140 条命中，其余查询
+等满 100 ms 后报告 `busy`，所以这一行的改动前耗时被超时截断，倍数不代表同等工作量。单条查询仍是一次完整
+扫描，扫描本身的开销随宿主进程数和 socket 数增长。上表只有 macOS 数据，Linux 批量路径还没有同类基线。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- '^process_lookup/'
+```
+
 ## Connection snapshot contention
 
 `connection_contention` 是独立的并发测量 target。它在 1 万和 5 万条活跃连接下，

@@ -4,6 +4,9 @@
 //! `proc_listallpids` / `PROC_PIDLISTFDS` / `PROC_PIDFDSOCKETINFO`. Same-host
 //! explicit inbounds reuse the accepted peer and listener address. Forwarded
 //! and remote clients stay unknown.
+//!
+//! One scan answers every lookup queued when it starts, so a burst of new
+//! connections costs a few scans rather than one each.
 #![cfg_attr(
     not(any(target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
@@ -19,12 +22,16 @@ use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+/// How long a lookup waits for a scan to take it, then for that scan.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
+/// Lookups beyond this many waiting for a scan report `busy` at once.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_WAITING_LOOKUPS: usize = 4_096;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,37 @@ impl TransportProtocol {
             Self::Tcp => ["net/tcp", "net/tcp6"],
             Self::Udp => ["net/udp", "net/udp6"],
         }
+    }
+}
+
+/// A flow to attribute, as seen from its client socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LookupFlow {
+    protocol: TransportProtocol,
+    source: SocketAddr,
+    destination: SocketAddr,
+}
+
+/// Flow indices by client port: a socket can only match flows on its port.
+struct FlowPorts(Vec<(u16, usize)>);
+
+impl FlowPorts {
+    fn new(flows: &[LookupFlow]) -> Self {
+        let mut ports = flows
+            .iter()
+            .enumerate()
+            .map(|(index, flow)| (flow.source.port(), index))
+            .collect::<Vec<_>>();
+        ports.sort_unstable();
+        Self(ports)
+    }
+
+    fn matching(&self, port: u16) -> impl Iterator<Item = usize> + '_ {
+        let start = self.0.partition_point(|(candidate, _)| *candidate < port);
+        self.0[start..]
+            .iter()
+            .take_while(move |(candidate, _)| *candidate == port)
+            .map(|(_, index)| *index)
     }
 }
 
@@ -157,15 +195,114 @@ impl ProcessMetadata {
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessMetadataResolver {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    permits: Arc<Semaphore>,
+    queue: Arc<LookupQueue>,
 }
 
-#[allow(clippy::derivable_impls)] // Other platforms see a zero-field struct; Linux/macOS need permits.
+#[allow(clippy::derivable_impls)] // Other platforms see a zero-field struct; Linux/macOS need a queue.
 impl Default for ProcessMetadataResolver {
     fn default() -> Self {
         Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            permits: Arc::new(Semaphore::new(PROCESS_LOOKUP_CONCURRENCY)),
+            queue: Arc::new(LookupQueue::new(scan_local_sockets)),
+        }
+    }
+}
+
+/// Lookups waiting for a scan. A scan only answers lookups queued before it
+/// started, which a scan of its own would have seen too, so sharing one
+/// changes no result.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct LookupQueue {
+    waiting: std::sync::Mutex<Vec<WaitingLookup>>,
+    scanners: Arc<Semaphore>,
+    scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+struct WaitingLookup {
+    flow: LookupFlow,
+    taken: oneshot::Sender<()>,
+    reply: oneshot::Sender<ProcessMetadata>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl LookupQueue {
+    fn new(scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>) -> Self {
+        Self {
+            waiting: std::sync::Mutex::default(),
+            scanners: Arc::new(Semaphore::new(PROCESS_LOOKUP_CONCURRENCY)),
+            scan,
+        }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<WaitingLookup>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn lookup(self: &Arc<Self>, flow: LookupFlow) -> ProcessMetadata {
+        let (taken, scan_started) = oneshot::channel();
+        let (reply, answer) = oneshot::channel();
+        let scanner = {
+            let mut waiting = self.waiting();
+            if waiting.len() >= MAX_WAITING_LOOKUPS {
+                waiting.retain(|lookup| !lookup.reply.is_closed());
+                if waiting.len() >= MAX_WAITING_LOOKUPS {
+                    return ProcessMetadata::unknown("busy");
+                }
+            }
+            waiting.push(WaitingLookup { flow, taken, reply });
+            // Scanners give their permit back under this lock once the queue
+            // is empty, so a queued lookup always has a scanner coming.
+            Arc::clone(&self.scanners).try_acquire_owned().ok()
+        };
+        if let Some(permit) = scanner {
+            let queue = Arc::clone(self);
+            tokio::task::spawn_blocking(move || queue.drain(permit));
+        }
+        match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, scan_started).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return ProcessMetadata::unknown("worker_failed"),
+            Err(_) => return ProcessMetadata::unknown("busy"),
+        }
+        match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, answer).await {
+            Ok(Ok(metadata)) => metadata,
+            Ok(Err(_)) => ProcessMetadata::unknown("worker_failed"),
+            Err(_) => ProcessMetadata::unknown("timeout"),
+        }
+    }
+
+    /// Scan for everything queued until nothing is left.
+    fn drain(&self, permit: OwnedSemaphorePermit) {
+        loop {
+            let batch = {
+                let mut waiting = self.waiting();
+                waiting.retain(|lookup| !lookup.reply.is_closed());
+                if waiting.is_empty() {
+                    drop(permit);
+                    return;
+                }
+                std::mem::take(&mut *waiting)
+            };
+            let (flows, replies): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .filter_map(|lookup| {
+                    lookup
+                        .taken
+                        .send(())
+                        .is_ok()
+                        .then_some((lookup.flow, lookup.reply))
+                })
+                .unzip();
+            if flows.is_empty() {
+                continue;
+            }
+            for (reply, metadata) in replies.into_iter().zip((self.scan)(&flows)) {
+                let _ = reply.send(metadata);
+            }
         }
     }
 }
@@ -295,42 +432,28 @@ impl ProcessMetadataResolver {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let permit = match tokio::time::timeout(
-                PROCESS_LOOKUP_TIMEOUT,
-                Arc::clone(&self.permits).acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                Ok(Err(_)) => return ProcessMetadata::unknown("unavailable"),
-                Err(_) => return ProcessMetadata::unknown("busy"),
-            };
-            let worker = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                scan_local_sockets(protocol, source, destination)
-            });
-            match tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, worker).await {
-                Ok(Ok(metadata)) => metadata,
-                Ok(Err(_)) => ProcessMetadata::unknown("worker_failed"),
-                Err(_) => ProcessMetadata::unknown("timeout"),
-            }
+            self.queue
+                .lookup(LookupFlow {
+                    protocol,
+                    source,
+                    destination,
+                })
+                .await
         }
     }
 }
 
+/// Attribute every flow from one pass over the system's sockets; results
+/// follow the order of `flows`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn scan_local_sockets(
-    protocol: TransportProtocol,
-    source: SocketAddr,
-    destination: SocketAddr,
-) -> ProcessMetadata {
+fn scan_local_sockets(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     #[cfg(target_os = "linux")]
     {
-        scan_proc(Path::new("/proc"), protocol, source, destination)
+        scan_proc(Path::new("/proc"), flows)
     }
     #[cfg(target_os = "macos")]
     {
-        scan_libproc(protocol, source, destination)
+        scan_libproc(flows)
     }
 }
 
@@ -343,64 +466,132 @@ struct SocketOwner {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn scan_proc(
-    proc_root: &Path,
-    protocol: TransportProtocol,
-    source: SocketAddr,
-    destination: SocketAddr,
-) -> ProcessMetadata {
-    let mut sockets = Vec::new();
-    let mut permission_denied = false;
-    for relative in protocol.proc_files() {
-        match std::fs::read_to_string(proc_root.join(relative)) {
-            Ok(table) => sockets.extend(socket_owners(&table, protocol, source, destination)),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                permission_denied = true;
+fn scan_proc(proc_root: &Path, flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+    let ports = FlowPorts::new(flows);
+    let mut candidates = vec![Vec::new(); flows.len()];
+    let mut unreadable = Vec::new();
+    for protocol in [TransportProtocol::Tcp, TransportProtocol::Udp] {
+        if !flows.iter().any(|flow| flow.protocol == protocol) {
+            continue;
+        }
+        for relative in protocol.proc_files() {
+            match std::fs::read_to_string(proc_root.join(relative)) {
+                Ok(table) => socket_owners(&table, protocol, flows, &ports, &mut candidates),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    unreadable.push(protocol);
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
     }
-    let Some(best_score) = sockets.iter().map(|owner| owner.score).max() else {
-        return ProcessMetadata::unknown(if permission_denied {
-            "permission_denied"
-        } else {
-            "not_found"
-        });
-    };
-    sockets.retain(|owner| owner.score == best_score);
-    sockets.sort_unstable_by_key(|owner| (owner.inode, owner.uid));
-    sockets.dedup_by_key(|owner| owner.inode);
-    if sockets.len() != 1 {
-        return ProcessMetadata::unknown("ambiguous_socket");
-    }
-    process_for_socket(proc_root, sockets[0])
+    let sockets = candidates
+        .into_iter()
+        .zip(flows)
+        .map(|(mut sockets, flow)| {
+            let Some(best_score) = sockets.iter().map(|owner| owner.score).max() else {
+                return Err(if unreadable.contains(&flow.protocol) {
+                    "permission_denied"
+                } else {
+                    "not_found"
+                });
+            };
+            sockets.retain(|owner| owner.score == best_score);
+            sockets.sort_unstable_by_key(|owner| (owner.inode, owner.uid));
+            sockets.dedup_by_key(|owner| owner.inode);
+            if sockets.len() != 1 {
+                return Err("ambiguous_socket");
+            }
+            Ok(sockets[0])
+        })
+        .collect::<Vec<_>>();
+    let wanted = sockets
+        .iter()
+        .filter_map(|socket| socket.as_ref().ok().copied())
+        .collect::<Vec<_>>();
+    let holders = socket_holders(proc_root, &wanted);
+    let mut processes = std::collections::HashMap::new();
+    sockets
+        .into_iter()
+        .map(|socket| match (socket, holders.as_ref()) {
+            (Err(lookup), _) => ProcessMetadata::unknown(lookup),
+            (Ok(_), None) => ProcessMetadata::unknown("proc_unavailable"),
+            (Ok(socket), Some(holders)) => {
+                let holders = &holders[&socket.inode];
+                let uid = Some(socket.uid);
+                match holders.pids.as_slice() {
+                    [(pid, pid_dir)] => {
+                        let mut metadata = processes
+                            .entry(*pid)
+                            .or_insert_with(|| process_metadata(*pid, pid_dir))
+                            .clone();
+                        metadata.uid = uid;
+                        metadata
+                    }
+                    [] => ProcessMetadata {
+                        uid,
+                        lookup: if holders.permission_denied {
+                            "permission_denied".into()
+                        } else {
+                            "owner_not_found".into()
+                        },
+                        ..ProcessMetadata::default()
+                    },
+                    _ => ProcessMetadata {
+                        uid,
+                        lookup: "ambiguous_process".into(),
+                        ..ProcessMetadata::default()
+                    },
+                }
+            }
+        })
+        .collect()
 }
 
+/// Add the sockets in `table` that could carry each flow to its candidates.
 #[cfg(any(target_os = "linux", test))]
 fn socket_owners(
     table: &str,
     protocol: TransportProtocol,
-    source: SocketAddr,
-    destination: SocketAddr,
-) -> Vec<SocketOwner> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-            if fields.len() < 10 {
-                return None;
+    flows: &[LookupFlow],
+    ports: &FlowPorts,
+    candidates: &mut [Vec<SocketOwner>],
+) {
+    for line in table.lines().skip(1) {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(local), Some(remote)) = (fields.nth(1), fields.next()) else {
+            continue;
+        };
+        let Some(port) = local
+            .rsplit_once(':')
+            .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+        else {
+            continue;
+        };
+        let mut matching = ports
+            .matching(port)
+            .filter(|&index| flows[index].protocol == protocol)
+            .peekable();
+        if matching.peek().is_none() {
+            continue;
+        }
+        let (Some(local), Some(remote)) = (parse_proc_endpoint(local), parse_proc_endpoint(remote))
+        else {
+            continue;
+        };
+        let (Some(Ok(uid)), Some(Ok(inode))) =
+            (fields.nth(4).map(str::parse), fields.nth(1).map(str::parse))
+        else {
+            continue;
+        };
+        for index in matching {
+            let flow = flows[index];
+            if let Some(score) =
+                flow_match_score(protocol, local, remote, flow.source, flow.destination)
+            {
+                candidates[index].push(SocketOwner { uid, inode, score });
             }
-            let local = parse_proc_endpoint(fields[1])?;
-            let remote = parse_proc_endpoint(fields[2])?;
-            let score = flow_match_score(protocol, local, remote, source, destination)?;
-            Some(SocketOwner {
-                uid: fields[7].parse().ok()?,
-                inode: fields[9].parse().ok()?,
-                score,
-            })
-        })
-        .collect()
+        }
+    }
 }
 
 fn flow_match_score(
@@ -463,14 +654,40 @@ fn parse_proc_endpoint(value: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
+/// The processes found holding one wanted socket.
 #[cfg(any(target_os = "linux", test))]
-fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata {
-    let mut owners = Vec::new();
-    let mut permission_denied = false;
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return ProcessMetadata::unknown("proc_unavailable");
-    };
-    let needle = format!("socket:[{}]", socket.inode);
+#[derive(Debug)]
+struct SocketHolders {
+    uid: u32,
+    pids: Vec<(u32, std::path::PathBuf)>,
+    permission_denied: bool,
+}
+
+/// Find the holders of every wanted socket in one walk of `/proc/<pid>/fd`,
+/// keyed by inode; `None` when `proc_root` itself is unreadable.
+#[cfg(any(target_os = "linux", test))]
+fn socket_holders(
+    proc_root: &Path,
+    wanted: &[SocketOwner],
+) -> Option<std::collections::HashMap<u64, SocketHolders>> {
+    let mut holders = wanted
+        .iter()
+        .map(|socket| {
+            let holders = SocketHolders {
+                uid: socket.uid,
+                pids: Vec::new(),
+                permission_denied: false,
+            };
+            (socket.inode, holders)
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    if holders.is_empty() {
+        return Some(holders);
+    }
+    let mut uids = wanted.iter().map(|socket| socket.uid).collect::<Vec<_>>();
+    uids.sort_unstable();
+    uids.dedup();
+    let entries = std::fs::read_dir(proc_root).ok()?;
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -480,45 +697,56 @@ fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata 
             continue;
         };
         let pid_dir = entry.path();
-        if process_uid(&pid_dir).is_some_and(|uid| uid != socket.uid) {
+        // A process is only searched for sockets of its own uid, or for all
+        // of them when its uid is unreadable.
+        let process_uid = process_uid(&pid_dir);
+        let searched = |uid: u32| process_uid.is_none_or(|process_uid| process_uid == uid);
+        if !uids.iter().any(|uid| searched(*uid)) {
             continue;
         }
         let fds = match std::fs::read_dir(pid_dir.join("fd")) {
             Ok(fds) => fds,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                permission_denied = true;
+                for socket in holders.values_mut() {
+                    socket.permission_denied |= searched(socket.uid);
+                }
                 continue;
             }
             Err(_) => continue,
         };
-        let owns_socket = fds.flatten().any(|fd| {
-            std::fs::read_link(fd.path())
+        for fd in fds.flatten() {
+            let Some(inode) = std::fs::read_link(fd.path())
                 .ok()
-                .is_some_and(|target| target == Path::new(&needle))
-        });
-        if owns_socket {
-            owners.push((pid, pid_dir));
+                .as_deref()
+                .and_then(socket_inode)
+            else {
+                continue;
+            };
+            // Descriptors duplicated within one process still make one holder.
+            if let Some(socket) = holders.get_mut(&inode)
+                && searched(socket.uid)
+                && socket.pids.last().is_none_or(|(last, _)| *last != pid)
+            {
+                socket.pids.push((pid, pid_dir.clone()));
+            }
         }
     }
-    owners.sort_unstable_by_key(|(pid, _)| *pid);
-    if owners.len() > 1 {
-        return ProcessMetadata {
-            uid: Some(socket.uid),
-            lookup: "ambiguous_process".into(),
-            ..ProcessMetadata::default()
-        };
-    }
-    let Some((pid, pid_dir)) = owners.into_iter().next() else {
-        return ProcessMetadata {
-            uid: Some(socket.uid),
-            lookup: if permission_denied {
-                "permission_denied".into()
-            } else {
-                "owner_not_found".into()
-            },
-            ..ProcessMetadata::default()
-        };
-    };
+    Some(holders)
+}
+
+/// The inode of an fd link such as `socket:[12345]`.
+#[cfg(any(target_os = "linux", test))]
+fn socket_inode(target: &Path) -> Option<u64> {
+    target
+        .to_str()?
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
     let path = std::fs::read_link(pid_dir.join("exe"))
         .ok()
         .map(|path| bounded_text(path.to_string_lossy().as_ref()));
@@ -535,7 +763,7 @@ fn process_for_socket(proc_root: &Path, socket: SocketOwner) -> ProcessMetadata 
     let container = cgroup.as_deref().and_then(container_from_cgroup);
     ProcessMetadata {
         pid: Some(pid),
-        uid: Some(socket.uid),
+        uid: None,
         name,
         path,
         cgroup,
@@ -672,10 +900,7 @@ fn parse_in4in6(vflag: u8, family: i32, raw: &[u8]) -> Option<IpAddr> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_socket_fdinfo(
-    buf: &[u8],
-    protocol: TransportProtocol,
-) -> Option<(SocketAddr, SocketAddr)> {
+fn parse_socket_fdinfo(buf: &[u8]) -> Option<(TransportProtocol, SocketAddr, SocketAddr)> {
     if buf.len() < SOCKET_FDINFO_SIZE {
         return None;
     }
@@ -686,13 +911,11 @@ fn parse_socket_fdinfo(
     if soi_kind != SOCKINFO_IN && soi_kind != SOCKINFO_TCP {
         return None;
     }
-    let expected_type = match protocol {
-        TransportProtocol::Tcp => libc::SOCK_STREAM,
-        TransportProtocol::Udp => libc::SOCK_DGRAM,
+    let protocol = match soi_type {
+        libc::SOCK_STREAM => TransportProtocol::Tcp,
+        libc::SOCK_DGRAM => TransportProtocol::Udp,
+        _ => return None,
     };
-    if soi_type != expected_type {
-        return None;
-    }
     let expected_proto = match protocol {
         TransportProtocol::Tcp => libc::IPPROTO_TCP,
         TransportProtocol::Udp => libc::IPPROTO_UDP,
@@ -710,47 +933,54 @@ fn parse_socket_fdinfo(
     let remote = parse_in4in6(vflag, soi_family, ini.get(INSI_FADDR..INSI_FADDR + 16)?)?;
     let local = parse_in4in6(vflag, soi_family, ini.get(INSI_LADDR..INSI_LADDR + 16)?)?;
     Some((
+        protocol,
         SocketAddr::new(local, lport),
         SocketAddr::new(remote, fport),
     ))
 }
 
 #[cfg(target_os = "macos")]
-fn scan_libproc(
-    protocol: TransportProtocol,
-    source: SocketAddr,
-    destination: SocketAddr,
-) -> ProcessMetadata {
+fn scan_libproc(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     let pids = match list_pids() {
         Ok(pids) => pids,
-        Err(()) => return ProcessMetadata::unknown("proc_unavailable"),
+        Err(()) => return vec![ProcessMetadata::unknown("proc_unavailable"); flows.len()],
     };
-    let mut matches = Vec::new();
+    let ports = FlowPorts::new(flows);
+    let mut matches = vec![Vec::new(); flows.len()];
     let mut permission_denied = false;
     for pid in pids {
-        match process_socket_score(pid, protocol, source, destination) {
-            Ok(Some(score)) => matches.push((pid as u32, score)),
-            Ok(None) => {}
+        match process_socket_scores(pid, flows, &ports, &mut matches) {
+            Ok(()) => {}
             Err(error) if error == libc::EPERM || error == libc::EACCES => {
                 permission_denied = true;
             }
             Err(_) => {}
         }
     }
-    let Some(best) = matches.iter().map(|(_, score)| *score).max() else {
-        return ProcessMetadata::unknown(if permission_denied {
-            "permission_denied"
-        } else {
-            "not_found"
-        });
-    };
-    matches.retain(|(_, score)| *score == best);
-    matches.sort_unstable();
-    matches.dedup_by_key(|(pid, _)| *pid);
-    if matches.len() != 1 {
-        return ProcessMetadata::unknown("ambiguous_process");
-    }
-    macos_process_metadata(matches[0].0)
+    let mut processes = std::collections::HashMap::new();
+    matches
+        .into_iter()
+        .map(|mut matches| {
+            let Some(best) = matches.iter().map(|(_, score)| *score).max() else {
+                return ProcessMetadata::unknown(if permission_denied {
+                    "permission_denied"
+                } else {
+                    "not_found"
+                });
+            };
+            matches.retain(|(_, score)| *score == best);
+            matches.sort_unstable();
+            matches.dedup_by_key(|(pid, _)| *pid);
+            if matches.len() != 1 {
+                return ProcessMetadata::unknown("ambiguous_process");
+            }
+            let pid = matches[0].0;
+            processes
+                .entry(pid)
+                .or_insert_with(|| macos_process_metadata(pid))
+                .clone()
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -787,20 +1017,21 @@ fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
     pids.insert(0, pid);
 }
 
+/// Record the score of each socket `pid` holds against the flows on its port.
 #[cfg(target_os = "macos")]
-fn process_socket_score(
+fn process_socket_scores(
     pid: i32,
-    protocol: TransportProtocol,
-    source: SocketAddr,
-    destination: SocketAddr,
-) -> Result<Option<u8>, i32> {
+    flows: &[LookupFlow],
+    ports: &FlowPorts,
+    matches: &mut [Vec<(u32, u8)>],
+) -> Result<(), i32> {
     let needed =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if needed < 0 {
         return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
     if needed == 0 {
-        return Ok(None);
+        return Ok(());
     }
     let mut fds = vec![0_u8; needed as usize];
     let written = unsafe {
@@ -813,9 +1044,8 @@ fn process_socket_score(
         )
     };
     if written <= 0 {
-        return Ok(None);
+        return Ok(());
     }
-    let mut best = None;
     for chunk in fds[..written as usize]
         .as_chunks::<{ std::mem::size_of::<libc::proc_fdinfo>() }>()
         .0
@@ -838,14 +1068,22 @@ fn process_socket_score(
         if n < SOCKET_FDINFO_SIZE as i32 {
             continue;
         }
-        let Some((local, remote)) = parse_socket_fdinfo(&info, protocol) else {
+        let Some((protocol, local, remote)) = parse_socket_fdinfo(&info) else {
             continue;
         };
-        if let Some(score) = flow_match_score(protocol, local, remote, source, destination) {
-            best = Some(best.map_or(score, |current: u8| current.max(score)));
+        for index in ports.matching(local.port()) {
+            let flow = flows[index];
+            if flow.protocol != protocol {
+                continue;
+            }
+            if let Some(score) =
+                flow_match_score(protocol, local, remote, flow.source, flow.destination)
+            {
+                matches[index].push((pid as u32, score));
+            }
         }
     }
-    Ok(best)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -985,6 +1223,20 @@ mod tests {
         std::env::temp_dir().join(format!("spike-{name}-{}", std::process::id()))
     }
 
+    fn flow(protocol: TransportProtocol, source: &str, destination: &str) -> LookupFlow {
+        LookupFlow {
+            protocol,
+            source: source.parse().unwrap(),
+            destination: destination.parse().unwrap(),
+        }
+    }
+
+    fn scan_one(proc_root: &Path, flow: LookupFlow) -> ProcessMetadata {
+        let mut results = scan_proc(proc_root, &[flow]);
+        assert_eq!(results.len(), 1);
+        results.remove(0)
+    }
+
     #[test]
     fn prioritizes_a_known_process_without_changing_the_pid_set() {
         let mut pids = vec![7, 42, 9];
@@ -1022,11 +1274,13 @@ mod tests {
         symlink("socket:[12345]", pid.join("fd/7")).unwrap();
         symlink("/usr/bin/mock-client", pid.join("exe")).unwrap();
 
-        let metadata = scan_proc(
+        let metadata = scan_one(
             &root,
-            TransportProtocol::Tcp,
-            "127.0.0.1:49153".parse().unwrap(),
-            "203.0.113.113:443".parse().unwrap(),
+            flow(
+                TransportProtocol::Tcp,
+                "127.0.0.1:49153",
+                "203.0.113.113:443",
+            ),
         );
         assert_eq!(metadata.lookup, "matched");
         assert_eq!(metadata.pid, Some(42));
@@ -1046,14 +1300,21 @@ mod tests {
         let table = "header\n\
             0: 00000000:C001 00000000:0000 07 0:0 0:0 0 1000 0 10\n\
             1: 00000000:C001 00000000:0000 07 0:0 0:0 0 1000 0 11\n";
-        let owners = socket_owners(
+        let flows = [flow(
+            TransportProtocol::Udp,
+            "127.0.0.1:49153",
+            "203.0.113.113:53",
+        )];
+        let mut owners = vec![Vec::new()];
+        socket_owners(
             table,
             TransportProtocol::Udp,
-            "127.0.0.1:49153".parse().unwrap(),
-            "203.0.113.113:53".parse().unwrap(),
+            &flows,
+            &FlowPorts::new(&flows),
+            &mut owners,
         );
-        assert_eq!(owners.len(), 2);
-        assert!(owners.iter().all(|owner| owner.score == 1));
+        assert_eq!(owners[0].len(), 2);
+        assert!(owners[0].iter().all(|owner| owner.score == 1));
     }
 
     #[test]
@@ -1071,11 +1332,13 @@ mod tests {
         std::fs::write(pid.join("status"), "Uid:\t2000\t2000\t2000\t2000\n").unwrap();
         symlink("socket:[12345]", pid.join("fd/7")).unwrap();
 
-        let metadata = scan_proc(
+        let metadata = scan_one(
             &root,
-            TransportProtocol::Tcp,
-            "127.0.0.1:49153".parse().unwrap(),
-            "203.0.113.113:443".parse().unwrap(),
+            flow(
+                TransportProtocol::Tcp,
+                "127.0.0.1:49153",
+                "203.0.113.113:443",
+            ),
         );
         assert_eq!(metadata.lookup, "owner_not_found");
         assert_eq!(metadata.uid, Some(1000));
@@ -1100,16 +1363,97 @@ mod tests {
         std::fs::write(pid.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
         std::fs::set_permissions(pid.join("fd"), std::fs::Permissions::from_mode(0o000)).unwrap();
 
-        let metadata = scan_proc(
+        let metadata = scan_one(
             &root,
-            TransportProtocol::Tcp,
-            "127.0.0.1:49153".parse().unwrap(),
-            "203.0.113.113:443".parse().unwrap(),
+            flow(
+                TransportProtocol::Tcp,
+                "127.0.0.1:49153",
+                "203.0.113.113:443",
+            ),
         );
         assert_eq!(metadata.lookup, "permission_denied");
         assert!(metadata.pid.is_none());
 
         std::fs::set_permissions(pid.join("fd"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_procfs_scan_answers_each_flow_in_order() {
+        let root = temp_root("process-batch");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("net")).unwrap();
+        std::fs::write(
+            root.join("net/tcp"),
+            "header\n\
+             0: 0100007F:C001 717100CB:01BB 01 0:0 0:0 0 1000 0 100\n\
+             1: 0100007F:C002 717100CB:01BB 01 0:0 0:0 0 1000 0 200\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("net/tcp6"), "header\n").unwrap();
+        std::fs::write(
+            root.join("net/udp"),
+            "header\n0: 0100007F:C001 717100CB:0035 07 0:0 0:0 0 1000 0 300\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("net/udp6"), "header\n").unwrap();
+        // Process 42 holds socket 100 twice; 43 and 44 share socket 200.
+        for (pid, inodes) in [(42, &[100, 100, 300][..]), (43, &[200]), (44, &[200])] {
+            let pid_dir = root.join(pid.to_string());
+            std::fs::create_dir_all(pid_dir.join("fd")).unwrap();
+            std::fs::write(pid_dir.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+            std::fs::write(pid_dir.join("comm"), format!("client-{pid}\n")).unwrap();
+            for (fd, inode) in inodes.iter().enumerate() {
+                symlink(
+                    format!("socket:[{inode}]"),
+                    pid_dir.join(format!("fd/{fd}")),
+                )
+                .unwrap();
+            }
+        }
+
+        let tcp = flow(
+            TransportProtocol::Tcp,
+            "127.0.0.1:49153",
+            "203.0.113.113:443",
+        );
+        let results = scan_proc(
+            &root,
+            &[
+                tcp,
+                flow(
+                    TransportProtocol::Tcp,
+                    "127.0.0.1:49154",
+                    "203.0.113.113:443",
+                ),
+                flow(
+                    TransportProtocol::Tcp,
+                    "127.0.0.1:49155",
+                    "203.0.113.113:443",
+                ),
+                flow(
+                    TransportProtocol::Udp,
+                    "127.0.0.1:49153",
+                    "203.0.113.113:53",
+                ),
+                tcp,
+            ],
+        );
+        let summary = results
+            .iter()
+            .map(|metadata| (metadata.lookup.as_str(), metadata.pid, metadata.uid))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                ("matched", Some(42), Some(1000)),
+                ("ambiguous_process", None, Some(1000)),
+                ("not_found", None, None),
+                ("matched", Some(42), Some(1000)),
+                ("matched", Some(42), Some(1000)),
+            ]
+        );
+        assert_eq!(results[0].name.as_deref(), Some("client-42"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1122,11 +1466,13 @@ mod tests {
         let source = stream.local_addr().unwrap();
         let _accepted = listener.accept().unwrap();
 
-        let metadata = scan_proc(
+        let metadata = scan_one(
             Path::new("/proc"),
-            TransportProtocol::Tcp,
-            source,
-            destination,
+            LookupFlow {
+                protocol: TransportProtocol::Tcp,
+                source,
+                destination,
+            },
         );
         assert_eq!(metadata.lookup, "matched");
         assert_eq!(metadata.pid, Some(std::process::id()));
@@ -1192,9 +1538,15 @@ mod tests {
         buf[SOI_PROTO + INSI_FADDR + 12..SOI_PROTO + INSI_FADDR + 16]
             .copy_from_slice(&[203, 0, 113, 113]);
 
-        let (local, remote) = parse_socket_fdinfo(&buf, TransportProtocol::Tcp).unwrap();
+        let (protocol, local, remote) = parse_socket_fdinfo(&buf).unwrap();
+        assert_eq!(protocol, TransportProtocol::Tcp);
         assert_eq!(local, "127.0.0.1:49153".parse().unwrap());
         assert_eq!(remote, "203.0.113.113:443".parse().unwrap());
+
+        buf[SOI_TYPE..SOI_TYPE + 4].copy_from_slice(&libc::SOCK_DGRAM.to_ne_bytes());
+        assert!(parse_socket_fdinfo(&buf).is_none());
+        buf[SOI_PROTOCOL..SOI_PROTOCOL + 4].copy_from_slice(&libc::IPPROTO_UDP.to_ne_bytes());
+        assert_eq!(parse_socket_fdinfo(&buf).unwrap().0, TransportProtocol::Udp);
     }
 
     fn store_net_port(buf: &mut [u8], offset: usize, port: u16) {
@@ -1211,7 +1563,13 @@ mod tests {
         let source = stream.local_addr().unwrap();
         let _accepted = listener.accept().unwrap();
 
-        let metadata = scan_libproc(TransportProtocol::Tcp, source, destination);
+        let mut results = scan_libproc(&[LookupFlow {
+            protocol: TransportProtocol::Tcp,
+            source,
+            destination,
+        }]);
+        assert_eq!(results.len(), 1);
+        let metadata = results.remove(0);
         assert_eq!(metadata.lookup, "matched");
         assert_eq!(metadata.pid, Some(std::process::id()));
         assert!(metadata.name.is_some());
@@ -1286,6 +1644,173 @@ mod tests {
         assert_eq!(process.pid, Some(std::process::id()));
         assert_eq!(metadata.current().pid, Some(std::process::id()));
         assert!(metadata.recorded().is_some());
+    }
+
+    /// Answer each flow with its client port as the pid.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn port_answers(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+        flows
+            .iter()
+            .map(|flow| ProcessMetadata {
+                pid: Some(flow.source.port().into()),
+                lookup: "matched".into(),
+                ..ProcessMetadata::default()
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn spawn_port_lookups(
+        queue: &Arc<LookupQueue>,
+        ports: std::ops::Range<u16>,
+    ) -> Vec<tokio::task::JoinHandle<ProcessMetadata>> {
+        ports
+            .map(|port| {
+                let queue = Arc::clone(queue);
+                let lookup = flow(
+                    TransportProtocol::Tcp,
+                    &format!("127.0.0.1:{port}"),
+                    "203.0.113.113:443",
+                );
+                tokio::spawn(async move { queue.lookup(lookup).await })
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_scan_answers_every_queued_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SCANS: AtomicUsize = AtomicUsize::new(0);
+        fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+            SCANS.fetch_add(1, Ordering::SeqCst);
+            port_answers(flows)
+        }
+
+        let queue = Arc::new(LookupQueue::new(scan));
+        // With every scanner busy, the lookups queue up for the next scan.
+        let scanners = Arc::clone(&queue.scanners)
+            .try_acquire_many_owned(PROCESS_LOOKUP_CONCURRENCY as u32)
+            .unwrap();
+        let lookups = spawn_port_lookups(&queue, 40_000..40_064);
+        while queue.waiting().len() < lookups.len() {
+            tokio::task::yield_now().await;
+        }
+        queue.drain(scanners);
+
+        for (port, lookup) in (40_000..).zip(lookups) {
+            let metadata = lookup.await.unwrap();
+            assert_eq!(
+                (metadata.lookup.as_str(), metadata.pid),
+                ("matched", Some(port))
+            );
+        }
+        assert_eq!(SCANS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            queue.scanners.available_permits(),
+            PROCESS_LOOKUP_CONCURRENCY
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_scanner_picks_up_lookups_queued_behind_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SCANS: AtomicUsize = AtomicUsize::new(0);
+        fn slow_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+            SCANS.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            port_answers(flows)
+        }
+
+        let queue = Arc::new(LookupQueue::new(slow_scan));
+        // Leave one scanner, then queue lookups while it is mid-scan: none of
+        // them can start a scanner, so the busy one has to come back for them.
+        let _held = Arc::clone(&queue.scanners)
+            .try_acquire_many_owned(PROCESS_LOOKUP_CONCURRENCY as u32 - 1)
+            .unwrap();
+        let mut lookups = spawn_port_lookups(&queue, 40_000..40_001);
+        while SCANS.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        lookups.extend(spawn_port_lookups(&queue, 40_001..40_064));
+
+        for (port, lookup) in (40_000..).zip(lookups) {
+            let metadata = lookup.await.unwrap();
+            assert_eq!(
+                (metadata.lookup.as_str(), metadata.pid),
+                ("matched", Some(port))
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_full_queue_turns_lookups_away_until_waiters_leave() {
+        fn no_scan(_: &[LookupFlow]) -> Vec<ProcessMetadata> {
+            unreachable!("every scanner is held by the test")
+        }
+
+        let queue = Arc::new(LookupQueue::new(no_scan));
+        let _scanners = Arc::clone(&queue.scanners)
+            .try_acquire_many_owned(PROCESS_LOOKUP_CONCURRENCY as u32)
+            .unwrap();
+        let lookup = flow(
+            TransportProtocol::Tcp,
+            "127.0.0.1:49153",
+            "203.0.113.113:443",
+        );
+        let waiters = (0..MAX_WAITING_LOOKUPS)
+            .map(|_| {
+                let (taken, scan_started) = oneshot::channel();
+                let (reply, answer) = oneshot::channel();
+                queue.waiting().push(WaitingLookup {
+                    flow: lookup,
+                    taken,
+                    reply,
+                });
+                (scan_started, answer)
+            })
+            .collect::<Vec<_>>();
+
+        let turned_away = queue.lookup(lookup).now_or_never().unwrap();
+        assert_eq!(turned_away.lookup, "busy");
+        assert_eq!(queue.waiting().len(), MAX_WAITING_LOOKUPS);
+
+        // Lookups that gave up make room for new ones.
+        drop(waiters);
+        assert!(queue.lookup(lookup).now_or_never().is_none());
+        assert_eq!(queue.waiting().len(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn one_live_scan_answers_tcp_and_udp_flows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_destination = listener.local_addr().unwrap();
+        let stream = std::net::TcpStream::connect(tcp_destination).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+
+        let results = scan_local_sockets(&[
+            LookupFlow {
+                protocol: TransportProtocol::Tcp,
+                source: stream.local_addr().unwrap(),
+                destination: tcp_destination,
+            },
+            LookupFlow {
+                protocol: TransportProtocol::Udp,
+                source: socket.local_addr().unwrap(),
+                destination: peer.local_addr().unwrap(),
+            },
+        ]);
+        assert_eq!(results.len(), 2);
+        for metadata in results {
+            assert_eq!(metadata.lookup, "matched");
+            assert_eq!(metadata.pid, Some(std::process::id()));
+        }
     }
 
     #[test]
