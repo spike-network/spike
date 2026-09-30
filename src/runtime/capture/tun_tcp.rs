@@ -7,16 +7,14 @@ use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
 use smallvec::{SmallVec, smallvec};
-use smoltcp::iface::{
-    Config as InterfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle,
-    SocketSet,
-};
+use smoltcp::iface::{Config as InterfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
@@ -1465,27 +1463,85 @@ async fn emit_icmp_reply(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct FlowKey {
     source: SocketAddr,
     destination: SocketAddr,
 }
 
+impl Hash for FlowKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Every captured segment is looked up by its flow, so the addresses
+        // and ports go in as a few whole words rather than one write per field.
+        match (self.source, self.destination) {
+            (SocketAddr::V4(source), SocketAddr::V4(destination)) => state.write_u64(
+                u64::from(source.ip().to_bits()) << 32 | u64::from(destination.ip().to_bits()),
+            ),
+            (SocketAddr::V6(source), SocketAddr::V6(destination)) => {
+                state.write_u128(source.ip().to_bits());
+                state.write_u128(destination.ip().to_bits());
+            }
+            // Captured flows never mix families.
+            (source, destination) => {
+                source.ip().hash(state);
+                destination.ip().hash(state);
+            }
+        }
+        state.write_u32(u32::from(self.source.port()) << 16 | u32::from(self.destination.port()));
+    }
+}
+
 struct FlowRecord {
+    /// A set holding only this flow's socket, so a segment can reach no other
+    /// flow's socket, and polling one flow costs the same at any flow count.
+    sockets: SocketSet<'static>,
     handle: SocketHandle,
     permit: Option<OwnedSemaphorePermit>,
-    created_at: Instant,
+    handshake_deadline: SmolInstant,
     accepted: bool,
     owner_dropped: bool,
     abort_after_egress: bool,
+    /// The deadline this flow holds in the stack's timer set.
+    timer: Option<SmolInstant>,
+    /// Whether the flow waits in the stack's ready queue.
+    queued: bool,
+}
+
+impl FlowRecord {
+    fn socket(&self) -> &tcp::Socket<'static> {
+        self.sockets.get::<tcp::Socket<'static>>(self.handle)
+    }
+
+    fn socket_mut(&mut self) -> &mut tcp::Socket<'static> {
+        self.sockets.get_mut::<tcp::Socket<'static>>(self.handle)
+    }
+
+    fn handshake_pending(&self) -> bool {
+        !self.accepted && !self.owner_dropped
+    }
+
+    /// Queues the flow for the next egress pass.
+    fn schedule(&mut self, flow: FlowKey, ready: &mut VecDeque<FlowKey>) {
+        if !self.queued {
+            self.queued = true;
+            ready.push_back(flow);
+        }
+    }
 }
 
 struct StackState {
     interface: Interface,
     device: QueueDevice,
-    sockets: SocketSet<'static>,
     flows: HashMap<FlowKey, FlowRecord>,
-    transition_candidates: HashSet<FlowKey>,
+    /// Captured segments in arrival order, each with the flow it names.
+    ingress: VecDeque<(FlowKey, Vec<u8>)>,
+    /// Holds no sockets, so a segment for an unknown flow is answered with a
+    /// reset.
+    unmatched: SocketSet<'static>,
+    /// Flows with segments to send or state to settle, each queued once.
+    ready: VecDeque<FlowKey>,
+    /// Each flow's next socket timer or handshake deadline.
+    timers: BTreeSet<(SmolInstant, FlowKey)>,
     started: Instant,
 }
 
@@ -1524,9 +1580,11 @@ impl StackState {
         Ok(Self {
             interface,
             device,
-            sockets: SocketSet::new(Vec::new()),
             flows: HashMap::new(),
-            transition_candidates: HashSet::new(),
+            ingress: VecDeque::new(),
+            unmatched: SocketSet::new(Vec::new()),
+            ready: VecDeque::new(),
+            timers: BTreeSet::new(),
             started: Instant::now(),
         })
     }
@@ -1548,102 +1606,196 @@ impl StackState {
         socket
             .listen(endpoint)
             .with_context(|| format!("listen for transparent TCP flow at {endpoint}"))?;
-        let handle = self.sockets.add(socket);
+        let mut sockets = SocketSet::new(Vec::with_capacity(1));
+        let handle = sockets.add(socket);
+        let handshake_deadline = self.now() + smoltcp::time::Duration::from(TCP_HANDSHAKE_TIMEOUT);
+        self.timers.insert((handshake_deadline, flow));
         self.flows.insert(
             flow,
             FlowRecord {
+                sockets,
                 handle,
                 permit: Some(permit),
-                created_at: Instant::now(),
+                handshake_deadline,
                 accepted: false,
                 owner_dropped: false,
                 abort_after_egress: false,
+                timer: Some(handshake_deadline),
+                queued: false,
             },
         );
-        self.transition_candidates.insert(flow);
         Ok(())
     }
 
     fn abort_unaccepted(&mut self) {
-        let pending: Vec<(FlowKey, SocketHandle)> = self
-            .transition_candidates
-            .iter()
-            .filter_map(|flow| {
-                self.flows
-                    .get(flow)
-                    .filter(|record| !record.accepted)
-                    .map(|record| (*flow, record.handle))
-            })
-            .collect();
-        for (flow, handle) in pending {
-            self.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
-            if let Some(record) = self.flows.get_mut(&flow) {
+        let Self { flows, ready, .. } = self;
+        for (flow, record) in flows.iter_mut() {
+            if !record.accepted {
+                record.socket_mut().abort();
                 record.owner_dropped = true;
                 record.abort_after_egress = true;
+                record.schedule(*flow, ready);
             }
         }
     }
 
-    fn transitions(&mut self, shared: &Arc<SharedStack>) -> Vec<TunAcceptedConnection> {
-        let flows: Vec<FlowKey> = self.transition_candidates.iter().copied().collect();
+    /// Hands each captured segment to its own flow's socket alone.
+    fn poll_ingress(&mut self, now: SmolInstant) {
+        let Self {
+            interface,
+            device,
+            flows,
+            ingress,
+            unmatched,
+            ready,
+            ..
+        } = self;
+        for _ in 0..MAX_STACK_POLLS_PER_TURN {
+            // A segment may be answered at once, so it needs transmit room.
+            if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+                break;
+            }
+            let Some((flow, packet)) = ingress.pop_front() else {
+                break;
+            };
+            device.rx.push_back(packet);
+            match flows.get_mut(&flow) {
+                Some(record) => {
+                    interface.poll_ingress_single(now, device, &mut record.sockets);
+                    record.schedule(flow, ready);
+                }
+                None => {
+                    interface.poll_ingress_single(now, device, unmatched);
+                }
+            }
+            debug_assert!(device.rx.is_empty());
+        }
+    }
+
+    /// Queues every flow whose timer has come due.
+    fn expire_timers(&mut self, now: SmolInstant) {
+        while let Some(&(deadline, flow)) = self.timers.first() {
+            if deadline > now {
+                break;
+            }
+            self.timers.pop_first();
+            if let Some(record) = self.flows.get_mut(&flow) {
+                record.timer = None;
+                record.schedule(flow, &mut self.ready);
+            }
+        }
+    }
+
+    /// Sends what each queued flow has pending, then accepts or retires the
+    /// flow and files its next timer.
+    fn poll_egress(
+        &mut self,
+        shared: &Arc<SharedStack>,
+        now: SmolInstant,
+    ) -> Vec<TunAcceptedConnection> {
         let mut accepted = Vec::new();
-        let mut resolved = Vec::new();
-        let mut remove = Vec::new();
-        for flow in flows {
-            let Some(record) = self.flows.get(&flow) else {
+        // Flows queued during this pass wait for the next one.
+        for _ in 0..self.ready.len() {
+            let Self {
+                interface,
+                device,
+                flows,
+                ready,
+                timers,
+                ..
+            } = self;
+            if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+                break;
+            }
+            let Some(flow) = ready.pop_front() else {
+                break;
+            };
+            let Some(record) = flows.get_mut(&flow) else {
                 continue;
             };
-            let handle = record.handle;
-            let socket = self.sockets.get::<tcp::Socket<'_>>(handle);
-            let ready = matches!(
+            record.queued = false;
+            if record.handshake_pending() && now >= record.handshake_deadline {
+                record.socket_mut().abort();
+                record.owner_dropped = true;
+                record.abort_after_egress = true;
+            }
+            let drained = loop {
+                if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+                    break false;
+                }
+                if matches!(
+                    interface.poll_egress(now, device, &mut record.sockets),
+                    PollResult::None
+                ) {
+                    break true;
+                }
+            };
+            if !drained {
+                // Resume after the other queued flows once the device drains.
+                record.schedule(flow, ready);
+                break;
+            }
+            let socket = record.socket();
+            let established = matches!(
                 socket.state(),
                 tcp::State::Established | tcp::State::CloseWait
             );
             let closed = !socket.is_open();
-            let handshake_expired = !record.accepted
-                && !record.owner_dropped
-                && record.created_at.elapsed() >= TCP_HANDSHAKE_TIMEOUT;
-            if handshake_expired {
-                self.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
-                let record = self
-                    .flows
-                    .get_mut(&flow)
-                    .expect("flow record checked above");
-                record.owner_dropped = true;
-                record.abort_after_egress = true;
-            } else if !record.accepted && !record.owner_dropped && ready {
-                let record = self
-                    .flows
-                    .get_mut(&flow)
-                    .expect("flow record checked above");
+            if record.handshake_pending() && established {
                 record.accepted = true;
                 let permit = record
                     .permit
                     .take()
                     .expect("unaccepted flow must retain its connection permit");
                 accepted.push(TunAcceptedConnection {
-                    stream: TunTcpStream::new(Arc::clone(shared), flow, handle),
+                    stream: TunTcpStream::new(Arc::clone(shared), flow),
                     source: flow.source,
                     destination: flow.destination,
                     permit,
                 });
-                resolved.push(flow);
             } else if (!record.accepted && closed)
                 || (record.owner_dropped && (record.abort_after_egress || closed))
             {
-                remove.push(flow);
+                if let Some(deadline) = record.timer {
+                    timers.remove(&(deadline, flow));
+                }
+                flows.remove(&flow);
+                continue;
             }
-        }
-        for flow in resolved {
-            self.transition_candidates.remove(&flow);
-        }
-        for flow in remove {
-            self.transition_candidates.remove(&flow);
-            if let Some(record) = self.flows.remove(&flow) {
-                self.sockets.remove(record.handle);
+            let mut next = interface.poll_at(now, &record.sockets);
+            if record.handshake_pending() {
+                next = Some(next.map_or(record.handshake_deadline, |deadline| {
+                    deadline.min(record.handshake_deadline)
+                }));
+            }
+            if record.timer != next {
+                if let Some(deadline) = record.timer {
+                    timers.remove(&(deadline, flow));
+                }
+                if let Some(deadline) = next {
+                    timers.insert((deadline, flow));
+                }
+                record.timer = next;
             }
         }
         accepted
+    }
+
+    /// How long the driver may sleep before the stack needs polling again.
+    fn poll_delay(&self, now: SmolInstant) -> Duration {
+        if !self.ready.is_empty() {
+            return Duration::from_millis(1);
+        }
+        self.timers
+            .first()
+            .map_or(MAX_DRIVER_SLEEP, |&(deadline, _)| {
+                let millis = if deadline > now {
+                    (deadline - now).total_millis()
+                } else {
+                    0
+                };
+                Duration::from_millis(millis.clamp(1, 1_000))
+            })
     }
 }
 
@@ -1671,16 +1823,14 @@ impl SharedStack {
 pub(crate) struct TunTcpStream {
     shared: Arc<SharedStack>,
     flow: FlowKey,
-    handle: SocketHandle,
     write_shutdown: bool,
 }
 
 impl TunTcpStream {
-    fn new(shared: Arc<SharedStack>, flow: FlowKey, handle: SocketHandle) -> Self {
+    fn new(shared: Arc<SharedStack>, flow: FlowKey) -> Self {
         Self {
             shared,
             flow,
-            handle,
             write_shutdown: false,
         }
     }
@@ -1699,18 +1849,21 @@ impl AsyncRead for TunTcpStream {
             Ok(state) => state,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if !state.flows.contains_key(&self.flow) {
+        let StackState { flows, ready, .. } = &mut *state;
+        let Some(record) = flows.get_mut(&self.flow) else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "TUN TCP flow is no longer active",
             )));
-        }
-        let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
+        };
+        let socket = record.socket_mut();
         if socket.can_recv() {
             let result = socket.recv_slice(buffer.initialize_unfilled());
             match result {
                 Ok(read) => {
                     buffer.advance(read);
+                    // The freed window may need advertising.
+                    record.schedule(self.flow, ready);
                     drop(state);
                     self.shared.notify.notify_one();
                     Poll::Ready(Ok(()))
@@ -1746,15 +1899,17 @@ impl AsyncWrite for TunTcpStream {
             Ok(state) => state,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if !state.flows.contains_key(&self.flow) {
+        let StackState { flows, ready, .. } = &mut *state;
+        let Some(record) = flows.get_mut(&self.flow) else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "TUN TCP flow is no longer active",
             )));
-        }
-        let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
+        };
+        let socket = record.socket_mut();
         if socket.can_send() {
             let result = socket.send_slice(buffer).map_err(io::Error::other);
+            record.schedule(self.flow, ready);
             drop(state);
             self.shared.notify.notify_one();
             Poll::Ready(result)
@@ -1782,11 +1937,12 @@ impl AsyncWrite for TunTcpStream {
             Ok(state) => state,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if state.flows.contains_key(&self.flow) {
-            let socket = state.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
-            if socket.may_send() {
-                socket.close();
-            }
+        let StackState { flows, ready, .. } = &mut *state;
+        if let Some(record) = flows.get_mut(&self.flow)
+            && record.socket().may_send()
+        {
+            record.socket_mut().close();
+            record.schedule(self.flow, ready);
         }
         drop(state);
         self.write_shutdown = true;
@@ -1800,18 +1956,16 @@ impl Drop for TunTcpStream {
         let Ok(mut state) = self.shared.lock() else {
             return;
         };
-        let Some(record) = state.flows.get(&self.flow) else {
+        let StackState { flows, ready, .. } = &mut *state;
+        let Some(record) = flows.get_mut(&self.flow) else {
             return;
         };
-        let handle = record.handle;
         if !self.write_shutdown {
-            state.sockets.get_mut::<tcp::Socket<'_>>(handle).abort();
+            record.socket_mut().abort();
         }
-        if let Some(record) = state.flows.get_mut(&self.flow) {
-            record.owner_dropped = true;
-            record.abort_after_egress = !self.write_shutdown;
-            state.transition_candidates.insert(self.flow);
-        }
+        record.owner_dropped = true;
+        record.abort_after_egress = !self.write_shutdown;
+        record.schedule(self.flow, ready);
         drop(state);
         self.shared.notify.notify_one();
     }
@@ -2672,45 +2826,16 @@ fn parse_ipv6_tcp_packet(
     }))
 }
 
+/// Runs one stack turn. Its cost follows the segments, due timers, and flows
+/// with pending work, not the number of open flows.
 fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, Duration)> {
     let mut state = shared.lock()?;
     let now = state.now();
-    {
-        let StackState {
-            interface,
-            device,
-            sockets,
-            ..
-        } = &mut *state;
-        interface.poll_maintenance(now);
-        for _ in 0..MAX_STACK_POLLS_PER_TURN {
-            if matches!(
-                interface.poll_ingress_single(now, device, sockets),
-                PollIngressSingleResult::None
-            ) {
-                break;
-            }
-        }
-        for _ in 0..MAX_STACK_POLLS_PER_TURN {
-            if matches!(
-                interface.poll_egress(now, device, sockets),
-                PollResult::None
-            ) {
-                break;
-            }
-        }
-    }
-    let accepted = state.transitions(shared);
-    let delay = {
-        let StackState {
-            interface, sockets, ..
-        } = &mut *state;
-        interface
-            .poll_delay(now, sockets)
-            .map(|delay| Duration::from_millis(delay.total_millis().clamp(1, 1_000)))
-            .unwrap_or(MAX_DRIVER_SLEEP)
-    };
-    Ok((accepted, delay))
+    state.interface.poll_maintenance(now);
+    state.poll_ingress(now);
+    state.expire_timers(now);
+    let accepted = state.poll_egress(shared, now);
+    Ok((accepted, state.poll_delay(now)))
 }
 
 #[cfg(feature = "bench-internals")]
@@ -2779,17 +2904,17 @@ pub mod bench {
                         .get_mut(&flow)
                         .expect("benchmark flow was inserted")
                         .accepted = true;
-                    state.transition_candidates.remove(&flow);
                 }
             }
             Self { shared }
         }
 
+        /// Runs one stack turn while every flow is idle; its cost must not
+        /// grow with the flow count.
         pub fn scan(&self) -> usize {
-            self.shared
-                .lock()
-                .expect("lock TUN transition benchmark stack")
-                .transitions(&self.shared)
+            poll_stack(&self.shared)
+                .expect("poll TUN transition benchmark stack")
+                .0
                 .len()
         }
     }
@@ -3007,16 +3132,24 @@ pub mod bench {
                         .expect("client send");
                 }
                 self.pump();
-                let handle = self.server_handle();
+                let flow = self.server_flow();
                 let mut state = self.shared.lock().expect("lock TUN loopback stack");
-                let socket = state.sockets.get_mut::<tcp::Socket<'_>>(handle);
+                let StackState { flows, ready, .. } = &mut *state;
+                let record = flows.get_mut(&flow).expect("server flow is open");
+                let socket = record.socket_mut();
+                let mut read_any = false;
                 while socket.can_recv() {
                     let read = socket.recv_slice(&mut self.sink).expect("server receive");
                     if read == 0 {
                         break;
                     }
                     received += read;
+                    read_any = true;
                     progress = Instant::now();
+                }
+                if read_any {
+                    // As a stream read does, advertise the freed window.
+                    record.schedule(flow, ready);
                 }
                 drop(state);
                 assert!(
@@ -3033,14 +3166,17 @@ pub mod bench {
             let mut progress = Instant::now();
             while received < bytes {
                 if sent < bytes {
-                    let handle = self.server_handle();
+                    let flow = self.server_flow();
                     let mut state = self.shared.lock().expect("lock TUN loopback stack");
-                    let socket = state.sockets.get_mut::<tcp::Socket<'_>>(handle);
+                    let StackState { flows, ready, .. } = &mut *state;
+                    let record = flows.get_mut(&flow).expect("server flow is open");
+                    let socket = record.socket_mut();
                     if socket.can_send() {
                         let end = (bytes - sent).min(self.payload.len());
                         sent += socket
                             .send_slice(&self.payload[..end])
                             .expect("server send");
+                        record.schedule(flow, ready);
                     }
                 }
                 self.pump();
@@ -3063,8 +3199,8 @@ pub mod bench {
             received
         }
 
-        fn server_handle(&self) -> SocketHandle {
-            self.server.as_ref().expect("server accepted").stream.handle
+        fn server_flow(&self) -> FlowKey {
+            self.server.as_ref().expect("server accepted").stream.flow
         }
 
         fn client_now(&self) -> SmolInstant {
@@ -3280,8 +3416,8 @@ impl TunPacketIngress<'_> {
                 return Ok(());
             }
         }
-        if state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE {
-            state.device.rx.push_back(packet);
+        if state.ingress.len() < MAX_DEVICE_PACKET_QUEUE {
+            state.ingress.push_back((parsed.flow, packet));
         }
         Ok(())
     }
@@ -3424,7 +3560,7 @@ async fn run_tun_driver(
                 pending_fifo_outbound = state.device.tx.pop_front();
             }
             (
-                state.device.rx.len() < MAX_DEVICE_PACKET_QUEUE,
+                state.ingress.len() < MAX_DEVICE_PACKET_QUEUE,
                 state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE,
             )
         };
@@ -3543,6 +3679,7 @@ async fn run_tun_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smoltcp::wire::TcpControl;
 
     #[test]
     fn tun_io_retry_is_bounded_and_resets_after_success() {
@@ -3899,31 +4036,346 @@ mod tests {
     }
 
     #[test]
-    fn accepted_flow_reenters_transition_candidates_when_stream_drops() {
+    fn dropped_stream_releases_its_flow_on_the_next_poll() {
         let shared = Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap());
         let semaphore = Arc::new(Semaphore::new(1));
-        let permit = semaphore.try_acquire_owned().unwrap();
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
         let flow = FlowKey {
             source: "192.0.2.10:41000".parse().unwrap(),
             destination: "198.18.0.2:443".parse().unwrap(),
         };
-        let handle = {
+        {
             let mut state = shared.lock().unwrap();
             state.add_listener(flow, permit).unwrap();
-            let record = state.flows.get_mut(&flow).unwrap();
-            record.accepted = true;
-            let handle = record.handle;
-            state.transition_candidates.remove(&flow);
-            handle
-        };
+            state.flows.get_mut(&flow).unwrap().accepted = true;
+        }
 
-        drop(TunTcpStream::new(Arc::clone(&shared), flow, handle));
+        drop(TunTcpStream::new(Arc::clone(&shared), flow));
+        poll_stack(&shared).unwrap();
 
         let state = shared.lock().unwrap();
-        assert!(state.transition_candidates.contains(&flow));
-        let record = state.flows.get(&flow).unwrap();
-        assert!(record.owner_dropped);
-        assert!(record.abort_after_egress);
+        assert!(!state.flows.contains_key(&flow));
+        assert!(state.timers.is_empty());
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    /// An option-free IPv4 TCP segment with valid checksums.
+    fn tcp_segment(
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        control: TcpControl,
+        seq_number: u32,
+        ack_number: Option<u32>,
+    ) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr, TcpSeqNumber};
+
+        let tcp = TcpRepr {
+            src_port: source.port(),
+            dst_port: destination.port(),
+            control,
+            seq_number: TcpSeqNumber(seq_number as i32),
+            ack_number: ack_number.map(|ack| TcpSeqNumber(ack as i32)),
+            window_len: 64_240,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: *source.ip(),
+            dst_addr: *destination.ip(),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let checksums = ChecksumCapabilities::default();
+        let mut packet = vec![0; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet), &checksums);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut packet[ip.buffer_len()..]),
+            &IpAddress::Ipv4(*source.ip()),
+            &IpAddress::Ipv4(*destination.ip()),
+            &checksums,
+        );
+        packet
+    }
+
+    /// Each IPv4 TCP segment in `packets` with the address it is sent to.
+    fn tcp_segments(
+        packets: &[Vec<u8>],
+    ) -> impl Iterator<Item = (SocketAddrV4, smoltcp::wire::TcpPacket<&[u8]>)> {
+        use smoltcp::wire::{Ipv4Packet, TcpPacket};
+
+        packets.iter().filter_map(|packet| {
+            let ip = Ipv4Packet::new_checked(packet.as_slice()).ok()?;
+            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            Some((SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()), tcp))
+        })
+    }
+
+    /// The destination and sequence number of each SYN-ACK in `packets`.
+    fn syn_acks(packets: &[Vec<u8>]) -> Vec<(SocketAddrV4, u32)> {
+        tcp_segments(packets)
+            .filter(|(_, tcp)| tcp.syn() && tcp.ack())
+            .map(|(destination, tcp)| (destination, tcp.seq_number().0 as u32))
+            .collect()
+    }
+
+    /// The destination of each reset in `packets`.
+    fn resets(packets: &[Vec<u8>]) -> Vec<SocketAddrV4> {
+        tcp_segments(packets)
+            .filter(|(_, tcp)| tcp.rst())
+            .map(|(destination, _)| destination)
+            .collect()
+    }
+
+    /// The payload length of each data segment in `packets`.
+    fn payloads(packets: &[Vec<u8>]) -> Vec<usize> {
+        tcp_segments(packets)
+            .map(|(_, tcp)| tcp.payload().len())
+            .filter(|length| *length > 0)
+            .collect()
+    }
+
+    /// Captures TCP segments into a stack whose turns the test runs by hand.
+    struct CapturedTcp {
+        shared: Arc<SharedStack>,
+        semaphore: Arc<Semaphore>,
+        udp_tx: mpsc::Sender<TunUdpDatagram>,
+        icmp_tx: mpsc::Sender<TunIcmpPacket>,
+        ipv4_fragments: Ipv4FragmentReassembler,
+        ipv6_fragments: Ipv6FragmentReassembler,
+    }
+
+    impl CapturedTcp {
+        fn new(connections: usize) -> Self {
+            Self {
+                shared: Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap()),
+                semaphore: Arc::new(Semaphore::new(connections)),
+                udp_tx: mpsc::channel(1).0,
+                icmp_tx: mpsc::channel(1).0,
+                ipv4_fragments: Ipv4FragmentReassembler::default(),
+                ipv6_fragments: Ipv6FragmentReassembler::default(),
+            }
+        }
+
+        fn enqueue(&mut self, packet: Vec<u8>) {
+            TunPacketIngress {
+                shared: &self.shared,
+                semaphore: &self.semaphore,
+                udp_tx: &self.udp_tx,
+                icmp_tx: &self.icmp_tx,
+                ipv4_fragments: &mut self.ipv4_fragments,
+                ipv6_fragments: &mut self.ipv6_fragments,
+                accepting: true,
+            }
+            .enqueue(packet)
+            .unwrap();
+        }
+
+        /// Runs one stack turn and takes the packets it sent.
+        fn turn(&self) -> (Vec<TunAcceptedConnection>, Vec<Vec<u8>>) {
+            let (accepted, _) = poll_stack(&self.shared).unwrap();
+            let sent = self.shared.lock().unwrap().device.tx.drain(..).collect();
+            (accepted, sent)
+        }
+
+        fn deliver(&mut self, packet: Vec<u8>) -> (Vec<TunAcceptedConnection>, Vec<Vec<u8>>) {
+            self.enqueue(packet);
+            self.turn()
+        }
+
+        /// Completes a handshake from `client`, returning the connection and
+        /// the sequence number the stack's first data byte will carry.
+        fn connect(
+            &mut self,
+            client: SocketAddrV4,
+            destination: SocketAddrV4,
+        ) -> (TunAcceptedConnection, u32) {
+            let (_, sent) = self.deliver(tcp_segment(
+                client,
+                destination,
+                TcpControl::Syn,
+                1_000,
+                None,
+            ));
+            let [(syn_ack_destination, server_sequence)] = syn_acks(&sent)[..] else {
+                panic!("expected one SYN-ACK");
+            };
+            assert_eq!(syn_ack_destination, client);
+            let next = server_sequence.wrapping_add(1);
+            let (mut accepted, _) = self.deliver(tcp_segment(
+                client,
+                destination,
+                TcpControl::None,
+                1_001,
+                Some(next),
+            ));
+            let connection = accepted.pop().expect("handshake completes");
+            assert!(accepted.is_empty());
+            (connection, next)
+        }
+
+        /// Moves the stack's clock forward by `elapsed`.
+        fn advance(&self, elapsed: Duration) {
+            let mut state = self.shared.lock().unwrap();
+            state.started = state.started.checked_sub(elapsed).expect("clock start");
+        }
+    }
+
+    #[test]
+    fn reset_handshake_does_not_capture_a_later_flow_to_the_same_destination() {
+        let mut stack = CapturedTcp::new(2);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let abandoned: SocketAddrV4 = "192.0.2.10:30000".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+
+        // A reset in SYN-RECEIVED returns a socket to listening on its
+        // destination rather than closing it.
+        let (_, sent) = stack.deliver(tcp_segment(
+            abandoned,
+            destination,
+            TcpControl::Syn,
+            1_000,
+            None,
+        ));
+        assert_eq!(syn_acks(&sent).len(), 1);
+        stack.deliver(tcp_segment(
+            abandoned,
+            destination,
+            TcpControl::Rst,
+            1_001,
+            None,
+        ));
+        let (connection, _) = stack.connect(client, destination);
+
+        assert_eq!(connection.source, SocketAddr::V4(client));
+    }
+
+    #[test]
+    fn segment_for_an_unknown_flow_is_answered_with_a_reset() {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+
+        let (accepted, sent) = stack.deliver(tcp_segment(
+            client,
+            destination,
+            TcpControl::None,
+            1_001,
+            Some(7_001),
+        ));
+
+        assert!(accepted.is_empty());
+        assert_eq!(resets(&sent), [client]);
+        assert!(stack.shared.lock().unwrap().flows.is_empty());
+    }
+
+    #[test]
+    fn unanswered_handshake_is_reset_and_released_at_its_deadline() {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (_, sent) = stack.deliver(tcp_segment(
+            client,
+            destination,
+            TcpControl::Syn,
+            1_000,
+            None,
+        ));
+        assert_eq!(syn_acks(&sent).len(), 1);
+
+        stack.advance(TCP_HANDSHAKE_TIMEOUT);
+        let (accepted, sent) = stack.turn();
+
+        assert!(accepted.is_empty());
+        assert_eq!(resets(&sent), [client]);
+        let state = stack.shared.lock().unwrap();
+        assert!(state.flows.is_empty());
+        assert!(state.timers.is_empty());
+        drop(state);
+        assert_eq!(stack.semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn flow_key_hash_covers_every_address_and_port() {
+        use std::hash::{BuildHasher, RandomState};
+
+        // A field left out of the hash would let one peer crowd its flows
+        // into a single bucket by varying that field alone.
+        let hasher = RandomState::new();
+        let hash = |source: &str, destination: &str| {
+            hasher.hash_one(FlowKey {
+                source: source.parse().unwrap(),
+                destination: destination.parse().unwrap(),
+            })
+        };
+        for [base, variants @ ..] in [
+            [
+                hash("192.0.2.10:40000", "198.18.0.2:443"),
+                hash("192.0.2.11:40000", "198.18.0.2:443"),
+                hash("192.0.2.10:40001", "198.18.0.2:443"),
+                hash("192.0.2.10:40000", "198.18.0.3:443"),
+                hash("192.0.2.10:40000", "198.18.0.2:444"),
+            ],
+            [
+                hash("[2001:db8::10]:40000", "[2001:db8::2]:443"),
+                hash("[2001:db8::11]:40000", "[2001:db8::2]:443"),
+                hash("[2001:db8::10]:40001", "[2001:db8::2]:443"),
+                hash("[2001:db8::10]:40000", "[2001:db8::3]:443"),
+                hash("[2001:db8::10]:40000", "[2001:db8::2]:444"),
+            ],
+        ] {
+            assert!(variants.iter().all(|variant| *variant != base));
+        }
+    }
+
+    #[test]
+    fn full_transmit_queue_defers_segments_and_keeps_the_flow_queued() {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (mut connection, next) = stack.connect(client, destination);
+        let flow = connection.stream.flow;
+        // The client sent no MSS option, so this takes two 536-byte segments,
+        // and the queue has room for one.
+        let written = Pin::new(&mut connection.stream).poll_write(
+            &mut TaskContext::from_waker(std::task::Waker::noop()),
+            &[7; 1_000],
+        );
+        assert!(matches!(written, Poll::Ready(Ok(1_000))));
+        {
+            let mut state = stack.shared.lock().unwrap();
+            let room = MAX_DEVICE_PACKET_QUEUE - 1;
+            state.device.tx.extend((0..room).map(|_| Vec::new()));
+        }
+
+        let (_, delay) = poll_stack(&stack.shared).unwrap();
+        stack.enqueue(tcp_segment(
+            client,
+            destination,
+            TcpControl::None,
+            1_001,
+            Some(next),
+        ));
+        poll_stack(&stack.shared).unwrap();
+
+        assert_eq!(delay, Duration::from_millis(1));
+        {
+            let mut state = stack.shared.lock().unwrap();
+            assert_eq!(state.ready, [flow]);
+            assert_eq!(state.ingress.len(), 1);
+            let sent: Vec<Vec<u8>> = state.device.tx.drain(..).collect();
+            assert_eq!(payloads(&sent), [536]);
+        }
+        let (_, sent) = stack.turn();
+        assert_eq!(payloads(&sent), [464]);
+        let state = stack.shared.lock().unwrap();
+        assert!(state.ready.is_empty());
+        assert!(state.ingress.is_empty());
     }
 
     #[test]
