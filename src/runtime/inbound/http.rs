@@ -581,6 +581,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         remote.write_all(out.as_bytes()).await?;
                         if headers.expect_continue && headers.body.has_body() {
                             client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                            client.flush().await?;
                         }
                         write_or_forward_request_body(
                             &mut client,
@@ -1086,6 +1087,7 @@ where
             client
                 .write_all(build_downstream_response_head(&response, None).as_bytes())
                 .await?;
+            client.flush().await?;
             continue;
         }
         apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
@@ -1123,6 +1125,7 @@ where
                 )
                 .await?;
             client.write_all(&rewritten).await?;
+            client.flush().await?;
             if let Some((capture, id)) = options.capture.as_ref() {
                 let budget = capture.body_budget().await;
                 let stored = rewritten.len().min(budget);
@@ -1146,6 +1149,7 @@ where
             client
                 .write_all(build_downstream_upgrade_head(&response).as_bytes())
                 .await?;
+            client.flush().await?;
             return Ok(HttpResponseOutcome::Upgrade);
         }
 
@@ -1193,6 +1197,9 @@ where
                 }
             }
         }
+        // The client may read the next response or keep the connection
+        // open, so nothing else would push out bytes a TLS writer staged.
+        client.flush().await?;
         record_captured_response_body(options.capture.clone(), captured).await;
         return Ok(HttpResponseOutcome::Complete {
             downstream_keep_alive,
@@ -1995,11 +2002,9 @@ where
     // Keep idle and low-volume connections cheap, while allowing sustained
     // transfers to grow to the larger throughput-oriented buffer.
     let mut buf = vec![0u8; INITIAL_RELAY_BUFFER_SIZE];
+    let mut unflushed = false;
     loop {
-        let n = read
-            .read(&mut buf)
-            .await
-            .map_err(|error| relay_io_error("read", error))?;
+        let n = read_or_flush(read, write, &mut buf, &mut unflushed).await?;
         if n == 0 {
             break;
         }
@@ -2007,6 +2012,7 @@ where
             .write_all(&buf[..n])
             .await
             .map_err(|error| relay_io_error("write", error))?;
+        unflushed = true;
         if n == buf.len() && buf.len() < MAX_RELAY_BUFFER_SIZE {
             buf.resize((buf.len() * 2).min(MAX_RELAY_BUFFER_SIZE), 0);
         }
@@ -2015,6 +2021,45 @@ where
         .shutdown()
         .await
         .map_err(|error| relay_io_error("shutdown", error))
+}
+
+/// Read the next chunk, flushing `write` whenever the reader has nothing
+/// ready. Writers such as TLS streams report bytes as written while they
+/// still sit in a record buffer behind a full socket; without this flush
+/// they would wait for the next chunk, which never comes while the peer
+/// waits for a response.
+async fn read_or_flush<R, W>(
+    read: &mut R,
+    write: &mut W,
+    buf: &mut [u8],
+    unflushed: &mut bool,
+) -> std::io::Result<usize>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    std::future::poll_fn(|context| {
+        let mut read_buf = ReadBuf::new(&mut *buf);
+        match std::pin::Pin::new(&mut *read).poll_read(context, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(read_buf.filled().len())),
+            std::task::Poll::Ready(Err(error)) => {
+                std::task::Poll::Ready(Err(relay_io_error("read", error)))
+            }
+            std::task::Poll::Pending => {
+                if *unflushed {
+                    match std::pin::Pin::new(&mut *write).poll_flush(context) {
+                        std::task::Poll::Ready(Ok(())) => *unflushed = false,
+                        std::task::Poll::Ready(Err(error)) => {
+                            return std::task::Poll::Ready(Err(relay_io_error("flush", error)));
+                        }
+                        std::task::Poll::Pending => {}
+                    }
+                }
+                std::task::Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 fn relay_io_error(stage: &'static str, error: std::io::Error) -> std::io::Error {
@@ -2758,6 +2803,7 @@ where
             discard_request_body_kind(client, original_body).await?;
         }
         remote.write_all(body).await?;
+        remote.flush().await?;
         if let Some(captured) = captured.as_mut() {
             captured.observe(body).await;
         }
@@ -2777,6 +2823,9 @@ where
             forward_chunked_body_captured(client, remote, captured.as_mut()).await?;
         }
     }
+    // The caller reads the response next; push out the request head and
+    // body even when a TLS writer staged them behind a full socket.
+    remote.flush().await?;
     record_captured_request_body(capture, captured).await;
     Ok(())
 }

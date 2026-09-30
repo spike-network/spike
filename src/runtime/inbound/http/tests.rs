@@ -505,6 +505,43 @@ impl AsyncRead for BufferRecordingReader {
     }
 }
 
+/// Accepts every write into a staging buffer and only delivers it on flush,
+/// like a TLS stream whose socket would block.
+struct FlushGatedWriter {
+    staged: Vec<u8>,
+    delivered: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl AsyncWrite for FlushGatedWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.staged.extend_from_slice(buffer);
+        std::task::Poll::Ready(Ok(buffer.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let staged = std::mem::take(&mut self.staged);
+        self.delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(&staged);
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_flush(context)
+    }
+}
+
 #[test]
 fn rejects_ambiguous_request_framing() {
     assert!(
@@ -880,6 +917,114 @@ async fn valid_switching_protocols_preserves_early_remote_bytes() {
 }
 
 #[tokio::test]
+async fn forwarded_responses_flush_the_client_before_returning() {
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flush_gated_client = || {
+        BufferedStream::new(
+            FlushGatedWriter {
+                staged: Vec::new(),
+                delivered: Arc::clone(&delivered),
+            },
+            &[],
+        )
+    };
+    let take_delivered = || {
+        std::mem::take(
+            &mut *delivered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    };
+
+    let plain = parse_request_headers(&["Host: origin.example.test"]).unwrap();
+    let mut remote = BufferedStream::new(
+        Cursor::new(
+            b"HTTP/1.1 103 Early Hints\r\n\r\n\
+              HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              3\r\none\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        &[],
+    );
+    let mut client = flush_gated_client();
+    let outcome = forward_http_response(
+        &mut remote,
+        &mut client,
+        "GET",
+        "HTTP/1.1",
+        &plain,
+        ForwardResponseOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, HttpResponseOutcome::Complete { .. }));
+    let downstream = take_delivered();
+    assert!(downstream.starts_with(b"HTTP/1.1 103 Early Hints\r\n"));
+    assert!(downstream.ends_with(b"3\r\none\r\n0\r\n\r\n"));
+
+    let upgrade = parse_request_headers(&[
+        "Host: origin.example.test",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+    ])
+    .unwrap();
+    let mut remote = BufferedStream::new(
+        Cursor::new(
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                .to_vec(),
+        ),
+        &[],
+    );
+    let mut client = flush_gated_client();
+    let outcome = forward_http_response(
+        &mut remote,
+        &mut client,
+        "GET",
+        "HTTP/1.1",
+        &upgrade,
+        ForwardResponseOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, HttpResponseOutcome::Upgrade);
+    assert!(take_delivered().starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+}
+
+#[tokio::test]
+async fn forwarded_request_bodies_flush_the_remote() {
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut remote = FlushGatedWriter {
+        staged: Vec::new(),
+        delivered: Arc::clone(&delivered),
+    };
+    let mut client = BufferedStream::new(Cursor::new(b"4\r\nbody\r\n0\r\n\r\n".to_vec()), &[]);
+    let headers =
+        parse_request_headers(&["Host: origin.example.test", "Transfer-Encoding: chunked"])
+            .unwrap();
+
+    write_or_forward_request_body(
+        &mut client,
+        &mut remote,
+        &headers,
+        headers.body,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_slice(),
+        b"4\r\nbody\r\n0\r\n\r\n"
+    );
+}
+
+#[tokio::test]
 async fn invalid_switching_protocols_response_is_rejected() {
     let headers = parse_request_headers(&[
         "Host: origin.example.test",
@@ -1118,6 +1263,39 @@ async fn relay_buffer_grows_only_for_sustained_full_reads() {
         ]
     );
     assert!(requests.iter().all(|size| *size <= MAX_RELAY_BUFFER_SIZE));
+}
+
+#[tokio::test]
+async fn relay_flushes_buffered_writes_while_reader_waits() {
+    let (mut client, mut client_side) = tokio::io::duplex(1024);
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut remote = FlushGatedWriter {
+        staged: Vec::new(),
+        delivered: Arc::clone(&delivered),
+    };
+    let copy = tokio::spawn(async move { copy_then_shutdown(&mut client_side, &mut remote).await });
+
+    // The client sends a request and then waits for the response without
+    // closing, so no later chunk or shutdown can push the staged bytes out.
+    client.write_all(b"request").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let complete = delivered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice()
+                == b"request";
+            if complete {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("staged bytes should be flushed while the reader waits");
+
+    drop(client);
+    copy.await.unwrap().unwrap();
 }
 
 #[test]
