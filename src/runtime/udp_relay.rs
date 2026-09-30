@@ -9,11 +9,13 @@
 //! CONNECT-UDP capsules, and MASQUE CONNECT-UDP over HTTP/3 Datagrams.
 
 mod cache;
+mod opening;
 mod outbound_sessions;
 mod session;
 
 pub(crate) use crate::runtime::transport::PolicyDatagram;
 use cache::*;
+use opening::OpeningUdpSessions;
 #[allow(unused_imports)] // Preserve the existing crate-local helper path.
 pub(crate) use outbound_sessions::session_socks5;
 use outbound_sessions::*;
@@ -98,10 +100,15 @@ where
         let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
         let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
         let mut pending_policy_sweeps = HashSet::new();
+        let mut opening = OpeningUdpSessions::default();
         loop {
             let packet = tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
+                opened = opening.join_next(), if !opening.is_empty() => {
+                    opening.complete(opened, &route_cache, &mut sessions);
+                    continue;
+                }
                 packet = packet_rx.recv() => {
                     let Some(packet) = packet else { break; };
                     packet
@@ -122,12 +129,16 @@ where
                     &mut sessions,
                     &mut route_cache,
                     &mut pending_policy_sweeps,
+                    &mut opening,
                 ) => handled,
             };
             if let Err(error) = handled {
                 debug!(error = %error, "socks5 udp packet drop");
             }
         }
+        // Dropping the set aborts unfinished opens; a finished but unclaimed
+        // handle reaps its own session on drop.
+        drop(opening);
         abort_udp_sessions(&mut sessions).await;
     });
 
@@ -208,14 +219,16 @@ async fn reap_closed_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionH
     }
 }
 
+/// Sessions still opening count against the capacity too.
 async fn reclaim_closed_udp_sessions_at_capacity(
     sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    opening: usize,
 ) -> bool {
-    if sessions.len() < MAX_SESSIONS_PER_ASSOCIATE {
+    if sessions.len() + opening < MAX_SESSIONS_PER_ASSOCIATE {
         return true;
     }
     reap_closed_udp_sessions(sessions).await;
-    sessions.len() < MAX_SESSIONS_PER_ASSOCIATE
+    sessions.len() + opening < MAX_SESSIONS_PER_ASSOCIATE
 }
 
 fn active_udp_session<'a>(
@@ -265,6 +278,7 @@ async fn handle_client_udp(
     sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
     route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
     pending_policy_sweeps: &mut HashSet<String>,
+    opening: &mut OpeningUdpSessions,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
     if classify_udp_protocol(payload, port).eq_ignore_ascii_case("QUIC")
@@ -432,16 +446,21 @@ async fn handle_client_udp(
     if let Some(handle) = active_udp_session(sessions, &key) {
         return handle.try_send(wire_host, port, payload.to_vec());
     }
+    if opening.contains(&key) {
+        return opening.queue(&key, (wire_host, port, payload.to_vec()));
+    }
 
     // Only the current key is checked on the packet hot path. If it closed,
     // reap its real outcome before replacing it; unrelated sessions are
     // scanned only when the association reaches its hard capacity.
     reap_inactive_udp_session(sessions, &key).await;
-    if !reclaim_closed_udp_sessions_at_capacity(sessions).await {
+    if !reclaim_closed_udp_sessions_at_capacity(sessions, opening.len()).await {
         bail!("too many UDP sessions for this association");
     }
 
-    let handle = open_udp_session(
+    // The transport opens off the worker: a slow proxy handshake must not
+    // hold packets of the association's established sessions behind it.
+    let open = open_udp_session(
         UdpReplySink::Socks5 {
             socket: Arc::clone(sock),
             client: from,
@@ -472,10 +491,8 @@ async fn handle_client_udp(
         ctx.udp_session_idle_timeout,
         engine.dial_options(),
         None,
-    )
-    .await?;
-    handle.try_send(wire_host, port, payload.to_vec())?;
-    sessions.insert(key, handle);
+    );
+    opening.spawn(key, (wire_host, port, payload.to_vec()), open);
     Ok(())
 }
 

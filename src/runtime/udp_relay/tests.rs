@@ -1051,7 +1051,7 @@ async fn full_session_table_reclaims_closed_entries_before_capacity_decision() {
         .collect::<HashMap<_, _>>();
     assert_eq!(sessions.len(), MAX_SESSIONS_PER_ASSOCIATE);
 
-    assert!(reclaim_closed_udp_sessions_at_capacity(&mut sessions).await);
+    assert!(reclaim_closed_udp_sessions_at_capacity(&mut sessions, 0).await);
     assert!(sessions.is_empty());
 }
 
@@ -2335,4 +2335,215 @@ async fn direct_session_uses_configured_idle_timeout() {
     .unwrap();
 
     assert!(started.elapsed() >= Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn opening_session_queue_is_bounded_and_a_rerouted_open_is_dropped() {
+    let key = test_session_key(1);
+    let mut opening = OpeningUdpSessions::default();
+    let (finish, finished) = oneshot::channel::<UdpSessionHandle>();
+    opening.spawn(
+        key.clone(),
+        ("origin.test".into(), 53, vec![0]),
+        async move { Ok(finished.await.unwrap()) },
+    );
+    assert!(opening.contains(&key));
+    assert_eq!(opening.len(), 1);
+    for index in 1..opening::OPENING_QUEUE_MAX {
+        opening
+            .queue(&key, ("origin.test".into(), 53, vec![index as u8]))
+            .unwrap();
+    }
+    assert!(
+        opening
+            .queue(&key, ("origin.test".into(), 53, vec![0xff]))
+            .is_err()
+    );
+
+    // No cached route refers to the key any more, as after a route change.
+    let (handle, dropped) = stuck_session_handle();
+    assert!(finish.send(handle).is_ok());
+    let mut sessions = HashMap::new();
+    let opened = tokio::time::timeout(Duration::from_secs(2), opening.join_next())
+        .await
+        .unwrap();
+    opening.complete(opened, &HashMap::new(), &mut sessions);
+
+    assert!(sessions.is_empty());
+    assert!(!opening.contains(&key));
+    assert!(opening.is_empty());
+    tokio::time::timeout(Duration::from_secs(2), dropped)
+        .await
+        .expect("the rerouted session was not reaped")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_open_sends_its_queued_packets_in_order() {
+    let engine = engine_from_profile("");
+    let route = cached_route_for_test(&engine, "DIRECT", "origin.test").await;
+    let key = udp_session_key(addr(1, 40_000), &route);
+    let route_cache = HashMap::from([(("origin.test".to_string(), 53), route)]);
+    let (tx, mut packets) = mpsc::channel(4);
+    let mut opening = OpeningUdpSessions::default();
+    opening.spawn(
+        key.clone(),
+        ("origin.test".into(), 53, vec![1]),
+        async move { Ok(UdpSessionHandle::detached(tx)) },
+    );
+    for index in 2..=3 {
+        opening
+            .queue(&key, ("origin.test".into(), 53, vec![index]))
+            .unwrap();
+    }
+    let mut sessions = HashMap::new();
+    let opened = tokio::time::timeout(Duration::from_secs(2), opening.join_next())
+        .await
+        .unwrap();
+    opening.complete(opened, &route_cache, &mut sessions);
+
+    assert!(sessions.contains_key(&key));
+    assert!(!opening.contains(&key));
+    for index in 1..=3 {
+        assert_eq!(
+            packets.try_recv().unwrap(),
+            ("origin.test".to_string(), 53, vec![index])
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_session_open_does_not_hold_other_association_traffic() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::AsyncReadExt;
+
+    // The SOCKS5 policy dials its control connection through `Hop` while the
+    // session opens. `Hop` takes the greeting and then stalls until released.
+    let hop_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let hop_port = hop_listener.local_addr().unwrap().port();
+    let (release, released) = oneshot::channel::<()>();
+    let hop = tokio::spawn(async move {
+        let (mut control, _) = hop_listener.accept().await.unwrap();
+        let mut greeting = [0u8; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        let _ = released.await;
+    });
+    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    let echo_task = tokio::spawn(async move {
+        let mut packet = [0u8; 2048];
+        loop {
+            let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..length], peer).await.unwrap();
+        }
+    });
+
+    let root =
+        std::env::temp_dir().join(format!("spike-socks-udp-open-{:x}", rand::random::<u64>()));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: root.join("cache"),
+        state_dir: root.join("state"),
+        runtime_dir: root.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(
+        &profile,
+        format!(
+            "[Proxy]\nHop = socks5, 127.0.0.1, {hop_port}\n\
+             Slow = socks5, 127.0.0.1, 9, udp-relay=true, underlying-proxy=Hop\n\
+             [Rule]\nDOMAIN,slow.example.test,Slow\nFINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+    )
+    .await
+    .unwrap();
+    let conn_log = ConnectionLog::new(16);
+    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity,
+        udp_session_idle_timeout: Duration::from_secs(30),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: conn_log.http_capture(),
+        process: crate::runtime::process::ProcessMetadata::default(),
+    };
+    let association = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let association_addr = association.local_addr().unwrap();
+    let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let (control, control_client) = tokio::io::duplex(64);
+    let relay = tokio::spawn(run_socks5_udp_associate(
+        control,
+        client.local_addr().unwrap(),
+        0,
+        association,
+        ctx,
+        Arc::clone(&snapshot.engine),
+        Arc::clone(&conn_log),
+    ));
+
+    let exchange = |payload: &'static [u8]| {
+        let client = &client;
+        async move {
+            client
+                .send_to(
+                    &encode_socks5_udp("127.0.0.1", echo_port, payload),
+                    association_addr,
+                )
+                .await
+                .unwrap();
+            let mut reply = [0u8; 2048];
+            let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut reply))
+                .await
+                .expect("the DIRECT session waited behind the opening session")
+                .unwrap();
+            let (host, port, echoed) = parse_socks5_udp(&reply[..length]).unwrap();
+            assert_eq!(
+                (host.as_str(), port, echoed),
+                ("127.0.0.1", echo_port, payload)
+            );
+        }
+    };
+    client
+        .send_to(
+            &encode_socks5_udp("slow.example.test", 9, b"slow"),
+            association_addr,
+        )
+        .await
+        .unwrap();
+    exchange(b"direct-1").await;
+    // A failed open leaves the association serving other sessions.
+    release.send(()).unwrap();
+    hop.await.unwrap();
+    exchange(b"direct-2").await;
+
+    drop(control_client);
+    tokio::time::timeout(Duration::from_secs(2), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    echo_task.abort();
+    stores.fake_ip.prepare_retirement().await.commit();
+    let _ = std::fs::remove_dir_all(&root);
 }

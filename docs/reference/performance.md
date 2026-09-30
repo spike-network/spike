@@ -401,6 +401,22 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 cargo bench --locked --features bench-internals --bench hotpath -- '^transparent_udp_packet/'
 ```
 
+## SOCKS5 UDP 关联
+
+一个 SOCKS5 `UDP ASSOCIATE` 关联的数据报由单个 worker 按到达顺序处理：解析目标、匹配规则、选出 UDP 会话，
+再交给会话队列。多数出站协议的握手在会话任务里进行，打开会话本身很快。但 External 首次启动进程、Tailscale
+和 WireGuard 建立会话，以及经 `underlying-proxy` 拨号的 SOCKS5 控制连接，都要在打开会话时等待网络或进程。
+改动前 worker 原地等待这一步，同一关联里已建立会话的包都排在它后面，最长要等到握手失败或超时。
+
+改动后会话在后台任务中打开，worker 继续处理其他包。同一会话在打开期间到达的包最多排队 16 个，打开完成后按
+原顺序发出；队列满时丢弃新包。打开最长 30 秒，失败或超时时丢弃排队的包，下一个包重新打开。正在打开的会话
+也计入每个关联 256 个会话的上限。打开期间如果该目标的路由已经改变，新会话不会再被引用，打开完成后直接回收，
+与路由刷新时回收旧会话的行为一致。
+
+回归测试让 SOCKS5 策略经一个只接收问候、不作应答的 TCP SOCKS5 代理拨号。改动前，同一关联里 DIRECT 目标的包
+在 2 秒内收不到回包；改动后立即收到。规则匹配和落地策略解析仍在 worker 上进行，需要现场解析 DNS 的规则仍会让
+后续包等待。
+
 ## 协议 AEAD
 
 Shadowsocks 的 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2022-blake3-aes-128-gcm`
