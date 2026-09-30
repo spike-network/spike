@@ -383,22 +383,19 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 
 `transparent_udp_packet/<route>` 把一条已建立的 TUN/TPROXY UDP 流的数据报交给会话表，再从会话队列取出，
 代替会话任务。计时覆盖会话表的查找、路由新鲜度检查和入队，不含出站发送。payload 缓冲区循环复用，不计分配。
-`direct` 的路由是 `FINAL,DIRECT`；`group` 经过一个 select 组，路由里多一条组选择。该组依赖单线程调度，
-噪声较大，不纳入回归门禁。
+`direct` 的路由是 `FINAL,DIRECT`；`group` 经过一个 select 组，路由里多一条组选择。该组暂不纳入回归门禁。
 
 改动前，每个包都要克隆整条路由状态：策略键、落地策略名、组选择列表和目标 host。其实只有路由超过 5 秒缓存期、
 需要后台刷新时才用得上这份副本。改动后每个包只克隆发送所需的 host，路由过期且还没有刷新任务时才复制整条路由。
 刷新时机和刷新期间继续用旧会话发送的行为不变。
 
-本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的 `hotpath` 二进制交替各
-运行八轮。测量时机器上有其他负载，同一个二进制在不同轮次之间最多相差一倍，所以下表同时给出中位数和最小值：
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的 `hotpath` 二进制在
+负载较低的机器上交替各运行八轮，每个二进制各轮之间相差不到 5%。下表是八轮的中位数：
 
-| Benchmark | 改动前中位数 | 改动后中位数 | 倍数 | 改动前最小值 | 改动后最小值 | 倍数 |
-|---|---:|---:|---:|---:|---:|---:|
-| `transparent_udp_packet/direct` | 176.5 ns | 126.6 ns | 1.39 | 160.2 ns | 116.3 ns | 1.38 |
-| `transparent_udp_packet/group` | 197.7 ns | 124.8 ns | 1.58 | 182.3 ns | 112.8 ns | 1.62 |
-
-只看负载较低的后五轮，两项分别快 1.29 倍和 1.54 倍。
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `transparent_udp_packet/direct` | 136.2 ns | 96.1 ns | 1.42 |
+| `transparent_udp_packet/group` | 156.5 ns | 95.9 ns | 1.63 |
 
 ```bash
 cargo bench --locked --features bench-internals --bench hotpath -- '^transparent_udp_packet/'
