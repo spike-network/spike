@@ -287,6 +287,26 @@ VMess 的 AES-128-GCM 与 ChaCha20-Poly1305 数据帧，以及 AEAD 请求头和
 同一项三轮之间最多相差 3.3%（改动后的 `vmess/decode`）。未改动的 `ss_tcp/encrypt/16383` 作为对照，
 中位数相差 1%；改动前第一轮的该项为 3,754 MiB/s，是离群值，其余五个值都在 7,574–7,677 之间。
 
+Snell v1 的 ChaCha20-Poly1305 与 v2–v6 的 AES-128-GCM 也由 ring 加解密，包括 v5 QUIC Proxy Mode
+的首包封装。v4/v5 写入时，盐（仅首帧）、帧头、padding 和负载放进同一个缓冲区原地加密，每帧只写一次；
+原先稳态每帧写两次，首帧写四次。读取时原地解密，帧缓冲区直接成为明文块。v6 的 record 结构不变，只替换
+AEAD 实现。单元测试以 RustCrypto 为参照，核对 v1–v3 的加解密、v6 带 AAD 的 record、v4/v5 客户端帧，
+以及带 padding 的服务端帧。
+
+`snell` 组每次迭代经 `AsyncWrite` 写入或经 `AsyncRead` 读出 64 次 16,383 字节：`v4_*` 为 v4/v5 的
+最大帧，不带 padding；`v6_*` 按 PSK 派生的 profile 把每次写入切成 record。以加入该组、尚未替换 AEAD
+的二进制作为改动前，在同一环境下交替各运行三轮：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `snell/v4_encode` | 1,008.9 | 5,733.3 | 5.68 |
+| `snell/v4_decode` | 1,003.7 | 5,949.5 | 5.93 |
+| `snell/v6_encode` | 958.8 | 4,504.5 | 4.70 |
+| `snell/v6_decode` | 1,002.4 | 5,545.8 | 5.53 |
+
+同一项三轮之间最多相差 5.1%（改动前的 `snell/v4_decode`）。未改动的 `ss_tcp/encrypt/16383` 作为对照，
+中位数相差 1%。
+
 ## 构建依赖边界
 
 默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用

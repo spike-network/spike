@@ -2,15 +2,12 @@
 
 use super::{
     CMD_CONNECT, CMD_CONNECT_V2, CMD_UDP, MAX_PAYLOAD, NONCE_SIZE, RESP_ERROR, RESP_PONG,
-    RESP_TUNNEL, ReplyError, SALT_SIZE, aead, incr_nonce, snell_kdf, snell_kdf32,
-};
-use aes_gcm::{
-    Aes128Gcm,
-    aead::{Aead, KeyInit},
+    RESP_TUNNEL, ReplyError, SALT_SIZE, TAG_SIZE, incr_nonce, snell_kdf, snell_kdf32,
 };
 use anyhow::{Result, bail};
 use bytes::BytesMut;
 use rand::Rng;
+use ring::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use spike_transport::{AnyStream, finish_pending_write};
 use std::io;
 use std::pin::Pin;
@@ -41,45 +38,46 @@ pub struct SnellLegacyConn {
     pending_write_plain: Option<Vec<u8>>,
 }
 
-pub(super) enum LegacyCipher {
-    Aes(Box<Aes128Gcm>),
-    Chacha(Box<chacha20poly1305::ChaCha20Poly1305>),
-}
+/// ChaCha20-Poly1305 for v1, AES-128-GCM for v2 and v3.
+pub(super) struct LegacyCipher(LessSafeKey);
 
 impl LegacyCipher {
     pub(super) fn new(psk: &[u8], salt: &[u8], version: u8) -> Result<Self> {
-        if version == 1 {
-            let key = snell_kdf32(psk, salt)?;
-            Ok(Self::Chacha(Box::new(
-                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key)
-                    .expect("32-byte ChaCha20-Poly1305 key"),
-            )))
+        let key = if version == 1 {
+            UnboundKey::new(&CHACHA20_POLY1305, &snell_kdf32(psk, salt)?)
         } else {
-            let key = snell_kdf(psk, salt)?;
-            Ok(Self::Aes(Box::new(aead(&key)?)))
+            UnboundKey::new(&AES_128_GCM, &snell_kdf(psk, salt)?)
         }
+        .map_err(|e| anyhow::anyhow!("snell legacy key: {e}"))?;
+        Ok(Self(LessSafeKey::new(key)))
     }
 
     pub(super) fn seal(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Aes(c) => c
-                .encrypt(nonce.into(), data)
-                .map_err(|e| anyhow::anyhow!("snell legacy seal: {e}")),
-            Self::Chacha(c) => c
-                .encrypt(nonce.into(), data)
-                .map_err(|e| anyhow::anyhow!("snell legacy seal: {e}")),
-        }
+        let mut sealed = Vec::with_capacity(data.len() + TAG_SIZE);
+        sealed.extend_from_slice(data);
+        self.0
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut sealed,
+            )
+            .map_err(|e| anyhow::anyhow!("snell legacy seal: {e}"))?;
+        Ok(sealed)
     }
 
     pub(super) fn open(&self, nonce: &[u8; 12], data: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::Aes(c) => c
-                .decrypt(nonce.into(), data)
-                .map_err(|e| anyhow::anyhow!("snell legacy open: {e}")),
-            Self::Chacha(c) => c
-                .decrypt(nonce.into(), data)
-                .map_err(|e| anyhow::anyhow!("snell legacy open: {e}")),
-        }
+        let mut plain = data.to_vec();
+        let len = self
+            .0
+            .open_in_place(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut plain,
+            )
+            .map_err(|e| anyhow::anyhow!("snell legacy open: {e}"))?
+            .len();
+        plain.truncate(len);
+        Ok(plain)
     }
 }
 

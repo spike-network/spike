@@ -3,11 +3,11 @@
 use super::{
     CMD_CONNECT, CMD_CONNECT_V2, CMD_UDP, HEADER_CIPHER, HEADER_PLAIN, INITIAL_PAD_MIN,
     INITIAL_PAD_SPAN, MAX_PAYLOAD, NONCE_SIZE, RESP_ERROR, RESP_PONG, RESP_TUNNEL, ReplyError,
-    SALT_SIZE, aead, incr_nonce, read_exact_or_clean_eof, snell_kdf,
+    SALT_SIZE, TAG_SIZE, aead, open_in_place, read_exact_or_clean_eof, seal_appending, snell_kdf,
 };
-use aes_gcm::{Aes128Gcm, aead::Aead};
 use anyhow::{Context, Result, bail};
 use rand::Rng;
+use ring::aead::LessSafeKey;
 use spike_transport::{AnyStream, finish_pending_write};
 use std::future::Future;
 use std::io;
@@ -97,7 +97,7 @@ fn make_v4_padding(payload_cipher: &[u8], padding_length: usize) -> Vec<u8> {
 struct SnellReader {
     raw: tokio::io::ReadHalf<AnyStream>,
     psk: Vec<u8>,
-    aead: Option<Aes128Gcm>,
+    aead: Option<LessSafeKey>,
     nonce: [u8; NONCE_SIZE],
 }
 
@@ -112,15 +112,13 @@ impl SnellReader {
             self.aead = Some(aead(&key)?);
         }
         let cipher = self.aead.as_ref().context("snell reader not ready")?;
-        let mut header_cipher = vec![0u8; HEADER_CIPHER];
+        let mut header_cipher = [0u8; HEADER_CIPHER];
         if !read_exact_or_clean_eof(&mut self.raw, &mut header_cipher, "frame header").await? {
             return Ok(Vec::new());
         }
-        let header = cipher
-            .decrypt((&self.nonce).into(), header_cipher.as_ref())
+        let header = open_in_place(cipher, &mut self.nonce, &mut header_cipher)
             .map_err(|error| anyhow::anyhow!("snell open header: {error}"))?;
-        incr_nonce(&mut self.nonce);
-        if header.len() != HEADER_PLAIN || header[0] != 4 {
+        if header[0] != 4 {
             bail!("snell invalid frame header");
         }
 
@@ -136,7 +134,7 @@ impl SnellReader {
             bail!("snell frame too large");
         }
 
-        let mut frame = vec![0u8; padding_len + payload_len + 16];
+        let mut frame = vec![0u8; padding_len + payload_len + TAG_SIZE];
         self.raw
             .read_exact(&mut frame)
             .await
@@ -145,17 +143,19 @@ impl SnellReader {
         if padding_len > 0 {
             swap_padding(padding, payload_cipher);
         }
-        let plain = cipher
-            .decrypt((&self.nonce).into(), payload_cipher.as_ref())
+        open_in_place(cipher, &mut self.nonce, payload_cipher)
             .map_err(|error| anyhow::anyhow!("snell open payload: {error}"))?;
-        incr_nonce(&mut self.nonce);
-        Ok(plain)
+        // The frame buffer becomes the plaintext: drop the padding in front
+        // and the tag behind it.
+        frame.drain(..padding_len);
+        frame.truncate(payload_len);
+        Ok(frame)
     }
 }
 
 struct SnellWriter {
     raw: tokio::io::WriteHalf<AnyStream>,
-    aead: Aes128Gcm,
+    aead: LessSafeKey,
     nonce: [u8; NONCE_SIZE],
     salt: [u8; SALT_SIZE],
     salt_sent: bool,
@@ -201,34 +201,37 @@ impl SnellWriter {
         header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
         header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
 
-        let header_cipher = self
-            .aead
-            .encrypt((&self.nonce).into(), header.as_ref())
-            .map_err(|error| anyhow::anyhow!("snell seal header: {error}"))?;
-        incr_nonce(&mut self.nonce);
-        let mut payload_cipher = if payload.is_empty() {
-            Vec::new()
+        // The whole frame is sealed in one buffer and sent with one write:
+        // [salt] | header | padding | payload.
+        let salt_len = if self.salt_sent { 0 } else { SALT_SIZE };
+        let payload_cipher_len = if payload.is_empty() {
+            0
         } else {
-            let encrypted = self
-                .aead
-                .encrypt((&self.nonce).into(), payload)
-                .map_err(|error| anyhow::anyhow!("snell seal payload: {error}"))?;
-            incr_nonce(&mut self.nonce);
-            encrypted
+            payload.len() + TAG_SIZE
         };
-
-        let mut padding = make_v4_padding(&payload_cipher, padding_len);
+        let mut frame =
+            Vec::with_capacity(salt_len + HEADER_CIPHER + padding_len + payload_cipher_len);
+        frame.extend_from_slice(&self.salt[..salt_len]);
+        frame.extend_from_slice(&header);
+        seal_appending(&self.aead, &mut self.nonce, &mut frame, salt_len)
+            .map_err(|error| anyhow::anyhow!("snell seal header: {error}"))?;
+        let padding_start = frame.len();
+        let payload_start = padding_start + padding_len;
+        frame.resize(payload_start, 0);
+        if !payload.is_empty() {
+            frame.extend_from_slice(payload);
+            seal_appending(&self.aead, &mut self.nonce, &mut frame, payload_start)
+                .map_err(|error| anyhow::anyhow!("snell seal payload: {error}"))?;
+        }
         if padding_len > 0 {
-            swap_padding(&mut padding, &mut payload_cipher);
+            let (head, payload_cipher) = frame.split_at_mut(payload_start);
+            let padding = &mut head[padding_start..];
+            padding.copy_from_slice(&make_v4_padding(payload_cipher, padding_len));
+            swap_padding(padding, payload_cipher);
         }
 
-        if !self.salt_sent {
-            self.raw.write_all(&self.salt).await?;
-            self.salt_sent = true;
-        }
-        self.raw.write_all(&header_cipher).await?;
-        self.raw.write_all(&padding).await?;
-        self.raw.write_all(&payload_cipher).await?;
+        self.raw.write_all(&frame).await?;
+        self.salt_sent = true;
         Ok(())
     }
 }

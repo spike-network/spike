@@ -13,21 +13,20 @@ pub mod v6;
 pub use legacy::SnellLegacyConn;
 pub use v4_v5::SnellConn;
 
-use aes_gcm::{
-    Aes128Gcm,
-    aead::{Aead, KeyInit},
-};
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng;
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::error::Unspecified;
 use spike_transport::AnyStream;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const SALT_SIZE: usize = 16;
 const NONCE_SIZE: usize = 12;
+const TAG_SIZE: usize = 16;
 const HEADER_PLAIN: usize = 7;
-const HEADER_CIPHER: usize = HEADER_PLAIN + 16;
+const HEADER_CIPHER: usize = HEADER_PLAIN + TAG_SIZE;
 const MAX_PAYLOAD: usize = 0x3FFF;
 const CMD_CONNECT: u8 = 1;
 const CMD_CONNECT_V2: u8 = 5;
@@ -94,8 +93,41 @@ fn snell_kdf32(psk: &[u8], salt: &[u8]) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn aead(key: &[u8; 16]) -> Result<Aes128Gcm> {
-    Aes128Gcm::new_from_slice(key).map_err(|e| anyhow::anyhow!("aes-gcm: {e}"))
+/// AES-128-GCM on ring's assembly, which keeps its speed under the release
+/// profile's `opt-level="s"`.
+fn aead(key: &[u8; 16]) -> Result<LessSafeKey> {
+    let key = UnboundKey::new(&AES_128_GCM, key).map_err(|e| anyhow::anyhow!("aes-gcm: {e}"))?;
+    Ok(LessSafeKey::new(key))
+}
+
+/// Encrypts `buf[from..]` in place under `nonce`, appends the tag and
+/// advances the nonce.
+fn seal_appending(
+    key: &LessSafeKey,
+    nonce: &mut [u8; NONCE_SIZE],
+    buf: &mut Vec<u8>,
+    from: usize,
+) -> Result<(), Unspecified> {
+    let tag = key.seal_in_place_separate_tag(
+        Nonce::assume_unique_for_key(*nonce),
+        Aad::empty(),
+        &mut buf[from..],
+    )?;
+    buf.extend_from_slice(tag.as_ref());
+    incr_nonce(nonce);
+    Ok(())
+}
+
+/// Decrypts a ciphertext-and-tag record in place under `nonce` and advances
+/// the nonce; the plaintext is the returned prefix of `record`.
+fn open_in_place<'a>(
+    key: &LessSafeKey,
+    nonce: &mut [u8; NONCE_SIZE],
+    record: &'a mut [u8],
+) -> Result<&'a mut [u8], Unspecified> {
+    let plain = key.open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::empty(), record)?;
+    incr_nonce(nonce);
+    Ok(plain)
 }
 
 /// Wrap the first QUIC Initial of one Snell v5 QUIC Proxy Mode flow.
@@ -128,6 +160,10 @@ pub fn encode_quic_proxy_envelope(
     request.extend_from_slice(inner_quic);
     let request_len = u16::try_from(request.len())
         .context("snell QUIC proxy envelope payload exceeds 65535 bytes")?;
+    let envelope_len = SALT_SIZE + HEADER_CIPHER + request.len() + TAG_SIZE;
+    if envelope_len > MAX_UDP_PAYLOAD {
+        bail!("snell QUIC proxy envelope exceeds maximum UDP payload");
+    }
 
     let mut salt = [0u8; SALT_SIZE];
     rand::rng().fill_bytes(&mut salt);
@@ -136,25 +172,17 @@ pub fn encode_quic_proxy_envelope(
     let mut header = [0u8; HEADER_PLAIN];
     header[0] = QUIC_PROXY_FRAME_TYPE;
     header[5..7].copy_from_slice(&request_len.to_be_bytes());
-    let nonce0 = [0u8; NONCE_SIZE];
-    let encrypted_header = cipher
-        .encrypt((&nonce0).into(), header.as_ref())
-        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal header: {error}"))?;
-    let mut nonce1 = nonce0;
-    incr_nonce(&mut nonce1);
-    let encrypted_request = cipher
-        .encrypt((&nonce1).into(), request.as_ref())
-        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal payload: {error}"))?;
 
-    let envelope_len = SALT_SIZE + encrypted_header.len() + encrypted_request.len();
-    if envelope_len > MAX_UDP_PAYLOAD {
-        bail!("snell QUIC proxy envelope exceeds maximum UDP payload");
-    }
-
+    let mut nonce = [0u8; NONCE_SIZE];
     let mut envelope = Vec::with_capacity(envelope_len);
     envelope.extend_from_slice(&salt);
-    envelope.extend_from_slice(&encrypted_header);
-    envelope.extend_from_slice(&encrypted_request);
+    envelope.extend_from_slice(&header);
+    seal_appending(&cipher, &mut nonce, &mut envelope, SALT_SIZE)
+        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal header: {error}"))?;
+    let request_start = envelope.len();
+    envelope.extend_from_slice(&request);
+    seal_appending(&cipher, &mut nonce, &mut envelope, request_start)
+        .map_err(|error| anyhow::anyhow!("snell QUIC proxy seal payload: {error}"))?;
     Ok(envelope)
 }
 

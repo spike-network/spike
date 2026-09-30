@@ -4133,6 +4133,7 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "getrandom 0.4.3",
  "rand",
+ "ring",
  "spike-transport",
  "tokio",
 ]

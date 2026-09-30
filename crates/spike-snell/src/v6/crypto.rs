@@ -1,20 +1,19 @@
 //! v6 key derivation (Argon2id) and AES-128-GCM helpers.
 
 use super::{AEAD_TAG_LEN, NONCE_LEN};
-use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes128Gcm, KeyInit};
 use anyhow::{Result, bail};
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
 #[derive(Clone)]
 pub(crate) struct V6Aead {
-    cipher: Aes128Gcm,
+    key: LessSafeKey,
     nonce: [u8; NONCE_LEN],
 }
 
 impl V6Aead {
     pub(crate) fn new(key: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes128Gcm::new_from_slice(key).expect("16-byte AES key"),
+            key: LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key).expect("16-byte AES key")),
             nonce: [0u8; NONCE_LEN],
         }
     }
@@ -22,28 +21,31 @@ impl V6Aead {
     /// Seal `plaintext` in place, appending the 16-byte tag, with `aad`
     /// authenticated but not encrypted.
     pub(crate) fn seal_in_place(&mut self, plaintext: &mut Vec<u8>, aad: &[u8]) -> Result<()> {
-        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(self.nonce);
         let tag = self
-            .cipher
-            .encrypt_inout_detached(&nonce, aad, plaintext.as_mut_slice().into())
+            .key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(self.nonce),
+                Aad::from(aad),
+                plaintext,
+            )
             .map_err(|_| anyhow::anyhow!("snell v6 encrypt failed"))?;
-        plaintext.extend_from_slice(&tag);
+        plaintext.extend_from_slice(tag.as_ref());
         self.bump_nonce();
         Ok(())
     }
 
-    /// Open `ciphertext_with_tag` in place (truncating the tag), with `aad`.
+    /// Open `ciphertext_with_tag` in place, with `aad`; the plaintext is the
+    /// prefix before the tag.
     pub(crate) fn open_in_place(&mut self, ciphertext: &mut [u8], aad: &[u8]) -> Result<()> {
-        let (body, tag) = ciphertext.split_at_mut(ciphertext.len().saturating_sub(AEAD_TAG_LEN));
-        if tag.len() != AEAD_TAG_LEN {
+        if ciphertext.len() < AEAD_TAG_LEN {
             bail!("snell v6 truncated ciphertext");
         }
-        let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(self.nonce);
-        let tag: &aes_gcm::Tag = (&*tag)
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("snell v6 invalid tag length"))?;
-        self.cipher
-            .decrypt_inout_detached(&nonce, aad, body.into(), tag)
+        self.key
+            .open_in_place(
+                Nonce::assume_unique_for_key(self.nonce),
+                Aad::from(aad),
+                ciphertext,
+            )
             .map_err(|_| anyhow::anyhow!("snell v6 decrypt failed"))?;
         self.bump_nonce();
         Ok(())
@@ -67,4 +69,55 @@ pub(crate) fn derive_key(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
         .hash_password_into(psk, salt, &mut out)
         .map_err(|e| anyhow::anyhow!("argon2id derive: {e}"))?;
     Ok(out[..16].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes_gcm::Aes128Gcm;
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+
+    const KEY: [u8; 16] = [0x42; 16];
+
+    /// RustCrypto as an independent reference: nonce `counter` as u64le
+    /// followed by four zero bytes.
+    fn reference_seal(counter: u64, msg: &[u8], aad: &[u8]) -> Vec<u8> {
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[..8].copy_from_slice(&counter.to_le_bytes());
+        Aes128Gcm::new_from_slice(&KEY)
+            .unwrap()
+            .encrypt((&nonce).into(), Payload { msg, aad })
+            .unwrap()
+    }
+
+    #[test]
+    fn records_match_the_reference_implementation() {
+        let mut sealer = V6Aead::new(&KEY);
+        let mut opener = V6Aead::new(&KEY);
+        for (counter, (msg, aad)) in [(&b"header"[..], &b"prefix"[..]), (b"payload", b"")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut sealed = msg.to_vec();
+            sealer.seal_in_place(&mut sealed, aad).unwrap();
+            assert_eq!(sealed, reference_seal(counter as u64, msg, aad));
+            opener.open_in_place(&mut sealed, aad).unwrap();
+            assert_eq!(&sealed[..msg.len()], msg);
+        }
+    }
+
+    #[test]
+    fn open_rejects_wrong_aad_and_truncated_records() {
+        let mut sealed = reference_seal(0, b"payload", b"padding");
+        assert!(
+            V6Aead::new(&KEY)
+                .open_in_place(&mut sealed, b"other")
+                .is_err()
+        );
+        let mut short = [0u8; AEAD_TAG_LEN - 1];
+        let error = V6Aead::new(&KEY)
+            .open_in_place(&mut short, b"")
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated"), "{error}");
+    }
 }

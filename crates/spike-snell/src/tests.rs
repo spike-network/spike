@@ -1,7 +1,17 @@
 use super::*;
 use super::{legacy::LegacyCipher, v4_v5::swap_padding};
+// RustCrypto stays in the tests as a reference independent of ring.
+use aes_gcm::{
+    Aes128Gcm,
+    aead::{Aead, KeyInit},
+};
+use chacha20poly1305::ChaCha20Poly1305;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
+
+fn reference_cipher(psk: &[u8], salt: &[u8]) -> Aes128Gcm {
+    Aes128Gcm::new_from_slice(&snell_kdf(psk, salt).unwrap()).unwrap()
+}
 
 #[test]
 fn kdf_length() {
@@ -26,7 +36,7 @@ fn quic_proxy_envelope_contains_target_and_initial() {
     let inner = [0xc0, 0, 0, 0, 1, 0xaa, 0xbb];
     let envelope = encode_quic_proxy_envelope(psk, "origin.example.test", 443, &inner).unwrap();
     let salt: [u8; SALT_SIZE] = envelope[..SALT_SIZE].try_into().unwrap();
-    let cipher = aead(&snell_kdf(psk, &salt).unwrap()).unwrap();
+    let cipher = reference_cipher(psk, &salt);
 
     let header_start = SALT_SIZE;
     let header_end = header_start + HEADER_CIPHER;
@@ -59,22 +69,49 @@ fn quic_proxy_envelope_rejects_unrepresentable_inputs() {
     assert!(encode_quic_proxy_envelope(b"mock-secret", "origin.example.test", 443, b"").is_err());
 }
 
+#[test]
+fn quic_proxy_envelope_fills_but_does_not_exceed_a_udp_payload() {
+    // Salt, sealed header and payload tag add 55 bytes; the request fields
+    // around the Initial add 25 for this host.
+    let largest = MAX_UDP_PAYLOAD - 80;
+    let envelope = encode_quic_proxy_envelope(
+        b"mock-secret",
+        "origin.example.test",
+        443,
+        &vec![0xc0; largest],
+    )
+    .unwrap();
+    assert_eq!(envelope.len(), MAX_UDP_PAYLOAD);
+    let oversized = vec![0xc0; largest + 1];
+    assert!(
+        encode_quic_proxy_envelope(b"mock-secret", "origin.example.test", 443, &oversized).is_err()
+    );
+}
+
 fn server_reply_frame(psk: &[u8], payload: &[u8]) -> Vec<u8> {
+    padded_server_reply_frame(psk, payload, 0)
+}
+
+fn padded_server_reply_frame(psk: &[u8], payload: &[u8], padding_len: usize) -> Vec<u8> {
     let salt = *b"server-test-salt";
-    let key = snell_kdf(psk, &salt).unwrap();
-    let cipher = aead(&key).unwrap();
+    let cipher = reference_cipher(psk, &salt);
     let mut nonce = [0u8; NONCE_SIZE];
     let mut header = [0u8; HEADER_PLAIN];
     header[0] = 4;
+    header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
     header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
 
     let header_cipher = cipher.encrypt((&nonce).into(), header.as_ref()).unwrap();
     incr_nonce(&mut nonce);
-    let payload_cipher = cipher.encrypt((&nonce).into(), payload).unwrap();
+    let mut payload_cipher = cipher.encrypt((&nonce).into(), payload).unwrap();
+    let mut padding = vec![0x5A; padding_len];
+    swap_padding(&mut padding, &mut payload_cipher);
 
-    let mut frame = Vec::with_capacity(salt.len() + header_cipher.len() + payload_cipher.len());
+    let mut frame =
+        Vec::with_capacity(salt.len() + header_cipher.len() + padding.len() + payload_cipher.len());
     frame.extend_from_slice(&salt);
     frame.extend_from_slice(&header_cipher);
+    frame.extend_from_slice(&padding);
     frame.extend_from_slice(&payload_cipher);
     frame
 }
@@ -112,6 +149,39 @@ fn legacy_server_reply_frame(psk: &[u8], version: u8, payload: &[u8]) -> Vec<u8>
     frame.extend_from_slice(&encrypted_len);
     frame.extend_from_slice(&encrypted_payload);
     frame
+}
+
+#[test]
+fn legacy_ciphers_match_the_reference_implementations() {
+    let psk = b"test-psk";
+    let salt = *b"server-test-salt";
+    let nonce = [7u8; NONCE_SIZE];
+    let msg = b"legacy record";
+    let chacha = ChaCha20Poly1305::new_from_slice(&snell_kdf32(psk, &salt).unwrap()).unwrap();
+    let aes = reference_cipher(psk, &salt);
+    for (version, reference) in [
+        (1, chacha.encrypt((&nonce).into(), &msg[..]).unwrap()),
+        (2, aes.encrypt((&nonce).into(), &msg[..]).unwrap()),
+        (3, aes.encrypt((&nonce).into(), &msg[..]).unwrap()),
+    ] {
+        let cipher = LegacyCipher::new(psk, &salt, version).unwrap();
+        assert_eq!(
+            cipher.seal(&nonce, msg).unwrap(),
+            reference,
+            "v{version} seal"
+        );
+        assert_eq!(
+            cipher.open(&nonce, &reference).unwrap(),
+            msg,
+            "v{version} open"
+        );
+        let mut tampered = reference;
+        tampered[0] ^= 1;
+        assert!(
+            cipher.open(&nonce, &tampered).is_err(),
+            "v{version} tampered"
+        );
+    }
 }
 
 #[tokio::test]
@@ -220,7 +290,7 @@ async fn read_client_frame(
     if cipher.is_none() {
         let mut salt = [0u8; SALT_SIZE];
         stream.read_exact(&mut salt).await.unwrap();
-        *cipher = Some(aead(&snell_kdf(psk, &salt).unwrap()).unwrap());
+        *cipher = Some(reference_cipher(psk, &salt));
     }
     let cipher = cipher.as_ref().unwrap();
     let mut header_cipher = vec![0u8; HEADER_CIPHER];
@@ -298,6 +368,35 @@ async fn clean_transport_eof_after_reply_is_stream_eof() {
             .write_all(&server_reply_frame(b"test-psk", &[RESP_TUNNEL, b'O', b'K']))
             .await
             .unwrap();
+    });
+
+    let mut stream = dial_snell_over(
+        AnyStream::new(client),
+        "test-psk",
+        4,
+        false,
+        "example.test",
+        443,
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+
+    assert_eq!(&response, b"OK");
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_server_reply_is_unswapped_before_decrypt() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let mut cipher = None;
+        let mut nonce = [0u8; NONCE_SIZE];
+        let connect = read_client_frame(&mut server, b"test-psk", &mut cipher, &mut nonce).await;
+        assert_eq!(connect[1], CMD_CONNECT);
+        let reply = padded_server_reply_frame(b"test-psk", &[RESP_TUNNEL, b'O', b'K'], 0x120);
+        server.write_all(&reply).await.unwrap();
     });
 
     let mut stream = dial_snell_over(
