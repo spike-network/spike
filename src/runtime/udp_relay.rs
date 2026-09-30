@@ -451,7 +451,7 @@ async fn handle_client_udp(
             host: route.leaf_name.clone(),
             port: 0,
             kind: "socks5-udp-session",
-            process: ctx.process.recorded(),
+            process: ctx.process.clone(),
             client: None,
         },
         UdpSessionRoute {
@@ -773,7 +773,9 @@ pub(crate) async fn open_udp_session(
         conn_log.cancel_for_system_wake(cid).await;
         bail!(crate::runtime::stats::CONNECTION_SYSTEM_WAKE_ERROR);
     }
-    conn_log.set_process_metadata(cid, log.process).await;
+    let process = log.process.recorded();
+    conn_log.set_process_metadata(cid, process.clone()).await;
+    log.process.backfill(&conn_log, cid, &process);
     conn_log.set_client_metadata(cid, log.client).await;
     let mut policy_chain = vec![policy.clone()];
     for choice in &group_choices {

@@ -72,7 +72,7 @@ async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
                 host: "example.test".into(),
                 port: 443,
                 kind: "socks5-udp",
-                process: None,
+                process: Default::default(),
                 client: None,
             },
             UdpSessionRoute {
@@ -129,6 +129,82 @@ async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
     new.shutdown().await;
     assert_eq!(log.metrics().await.live, 0);
     assert_eq!(log.metrics().await.failed_total, 0);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn udp_session_records_a_process_lookup_that_finishes_after_it_opens() {
+    let target = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let app = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    app.connect(target.local_addr().unwrap()).unwrap();
+    let process = crate::runtime::process::ProcessMetadataResolver::default()
+        .resolve_for_routing(
+            false,
+            crate::runtime::process::TransportProtocol::Udp,
+            app.local_addr().unwrap(),
+            target.local_addr().unwrap(),
+            crate::runtime::capture::gateway::GatewayClientScope::Local,
+        )
+        .await;
+    assert_eq!(process.lookup, "pending");
+
+    let engine = engine_from_profile("");
+    let resolved = engine
+        .resolve_udp_leaf("DIRECT", "example.test")
+        .await
+        .unwrap();
+    let log = ConnectionLog::new(16);
+    let (send, _replies) = mpsc::channel(8);
+    let handle = open_udp_session(
+        UdpReplySink::Channel(send),
+        UdpSessionLog {
+            peer: app.local_addr().unwrap().to_string(),
+            host: "example.test".into(),
+            port: 443,
+            kind: "socks5-udp-session",
+            process,
+            client: None,
+        },
+        UdpSessionRoute {
+            engine: Arc::clone(&engine),
+            resolver: DnsResolver::new(crate::runtime::dns::DnsConfig::default()),
+            policy: "DIRECT".into(),
+            group: "DIRECT".into(),
+            rule: "FINAL".into(),
+            leaf_name: resolved.leaf_name,
+            leaf: resolved.leaf,
+            smart_group: None,
+            smart_target_host: "example.test".into(),
+            group_choices: resolved.group_choices,
+            dns: crate::runtime::ControlConnectionDnsDecision {
+                mode: "remote".into(),
+                addresses: vec![],
+            },
+            pre_matching: false,
+        },
+        Arc::clone(&log),
+        Duration::from_secs(30),
+        engine.dial_options(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let recorded = loop {
+        let (_, live) = log.snapshot_live().await;
+        if let Some(process) = live[0].process.clone() {
+            break process;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process was not backfilled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(recorded.lookup, "matched");
+    assert_eq!(recorded.pid, Some(std::process::id()));
+    handle.shutdown().await;
 }
 
 #[tokio::test]

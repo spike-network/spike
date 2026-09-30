@@ -693,7 +693,7 @@ async fn establish_session(
             host: host.clone(),
             port: destination.port(),
             kind: capture.session_kind(),
-            process: route.process.clone(),
+            process,
             client: route.client.clone(),
         },
         UdpSessionRoute {
