@@ -125,6 +125,33 @@ cargo bench --locked --features bench-internals --bench connection_contention
 该测量用于同机比较 connection snapshot 读取对生命周期写入的争用，不是产品使用
 示例，也不构成跨硬件性能承诺。
 
+## TUN 包驱动
+
+`tun_driver` 在 AF_UNIX 数据报 socket pair 上运行真实的 `run_tun_driver`：一端作为 raw IP
+包队列交给驱动，另一端由独立线程上的 smoltcp 客户端栈读写，不创建网卡，也不改路由。
+驱动运行在 2 个 worker 的 Tokio runtime 中，使用默认的 UDP 优先调度。每轮先建立
+0、1,024 或 4,096 条空闲流和一条活动流；空闲流在驱动侧保持 established 但不再收发，
+用于暴露驱动每次唤醒都按流付出的成本。预热 0.5 秒后测量 2 秒，每轮输出一行 JSON：
+
+- `download`/`upload`：活动流上的单向 TCP 批量传输，报告接收方收到的 payload 吞吐；
+- `echo`：一次只有一个 64 字节请求在途，另报告平均往返时间；
+- `udp_ingress`：客户端每轮写入 64 个 1,200 字节数据报，报告驱动交给 UDP relay 的
+  payload 吞吐，此时 `tun_packets_per_s` 是客户端写入的 offered load，过载丢弃计入结果；
+- `udp_egress`：relay 侧持续发送 1,200 字节回包，报告客户端收到的 payload 吞吐。
+
+其余场景的 `tun_packets_per_s` 是客户端从 socket pair 读到和写入的数据报总数。
+
+```bash
+cargo bench --locked --features bench-internals --bench tun_driver
+cargo bench --locked --features bench-internals --bench tun_driver -- echo udp
+```
+
+参数按子串筛选场景。`cargo test` 执行该 target 时不测量，只以 0 条空闲流把每个场景
+冒烟运行 0.1 秒。该 target 只支持 Linux 和 macOS。socket pair 没有 utun 或 Network
+Extension 的内核排队与拷贝，数字只反映驱动和用户态协议栈本身。两端尽力把收发缓冲设为
+4 MiB，但系统可能限制上限；macOS 接收端满时发送端收到 `ENOBUFS` 而不会变为不可写，
+客户端会短暂退避。因此不同平台的数字不可直接比较，只用于同机前后比较。
+
 ## 构建依赖边界
 
 默认构建保留完整产品能力。只部署核心代理且不使用 `[Script]` 和 jq body rewrite 时，可使用

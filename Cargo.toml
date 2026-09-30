@@ -228,6 +228,11 @@ name = "connection_contention"
 harness = false
 required-features = ["bench-internals"]
 
+[[bench]]
+name = "tun_driver"
+harness = false
+required-features = ["bench-internals"]
+
 [profile.dev]
 debug = "line-tables-only"
 

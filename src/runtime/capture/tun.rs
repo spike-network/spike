@@ -621,6 +621,47 @@ impl TunDevice {
         anyhow::bail!("packet tunnel sockets are only supported on macOS")
     }
 
+    /// Backs a raw IP packet queue with one end of a datagram socket pair and
+    /// returns the other end, so the packet driver can run without creating
+    /// an interface.
+    #[cfg(all(
+        feature = "bench-internals",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn datagram_pair(
+        config: TunDeviceConfig,
+    ) -> Result<(Self, std::os::unix::net::UnixDatagram)> {
+        use std::os::fd::AsRawFd;
+
+        const BUFFER_BYTES: libc::c_int = 4 << 20;
+        let (queue, peer) =
+            std::os::unix::net::UnixDatagram::pair().context("create a datagram socket pair")?;
+        for socket in [&queue, &peer] {
+            for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                // Best effort, as the system may cap it: macOS defaults to a
+                // few KiB, which fails bursts long before the driver is busy.
+                // SAFETY: the option value is a live c_int of the stated size.
+                unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        std::ptr::from_ref(&BUFFER_BYTES).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+        let device = Self {
+            config,
+            file: std::fs::File::from(std::os::fd::OwnedFd::from(queue)),
+            created: false,
+            framing: TunPacketFraming::RawIp,
+            platform: "socket pair",
+        };
+        Ok((device, peer))
+    }
+
     pub fn config(&self) -> &TunDeviceConfig {
         &self.config
     }

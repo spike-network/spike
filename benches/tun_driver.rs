@@ -1,0 +1,35 @@
+//! Standalone TUN packet driver benchmark.
+//!
+//! Run with `cargo bench --features bench-internals --bench tun_driver`,
+//! optionally followed by `-- <scenario>...` to select scenarios by name.
+
+use spike_core::runtime::bench::tun::driver;
+use std::time::Duration;
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Only `cargo bench` passes `--bench`; under `cargo test`, each scenario
+    // gets a short smoke run instead of a measurement.
+    let (idle_flow_counts, duration): (&[usize], _) =
+        if arguments.iter().any(|argument| argument == "--bench") {
+            (&[0, 1_024, 4_096], Duration::from_secs(2))
+        } else {
+            (&[0], Duration::from_millis(100))
+        };
+    let filters: Vec<&str> = arguments
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    for scenario in driver::Scenario::ALL {
+        let name = serde_json::to_value(scenario).unwrap();
+        let name = name.as_str().unwrap();
+        if !filters.is_empty() && !filters.iter().any(|filter| name.contains(filter)) {
+            continue;
+        }
+        for &idle_flows in idle_flow_counts {
+            let report = driver::run(scenario, idle_flows, duration);
+            println!("{}", serde_json::to_string(&report).unwrap());
+        }
+    }
+}

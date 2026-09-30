@@ -897,7 +897,7 @@ impl TunTcpRuntime {
                     device,
                     shared,
                     semaphore,
-                    state,
+                    move || state.load().general.udp_priority,
                     DriverChannels {
                         accepted: accepted_tx,
                         udp_incoming: udp_tx,
@@ -2718,6 +2718,9 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
 pub mod bench {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod driver;
+
     /// Encodes one UDP reply for `payload` and returns the bytes produced.
     pub fn encode_udp_reply(payload: &[u8], ipv6: bool) -> usize {
         let flow = if ipv6 {
@@ -3340,7 +3343,7 @@ async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
     semaphore: Arc<Semaphore>,
-    runtime_state: Arc<ArcSwap<RuntimeSnapshot>>,
+    load_udp_priority: impl Fn() -> bool,
     channels: DriverChannels,
     mtu: usize,
 ) -> Result<()> {
@@ -3388,7 +3391,7 @@ async fn run_tun_driver(
                 drop(connection);
             }
         }
-        let udp_priority = runtime_state.load().general.udp_priority;
+        let udp_priority = load_udp_priority();
         if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
             match udp_outbound.try_recv() {
                 Ok(packet) => pending_udp_outbound = Some(packet),
