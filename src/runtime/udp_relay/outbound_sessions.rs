@@ -583,6 +583,7 @@ pub(super) async fn run_outbound_session(
                 .context("WireGuard UDP session was not prepared by the policy engine")?;
             let mut datagram = session.open_udp().await?;
             let mut rx = rx;
+            let mut idle = IdleTimer::new(idle_timeout);
             loop {
                 tokio::select! {
                     packet = rx.recv() => {
@@ -595,7 +596,7 @@ pub(super) async fn run_outbound_session(
                         let (host, port, payload) = reply?;
                         reply_sink.send(&host, port, &payload).await?;
                     }
-                    _ = tokio::time::sleep(idle_timeout) => {
+                    _ = idle.restart() => {
                         if rx.is_empty() {
                             return Ok(());
                         }
@@ -794,6 +795,7 @@ async fn session_anytls(
         }
     });
 
+    let mut idle = IdleTimer::new(idle_timeout);
     let result = loop {
         tokio::select! {
             message = rx.recv() => {
@@ -826,7 +828,7 @@ async fn session_anytls(
                     break Err(error);
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() {
                     break Ok(());
                 }
@@ -923,6 +925,7 @@ async fn session_vmess(
     let mut flows = tokio::task::JoinSet::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
+    let mut idle = IdleTimer::new(idle_timeout);
     let result = loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -975,7 +978,7 @@ async fn session_vmess(
                     None => break Err(anyhow::anyhow!("VMess UDP flow set stopped")),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break Ok(()); }
             }
         }
@@ -1107,6 +1110,7 @@ async fn session_h2_connect_udp(
     let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
+    let mut idle = IdleTimer::new(idle_timeout);
     let result = loop {
         tokio::select! {
             message = rx.recv() => {
@@ -1174,7 +1178,7 @@ async fn session_h2_connect_udp(
                     None => break Err(anyhow::anyhow!("h2 CONNECT-UDP flow set stopped")),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break Ok(()); }
             }
         }
@@ -1247,6 +1251,7 @@ async fn session_masque_connect_udp(
     let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
+    let mut idle = IdleTimer::new(idle_timeout);
     let result = loop {
         tokio::select! {
             message = rx.recv() => {
@@ -1331,7 +1336,7 @@ async fn session_masque_connect_udp(
                     None => break Err(anyhow::anyhow!("MASQUE CONNECT-UDP flow set stopped")),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break Ok(()); }
             }
         }
@@ -1380,6 +1385,7 @@ pub(super) async fn session_direct(
     };
     let mut receive_buf = vec![0u8; UDP_MAX_DATAGRAM_SIZE];
     let mut destinations = DirectAddressCache::default();
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1411,7 +1417,7 @@ pub(super) async fn session_direct(
                     .send(&src.ip().to_string(), src.port(), &receive_buf[..n])
                     .await?;
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() {
                     break;
                 }
@@ -1551,6 +1557,7 @@ async fn session_ss(
     let sock = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)?;
     let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1569,7 +1576,7 @@ async fn session_ss(
                     Err(e) => debug!(error = %e, "ss udp open"),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -1589,6 +1596,7 @@ async fn session_ss_over_policy(
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut crypto = SsUdpCrypto::new(method, password)?;
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             message = rx.recv() => {
@@ -1607,7 +1615,7 @@ async fn session_ss_over_policy(
                     Err(error) => debug!(error = %error, "ss udp underlying open"),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -1728,6 +1736,7 @@ pub(crate) async fn session_socks5(
     let sock = crate::runtime::outbound::bind_udp_socket(udp_dst.is_ipv6(), opts)?;
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 1];
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1753,7 +1762,7 @@ pub(crate) async fn session_socks5(
                     break;
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -1771,6 +1780,7 @@ async fn session_socks5_over_policy(
     idle_timeout: Duration,
 ) -> Result<()> {
     let mut control_buffer = [0u8; 1];
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             message = rx.recv() => {
@@ -1797,7 +1807,7 @@ async fn session_socks5_over_policy(
                     break;
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -1897,6 +1907,7 @@ async fn session_snell_v5_auto_quic_proxy(
     let mut transports = JoinSet::<Result<()>>::new();
     let (transport_reply_tx, mut transport_reply_rx) = mpsc::channel(256);
 
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             message = rx.recv() => {
@@ -1992,7 +2003,7 @@ async fn session_snell_v5_auto_quic_proxy(
                     None => bail!("snell v5 UDP transports stopped unexpectedly"),
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -2206,6 +2217,7 @@ async fn session_snell_udp_over_tcp(
     let (mut rd, mut wr) = tokio::io::split(snell_stream);
     let mut buf = vec![0u8; 65535];
 
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2227,7 +2239,7 @@ async fn session_snell_udp_over_tcp(
                     }
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -2341,6 +2353,7 @@ async fn session_trojan(
     };
     let (mut rd, mut wr) = tokio::io::split(stream);
 
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2363,7 +2376,7 @@ async fn session_trojan(
                     }
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -2386,6 +2399,7 @@ async fn session_hy2(
         }
         None => connect_hysteria2_udp(&cfg, opts, &reuse_scope).await?,
     };
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2406,7 +2420,7 @@ async fn session_hy2(
                     }
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -2430,6 +2444,7 @@ async fn session_tuic(
         }
         None => connect_tuic_udp(&cfg, opts, &reuse_scope).await?,
     };
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2449,7 +2464,7 @@ async fn session_tuic(
                     }
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() { break; }
             }
         }
@@ -2479,6 +2494,7 @@ async fn session_snell_v6(
         }
     };
     let conn = client.dial_udp(stream).await?;
+    let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2498,7 +2514,7 @@ async fn session_snell_v6(
                     }
                 }
             }
-            _ = tokio::time::sleep(idle_timeout) => {
+            _ = idle.restart() => {
                 if rx.is_empty() {
                     break;
                 }

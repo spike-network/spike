@@ -858,6 +858,7 @@ pub(crate) async fn open_udp_session(
             info!(leaf = %leaf_name, kind = log.kind, "UDP session");
             let mut rx = rx;
             let operation = async {
+                let mut idle = IdleTimer::new(idle_timeout);
                 loop {
                     tokio::select! {
                         message = rx.recv() => {
@@ -875,7 +876,7 @@ pub(crate) async fn open_udp_session(
                             activity.record_first_remote_byte();
                             reply_sink.send(&host, port, &payload).await?;
                         }
-                        _ = tokio::time::sleep(idle_timeout) => {
+                        _ = idle.restart() => {
                             if rx.is_empty() {
                                 break;
                             }

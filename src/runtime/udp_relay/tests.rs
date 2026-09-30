@@ -2337,6 +2337,35 @@ async fn direct_session_uses_configured_idle_timeout() {
     assert!(started.elapsed() >= Duration::from_millis(20));
 }
 
+#[tokio::test(start_paused = true)]
+async fn direct_session_idle_timeout_restarts_with_each_datagram() {
+    let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = trap.local_addr().unwrap().port();
+    let (reply_sender, _reply_receiver) = mpsc::channel(1);
+    let (sender, receiver) = mpsc::channel(1);
+    let session = tokio::spawn(session_direct(
+        UdpReplySink::Channel(reply_sender),
+        receiver,
+        Duration::from_secs(10),
+        DialOptions::default(),
+        None,
+    ));
+
+    // Three datagrams 6 s apart keep the session past one idle timeout.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(!session.is_finished(), "session idled out despite traffic");
+        sender
+            .send(("127.0.0.1".into(), port, b"keepalive".to_vec()))
+            .await
+            .unwrap();
+    }
+    let last_datagram = tokio::time::Instant::now();
+    session.await.unwrap().unwrap();
+    assert!(last_datagram.elapsed() >= Duration::from_secs(10));
+    drop(sender);
+}
+
 #[tokio::test]
 async fn opening_session_queue_is_bounded_and_a_rerouted_open_is_dropped() {
     let key = test_session_key(1);

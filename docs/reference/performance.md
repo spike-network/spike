@@ -401,6 +401,33 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 cargo bench --locked --features bench-internals --bench hotpath -- '^transparent_udp_packet/'
 ```
 
+## DIRECT UDP 会话
+
+`udp_direct_session/<destination>` 让一个配置了 DNS 解析器的 DIRECT UDP 会话把数据报发给本机 loopback 回显服务，
+再把回包交给 channel，和 TUN 流的回包方式相同。每轮 16 个数据报。`ip` 的目标是 IP 字面量；`static_host`
+的目标名由静态 `[Host]` 映射回答，代替解析器已缓存的域名，不访问网络。该组暂不纳入回归门禁。
+
+一次往返约 11 µs，其中约 9 µs 是 loopback 收发的内核态时间，wall time 分辨不出会话循环里几十 ns 的变化。
+所以会话循环的改动用每个数据报的用户态 CPU 时间衡量：在同一个会话上连续往返 20 万个数据报，用 `getrusage`
+统计前后差值。
+
+改动前，UDP 会话循环每一轮 `select!` 都新建一个空闲超时 `sleep`，每个数据报都要向运行时注册一个定时器再
+取消。改动后每个会话只保留一个定时器，每轮把截止时间推后一个空闲超时。空闲超时的长度和“最后一个数据报之后
+开始计时”的语义不变。TUN 的 DIRECT 流经过外层策略会话和内层 DIRECT 会话两层循环，两层都已改动；基准只经过
+内层一层。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的二进制交替各运行六轮，
+每轮每个目标三次，共 18 次，两组数值基本不重叠。下表是中位数：
+
+| 目标 | 改动前用户态 | 改动后用户态 | 内核态 |
+|---|---:|---:|---:|
+| `ip` | 1276 ns | 1244 ns | 约 9.1 µs |
+| `static_host` | 1366 ns | 1334 ns | 约 9.1 µs |
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- '^udp_direct_session/'
+```
+
 ## SOCKS5 UDP 关联
 
 一个 SOCKS5 `UDP ASSOCIATE` 关联的数据报由单个 worker 按到达顺序处理：解析目标、匹配规则、选出 UDP 会话，

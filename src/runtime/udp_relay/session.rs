@@ -6,6 +6,31 @@ use crate::runtime::transport::datagram::{DatagramFeedback, DatagramObserver};
 pub(super) type PolicyDatagramFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PolicyDatagram>> + Send + 'a>>;
 
+/// Idle deadline of one UDP session loop. Each `select!` turn pushes the
+/// session's one timer back by the idle timeout, instead of registering a new
+/// timer with the runtime for every datagram and dropping it again.
+pub(super) struct IdleTimer {
+    timeout: Duration,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl IdleTimer {
+    pub(super) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    /// Completes once the timeout passes without another call.
+    pub(super) fn restart(&mut self) -> &mut std::pin::Pin<Box<tokio::time::Sleep>> {
+        self.sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.timeout);
+        &mut self.sleep
+    }
+}
+
 pub(crate) struct UdpSessionHandle {
     pub(super) tx: Option<mpsc::Sender<UdpSessionPacket>>,
     pub(super) stop: Option<oneshot::Sender<()>>,
