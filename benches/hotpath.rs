@@ -5,7 +5,7 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
     connection_log, dns_cache, endpoint_dns, event_log, policy, process_lookup, router, snell, ss,
-    transparent_udp, tun, vmess,
+    transparent_udp, tun, udp_direct, vmess,
 };
 use std::hint::black_box;
 
@@ -396,6 +396,22 @@ fn process_lookup_burst(c: &mut Criterion) {
     group.finish();
 }
 
+/// One iteration sends one 64-byte datagram through a DIRECT UDP session to a
+/// loopback echo server and receives the echo from the session's reply channel.
+fn udp_direct_session(c: &mut Criterion) {
+    let mut group = c.benchmark_group("udp_direct_session");
+    for (name, destination) in [
+        ("ip", udp_direct::Destination::Ip),
+        ("static_host", udp_direct::Destination::StaticHost),
+    ] {
+        let mut fixture = udp_direct::DirectSessionFixture::new(destination);
+        group.bench_function(name, |b| {
+            b.iter_custom(|datagrams| fixture.round_trips(datagrams));
+        });
+    }
+    group.finish();
+}
+
 fn event_log_snapshot(c: &mut Criterion) {
     let mut group = c.benchmark_group("event_log_snapshot");
     for size in [256usize, 4096, 16_384] {
@@ -435,6 +451,7 @@ criterion_group!(
     tun_tcp_transfer,
     tun_udp_reply,
     transparent_udp_packet,
+    udp_direct_session,
     connection_log_lifecycle,
     traffic_accounting,
     dns_cache_eviction,

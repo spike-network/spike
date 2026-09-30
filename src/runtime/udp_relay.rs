@@ -8,6 +8,9 @@
 //! (+ optional WS), Hysteria2, TUIC, VMess, AnyTLS UoT v2, and HTTP/2
 //! CONNECT-UDP capsules, and MASQUE CONNECT-UDP over HTTP/3 Datagrams.
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench;
 mod cache;
 mod opening;
 mod outbound_sessions;

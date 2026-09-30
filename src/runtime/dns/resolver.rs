@@ -145,7 +145,7 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn new(cfg: DnsConfig) -> Arc<Self> {
         Self::new_inner(cfg, None)
     }

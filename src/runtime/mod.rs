@@ -65,6 +65,7 @@ pub mod bench {
     pub use crate::runtime::process::bench as process_lookup;
     pub use crate::runtime::router::bench as router;
     pub use crate::runtime::stats::bench as connection_log;
+    pub use crate::runtime::udp_relay::bench as udp_direct;
 }
 
 /// Interoperability-only surface; not a stable API.
