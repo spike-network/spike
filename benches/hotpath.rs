@@ -321,6 +321,24 @@ fn connection_log_churn(
     group.finish();
 }
 
+/// One iteration relays one chunk in a direction. Each of the N connections
+/// relays both directions on two threads, and all of them share the runtime
+/// metrics.
+fn traffic_accounting(c: &mut Criterion) {
+    let mut group = c.benchmark_group("traffic_accounting");
+    let fixture = connection_log::traffic::TrafficAccountingFixture::default();
+    for connections in [1usize, 2, 4, 8] {
+        group.bench_with_input(
+            BenchmarkId::from_parameter(connections),
+            &connections,
+            |b, &connections| {
+                b.iter_custom(|chunks| fixture.relay(connections, chunks));
+            },
+        );
+    }
+    group.finish();
+}
+
 fn dns_cache_eviction(c: &mut Criterion) {
     let mut group = c.benchmark_group("dns_cache_eviction");
     for size in [256usize, 4096, 16_384] {
@@ -401,6 +419,7 @@ criterion_group!(
     tun_tcp_transfer,
     tun_udp_reply,
     connection_log_lifecycle,
+    traffic_accounting,
     dns_cache_eviction,
     endpoint_dns,
     process_lookup_burst,

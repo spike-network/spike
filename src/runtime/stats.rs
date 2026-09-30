@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
@@ -481,12 +481,68 @@ pub(crate) struct SmartTcpRetransmissionMetricsSnapshot {
     pub sampling_errors_total: u64,
 }
 
+/// Shards per process-wide byte total. Every relayed chunk adds to a total,
+/// so threads add to separate shards instead of all contending on one cache
+/// line; reads sum the shards.
+const TRAFFIC_TOTAL_SHARDS: usize = 32;
+
+/// A counter on a cache line of its own: 128 bytes is the line size on Apple
+/// silicon and a prefetched line pair on x86.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct CacheLineCounter(AtomicU64);
+
+/// Monotonic byte total split into per-thread shards.
+struct ShardedTotal {
+    shards: [CacheLineCounter; TRAFFIC_TOTAL_SHARDS],
+}
+
+impl Default for ShardedTotal {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CacheLineCounter::default()),
+        }
+    }
+}
+
+impl std::fmt::Debug for ShardedTotal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("ShardedTotal")
+            .field(&self.load())
+            .finish()
+    }
+}
+
+impl ShardedTotal {
+    fn add(&self, amount: u64) {
+        saturating_atomic_add(&self.shards[traffic_total_shard()].0, amount);
+    }
+
+    /// Sum of the shards, saturating at `u64::MAX`. Every shard only grows,
+    /// so a later read never returns less than an earlier one.
+    fn load(&self) -> u64 {
+        self.shards.iter().fold(0_u64, |total, shard| {
+            total.saturating_add(shard.0.load(Ordering::Relaxed))
+        })
+    }
+}
+
+/// Shard of the calling thread, assigned round-robin on first use.
+fn traffic_total_shard() -> usize {
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % TRAFFIC_TOTAL_SHARDS;
+    }
+    SHARD.with(|shard| *shard)
+}
+
 /// Process-local, low-cardinality traffic and latency counters shared across
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeMetrics {
-    upload_bytes_total: AtomicU64,
-    download_bytes_total: AtomicU64,
+    upload_bytes_total: ShardedTotal,
+    download_bytes_total: ShardedTotal,
     outbound_connect: LatencyHistogram,
     first_remote_byte: LatencyHistogram,
     group_probe: LatencyHistogram,
@@ -516,11 +572,11 @@ impl RuntimeMetrics {
     }
 
     fn add_upload_bytes(&self, bytes: u64) {
-        saturating_atomic_add(&self.upload_bytes_total, bytes);
+        self.upload_bytes_total.add(bytes);
     }
 
     fn add_download_bytes(&self, bytes: u64) {
-        saturating_atomic_add(&self.download_bytes_total, bytes);
+        self.download_bytes_total.add(bytes);
     }
 
     pub(crate) fn observe_outbound_connect(&self, duration: Duration) {
@@ -564,8 +620,8 @@ impl RuntimeMetrics {
 
     pub(crate) fn traffic_snapshot(&self) -> TrafficMetricsSnapshot {
         TrafficMetricsSnapshot {
-            upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
-            download_bytes_total: self.download_bytes_total.load(Ordering::Relaxed),
+            upload_bytes_total: self.upload_bytes_total.load(),
+            download_bytes_total: self.download_bytes_total.load(),
             upload_bytes_per_second: self.upload_bytes_per_second.load(Ordering::Relaxed),
             download_bytes_per_second: self.download_bytes_per_second.load(Ordering::Relaxed),
             sampled_at_unix_ms: self.sampled_at_unix_ms.load(Ordering::Relaxed),
@@ -581,8 +637,8 @@ impl RuntimeMetrics {
     }
 
     pub(crate) fn sample_traffic_rate(&self, now: Instant, sampled_at_unix_ms: u64) {
-        let upload_total = self.upload_bytes_total.load(Ordering::Relaxed);
-        let download_total = self.download_bytes_total.load(Ordering::Relaxed);
+        let upload_total = self.upload_bytes_total.load();
+        let download_total = self.download_bytes_total.load();
         let mut window = self
             .rate_window
             .lock()
@@ -660,13 +716,21 @@ impl RuntimeMetrics {
     }
 }
 
+/// Adds with one atomic add instead of a compare-and-swap loop. A sum past
+/// `u64::MAX` pins the counter there. Between the wrapping add and that store
+/// a racing reader can see the wrapped value, which takes 16 EiB on one
+/// counter to reach.
 fn saturating_atomic_add(counter: &AtomicU64, amount: u64) {
     if amount == 0 {
         return;
     }
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(amount))
-    });
+    if counter
+        .fetch_add(amount, Ordering::Relaxed)
+        .checked_add(amount)
+        .is_none()
+    {
+        counter.store(u64::MAX, Ordering::Relaxed);
+    }
 }
 
 fn bytes_per_second(current: u64, previous: u64, elapsed_ms: u128) -> u64 {
@@ -1685,6 +1749,7 @@ pub mod bench {
     use super::*;
 
     pub mod contention;
+    pub mod traffic;
 
     pub struct ConnectionLogFixture {
         runtime: tokio::runtime::Runtime,
@@ -2484,13 +2549,13 @@ mod auth_tests {
             .counters
             .download_bytes
             .store(u64::MAX - 2, Ordering::Relaxed);
-        metrics
-            .upload_bytes_total
-            .store(u64::MAX - 2, Ordering::Relaxed);
-        metrics
-            .download_bytes_total
-            .store(u64::MAX - 2, Ordering::Relaxed);
+        metrics.add_upload_bytes(u64::MAX - 2);
+        metrics.add_download_bytes(u64::MAX - 2);
 
+        marker.add_upload_bytes(10);
+        marker.add_download_bytes(10);
+        assert_eq!(marker.bytes(), (u64::MAX, u64::MAX));
+        // A pinned counter stays pinned instead of wrapping on the next add.
         marker.add_upload_bytes(10);
         marker.add_download_bytes(10);
 
@@ -2503,6 +2568,32 @@ mod auth_tests {
                 ..TrafficMetricsSnapshot::default()
             }
         );
+    }
+
+    #[test]
+    fn traffic_totals_count_every_thread_and_saturate_across_shards() {
+        const THREADS: u64 = TRAFFIC_TOTAL_SHARDS as u64 + 8;
+        const ADDS: u64 = 1_000;
+
+        let metrics = RuntimeMetrics::new();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..ADDS {
+                        metrics.add_upload_bytes(1);
+                        metrics.add_download_bytes(2);
+                    }
+                });
+            }
+        });
+        let traffic = metrics.traffic_snapshot();
+        assert_eq!(traffic.upload_bytes_total, THREADS * ADDS);
+        assert_eq!(traffic.download_bytes_total, THREADS * ADDS * 2);
+
+        let total = ShardedTotal::default();
+        total.shards[0].0.store(u64::MAX - 2, Ordering::Relaxed);
+        total.shards[1].0.store(10, Ordering::Relaxed);
+        assert_eq!(total.load(), u64::MAX);
     }
 
     #[test]
@@ -2583,8 +2674,8 @@ mod auth_tests {
             }
         );
 
-        metrics.upload_bytes_total.store(2_000, Ordering::Relaxed);
-        metrics.download_bytes_total.store(4_000, Ordering::Relaxed);
+        metrics.add_upload_bytes(2_000);
+        metrics.add_download_bytes(4_000);
         metrics.sample_traffic_rate(start + Duration::from_millis(100), 1_500);
         assert_eq!(
             metrics.traffic_snapshot().upload_bytes_per_second,

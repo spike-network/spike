@@ -225,6 +225,36 @@ cargo bench --locked --features bench-internals --bench connection_contention
 cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
 ```
 
+## 流量计数
+
+`traffic_accounting/<N>` 让 N 条连接同时转发。与引擎的 relay 一样，每条连接的两个方向各占一个线程：一个从客户端
+读、向远端写，另一个从远端读、向客户端写。两端都是内存流，不经过 socket，也不拷贝数据，计时只包含每个 16 KiB
+分块的活动标记和字节计数。所有连接共用一份运行时指标。结果是一个方向转发一个分块的平均耗时。真实转发还有系统
+调用和拷贝，计数在总耗时中的占比要低得多。该组依赖线程调度，噪声较大，不纳入回归门禁。
+
+改动前，每个分块都用 CAS 循环把字节数累加到进程级的上传或下载总量上。所有转发线程争用这两个计数器，而且两者
+相邻，落在同一条缓存行上。改动后每个总量分成 32 片，每片独占一条 128 字节缓存行。线程第一次计数时按轮转分到
+一片，读取时把各片求和。各计数器的累加也从 CAS 循环改成一次 `fetch_add`，溢出时仍固定在 `u64::MAX`。控制面、
+Prometheus 和流量历史读到的总量不变。
+
+本地对比使用 Apple M5 Max、aarch64 macOS、Rust 1.98.1 和 release profile，改动前后的 `hotpath` 二进制交替各
+运行三轮，下表为三轮中位数：
+
+| Benchmark | 改动前 | 改动后 | 倍数 |
+|---|---:|---:|---:|
+| `traffic_accounting/1` | 361.4 ns | 240.1 ns | 1.51 |
+| `traffic_accounting/2` | 369.0 ns | 253.8 ns | 1.45 |
+| `traffic_accounting/4` | 628.5 ns | 428.9 ns | 1.47 |
+| `traffic_accounting/8` | 775.4 ns | 482.1 ns | 1.61 |
+
+改动后的 `traffic_accounting/2` 三轮最多相差 15%，其余各项不超过 9%。4 条和 8 条连接分别用 8 个和 16 个线程，
+超过了这台机器的 6 个 Super 核，部分线程跑在较慢的 Performance 核上，所以这两档的耗时不能全部算作争用。单条
+连接的两个线程也会互相争用：它们共用这条连接的上传与下载计数和活动时间戳。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- '^traffic_accounting/'
+```
+
 ## TUN 包驱动
 
 `tun_driver` 在 AF_UNIX 数据报 socket pair 上运行真实的 `run_tun_driver`：一端作为 raw IP
