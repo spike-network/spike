@@ -41,6 +41,7 @@ pub(crate) async fn handle_connection(
             policy: policy.to_string(),
             always_capture: None,
             rule: "PORT-FORWARD".into(),
+            rule_value: None,
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(&dns)),
             proxy_target: general

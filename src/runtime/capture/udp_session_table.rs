@@ -702,6 +702,7 @@ async fn establish_session(
             policy: route.policy,
             group,
             rule: route.rule,
+            rule_value: route.rule_value,
             leaf_name: resolved.leaf_name,
             leaf: resolved.leaf,
             smart_group: resolved.smart_group,

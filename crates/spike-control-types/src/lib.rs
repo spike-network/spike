@@ -1349,6 +1349,9 @@ pub struct ControlHttpCaptureRecords {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlConnectionDecisionTrace {
     pub rule: String,
+    /// Operand captured from the matched rule, not a lookup in the current profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_value: Option<String>,
     pub rule_policy: String,
     pub pre_matching: bool,
     pub dns: ControlConnectionDnsDecision,
@@ -1864,6 +1867,34 @@ pub struct ControlLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_rule_value_is_optional_and_round_trips() {
+        let legacy = serde_json::json!({
+            "rule": "DOMAIN-SUFFIX#7",
+            "rule_policy": "DIRECT",
+            "pre_matching": false,
+            "dns": { "mode": "remote", "addresses": [] },
+            "route": { "policy_chain": ["DIRECT"], "node": null,
+                       "group_steps": [], "underlying_chain": [] }
+        });
+        let mut trace: ControlConnectionDecisionTrace = serde_json::from_value(legacy).unwrap();
+        assert!(trace.rule_value.is_none());
+        assert!(
+            serde_json::to_value(&trace)
+                .unwrap()
+                .get("rule_value")
+                .is_none()
+        );
+        trace.rule_value = Some("example.test".into());
+        let encoded = serde_json::to_value(&trace).unwrap();
+        assert_eq!(encoded["rule"], "DOMAIN-SUFFIX#7");
+        assert_eq!(encoded["rule_value"], "example.test");
+        assert_eq!(
+            serde_json::from_value::<ControlConnectionDecisionTrace>(encoded).unwrap(),
+            trace
+        );
+    }
 
     #[test]
     fn serializes_wire_enums_with_stable_values() {

@@ -1935,6 +1935,7 @@ pub mod bench {
             id,
             crate::runtime::ControlConnectionDecisionTrace {
                 rule: "DOMAIN-SUFFIX,example.test".into(),
+                rule_value: Some("example.test".into()),
                 rule_policy: "Proxy".into(),
                 pre_matching: false,
                 dns: crate::runtime::ControlConnectionDnsDecision {

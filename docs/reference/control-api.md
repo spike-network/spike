@@ -72,6 +72,13 @@ find every listed ID locally, for example after the memory filter widened,
 should request the full list again. The embedded runtime accepts the same
 cursor as `{"command":"connections","recent_after":"<cursor>"}`.
 
+Connection `decision_trace.rule` remains a stable diagnostic identifier. The
+optional `decision_trace.rule_value` contains the operand of the rule matched
+when the connection opened (for example, `example.test` for `DOMAIN-SUFFIX`).
+It is retained across profile reloads, including for completed records. Older
+servers and operand-free rules may omit this field; clients should not resolve
+historical rule identifiers against the current profile.
+
 ## HTTP capture sessions
 
 `features.http_capture = 1` advertises the process-local HTTP capture pipeline.

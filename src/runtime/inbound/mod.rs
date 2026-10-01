@@ -39,6 +39,7 @@ pub(crate) struct ResolvedPolicy {
     pub policy: String,
     pub always_capture: Option<String>,
     pub rule: String,
+    pub rule_value: Option<String>,
     pub pre_matching_reject: bool,
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
@@ -71,6 +72,7 @@ fn resolved_policy_from_detail(
             None => detail.rule_type,
         },
         resolved_addresses,
+        rule_value: detail.rule_value,
         pre_matching_reject: pre_matching,
         policy: detail.policy,
         always_capture: detail.always_capture,
@@ -110,6 +112,7 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
             policy: "DIRECT".into(),
             always_capture: None,
             rule: "SKIP-PROXY".into(),
+            rule_value: None,
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
             proxy_target: None,
@@ -193,6 +196,7 @@ pub(crate) async fn record_data_plane_request(
             connection,
             crate::runtime::ControlConnectionDecisionTrace {
                 rule: route.rule.clone(),
+                rule_value: route.rule_value.clone(),
                 rule_policy: route.policy.clone(),
                 pre_matching: route.pre_matching_reject,
                 dns: connection_dns_decision(target_host, &route.resolved_addresses),
@@ -622,6 +626,49 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::task::Poll;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn connection_trace_retains_matched_rule_operand_after_router_replacement() {
+        let profile = parse_str(
+            "[Rule]\nDOMAIN-SUFFIX,example.test,DIRECT\nFINAL,REJECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = GeneralSettings::from_profile(&profile);
+        let dns = DnsResolver::new(DnsConfig::from_general(&profile, &general));
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let route = resolve_policy_meta(
+            &general,
+            &router,
+            &dns,
+            &GeoDb::empty(),
+            RequestMeta {
+                host: "www.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+        )
+        .await;
+        drop(router);
+        assert_eq!(route.rule_value.as_deref(), Some("example.test"));
+        let log = ConnectionLog::new(10);
+        let connection = log
+            .start(
+                "127.0.0.1:50000".into(),
+                "www.example.test".into(),
+                443,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        record_data_plane_request(&log, connection.id(), &route, "www.example.test").await;
+        let trace = log.snapshot().await.1[0].decision_trace.clone().unwrap();
+        assert_eq!(trace.rule, "DOMAIN-SUFFIX#0");
+        assert_eq!(trace.rule_value.as_deref(), Some("example.test"));
+    }
 
     #[tokio::test]
     async fn policy_resolution_keeps_proxy_host_rewrite_opt_in() {

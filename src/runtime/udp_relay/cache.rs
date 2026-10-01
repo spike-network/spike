@@ -21,6 +21,7 @@ pub(super) struct CachedUdpRoute {
     pub(super) policy: String,
     pub(super) policy_key: String,
     pub(super) rule: String,
+    pub(super) rule_value: Option<String>,
     pub(super) group: String,
     pub(super) leaf_name: String,
     pub(super) leaf: LeafPolicy,
