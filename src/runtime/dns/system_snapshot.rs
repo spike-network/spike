@@ -17,7 +17,7 @@ pub(super) struct ResolverEndpoint {
     pub zone: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SystemResolver {
     pub domain: Option<String>,
     pub search: Vec<String>,
@@ -28,7 +28,7 @@ pub(super) struct SystemResolver {
     pub multicast: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SystemDnsSnapshot {
     resolvers: Vec<SystemResolver>,
 }

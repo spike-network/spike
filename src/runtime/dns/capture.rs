@@ -20,7 +20,7 @@ pub(crate) struct CaptureDnsContext {
     endpoints: Arc<EndpointCache>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureDnsPath {
     system: Arc<SystemDnsSnapshot>,
     physical: InterfaceBinding,
@@ -40,12 +40,16 @@ impl CaptureDnsContext {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn rebind(&self, next: Self) {
+    pub(crate) fn rebind(&self, next: Self) -> bool {
         let mut path = next.path();
         // An active VPN owns the unscoped resolver; use the physical service's view.
         path.scoped = true;
+        if self.path() == path {
+            return false;
+        }
         self.updated.store(Some(Arc::new(path)));
         self.endpoints.clear();
+        true
     }
     /// Must run before readiness permits the helper to redirect system DNS.
     pub(crate) async fn capture(physical: InterfaceBinding) -> Result<Self> {
@@ -712,6 +716,38 @@ mod tests {
         assert_eq!(
             resolver.endpoints[0].address.ip().to_string(),
             "203.0.113.53"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn same_interface_network_change_refreshes_shared_dns_and_skips_identical_snapshots() {
+        let snapshot = |server: &str, search: &str| {
+            CaptureDnsContext::from_test_snapshot(&format!(
+                "DNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : {server}\n search domain[0] : {search}\n if_index : 1 (en0)\n"
+            ))
+        };
+        let context = snapshot("192.0.2.53", "home.example");
+        let shared = context.clone();
+        assert!(context.rebind(snapshot("192.0.2.53", "home.example")));
+        let previous = context.updated.load_full().unwrap();
+        assert!(!context.rebind(snapshot("192.0.2.53", "home.example")));
+        assert!(Arc::ptr_eq(
+            &previous,
+            &context.updated.load_full().unwrap()
+        ));
+        assert!(context.rebind(snapshot("203.0.113.53", "company.example")));
+        assert_eq!(shared.direct_binding(None).unwrap().name(), "en0");
+        let resolver = shared.selected_resolver("query.example").unwrap();
+        assert_eq!(
+            resolver.endpoints[0].address.ip().to_string(),
+            "203.0.113.53"
+        );
+        assert_eq!(resolver.search, ["company.example"]);
+        assert!(context.rebind(snapshot("203.0.113.53", "new.company.example")));
+        assert_eq!(
+            shared.selected_resolver("query.example").unwrap().search,
+            ["new.company.example"]
         );
     }
 

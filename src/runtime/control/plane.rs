@@ -280,9 +280,6 @@ impl ControlPlane {
             .outbound_interface()
             .context("macOS TUN network refresh lost its physical binding")?;
         let previous_name = previous_binding.name().to_string();
-        if self.transparent.routes.is_none() && previous_binding == next_binding {
-            return Ok(Some((previous_name, next_name, false)));
-        }
         let current = self.state.load_full();
         let gateway = current
             .gateway
@@ -304,8 +301,13 @@ impl ControlPlane {
                 .context("rebind macOS TUN route plan")?;
         }
 
-        if let Some((context, next)) = next_dns {
-            context.rebind(next);
+        // DHCP/network changes can replace DNS without changing the interface.
+        let dns_changed = next_dns.is_some_and(|(context, next)| context.rebind(next));
+        if dns_changed {
+            info!(interface = %next_name, "macOS TUN system DNS snapshot refreshed");
+        }
+        if self.transparent.routes.is_none() && previous_binding == next_binding {
+            return Ok(Some((previous_name, next_name, false)));
         }
         let mut next_config = current_config
             .as_ref()
