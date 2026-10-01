@@ -425,7 +425,9 @@ pub(crate) fn default_route_interface() -> anyhow::Result<String> {
     let direct = [ipv4.as_deref(), ipv6.as_deref()]
         .into_iter()
         .flatten()
-        .filter(|interface| !interface.starts_with("utun"))
+        .filter(|interface| {
+            !interface.starts_with("utun") && !interface.starts_with("ipsec") && *interface != "lo0"
+        })
         .collect::<std::collections::BTreeSet<_>>();
     anyhow::ensure!(
         direct.len() <= 1,
@@ -439,7 +441,10 @@ pub(crate) fn default_route_interface() -> anyhow::Result<String> {
     let reachable = macos_reachable_interfaces()?;
     for family in ["-inet", "-inet6"] {
         for interface in &reachable {
-            if !interface.starts_with("utun") && macos_route_query(family, Some(interface)).is_ok()
+            if !interface.starts_with("utun")
+                && !interface.starts_with("ipsec")
+                && interface != "lo0"
+                && macos_route_query(family, Some(interface)).is_ok()
             {
                 return Ok(interface.clone());
             }

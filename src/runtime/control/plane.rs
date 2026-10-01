@@ -253,13 +253,22 @@ impl ControlPlane {
 
     #[cfg(target_os = "macos")]
     pub(super) async fn refresh_capture_network(&self) -> Result<Option<(String, String, bool)>> {
-        let Some(routes) = &self.transparent.routes else {
+        if self.transparent.routes.is_none()
+            && !self
+                .transparent
+                .gateway_config()
+                .is_some_and(|config| config.helper_tun_plan().is_some())
+        {
             return Ok(None);
-        };
+        }
         let next_name = crate::runtime::network::default_route_interface()
             .context("detect physical interface after macOS network change")?;
-        let next_binding = crate::runtime::outbound::InterfaceBinding::new(&next_name, false, true)
-            .context("configure macOS TUN outbound interface binding")?;
+        let next_binding = crate::runtime::outbound::InterfaceBinding::new(
+            &next_name,
+            false,
+            self.transparent.routes.is_some(),
+        )
+        .context("configure macOS TUN outbound interface binding")?;
 
         let _reload_guard = self.reload_lock.lock().await;
         let _device_guard = self.device_lock.lock().await;
@@ -271,24 +280,46 @@ impl ControlPlane {
             .outbound_interface()
             .context("macOS TUN network refresh lost its physical binding")?;
         let previous_name = previous_binding.name().to_string();
+        if self.transparent.routes.is_none() && previous_binding == next_binding {
+            return Ok(Some((previous_name, next_name, false)));
+        }
         let current = self.state.load_full();
         let gateway = current
             .gateway
             .as_ref()
             .context("macOS TUN network refresh lost its gateway policy")?;
-        routes
-            .lock()
-            .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
-            .rebind(&current.profile, gateway.plan(), &next_name)
-            .context("rebind macOS TUN route plan")?;
+        let next_dns = if let Some(context) = current_config.capture_dns() {
+            Some((
+                context,
+                crate::runtime::dns::CaptureDnsContext::capture(next_binding).await?,
+            ))
+        } else {
+            None
+        };
+        if let Some(routes) = &self.transparent.routes {
+            routes
+                .lock()
+                .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
+                .rebind(&current.profile, gateway.plan(), &next_name)
+                .context("rebind macOS TUN route plan")?;
+        }
+
+        if let Some((context, next)) = next_dns {
+            context.rebind(next);
+        }
+        let mut next_config = current_config
+            .as_ref()
+            .clone()
+            .with_outbound_interface(Some(next_binding));
+        if let Some(mut plan) = current_config.helper_tun_plan().cloned() {
+            plan.physical_interface = next_name.clone();
+            next_config = next_config.with_helper_tun_plan(Some(plan));
+        }
 
         current.engine.update_capture_interface(Some(next_binding));
-        self.transparent.gateway_config.store(Some(Arc::new(
-            current_config
-                .as_ref()
-                .clone()
-                .with_outbound_interface(Some(next_binding)),
-        )));
+        self.transparent
+            .gateway_config
+            .store(Some(Arc::new(next_config)));
         let changed = previous_binding != next_binding;
         if changed {
             info!(

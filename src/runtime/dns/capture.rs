@@ -1,6 +1,6 @@
 //! DNS I/O for an externally managed TUN session.
 //!
-//! System resolver configuration is immutable for this runtime generation.
+//! Resolver views follow physical network changes without replacing the TUN.
 //! Every unicast socket, including UDP-to-TCP fallback, has an explicit outlet.
 
 use super::endpoint_cache::EndpointCache;
@@ -15,11 +15,38 @@ pub(crate) struct CaptureDnsContext {
     system: Arc<SystemDnsSnapshot>,
     physical: InterfaceBinding,
     scoped: bool,
+    updated: Arc<arc_swap::ArcSwapOption<CaptureDnsPath>>,
     /// Shared by every scoped view; the key carries the interface scope.
     endpoints: Arc<EndpointCache>,
 }
 
+#[derive(Debug, Clone)]
+struct CaptureDnsPath {
+    system: Arc<SystemDnsSnapshot>,
+    physical: InterfaceBinding,
+    scoped: bool,
+}
+
 impl CaptureDnsContext {
+    fn path(&self) -> CaptureDnsPath {
+        self.updated
+            .load_full()
+            .map(|path| path.as_ref().clone())
+            .unwrap_or_else(|| CaptureDnsPath {
+                system: Arc::clone(&self.system),
+                physical: self.physical,
+                scoped: self.scoped,
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rebind(&self, next: Self) {
+        let mut path = next.path();
+        // An active VPN owns the unscoped resolver; use the physical service's view.
+        path.scoped = true;
+        self.updated.store(Some(Arc::new(path)));
+        self.endpoints.clear();
+    }
     /// Must run before readiness permits the helper to redirect system DNS.
     pub(crate) async fn capture(physical: InterfaceBinding) -> Result<Self> {
         #[cfg(not(target_os = "macos"))]
@@ -60,6 +87,7 @@ impl CaptureDnsContext {
                     system: Arc::new(system),
                     physical,
                     scoped: false,
+                    updated: Arc::default(),
                     endpoints: Arc::default(),
                 })
             })
@@ -84,27 +112,39 @@ impl CaptureDnsContext {
             system: Arc::new(SystemDnsSnapshot::parse(text).unwrap()),
             physical: InterfaceBinding::new("en0", false, false).unwrap(),
             scoped: false,
+            updated: Arc::default(),
             endpoints: Arc::default(),
         }
     }
 
     pub(crate) fn has_system_upstream(&self) -> bool {
-        self.system.has_unicast_default(self.physical.name())
+        let path = self.path();
+        if path.scoped {
+            path.system
+                .scoped_resolver(".", path.physical.name())
+                .is_ok_and(|resolver| !resolver.multicast && !resolver.endpoints.is_empty())
+        } else {
+            path.system.has_unicast_default(path.physical.name())
+        }
     }
 
-    fn selected_resolver(&self, name: &str) -> Result<&super::system_snapshot::SystemResolver> {
-        if self.scoped {
-            self.system.scoped_resolver(name, self.physical.name())
+    fn selected_resolver(&self, name: &str) -> Result<super::system_snapshot::SystemResolver> {
+        let path = self.path();
+        if path.scoped {
+            path.system
+                .scoped_resolver(name, path.physical.name())
+                .cloned()
         } else {
-            self.system.resolver(name, self.physical.name())
+            path.system.resolver(name, path.physical.name()).cloned()
         }
     }
 
     fn scoped(&self, binding: InterfaceBinding) -> Self {
         Self {
-            system: Arc::clone(&self.system),
+            system: self.path().system,
             physical: binding,
             scoped: true,
+            updated: Arc::default(),
             endpoints: Arc::clone(&self.endpoints),
         }
     }
@@ -148,13 +188,14 @@ impl CaptureDnsContext {
         } else {
             "lo"
         };
+        let path = self.path();
         let interface = if endpoint.address.ip().is_loopback() {
             loopback
         } else {
             endpoint
                 .interface
                 .as_deref()
-                .unwrap_or(self.physical.name())
+                .unwrap_or(path.physical.name())
         };
         // No allow-other fallback: a missing interface must not send a DNS
         // query through the newly installed default TUN route.
@@ -261,7 +302,14 @@ impl CaptureDnsContext {
             // A unicast request must never re-enter mDNSResponder's new stub.
             return query_system_addresses(name, ipv6).await;
         }
-        let candidates = search_names(name, |name| self.selected_resolver(name))?;
+        let path = self.path();
+        let candidates = search_names(name, |name| {
+            if path.scoped {
+                path.system.scoped_resolver(name, path.physical.name())
+            } else {
+                path.system.resolver(name, path.physical.name())
+            }
+        })?;
         let mut answered = false;
         for name in candidates {
             let resolver = self.selected_resolver(&name)?;
@@ -322,7 +370,7 @@ impl CaptureDnsContext {
             Some(address) => self
                 .outlet(&self.explicit_endpoint(SocketAddr::new(address, 53)))
                 .map(|(_, binding)| binding),
-            None => Ok(self.physical),
+            None => Ok(self.path().physical),
         }
     }
 }
@@ -600,6 +648,7 @@ pub mod bench {
                 physical: InterfaceBinding::new(loopback, false, false)
                     .expect("benchmark loopback binding"),
                 scoped: false,
+                updated: Arc::default(),
                 endpoints: Arc::default(),
             };
             let registration = CaptureDnsRegistration::register(Arc::new(context))
@@ -646,6 +695,26 @@ fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn physical_rebind_updates_existing_dns_views_without_adopting_the_vpn_stub() {
+        let context =
+            CaptureDnsContext::from_test_snapshot("resolver #1\n nameserver[0] : 192.0.2.53\n");
+        let shared = context.clone();
+        let mut next = CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 198.18.0.2\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 203.0.113.53\n if_index : 1 (lo0)\n",
+        );
+        next.physical = InterfaceBinding::new("lo0", false, false).unwrap();
+        context.rebind(next);
+        assert_eq!(shared.direct_binding(None).unwrap().name(), "lo0");
+        assert!(shared.has_system_upstream());
+        let resolver = shared.selected_resolver("query.example.test").unwrap();
+        assert_eq!(
+            resolver.endpoints[0].address.ip().to_string(),
+            "203.0.113.53"
+        );
+    }
+
     #[test]
     fn captured_resolver_is_not_replaced_by_a_later_stub_snapshot() {
         let original =
@@ -654,6 +723,7 @@ mod tests {
             system: Arc::new(original),
             physical: InterfaceBinding::new("en0", false, false).unwrap(),
             scoped: false,
+            updated: Arc::default(),
             endpoints: Arc::default(),
         };
         let shared = Arc::new(context);
@@ -728,6 +798,7 @@ mod tests {
             ),
             physical: InterfaceBinding::new("unused0", false, false).unwrap(),
             scoped: false,
+            updated: Arc::default(),
             endpoints: Arc::default(),
         };
         let query = build_query("example.test", 1).unwrap();
@@ -768,6 +839,7 @@ mod tests {
             ),
             physical: InterfaceBinding::new("lo0", false, false).unwrap(),
             scoped: false,
+            updated: Arc::default(),
             endpoints: Arc::default(),
         };
         let query = build_query("tcp-retry.test", 16).unwrap();
@@ -818,6 +890,7 @@ mod tests {
             system: Arc::new(SystemDnsSnapshot::parse(&snapshot).unwrap()),
             physical: InterfaceBinding::new("lo0", false, false).unwrap(),
             scoped: false,
+            updated: Arc::default(),
             endpoints: Arc::default(),
         });
         let resolver = DnsResolver::new(DnsConfig {
