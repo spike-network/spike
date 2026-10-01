@@ -25,6 +25,11 @@ SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_des
 
 /* BORROWS the descriptor for this call; Core owns a CLOEXEC duplicate. */
 char *spike_runtime_attach_helper_tun(SpikeRuntime *runtime, const char *plan_json, int tun_descriptor);
+/* BORROWS a connected AF_UNIX/SOCK_DGRAM descriptor carrying raw IP packets.
+ * Core duplicates it CLOEXEC, protects outbound traffic using plan_json, and
+ * never creates a socket path or waits for a handshake. Detach with the same
+ * spike_runtime_detach_helper_tun function. Supported on macOS only. */
+char *spike_runtime_attach_packet_tunnel(SpikeRuntime *runtime, const char *plan_json, int packet_descriptor);
 char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
 
 

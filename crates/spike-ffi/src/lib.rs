@@ -768,6 +768,27 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
     plan_json: *const c_char,
     tun_descriptor: std::os::fd::RawFd,
 ) -> *mut c_char {
+    unsafe { attach_managed_tun(runtime, plan_json, tun_descriptor, false) }
+}
+
+#[unsafe(no_mangle)]
+/// Attach a connected raw-IP packet socket to an embedded runtime.
+/// # Safety
+/// Same borrowed-pointer and descriptor contract as `spike_runtime_attach_helper_tun`.
+pub unsafe extern "C" fn spike_runtime_attach_packet_tunnel(
+    runtime: *mut SpikeRuntime,
+    plan_json: *const c_char,
+    packet_descriptor: std::os::fd::RawFd,
+) -> *mut c_char {
+    unsafe { attach_managed_tun(runtime, plan_json, packet_descriptor, true) }
+}
+
+unsafe fn attach_managed_tun(
+    runtime: *mut SpikeRuntime,
+    plan_json: *const c_char,
+    tun_descriptor: std::os::fd::RawFd,
+    raw_ip: bool,
+) -> *mut c_char {
     #[cfg(target_os = "macos")]
     {
         response((|| {
@@ -783,10 +804,13 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
                 .try_clone_to_owned()
                 .context("duplicate helper-managed TUN descriptor")?;
             runtime.executor.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(60),
-                    runtime.control.attach_helper_tun(descriptor, plan),
-                )
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    if raw_ip {
+                        runtime.control.attach_packet_tunnel(descriptor, plan).await
+                    } else {
+                        runtime.control.attach_helper_tun(descriptor, plan).await
+                    }
+                })
                 .await
                 .context("attaching helper TUN timed out")?
             })?;
@@ -795,7 +819,7 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (runtime, plan_json, tun_descriptor);
+        let _ = (runtime, plan_json, tun_descriptor, raw_ip);
         response(Err(anyhow!("hot helper TUN is supported only on macOS")))
     }
 }
