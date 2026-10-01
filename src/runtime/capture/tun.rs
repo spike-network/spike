@@ -54,31 +54,12 @@ mod packet_framing_tests {
 mod packet_tunnel_socket_tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn packet_tunnel_socket_preserves_ip_packet_boundaries() {
-        let path = std::env::temp_dir().join(format!(
-            "spike-packet-tunnel-{}-{:016x}.sock",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let server_path = path.clone();
-        let server = std::thread::spawn(move || {
-            TunDevice::open_packet_tunnel(TunDeviceConfig::default(), &server_path).unwrap()
-        });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "packet tunnel socket was not created"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let client_path = path.with_extension("client.sock");
-        let client = connect_datagram(&path, &client_path);
-        let device = server.join().unwrap();
+        let (queue, client) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let device =
+            TunDevice::adopt_packet_socket(TunDeviceConfig::default(), queue.into()).unwrap();
         let incoming = [0x45, 0, 0, 20];
         assert_eq!(
             unsafe { libc::write(client.as_raw_fd(), incoming.as_ptr().cast(), incoming.len()) },
@@ -94,7 +75,6 @@ mod packet_tunnel_socket_tests {
         let read =
             unsafe { libc::read(client.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
         assert_eq!(&buffer[..read as usize], outgoing);
-        let _ = std::fs::remove_file(client_path);
     }
 
     #[test]
@@ -123,56 +103,34 @@ mod packet_tunnel_socket_tests {
         assert_eq!(TunPacketFraming::Utun.decode(&buffer[..8]).unwrap(), packet);
     }
 
-    fn connect_datagram(path: &std::path::Path, client_path: &std::path::Path) -> OwnedFd {
-        let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
-        assert!(socket >= 0);
-        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
-        let mut client_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        client_address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let client_bytes = client_path.as_os_str().as_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                client_bytes.as_ptr().cast(),
-                client_address.sun_path.as_mut_ptr(),
-                client_bytes.len(),
-            );
+    #[test]
+    fn packet_socket_handles_a_burst_and_detects_peer_loss() {
+        let (queue, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let device =
+            TunDevice::adopt_packet_socket(TunDeviceConfig::default(), queue.into()).unwrap();
+        let peer = TunDevice::adopt_packet_socket(TunDeviceConfig::default(), peer.into()).unwrap();
+        let mut packet = vec![0_u8; 1500];
+        packet[0] = 0x45;
+        for _ in 0..2000 {
+            device
+                .write_packet(TunPacketFraming::RawIp, &packet)
+                .unwrap();
         }
-        let client_length = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
-            + client_bytes.len()
-            + 1) as libc::socklen_t;
-        client_address.sun_len = client_length as u8;
-        assert_eq!(
-            unsafe {
-                libc::bind(
-                    socket.as_raw_fd(),
-                    (&raw const client_address).cast(),
-                    client_length,
-                )
-            },
-            0
-        );
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = path.as_os_str().as_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr().cast(),
-                address.sun_path.as_mut_ptr(),
-                bytes.len(),
-            );
+        let mut buffer = vec![0_u8; 1500];
+        for _ in 0..2000 {
+            assert_eq!(peer.read_frame(&mut buffer).unwrap(), 1500);
+            assert_eq!(buffer, packet);
         }
-        let length = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1)
-            as libc::socklen_t;
-        address.sun_len = length as u8;
+        drop(peer);
         assert_eq!(
-            unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length) },
-            0
+            device.read_frame(&mut buffer).unwrap_err().raw_os_error(),
+            Some(libc::ECONNRESET)
         );
-        assert_eq!(
-            unsafe { libc::write(socket.as_raw_fd(), [0_u8].as_ptr().cast(), 1) },
-            1
+        assert!(
+            device
+                .write_packet(TunPacketFraming::RawIp, &packet)
+                .is_err()
         );
-        socket
     }
 }
 
@@ -602,23 +560,77 @@ impl TunDevice {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn open_packet_tunnel(mut config: TunDeviceConfig, path: &std::path::Path) -> Result<Self> {
+    pub fn adopt_packet_socket(
+        mut config: TunDeviceConfig,
+        descriptor: std::os::fd::OwnedFd,
+    ) -> Result<Self> {
         config.validate().map_err(anyhow::Error::msg)?;
+        use std::os::fd::AsRawFd;
+        let socket = std::os::unix::net::UnixDatagram::from(descriptor);
+        let mut socket_type: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+        ensure!(
+            unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_TYPE,
+                    std::ptr::from_mut(&mut socket_type).cast(),
+                    &mut length,
+                )
+            } == 0
+                && socket_type == libc::SOCK_DGRAM,
+            "packet bridge must use SOCK_DGRAM"
+        );
+        socket
+            .peer_addr()
+            .context("packet bridge must be a connected Unix datagram socket")?;
+        for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let bytes: libc::c_int = 4 << 20;
+            let result = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    std::ptr::from_ref(&bytes).cast(),
+                    std::mem::size_of_val(&bytes) as libc::socklen_t,
+                )
+            };
+            if result != 0 {
+                let bytes: libc::c_int = 1 << 20;
+                ensure!(
+                    unsafe {
+                        libc::setsockopt(
+                            socket.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            option,
+                            std::ptr::from_ref(&bytes).cast(),
+                            std::mem::size_of_val(&bytes) as libc::socklen_t,
+                        )
+                    } == 0,
+                    "configure packet bridge buffer: {}",
+                    std::io::Error::last_os_error()
+                );
+                tracing::warn!("packet bridge buffer reduced to 1 MiB");
+            }
+        }
+        socket
+            .set_nonblocking(true)
+            .context("set packet bridge nonblocking")?;
         config.name = "packet-tunnel".into();
-        let file = macos::accept_packet_tunnel(path)?;
-        tracing::info!(socket = %path.display(), mtu = config.mtu, "Network Extension packet tunnel connected");
         Ok(Self {
             config,
-            file,
+            file: std::fs::File::from(std::os::fd::OwnedFd::from(socket)),
             created: false,
             framing: TunPacketFraming::RawIp,
             platform: "Network Extension",
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn open_packet_tunnel(_config: TunDeviceConfig, _path: &std::path::Path) -> Result<Self> {
-        anyhow::bail!("packet tunnel sockets are only supported on macOS")
+        anyhow::bail!(
+            "path-based packet tunnel sockets have been removed; attach a connected packet socket descriptor"
+        )
     }
 
     /// Backs a raw IP packet queue with one end of a datagram socket pair and
@@ -875,92 +887,12 @@ fn prefix_mask(prefix: u8) -> u32 {
 mod macos {
     use super::*;
     use std::ffi::CStr;
-    use std::ffi::CString;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
     use std::process::Command;
 
     const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
     const MAX_KCTL_NAME: usize = 96;
-
-    pub(super) fn accept_packet_tunnel(path: &Path) -> Result<std::fs::File> {
-        let bytes = path.as_os_str().as_bytes();
-        let empty_address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        ensure!(
-            bytes.len() < empty_address.sun_path.len(),
-            "packet tunnel socket path is too long"
-        );
-        let _ = std::fs::remove_file(path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("create packet tunnel socket directory {}", parent.display())
-            })?;
-        }
-        let listener = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
-        ensure!(
-            listener >= 0,
-            "create packet tunnel socket: {}",
-            io::Error::last_os_error()
-        );
-        let listener = unsafe { OwnedFd::from_raw_fd(listener) };
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let c_path = CString::new(bytes).context("packet tunnel socket path contains NUL")?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                c_path.as_ptr(),
-                address.sun_path.as_mut_ptr(),
-                c_path.as_bytes_with_nul().len(),
-            );
-        }
-        let address_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
-            + c_path.as_bytes_with_nul().len()) as libc::socklen_t;
-        address.sun_len = address_len as u8;
-        let bound = unsafe {
-            libc::bind(
-                listener.as_raw_fd(),
-                (&raw const address).cast::<libc::sockaddr>(),
-                address_len,
-            )
-        };
-        ensure!(
-            bound == 0,
-            "bind packet tunnel socket {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        );
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .with_context(|| format!("secure packet tunnel socket {}", path.display()))?;
-        tracing::info!(socket = %path.display(), "waiting for Network Extension packet tunnel");
-        let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        let mut handshake = [0_u8; 1];
-        let received = unsafe {
-            libc::recvfrom(
-                listener.as_raw_fd(),
-                handshake.as_mut_ptr().cast(),
-                handshake.len(),
-                0,
-                (&raw mut peer).cast(),
-                &raw mut peer_len,
-            )
-        };
-        ensure!(
-            received == 1,
-            "receive Network Extension packet tunnel handshake: {}",
-            io::Error::last_os_error()
-        );
-        ensure!(
-            unsafe { libc::connect(listener.as_raw_fd(), (&raw const peer).cast(), peer_len,) }
-                == 0,
-            "connect Network Extension packet tunnel peer: {}",
-            io::Error::last_os_error()
-        );
-        let _ = std::fs::remove_file(path);
-        Ok(listener.into())
-    }
 
     #[repr(C)]
     struct CtlInfo {

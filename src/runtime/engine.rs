@@ -226,6 +226,7 @@ enum DynamicTunRequest {
     Attach {
         descriptor: std::os::fd::OwnedFd,
         plan: crate::runtime::EmbeddedTunPlan,
+        raw_ip: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     Detach {
@@ -287,6 +288,25 @@ impl RuntimeControl {
         descriptor: std::os::fd::OwnedFd,
         plan: crate::runtime::EmbeddedTunPlan,
     ) -> Result<()> {
+        self.attach_managed_tun(descriptor, plan, false).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn attach_packet_tunnel(
+        &self,
+        descriptor: std::os::fd::OwnedFd,
+        plan: crate::runtime::EmbeddedTunPlan,
+    ) -> Result<()> {
+        self.attach_managed_tun(descriptor, plan, true).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn attach_managed_tun(
+        &self,
+        descriptor: std::os::fd::OwnedFd,
+        plan: crate::runtime::EmbeddedTunPlan,
+        raw_ip: bool,
+    ) -> Result<()> {
         self.wait_until_ready().await?;
         let sender = self
             .lifecycle
@@ -300,6 +320,7 @@ impl RuntimeControl {
             .send(DynamicTunRequest::Attach {
                 descriptor,
                 plan,
+                raw_ip,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("embedded TUN manager stopped"))?;
@@ -1507,12 +1528,12 @@ async fn run_dynamic_tun_manager(
         tokio::select! {
             _ = stop.cancelled() => break,
             request = requests.recv() => match request {
-                Some(DynamicTunRequest::Attach { descriptor, plan, reply }) => {
+                Some(DynamicTunRequest::Attach { descriptor, plan, raw_ip, reply }) => {
                     let result = if tcp.is_some() {
                         Err(anyhow::anyhow!("helper TUN is already attached"))
                     } else {
                         start_dynamic_tun(
-                            descriptor, plan, &plane, &state, &conn_log, &semaphore,
+                            descriptor, plan, raw_ip, &plane, &state, &conn_log, &semaphore,
                             &readiness, &gateway_policy, udp_idle_timeout,
                         ).await.map(|(next_tcp, next_udp, registration)| {
                             tcp = Some(next_tcp);
@@ -1575,6 +1596,7 @@ async fn run_dynamic_tun_manager(
 async fn start_dynamic_tun(
     descriptor: std::os::fd::OwnedFd,
     plan: crate::runtime::EmbeddedTunPlan,
+    raw_ip: bool,
     plane: &Arc<ControlPlane>,
     state: &Arc<ArcSwap<RuntimeSnapshot>>,
     conn_log: &Arc<ConnectionLog>,
@@ -1602,7 +1624,11 @@ async fn start_dynamic_tun(
     .with_outbound_interface(Some(binding))
     .with_helper_tun_plan(Some(plan))
     .with_capture_dns(Some(capture_dns));
-    let device = TunDevice::adopt_utun(config, descriptor)?;
+    let device = if raw_ip {
+        TunDevice::adopt_packet_socket(config, descriptor)?
+    } else {
+        TunDevice::adopt_utun(config, descriptor)?
+    };
     readiness.set_expected_capture(2);
     let mut tcp = match TunTcpRuntime::start(
         device,
