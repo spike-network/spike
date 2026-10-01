@@ -1,6 +1,129 @@
 use super::*;
 
 #[tokio::test]
+async fn connection_timeline_survives_completion_and_json_roundtrip() {
+    let log = ConnectionLog::new(16);
+    let connection = log
+        .start(
+            "127.0.0.1:10000".into(),
+            "example.test".into(),
+            443,
+            "DIRECT".into(),
+            "connect",
+        )
+        .await;
+    let id = connection.id();
+    log.record_rule_timing(id, Duration::from_micros(10400))
+        .await;
+    log.record_decision_trace(
+        id,
+        crate::runtime::ControlConnectionDecisionTrace {
+            rule: "FINAL".into(),
+            rule_value: None,
+            rule_policy: "DIRECT".into(),
+            pre_matching: false,
+            dns: crate::runtime::ControlConnectionDnsDecision {
+                mode: "resolved".into(),
+                addresses: vec!["203.0.113.1".into()],
+            },
+            route: crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+                vec!["DIRECT".into()],
+                None,
+            ),
+        },
+    )
+    .await;
+    let before = log.snapshot().await;
+    log.record_resolved_route(
+        id,
+        ResolvedRouteIdentity {
+            node: "DIRECT".into(),
+            policy_chain: vec!["DIRECT".into()],
+        },
+        "DIRECT".into(),
+    )
+    .await;
+    assert!(log.snapshot().await.0 > before.0);
+    assert!(
+        !before.1[0]
+            .timeline
+            .iter()
+            .any(|event| event.phase.as_deref() == Some("establish"))
+    );
+    log.kill(id).await;
+    log.finish(id, true, None).await;
+    let (_, live, recent) = log.snapshot().await;
+    assert!(live.is_empty());
+    let record = &recent[0];
+    let json = serde_json::to_value(record).unwrap();
+    let decoded: ControlConnection = serde_json::from_value(json).unwrap();
+    assert_eq!(&decoded, record);
+    assert!(
+        record
+            .timeline
+            .windows(2)
+            .all(|pair| pair[0].elapsed_us <= pair[1].elapsed_us)
+    );
+    assert_eq!(
+        record
+            .timeline
+            .iter()
+            .find(|event| event.phase.as_deref() == Some("rule_dns"))
+            .unwrap()
+            .duration_us,
+        Some(10400)
+    );
+    assert!(
+        record
+            .timeline
+            .iter()
+            .any(|event| event.message.contains("203.0.113.1"))
+    );
+    assert!(
+        record
+            .timeline
+            .iter()
+            .any(|event| event.phase.as_deref() == Some("establish"))
+    );
+    let last = record.timeline.last().unwrap();
+    assert_eq!(last.message, "Disconnect: killed");
+    assert_eq!(last.phase.as_deref(), Some("active"));
+}
+
+#[tokio::test]
+async fn connection_timeline_is_bounded_and_preserves_terminal_event() {
+    let log = ConnectionLog::new(16);
+    let connection = log
+        .start(
+            "127.0.0.1:10000".into(),
+            "example.test".into(),
+            443,
+            "DIRECT".into(),
+            "connect",
+        )
+        .await;
+    for _ in 0..100 {
+        log.record_rule_timing(connection.id(), Duration::from_micros(100))
+            .await;
+    }
+    log.finish(connection.id(), false, Some("dial failed".into()))
+        .await;
+    let record = log.snapshot().await.2.remove(0);
+    assert_eq!(record.timeline.len(), 64);
+    assert_eq!(record.timeline[0].elapsed_us, 0);
+    assert_eq!(
+        record.timeline.last().unwrap().message,
+        "Disconnect: dial failed"
+    );
+    assert!(
+        !record
+            .timeline
+            .iter()
+            .any(|event| event.phase.as_deref() == Some("active"))
+    );
+}
+
+#[tokio::test]
 async fn queued_snapshot_cancellation_does_not_block_writes_or_leak_permits() {
     let log = ConnectionLog::new(16);
     let permits = log.snapshot_permits.acquire_many(2).await.unwrap();

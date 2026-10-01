@@ -12,6 +12,29 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
 
+fn push_connection_event(
+    connection: &mut ControlConnection,
+    elapsed_us: u128,
+    category: &str,
+    message: String,
+    phase: Option<&str>,
+    duration_us: Option<u128>,
+) {
+    const MAX_EVENTS: usize = 64;
+    if connection.timeline.len() >= MAX_EVENTS {
+        connection.timeline.remove(1);
+    }
+    connection
+        .timeline
+        .push(spike_control_types::ControlConnectionEvent {
+            elapsed_us,
+            category: category.into(),
+            message,
+            phase: phase.map(str::to_owned),
+            duration_us,
+        });
+}
+
 #[cfg(test)]
 mod wake_tests;
 
@@ -1269,6 +1292,13 @@ impl ConnectionLog {
                     client: None,
                     http: None,
                     decision_trace: None,
+                    timeline: vec![spike_control_types::ControlConnectionEvent {
+                        elapsed_us: 0,
+                        category: "Connection".into(),
+                        message: format!("Tracking {kind} connection"),
+                        phase: None,
+                        duration_us: None,
+                    }],
                 }),
                 dial_host: host,
                 resolved_leaf: String::new(),
@@ -1412,6 +1442,29 @@ impl ConnectionLog {
             record.error = error;
             record.end_reason = end_reason;
             record.duration_ms = Some(connection.started.elapsed().as_millis());
+            let elapsed_us = connection.started.elapsed().as_micros();
+            let active_us = record
+                .timeline
+                .iter()
+                .rev()
+                .find(|event| event.phase.as_deref() == Some("establish"))
+                .map(|event| elapsed_us.saturating_sub(event.elapsed_us));
+            let message = format!(
+                "Disconnect: {}",
+                record
+                    .end_reason
+                    .as_deref()
+                    .or(record.error.as_deref())
+                    .unwrap_or("completed")
+            );
+            push_connection_event(
+                &mut record,
+                elapsed_us,
+                "Connection",
+                message,
+                active_us.map(|_| "active"),
+                active_us,
+            );
             record.kill_requested = matches!(
                 connection.cancellation_reason,
                 ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
@@ -1474,6 +1527,25 @@ impl ConnectionLog {
         connection.resolved_leaf = identity.node.clone();
         connection.resolved_chain = display_chain;
         connection.resolved_route = Some(identity.clone());
+        let elapsed_us = connection.started.elapsed().as_micros();
+        let view = Arc::make_mut(&mut connection.view);
+        let dial_started = view
+            .timeline
+            .iter()
+            .rev()
+            .find(|event| event.category == "Connector")
+            .map(|event| event.elapsed_us);
+        push_connection_event(
+            view,
+            elapsed_us,
+            "Connector",
+            format!(
+                "Outbound connection established via {}",
+                connection.resolved_chain
+            ),
+            dial_started.map(|_| "establish"),
+            dial_started.map(|start| elapsed_us.saturating_sub(start)),
+        );
         if let Some(trace) = Arc::make_mut(&mut connection.view).decision_trace.as_mut() {
             trace.route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
                 identity.policy_chain.clone(),
@@ -1481,6 +1553,7 @@ impl ConnectionLog {
             );
         }
         let pending_groups = std::mem::take(&mut connection.pending_route_retests);
+        state.sequence = state.sequence.saturating_add(1);
         Some(RecordedResolvedRoute {
             snapshot: LiveRouteSnapshot {
                 id,
@@ -1497,7 +1570,68 @@ impl ConnectionLog {
     ) {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
+            let elapsed_us = connection.started.elapsed().as_micros();
+            let view = Arc::make_mut(&mut connection.view);
+            push_connection_event(
+                view,
+                elapsed_us,
+                "DNS",
+                format!(
+                    "Resolution: {}; addresses: {}",
+                    trace.dns.mode,
+                    trace.dns.addresses.join(", ")
+                ),
+                None,
+                None,
+            );
+            push_connection_event(
+                view,
+                elapsed_us,
+                "Rule",
+                format!(
+                    "Rule matched: {} {}",
+                    trace.rule,
+                    trace.rule_value.as_deref().unwrap_or("")
+                ),
+                None,
+                None,
+            );
+            push_connection_event(
+                view,
+                elapsed_us,
+                "Rule",
+                format!(
+                    "Policy decision path: {}",
+                    trace.route.policy_chain.join(" → ")
+                ),
+                None,
+                None,
+            );
+            push_connection_event(
+                view,
+                elapsed_us,
+                "Connector",
+                format!("Preparing outbound via {}", trace.rule_policy),
+                None,
+                None,
+            );
             Arc::make_mut(&mut connection.view).decision_trace = Some(trace);
+            state.sequence = state.sequence.saturating_add(1);
+        }
+    }
+
+    pub(crate) async fn record_rule_timing(&self, id: u64, duration: Duration) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            let elapsed = connection.started.elapsed().as_micros();
+            push_connection_event(
+                Arc::make_mut(&mut connection.view),
+                elapsed,
+                "Rule",
+                "Rule evaluation completed (including required DNS lookups)".into(),
+                Some("rule_dns"),
+                Some(duration.as_micros()),
+            );
             state.sequence = state.sequence.saturating_add(1);
         }
     }
@@ -2918,6 +3052,7 @@ mod auth_tests {
             }),
             http: None,
             decision_trace: None,
+            timeline: Vec::new(),
         }
     }
 }

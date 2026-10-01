@@ -1177,6 +1177,20 @@ pub struct ControlConnection {
     pub http: Option<ControlConnectionHttp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_trace: Option<ControlConnectionDecisionTrace>,
+    /// Bounded lifecycle observations, in monotonic elapsed-time order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline: Vec<ControlConnectionEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlConnectionEvent {
+    pub elapsed_us: u128,
+    pub category: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_us: Option<u128>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

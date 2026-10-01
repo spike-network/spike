@@ -36,6 +36,7 @@ use tokio::time::Instant;
 
 /// Resolve policy with full request context.
 pub(crate) struct ResolvedPolicy {
+    pub evaluation_duration: Option<Duration>,
     pub policy: String,
     pub always_capture: Option<String>,
     pub rule: String,
@@ -67,6 +68,7 @@ fn resolved_policy_from_detail(
         detail.resolved_addresses
     };
     ResolvedPolicy {
+        evaluation_duration: None,
         rule: match detail.rule_index {
             Some(index) => format!("{}#{index}", detail.rule_type),
             None => detail.rule_type,
@@ -102,6 +104,22 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
     process: Option<crate::runtime::ControlProcessMetadata>,
     client: Option<crate::runtime::ControlClientMetadata>,
 ) -> ResolvedPolicy {
+    let started = Instant::now();
+    let mut route =
+        resolve_policy_meta_inner(general, router, dns, geoip, meta, process, client).await;
+    route.evaluation_duration = Some(started.elapsed());
+    route
+}
+
+async fn resolve_policy_meta_inner(
+    general: &GeneralSettings,
+    router: &Router,
+    dns: &Arc<DnsResolver>,
+    geoip: &GeoDb,
+    meta: RequestMeta,
+    process: Option<crate::runtime::ControlProcessMetadata>,
+    client: Option<crate::runtime::ControlClientMetadata>,
+) -> ResolvedPolicy {
     if general.skip_proxy_enabled
         && general
             .skip_proxy
@@ -109,6 +127,7 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
             .any(|pattern| pattern.matches(&meta.host))
     {
         return ResolvedPolicy {
+            evaluation_duration: None,
             policy: "DIRECT".into(),
             always_capture: None,
             rule: "SKIP-PROXY".into(),
@@ -191,6 +210,9 @@ pub(crate) async fn record_data_plane_request(
     span.record("connection", connection);
     span.record("host", tracing::field::display(target_host));
     span.record("rule", tracing::field::display(route.rule.as_str()));
+    if let Some(duration) = route.evaluation_duration {
+        conn_log.record_rule_timing(connection, duration).await;
+    }
     conn_log
         .record_decision_trace(
             connection,

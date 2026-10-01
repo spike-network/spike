@@ -234,6 +234,17 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
     assert_eq!(connections["recent"][0]["ok"], true);
     assert_eq!(connections["recent"][0]["end_reason"], "idle_timeout");
     assert!(connections["recent"][0].get("error").is_none());
+    let timeline = connections["recent"][0]["timeline"].as_array().unwrap();
+    assert!(timeline.iter().any(|event| event["phase"] == "rule_dns"));
+    assert!(timeline.iter().any(|event| event["phase"] == "establish"));
+    assert_eq!(timeline.last().unwrap()["phase"], "active");
+    assert_eq!(
+        timeline.last().unwrap()["message"],
+        "Disconnect: idle_timeout"
+    );
+    assert!(timeline.windows(2).all(|pair| {
+        pair[0]["elapsed_us"].as_u64().unwrap() <= pair[1]["elapsed_us"].as_u64().unwrap()
+    }));
 
     let metrics = control_json(api_port, "/spike/metrics.json").await;
     assert_eq!(metrics["connections"]["live"], 0);

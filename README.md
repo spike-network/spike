@@ -233,6 +233,10 @@ Reload      -> build and validate a candidate -> atomic swap or retain old state
 
 Policy changes apply to new connections. Existing connections keep their established chain unless an explicit control action requests active-route retesting.
 
+Connection snapshots include a bounded `timeline` with measured phase durations
+and lifecycle events for diagnostics. See [connection timelines](docs/reference/control-api.md#connection-timelines)
+for timing boundaries and coverage.
+
 ## Security model
 
 - TLS certificate verification is enabled by default.

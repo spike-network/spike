@@ -72,6 +72,26 @@ find every listed ID locally, for example after the memory filter widened,
 should request the full list again. The embedded runtime accepts the same
 cursor as `{"command":"connections","recent_after":"<cursor>"}`.
 
+### Connection timelines
+
+Connection snapshots optionally include `timeline`, with at most 64 observations
+per connection. Each event carries monotonic `elapsed_us` since tracking began,
+`category`, `message`, and optional `phase` / `duration_us`. To display a wall-clock
+timestamp, add `elapsed_us` to `started_unix_ms * 1000`; the wall-clock anchor has
+millisecond precision. Older records may omit this field.
+
+Recorded observations include tracking start, rule and DNS decision summaries,
+selected policy, successful outbound setup, and completion or cancellation.
+The `rule_dns` phase measures rule evaluation including any DNS it requires;
+evaluation occurs before connection tracking begins. `establish` measures from
+outbound preparation to the established route, including policy selection,
+resolution, and protocol setup. It is not a raw socket TCP handshake measurement.
+`active` measures from established route to completion; live clients can derive
+it from the connection duration and the establishment event. Failed setup has
+no active phase. Each path reports only the phases it actually observes;
+individual DNS/socket attempts and backup races are not currently instrumented.
+The first and latest observations are retained when the bounded history fills.
+
 Connection `decision_trace.rule` remains a stable diagnostic identifier. The
 optional `decision_trace.rule_value` contains the operand of the rule matched
 when the connection opened (for example, `example.test` for `DOMAIN-SUFFIX`).

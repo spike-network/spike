@@ -38,6 +38,7 @@ pub(crate) async fn handle_connection(
 ) -> Result<()> {
     let route = match config.policy.as_deref() {
         Some(policy) => ResolvedPolicy {
+            evaluation_duration: None,
             policy: policy.to_string(),
             always_capture: None,
             rule: "PORT-FORWARD".into(),
