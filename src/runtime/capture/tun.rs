@@ -123,22 +123,61 @@ mod packet_tunnel_socket_tests {
             },
             0
         );
+        let mut capacity: libc::c_int = 0;
+        let mut capacity_len = std::mem::size_of_val(&capacity) as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    peer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    std::ptr::from_mut(&mut capacity).cast(),
+                    &mut capacity_len,
+                )
+            },
+            0
+        );
+        assert!(capacity >= bytes);
         let mut packet = vec![0_u8; 1500];
         packet[0] = 0x45;
         let mut sent = 0;
-        for _ in 0..2000 {
+        let mut saturated = false;
+        for sequence in 0..2000_u16 {
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
             match device.write_packet(TunPacketFraming::RawIp, &packet) {
                 Ok(()) => sent += 1,
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => break,
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                    saturated = true;
+                    break;
+                }
                 Err(error) => panic!("unexpected bridge write failure: {error}"),
             }
         }
-        assert!(sent > 1);
+        assert!(
+            saturated,
+            "the finite receive queue must apply backpressure"
+        );
+        // Allow space for kernel datagram metadata while requiring a substantial
+        // burst relative to the actual buffer, rather than just two packets.
+        assert!(sent * packet.len() >= usize::try_from(capacity).unwrap() / 4);
         let mut buffer = vec![0_u8; 1500];
-        for _ in 0..sent {
+        for sequence in 0..sent {
             assert_eq!(peer.read_frame(&mut buffer).unwrap(), 1500);
+            packet[2..4].copy_from_slice(&u16::try_from(sequence).unwrap().to_be_bytes());
             assert_eq!(buffer, packet);
         }
+        assert_eq!(
+            peer.read_frame(&mut buffer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        device
+            .write_packet(TunPacketFraming::RawIp, &packet)
+            .unwrap();
+        assert_eq!(peer.read_frame(&mut buffer).unwrap(), packet.len());
+        assert_eq!(buffer, packet);
+        peer.write_packet(TunPacketFraming::RawIp, &packet).unwrap();
+        assert_eq!(device.read_frame(&mut buffer).unwrap(), packet.len());
+        assert_eq!(buffer, packet);
         drop(peer);
         assert_eq!(
             device.read_frame(&mut buffer).unwrap_err().raw_os_error(),
