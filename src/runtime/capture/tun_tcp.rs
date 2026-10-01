@@ -1,6 +1,8 @@
 //! Dual-stack TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::runtime::capture::tun::TunPacketFraming;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::{TunDevice, TunDeviceConfig};
@@ -3488,6 +3490,13 @@ fn is_transient_tun_io_error(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn packet_bridge_backpressure(framing: TunPacketFraming, error: &io::Error) -> bool {
+    cfg!(target_os = "macos")
+        && framing == TunPacketFraming::RawIp
+        && error.raw_os_error() == Some(libc::ENOBUFS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
@@ -3523,6 +3532,8 @@ async fn run_tun_driver(
     let mut ipv6_fragments = Ipv6FragmentReassembler::default();
     let mut read_retry = TunIoRetry::default();
     let mut write_retry = TunIoRetry::default();
+    let mut bridge_dropped = 0_u64;
+    let mut last_drop_log = Instant::now();
     let driver_sleep = tokio::time::sleep(MAX_DRIVER_SLEEP);
     tokio::pin!(driver_sleep);
     tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
@@ -3625,6 +3636,20 @@ async fn run_tun_driver(
                         egress_scheduler.record_sent(class);
                         write_retry.reset();
                     }
+                    Ok(Err(error)) if packet_bridge_backpressure(framing, &error) => {
+                        let class = egress_class.expect("writable branch requires a packet class");
+                        written_buffer = match class {
+                            TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                            TunEgressClass::Udp => pending_udp_outbound.take(),
+                        };
+                        egress_scheduler.record_sent(class);
+                        write_retry.reset();
+                        bridge_dropped = bridge_dropped.saturating_add(1);
+                        if bridge_dropped == 1 || last_drop_log.elapsed() >= Duration::from_secs(1) {
+                            tracing::warn!(dropped = bridge_dropped, "packet bridge egress dropped under backpressure");
+                            last_drop_log = Instant::now();
+                        }
+                    }
                     Ok(Err(error)) => {
                         let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
                             return Err(error).with_context(|| format!("write {platform} TUN packet"));
@@ -3693,6 +3718,25 @@ async fn run_tun_driver(
 mod tests {
     use super::*;
     use smoltcp::wire::TcpControl;
+
+    #[test]
+    fn bridge_backpressure_drops_only_macos_raw_ip_enobufs() {
+        let pressure = io::Error::from_raw_os_error(libc::ENOBUFS);
+        assert_eq!(
+            packet_bridge_backpressure(TunPacketFraming::RawIp, &pressure),
+            cfg!(target_os = "macos")
+        );
+        assert!(!packet_bridge_backpressure(
+            TunPacketFraming::Utun,
+            &pressure
+        ));
+        for code in [libc::ECONNRESET, libc::EPIPE, libc::EBADF] {
+            assert!(!packet_bridge_backpressure(
+                TunPacketFraming::RawIp,
+                &io::Error::from_raw_os_error(code)
+            ));
+        }
+    }
 
     #[test]
     fn tun_io_retry_is_bounded_and_resets_after_success() {
