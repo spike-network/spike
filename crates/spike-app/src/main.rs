@@ -620,10 +620,11 @@ struct RunArgs {
     /// Create a TUN device (Linux or macOS)
     #[arg(long, env = "SPIKE_TUN")]
     tun: bool,
-    /// Receive raw IP packets from a macOS Packet Tunnel provider
+    /// Removed path bridge option; embedded hosts must attach a connected fd
     #[arg(
         long,
         value_name = "PATH",
+        value_parser = reject_packet_tunnel_socket,
         requires = "tun",
         conflicts_with = "tun_auto_route",
         env = "SPIKE_PACKET_TUNNEL_SOCKET",
@@ -1146,6 +1147,13 @@ impl From<TproxyModeArg> for TproxyMode {
             TproxyModeArg::Managed => Self::Managed,
         }
     }
+}
+
+fn reject_packet_tunnel_socket(_: &str) -> std::result::Result<PathBuf, String> {
+    Err(
+        "--packet-tunnel-socket has been removed; attach a connected packet descriptor instead"
+            .into(),
+    )
 }
 
 fn parse_u32_auto(value: &str) -> std::result::Result<u32, String> {

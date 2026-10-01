@@ -83,7 +83,7 @@ fn tun_route_options_require_explicit_auto_route_mode() {
 }
 
 #[test]
-fn packet_tunnel_socket_requires_tun_mode() {
+fn removed_packet_socket_is_rejected_by_argument_validation() {
     let root = TempRoot::new();
     let output = root
         .command()
@@ -96,11 +96,11 @@ fn packet_tunnel_socket_requires_tun_mode() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--packet-tunnel-socket"), "{stderr}");
-    assert!(stderr.contains("--tun"), "{stderr}");
+    assert!(stderr.contains("has been removed"), "{stderr}");
 }
 
 #[test]
-fn packet_tunnel_socket_conflicts_with_host_routes() {
+fn removed_packet_socket_is_rejected_even_with_tun_and_routes() {
     let root = TempRoot::new();
     let output = root
         .command()
@@ -118,7 +118,7 @@ fn packet_tunnel_socket_conflicts_with_host_routes() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--packet-tunnel-socket"), "{stderr}");
-    assert!(stderr.contains("--tun-auto-route"), "{stderr}");
+    assert!(stderr.contains("has been removed"), "{stderr}");
 }
 
 #[test]

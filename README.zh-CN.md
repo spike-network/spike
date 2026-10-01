@@ -104,6 +104,8 @@ DNS 解析、路由、Smart 反馈和 Quinn 专用适配器继续留在 core，�
 
 优先从显式代理模式开始。TUN auto-route 和 managed TPROXY 会修改内核网络状态，必须显式启用。Spike 不修改宿主 forwarding sysctl，并且只回滚当前实例拥有的资源。
 
+macOS 嵌入式 host 通过 `spike_runtime_attach_packet_tunnel` 挂载已连接的 Raw IP fd。旧的 `--packet-tunnel-socket` CLI 参数和非空 `packet_tunnel_socket` 嵌入式配置在校验阶段拒绝；独立 CLI 不负责激活 Network Extension。
+
 ## 运行前校验 Profile
 
 ```bash

@@ -150,6 +150,8 @@ selection, runtime scope, metric registries, and DNS request ownership. Run
 
 Start with explicit proxy mode. TUN auto-route and managed TPROXY modify kernel networking and must be deliberate opt-ins. Spike never changes host forwarding sysctls and only rolls back resources owned by the current instance.
 
+macOS embedded hosts attach connected raw-IP descriptors through `spike_runtime_attach_packet_tunnel`. The former `--packet-tunnel-socket` CLI option and non-null `packet_tunnel_socket` embedded configuration are rejected during validation; the standalone CLI does not activate Network Extensions.
+
 ## Validate a profile before running it
 
 ```bash

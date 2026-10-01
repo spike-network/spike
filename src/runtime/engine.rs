@@ -626,6 +626,10 @@ async fn run_with_shutdown_source(
         opts.packet_tunnel_socket.is_none() || opts.routes.is_none(),
         "packet tunnel socket cannot be combined with host-managed TUN routes"
     );
+    ensure!(
+        opts.packet_tunnel_socket.is_none(),
+        "packet_tunnel_socket has been removed; attach a connected packet descriptor instead"
+    );
     let transparent_capture = opts.tun.is_some() || opts.tproxy.is_some();
     ensure!(
         transparent_capture || !opts.gateway.is_configured(),
@@ -1530,7 +1534,7 @@ async fn run_dynamic_tun_manager(
             request = requests.recv() => match request {
                 Some(DynamicTunRequest::Attach { descriptor, plan, raw_ip, reply }) => {
                     let result = if tcp.is_some() {
-                        Err(anyhow::anyhow!("helper TUN is already attached"))
+                        Err(anyhow::anyhow!("managed TUN is already attached"))
                     } else {
                         start_dynamic_tun(
                             descriptor, plan, raw_ip, &plane, &state, &conn_log, &semaphore,

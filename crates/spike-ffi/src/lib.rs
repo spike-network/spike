@@ -61,6 +61,10 @@ fn loopback() -> String {
 
 impl EmbeddedConfig {
     fn into_options(self) -> Result<RunOptions> {
+        anyhow::ensure!(
+            self.packet_tunnel_socket.is_none(),
+            "packet_tunnel_socket has been removed; attach a connected packet descriptor instead"
+        );
         let dashboard_api = match (self.dashboard_api_port, self.dashboard_api_token) {
             (Some(port), Some(token)) if !token.is_empty() => Some((port, token)),
             (None, None) => None,
@@ -74,14 +78,13 @@ impl EmbeddedConfig {
             state_dir: self.state_dir,
             runtime_dir: self.runtime_dir,
         })?;
-        let packet_tunnel_enabled = self.packet_tunnel_socket.is_some();
         if self.helper_managed_tun && !self.tun {
             anyhow::bail!("helper-managed TUN requires tun capture");
         }
         if self.tun_auto_route && self.helper_managed_tun {
             anyhow::bail!("helper-managed TUN owns route changes outside the unprivileged runtime");
         }
-        if self.tun_auto_route && !self.tun && !packet_tunnel_enabled {
+        if self.tun_auto_route && !self.tun {
             anyhow::bail!("traditional TUN routes require tun capture");
         }
         Ok(RunOptions {
@@ -107,8 +110,8 @@ impl EmbeddedConfig {
             log_format: LogFormat::Text,
             directories,
             proxy_auth: None,
-            tun: (packet_tunnel_enabled || self.tun).then(TunDeviceConfig::default),
-            packet_tunnel_socket: self.packet_tunnel_socket,
+            tun: self.tun.then(TunDeviceConfig::default),
+            packet_tunnel_socket: None,
             routes: (!self.helper_managed_tun && self.tun_auto_route)
                 .then(LinuxRouteConfig::default),
             tproxy: None,
@@ -710,7 +713,7 @@ pub unsafe extern "C" fn spike_tun_prepare(config_json: *const c_char) -> *mut c
                 ),
             )
             .await
-            .context("prepare helper TUN timed out")?
+            .context("prepare managed TUN timed out")?
         })?;
         Ok(serde_json::to_value(plan)?)
     })())
@@ -793,16 +796,13 @@ unsafe fn attach_managed_tun(
     {
         response((|| {
             let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
-            anyhow::ensure!(
-                tun_descriptor >= 0,
-                "helper-managed TUN descriptor is invalid"
-            );
+            anyhow::ensure!(tun_descriptor >= 0, "managed TUN descriptor is invalid");
             let json = unsafe { parse_c_string(plan_json, "plan_json") }?;
             let plan: spike_core::runtime::EmbeddedTunPlan =
-                serde_json::from_str(json).context("parse helper TUN plan")?;
+                serde_json::from_str(json).context("parse managed TUN plan")?;
             let descriptor = unsafe { BorrowedFd::borrow_raw(tun_descriptor) }
                 .try_clone_to_owned()
-                .context("duplicate helper-managed TUN descriptor")?;
+                .context("duplicate managed TUN descriptor")?;
             runtime.executor.block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), async {
                     if raw_ip {
@@ -812,7 +812,7 @@ unsafe fn attach_managed_tun(
                     }
                 })
                 .await
-                .context("attaching helper TUN timed out")?
+                .context("attaching managed TUN timed out")?
             })?;
             Ok(json!({ "attached": true }))
         })())
@@ -820,7 +820,7 @@ unsafe fn attach_managed_tun(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (runtime, plan_json, tun_descriptor, raw_ip);
-        response(Err(anyhow!("hot helper TUN is supported only on macOS")))
+        response(Err(anyhow!("hot managed TUN is supported only on macOS")))
     }
 }
 
@@ -838,7 +838,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
             runtime.executor.block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), runtime.control.detach_helper_tun())
                     .await
-                    .context("detaching helper TUN timed out")?
+                    .context("detaching managed TUN timed out")?
             })?;
             Ok(json!({ "attached": false }))
         })())
@@ -846,7 +846,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = runtime;
-        response(Err(anyhow!("hot helper TUN is supported only on macOS")))
+        response(Err(anyhow!("hot managed TUN is supported only on macOS")))
     }
 }
 
@@ -999,6 +999,22 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn removed_packet_socket_is_rejected_before_profile_or_directory_access() {
+        let config: EmbeddedConfig = serde_json::from_value(json!({
+            "profile_path": "/missing/profile.conf", "packet_tunnel_socket": "/missing/bridge.sock"
+        }))
+        .unwrap();
+        assert!(
+            config
+                .into_options()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("packet_tunnel_socket has been removed")
+        );
+    }
 
     fn reserve_port() -> u16 {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
