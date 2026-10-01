@@ -2,6 +2,8 @@
 //!
 //! Resolver views follow physical network changes without replacing the TUN.
 //! Every unicast socket, including UDP-to-TCP fallback, has an explicit outlet.
+//! Helper DNS overrides can hide the physical upstream in later snapshots;
+//! retain the last usable view until a usable physical snapshot is available.
 
 use super::endpoint_cache::EndpointCache;
 use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream, search_names};
@@ -44,6 +46,19 @@ impl CaptureDnsContext {
         let mut path = next.path();
         // An active VPN owns the unscoped resolver; use the physical service's view.
         path.scoped = true;
+        // Helper may have replaced this service's DNS with our filtered stub.
+        // Validate the view we will publish, rather than an unrelated global resolver.
+        if !path
+            .system
+            .scoped_resolver(".", path.physical.name())
+            .is_ok_and(|resolver| !resolver.multicast && !resolver.endpoints.is_empty())
+        {
+            warn!(
+                interface = %path.physical.name(),
+                "macOS TUN DNS snapshot has no usable physical upstream; retaining previous snapshot"
+            );
+            return false;
+        }
         if self.path() == path {
             return false;
         }
@@ -717,6 +732,40 @@ mod tests {
             resolver.endpoints[0].address.ip().to_string(),
             "203.0.113.53"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_stub_snapshot_preserves_the_previous_physical_dns_view() {
+        let original = "resolver #1\n nameserver[0] : 192.0.2.53\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.0.2.53\n if_index : 1 (en0)\n";
+        let context = CaptureDnsContext::from_test_snapshot(original);
+        let shared = context.clone();
+        // Exercise both the startup snapshot and a previously refreshed view.
+        for refreshed in [false, true] {
+            if refreshed {
+                assert!(context.rebind(CaptureDnsContext::from_test_snapshot(original)));
+            }
+            let previous = context.path();
+            let next = CaptureDnsContext::from_test_snapshot(
+                "resolver #1\n nameserver[0] : 203.0.113.53\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 198.18.0.2\n if_index : 1 (en0)\n",
+            );
+            // An unrelated unscoped upstream must not make the physical stub usable.
+            assert!(next.has_system_upstream());
+            assert!(!context.rebind(next));
+            assert_eq!(context.path(), previous);
+            assert!(shared.has_system_upstream());
+            assert_eq!(shared.direct_binding(None).unwrap().name(), "en0");
+            assert_eq!(
+                shared
+                    .selected_resolver("query.example.test")
+                    .unwrap()
+                    .endpoints[0]
+                    .address
+                    .ip()
+                    .to_string(),
+                "192.0.2.53"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
