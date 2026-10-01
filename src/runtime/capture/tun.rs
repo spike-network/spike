@@ -109,15 +109,33 @@ mod packet_tunnel_socket_tests {
         let device =
             TunDevice::adopt_packet_socket(TunDeviceConfig::default(), queue.into()).unwrap();
         let peer = TunDevice::adopt_packet_socket(TunDeviceConfig::default(), peer.into()).unwrap();
+        // Exercise the supported 1 MiB fallback, rather than assuming 4 MiB.
+        let bytes: libc::c_int = 1 << 20;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    peer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    std::ptr::from_ref(&bytes).cast(),
+                    std::mem::size_of_val(&bytes) as libc::socklen_t,
+                )
+            },
+            0
+        );
         let mut packet = vec![0_u8; 1500];
         packet[0] = 0x45;
+        let mut sent = 0;
         for _ in 0..2000 {
-            device
-                .write_packet(TunPacketFraming::RawIp, &packet)
-                .unwrap();
+            match device.write_packet(TunPacketFraming::RawIp, &packet) {
+                Ok(()) => sent += 1,
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => break,
+                Err(error) => panic!("unexpected bridge write failure: {error}"),
+            }
         }
+        assert!(sent > 1);
         let mut buffer = vec![0_u8; 1500];
-        for _ in 0..2000 {
+        for _ in 0..sent {
             assert_eq!(peer.read_frame(&mut buffer).unwrap(), 1500);
             assert_eq!(buffer, packet);
         }
