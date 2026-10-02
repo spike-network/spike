@@ -190,7 +190,8 @@ pub use limits::{
 pub use listen::ListenPlan;
 pub use outbound::wireguard::editor::{
     WireGuardPeerEditorDefinition, parse_wireguard_editor_peers, serialize_wireguard_editor_peers,
-    update_wireguard_editor_source, validate_wireguard_editor_source,
+    update_wireguard_editor_fragment, update_wireguard_editor_source,
+    validate_wireguard_editor_file, validate_wireguard_editor_source,
 };
 pub use policy::import_keystore_file;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};

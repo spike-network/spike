@@ -110,6 +110,10 @@ pub fn serialize_wireguard_editor_peers(peers: &[WireGuardPeerEditorDefinition])
 }
 
 pub fn validate_wireguard_editor_source(source: &str, name: &str) -> Result<()> {
+    validate_wireguard_editor_source_impl(source, name, true)
+}
+
+fn validate_wireguard_editor_source_impl(source: &str, name: &str, complete: bool) -> Result<()> {
     // Also reject ambiguous headers and unresolved includes before the runtime
     // parser selects its first matching section.
     profile::wireguard_profile_entries(source, name).map_err(|error| anyhow!(error))?;
@@ -154,7 +158,18 @@ pub fn validate_wireguard_editor_source(source: &str, name: &str) -> Result<()> 
             key.to_ascii_lowercase()
         );
     }
-    config_from_profile(&parsed, name).map_err(|_| anyhow!(
+    if complete {
+        config_from_profile(&parsed, name).map_err(|_| anyhow!(
+        "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
+        ))?;
+    }
+    Ok(())
+}
+
+pub fn validate_wireguard_editor_file(path: &std::path::Path, name: &str) -> Result<()> {
+    let profile = profile::parse_file(path, &ParseOptions::default())
+        .map_err(|_| anyhow!("Invalid WireGuard profile sources"))?;
+    config_from_profile(&profile, name).map_err(|_| anyhow!(
         "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
     ))?;
     Ok(())
@@ -165,6 +180,25 @@ pub fn update_wireguard_editor_source(
     name: &str,
     changes: &[ProfileValueChange],
     declarations: &[ProfileEntryValueChange],
+) -> Result<String> {
+    update_wireguard_editor_source_impl(source, name, changes, declarations, true)
+}
+
+pub fn update_wireguard_editor_fragment(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+    declarations: &[ProfileEntryValueChange],
+) -> Result<String> {
+    update_wireguard_editor_source_impl(source, name, changes, declarations, false)
+}
+
+fn update_wireguard_editor_source_impl(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+    declarations: &[ProfileEntryValueChange],
+    complete: bool,
 ) -> Result<String> {
     let before =
         profile::wireguard_profile_entries(source, name).map_err(|error| anyhow!(error))?;
@@ -183,13 +217,84 @@ pub fn update_wireguard_editor_source(
         .map_err(|error| anyhow!(error))?;
     let updated = profile::update_wireguard_profile_values(&updated, name, changes)
         .map_err(|error| anyhow!(error))?;
-    validate_wireguard_editor_source(&updated, name)?;
+    validate_wireguard_editor_source_impl(&updated, name, complete)?;
     Ok(updated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_edits_validate_fields_and_complete_files_validate_merged_sources() {
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+                "spike-wireguard-fragment-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let root = directory.0.join("Example.conf");
+        let child = directory.0.join("Tunnel.dconf");
+        let key = "01".repeat(32);
+        std::fs::write(&root, format!("[WireGuard test]\nprivate-key = {key}\nself-ip = 192.0.2.2\n#!include Tunnel.dconf\n[Rule]\nFINAL,DIRECT\n")).unwrap();
+        let original = format!(
+            "[WireGuard other]\nmtu = 1200\n[WireGuard test]\nmtu = 1280 # keep\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n"
+        );
+        std::fs::write(&child, &original).unwrap();
+        validate_wireguard_editor_file(&root, "test").unwrap();
+        let changes = [ProfileValueChange {
+            key: "mtu".into(),
+            expected_value: "1280".into(),
+            value: Some("1300".into()),
+        }];
+        assert!(update_wireguard_editor_source(&original, "test", &changes, &[]).is_err());
+        let updated = update_wireguard_editor_fragment(&original, "test", &changes, &[]).unwrap();
+        assert_eq!(updated, original.replace("mtu = 1280", "mtu = 1300"));
+        std::fs::write(&child, &updated).unwrap();
+        validate_wireguard_editor_file(&root, "test").unwrap();
+        assert!(
+            update_wireguard_editor_fragment(
+                &updated,
+                "test",
+                &[ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1300".into(),
+                    value: Some("1".into())
+                }],
+                &[]
+            )
+            .is_err()
+        );
+        let entries = profile::wireguard_profile_entries(&updated, "test").unwrap();
+        let peer = entries.iter().find(|entry| entry.key == "peer").unwrap();
+        let without_peer = update_wireguard_editor_fragment(
+            &updated,
+            "test",
+            &[ProfileValueChange {
+                key: "peer".into(),
+                expected_value: peer.value.clone(),
+                value: None,
+            }],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(&child, without_peer).unwrap();
+        let error = validate_wireguard_editor_file(&root, "test")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(&key));
+        assert!(!error.contains("wg.example.test"));
+        assert!(!error.contains(directory.0.to_str().unwrap()));
+    }
 
     fn source() -> String {
         let key = "01".repeat(32);

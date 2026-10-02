@@ -116,7 +116,11 @@ char *spike_tun_prepare(const char *config_json);
  * serialize_wireguard_peers {peers} updates effective fields in those parameters
  * and returns {value} after runtime parser and
  * semantic round-trip validation. update_wireguard_source {source,name,changes,
- * declarations} returns {source}; changes use {key,expected_value,value}, and
+ * declarations,fragment?:false} returns {source}; fragment mode validates local
+ * fields while permitting required fields in other physical sources.
+ * validate_wireguard_file {path,name} validates the expanded named configuration
+ * before publishing a fragment edit, without sockets or network access.
+ * Changes use {key,expected_value,value}, and
  * declarations use {line,expected_raw_line,value}. Repeated or conditional keys
  * require declaration edits. Saving validates keys, peers, local addresses and
  * tunnel DNS routes without sockets or network access. Complete-file validation

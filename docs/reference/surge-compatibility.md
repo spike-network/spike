@@ -166,6 +166,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 本地编辑器 FFI 的 `file_section_sources` 提供 section 的物理来源目录、相对展示路径、逐来源只读状态和完整文件快照。按本地 include 顺序遍历，去重物理文件，但通过符号链接引用时仍沿用逻辑父目录解析相对 include；限制在 profile 目录内，检查循环、深度、128 个文件和 32 MiB 总量，读取结束后核对路径绑定及内容。远程 include 仅报告存在，不下载；缺少匹配 section 或本地文件时明确失败。托管元数据保护自身与通过它引用的子来源，不将独立的兄弟来源变为只读。Mac 脚本编辑器保留合并只读预览，并可切换到具体物理文件使用原始行号编辑、查看源码及另存本地脚本；保存须重新验证来源成员关系，以所有来源快照保护事务并完整校验、重载，失败回滚。来源目录本身不写文件、不求值条件，不公开到 Control API，快照不得记录日志。
 
+WireGuard 的本地多来源表单可按命名 section 切换物理文件。`update_wireguard_source` 的可选 `fragment` 模式仍校验本文件声明的字段及 peer，但允许必需字段在其他来源；保存事务必须调用 `validate_wireguard_file` 展开配置后复用 runtime 校验完整命名配置，失败回滚。默认完整源码编辑继续要求本文件包含完整配置。这两个接口不启动隧道、不访问网络、不求值条件，错误不返回字段值或文件路径。
+
 `file_mitm_ca_material` 是本地编辑器专用的 FFI 读取接口，展开本地 include 后复用 runtime 的 CA 解析，支持内联证书及 Keystore 引用，引用错误不会回退到内联材料。无证书声明时返回空材料；不下载远程来源、不叠加模块、不求值条件。结果包含私钥归档和密码，禁止记录日志或公开到控制 API。macOS 客户端可用其检查证书、导出公钥证书及按用户操作安装信任，不改写 Keystore 引用。
 
 重写与映射的本地编辑接口覆盖 URL Rewrite、Header Rewrite、Body Rewrite、Map Local 和 Port Forwarding。`rewrite_entries` 保留物理行、条件声明和段落边界，并报告各条规则的引擎语法错误；`edit_rewrite_entry` 提供新增、更新、复制、删除和段内排序，使用原始行前置条件，更新保留声明旁的注释和条件。复制可在保存前修改规则正文并保留原注释及条件。`validate_rewrite_body` 复用数据面解析器，只检查单条语法，不读取本地映射文件、不下载 URL、不执行 jq，也不校验跨配置的策略引用。保存仍必须校验完整展开配置，包括端口转发策略和监听冲突，并走重载事务。`rewrite_source_configuration` 共用 General 默认值与优先级，不叠加模块或求值条件。`file_section_source` 支持这五类规则的本地合成只读视图，保留重复段边界；这些接口不改变引擎的兼容能力。

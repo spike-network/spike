@@ -33,6 +33,12 @@ enum Request {
         name: String,
         changes: Vec<spike_core::profile::ProfileValueChange>,
         declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+        #[serde(default)]
+        fragment: bool,
+    },
+    ValidateWireguardFile {
+        path: String,
+        name: String,
     },
     ImportKeystoreFile {
         path: String,
@@ -396,6 +402,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
         | Request::UpdateWireguardSource { .. }
+        | Request::ValidateWireguardFile { .. }
         | Request::ValidateScriptSourceSyntax { .. }
         | Request::KeystoreEntries { .. }
         | Request::EditKeystoreEntry { .. }
@@ -636,9 +643,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
             name,
             changes,
             declarations,
+            fragment,
         } => Ok(json!({
-            "source": spike_core::runtime::update_wireguard_editor_source(&source, &name, &changes, &declarations)?
+            "source": if fragment {
+                spike_core::runtime::update_wireguard_editor_fragment(&source, &name, &changes, &declarations)?
+            } else {
+                spike_core::runtime::update_wireguard_editor_source(&source, &name, &changes, &declarations)?
+            }
         })),
+        Request::ValidateWireguardFile { path, name } => {
+            spike_core::runtime::validate_wireguard_editor_file(
+                std::path::Path::new(&path),
+                &name,
+            )?;
+            Ok(json!({"valid": true}))
+        }
         Request::MitmSchema {} => Ok(json!({ "fields": spike_core::profile::MITM_EDITOR_KEYS })),
         Request::MitmEntries { source } => {
             let entries = spike_core::profile::mitm_profile_entries(&source)
@@ -2378,6 +2397,20 @@ mod tests {
         let _cleanup = Cleanup(directory.clone());
         let root = directory.join("profile.conf");
         let detached = directory.join("wireguard.conf");
+        let fragment = "[WireGuard second]\nmtu = 1280\n";
+        let update = json!({"command":"update_wireguard_source","source":fragment,"name":"second","changes":[{"key":"mtu","expected_value":"1280","value":"1300"}],"declarations":[],"fragment":true});
+        let result = request(&update.to_string()).unwrap();
+        assert_eq!(result["source"], fragment.replace("1280", "1300"));
+        let mut complete = update;
+        complete["fragment"] = json!(false);
+        assert!(request(&complete.to_string()).is_err());
+        let key = "01".repeat(32);
+        std::fs::write(&root, format!("[WireGuard second]\nprivate-key = {key}\nself-ip = 192.0.2.2\n#!include wireguard.conf\n")).unwrap();
+        std::fs::write(&detached, format!("[WireGuard second]\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n")).unwrap();
+        let validate = json!({"command":"validate_wireguard_file","path":root,"name":"second"});
+        assert_eq!(request(&validate.to_string()).unwrap()["valid"], true);
+        std::fs::write(&detached, fragment).unwrap();
+        assert!(request(&validate.to_string()).is_err());
         std::fs::write(&root, "[WireGuard first]\nmtu = 1200\n[WireGuard second]\n#!include wireguard.conf\n[Rule]\nFINAL,DIRECT\n").unwrap();
         std::fs::write(&detached, "[WireGuard second]\nmtu = 1280 #!MACOS-ONLY\n").unwrap();
         let result = request(&json!({"command":"file_section_source","path":root,"section":"WireGuard","arg":"second"}).to_string()).unwrap();
