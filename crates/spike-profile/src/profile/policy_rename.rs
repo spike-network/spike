@@ -3,13 +3,24 @@
 use super::{Entry, ParseOptions, Profile, parse_str};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PolicyRenameResult {
     pub source: String,
     /// Other documents and scripts can contain references not inspected here.
     pub external_references: bool,
     pub declarations_changed: usize,
     pub references_changed: usize,
+}
+
+impl std::fmt::Debug for PolicyRenameResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyRenameResult")
+            .field("source_bytes", &self.source.len())
+            .field("external_references", &self.external_references)
+            .field("declarations_changed", &self.declarations_changed)
+            .field("references_changed", &self.references_changed)
+            .finish()
+    }
 }
 
 /// Rename all local conditional declarations of a policy and static references
@@ -241,6 +252,16 @@ fn line_matches(
                 && body == value
                 && actual_requirement.as_deref() == requirement
         }
+        Entry::KeyValue {
+            key,
+            value: actual_value,
+            requirement: actual_requirement,
+            ..
+        } => {
+            Some(key.as_str()) == name
+                && actual_value == value
+                && actual_requirement.as_deref() == requirement
+        }
         Entry::List {
             value: actual_value,
             requirement: actual_requirement,
@@ -252,7 +273,7 @@ fn line_matches(
     }
 }
 
-fn renamed_line(
+pub(super) fn renamed_line(
     section: &str,
     raw: &str,
     old: &str,
@@ -265,7 +286,7 @@ fn renamed_line(
         .ok_or("policy cannot be renamed without changing its annotations".into())
 }
 
-fn replace_line_value(
+pub(super) fn replace_line_value(
     section: &str,
     raw: &str,
     old: &str,

@@ -8,11 +8,27 @@ use std::path::{Path, PathBuf};
 const MAX_RENAME_FILES: usize = 128;
 const MAX_RENAME_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PolicyFileEdit {
     pub path: PathBuf,
     pub original: String,
     pub source: String,
+}
+
+impl std::fmt::Debug for PolicyFileEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyFileEdit")
+            .field("path", &self.path)
+            .field("original_bytes", &self.original.len())
+            .field("source_bytes", &self.source.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RenameKind {
+    Policy,
+    Keystore,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +46,41 @@ pub fn plan_file_policy_rename(
     line: usize,
     expected_raw_line: &str,
     name: &str,
+) -> Result<PolicyFileRenamePlan, String> {
+    plan_file_rename(
+        profile_path,
+        selected_path,
+        line,
+        expected_raw_line,
+        name,
+        RenameKind::Policy,
+    )
+}
+
+pub fn plan_file_keystore_rename(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+) -> Result<PolicyFileRenamePlan, String> {
+    plan_file_rename(
+        profile_path,
+        selected_path,
+        line,
+        expected_raw_line,
+        name,
+        RenameKind::Keystore,
+    )
+}
+
+fn plan_file_rename(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+    kind: RenameKind,
 ) -> Result<PolicyFileRenamePlan, String> {
     let options = ParseOptions::default();
     let discovery = parse_file(profile_path, &options).map_err(|error| error.to_string())?;
@@ -74,13 +125,13 @@ pub fn plan_file_policy_rename(
         .map_err(|error| error.to_string())?;
     let selected_source = snapshots
         .get(&selected_path)
-        .ok_or("selected policy is not part of this profile")?;
+        .ok_or("selected declaration is not part of this profile")?;
     if selected_source
         .split_inclusive('\n')
         .nth(line.saturating_sub(1))
         != Some(expected_raw_line)
     {
-        return Err("policy declaration changed outside the editor; reopen the editor".into());
+        return Err("declaration changed outside the editor; reopen the editor".into());
     }
     let mut origins = BTreeMap::new();
     for section in &original.sections {
@@ -104,7 +155,10 @@ pub fn plan_file_policy_rename(
                 .insert(entry.line());
             if path == &selected_path
                 && entry.line() == line
-                && matches!(section.name.as_str(), "Proxy" | "Proxy Group")
+                && match kind {
+                    RenameKind::Policy => matches!(section.name.as_str(), "Proxy" | "Proxy Group"),
+                    RenameKind::Keystore => section.name == "Keystore",
+                }
                 && let Entry::Named { name, .. } = entry
             {
                 selected = Some((section.name.as_str(), name.as_str()));
@@ -112,8 +166,13 @@ pub fn plan_file_policy_rename(
         }
     }
     let (selected_section, old) =
-        selected.ok_or("policy declaration moved or was removed; reopen the editor")?;
-    super::editor::validate_policy_name(&original, name, Some(old))?;
+        selected.ok_or("declaration moved or was removed; reopen the editor")?;
+    match kind {
+        RenameKind::Policy => super::editor::validate_policy_name(&original, name, Some(old))?,
+        RenameKind::Keystore => {
+            super::keystore_editor::validate_keystore_name(&original, name, old)?
+        }
+    }
     let local_options = ParseOptions {
         expand_includes: false,
         ..Default::default()
@@ -129,14 +188,19 @@ pub fn plan_file_policy_rename(
         let document = parse_str(&source, &local_options).map_err(|error| error.to_string())?;
         let empty = BTreeSet::new();
         let lines = used_lines.get(&path).unwrap_or(&empty);
-        let result = super::policy_rename::rename_policy_source(
-            &source,
-            &document,
-            selected_section,
-            old,
-            name,
-            Some(lines),
-        )?;
+        let result = match kind {
+            RenameKind::Policy => super::policy_rename::rename_policy_source(
+                &source,
+                &document,
+                selected_section,
+                old,
+                name,
+                Some(lines),
+            )?,
+            RenameKind::Keystore => super::keystore_rename::rename_keystore_source(
+                &source, &document, old, name, lines,
+            )?,
+        };
         if result.source != source {
             if document
                 .meta
@@ -182,6 +246,15 @@ pub fn plan_file_policy_rename(
         }
     }
     super::editor::validate_local_edit(&original, &candidate)?;
+    if matches!(kind, RenameKind::Keystore) {
+        let previous = super::keystore_reference_errors(&original);
+        if super::keystore_reference_errors(&candidate)
+            .iter()
+            .any(|error| !previous.contains(error))
+        {
+            return Err("Keystore rename would introduce invalid references".into());
+        }
+    }
     if super::parse_port_forwarding(&original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
     }
@@ -230,6 +303,106 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn keystore_rename_updates_only_used_static_references_without_writes() {
+        let fixture = Fixture::new();
+        let root_source = "[Keystore]\r\n#!include Keys.dconf\r\n[Proxy]\r\nTls = https, tls.example.test, 443, client-cert=Key, password=Key # Key note\r\nShell = ssh, ssh.example.test, 22, private-key=Key\r\nTunnel = wireguard, section-name=Key, private-key=Key\r\n[MITM]\r\nca-keystore-name = Key # keep Key\r\n";
+        let root = fixture.write("Example.conf", root_source);
+        let key_source = "[Keystore]\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass # keep\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass\r\n[Proxy]\r\nUnused = https, unused.example.test, 443, client-cert=Key\r\n";
+        let key = fixture.write("Keys.dconf", key_source);
+        let plan = plan_file_keystore_rename(
+            &root,
+            &key,
+            2,
+            "Key = type=p12, base64=bW9jaw==, password=mock-pass # keep\r\n",
+            "New Key",
+        )
+        .unwrap();
+        assert_eq!(plan.declarations_changed, 2);
+        assert_eq!(plan.references_changed, 3);
+        for document in &plan.documents {
+            assert_eq!(
+                std::fs::read_to_string(&document.path).unwrap(),
+                document.original
+            );
+            assert!(!format!("{document:?}").contains("mock-pass"));
+            if document.path == key.canonicalize().unwrap() {
+                assert!(document.source.contains(
+                    "New Key = type=p12, base64=bW9jaw==, password=mock-pass # keep\r\n"
+                ));
+                assert!(
+                    document
+                        .source
+                        .contains("Unused = https, unused.example.test, 443, client-cert=Key")
+                );
+            } else {
+                let parsed = parse_str(
+                    &document.source,
+                    &ParseOptions {
+                        expand_includes: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let proxies = &parsed.sections_named("Proxy").next().unwrap().entries;
+                for (index, parameter) in [(0, "client-cert"), (1, "private-key")] {
+                    let Entry::Named { body, .. } = &proxies[index] else {
+                        panic!("expected proxy")
+                    };
+                    assert_eq!(
+                        super::super::parse_proxy_body(body).unwrap().params[parameter],
+                        "New Key"
+                    );
+                }
+                assert!(document.source.contains("password=Key # Key note\r\n"));
+                assert!(
+                    document
+                        .source
+                        .contains("Tunnel = wireguard, section-name=Key, private-key=Key\r\n")
+                );
+                assert!(
+                    document
+                        .source
+                        .contains("ca-keystore-name = New Key # keep Key\r\n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keystore_rename_guards_collisions_preconditions_conditions_and_noops() {
+        let fixture = Fixture::new();
+        let source = "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass //!REQUIREMENT mock-condition\nOther = type=p12, base64=bW9jaw==, password=mock-pass\n[Proxy]\nTls = https, tls.example.test, 443, client-cert=KEY, CLIENT-CERT=Key\n[Module]\nhttps://module.example.test/mock\n";
+        let root = fixture.write("Example.conf", source);
+        let raw = source.split_inclusive('\n').nth(1).unwrap();
+        assert!(plan_file_keystore_rename(&root, &root, 2, raw, "OTHER").is_err());
+        assert!(plan_file_keystore_rename(&root, &root, 2, "changed\n", "New").is_err());
+        assert!(plan_file_keystore_rename(&root, &root, 2, raw, "New\nInjected").is_err());
+        let noop = plan_file_keystore_rename(&root, &root, 2, raw, "Key").unwrap();
+        assert_eq!(noop.documents[0].source, source);
+        assert_eq!(noop.declarations_changed, 0);
+        let plan = plan_file_keystore_rename(&root, &root, 2, raw, "key").unwrap();
+        assert!(plan.external_references);
+        assert_eq!(plan.references_changed, 1);
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("//!REQUIREMENT mock-condition")
+        );
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("client-cert=key, CLIENT-CERT=key")
+        );
+        let managed = "#!MANAGED-CONFIG https://config.example.test/profile\n[Keystore]\nKey = base64=bW9jaw==\n";
+        fixture.write("Example.conf", managed);
+        assert!(
+            plan_file_keystore_rename(&root, &root, 3, "Key = base64=bW9jaw==\n", "New")
+                .unwrap_err()
+                .contains("read-only")
+        );
     }
 
     #[test]

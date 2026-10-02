@@ -62,6 +62,9 @@ char *spike_tun_prepare(const char *config_json);
  * returns {documents, external_references, declarations_changed, references_changed}.
  * Each document contains {path, original, source}; unchanged documents are included
  * for conflict detection. This command validates a plan and does not write files.
+ * plan_file_keystore_rename accepts the same fields and returns the same plan shape,
+ * updating used local Keystore declarations and TLS/SSH/MITM references. Documents
+ * contain private material and must not be logged or exposed through Control API.
  * validate_section_edit {original, source, section, arg?} preserves unrelated sections
  * and file metadata while applying offline source validation. For Rule edits,
  * validates syntax without resolving policy references; callers must also use

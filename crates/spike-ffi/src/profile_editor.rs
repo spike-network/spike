@@ -279,6 +279,13 @@ enum Request {
         expected_raw_line: String,
         name: String,
     },
+    PlanFileKeystoreRename {
+        path: std::path::PathBuf,
+        source_path: std::path::PathBuf,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+    },
     ValidateSectionEdit {
         original: String,
         source: String,
@@ -1073,6 +1080,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(serde_json::to_value(result)?)
         }
+        Request::PlanFileKeystoreRename {
+            path,
+            source_path,
+            line,
+            expected_raw_line,
+            name,
+        } => {
+            let result = spike_core::profile::plan_file_keystore_rename(
+                &path,
+                &source_path,
+                line,
+                &expected_raw_line,
+                &name,
+            )
+            .map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(result)?)
+        }
         Request::PlanProfileImport { path } => Ok(serde_json::to_value(
             spike_core::runtime::profile_import::plan_profile_import(&path)?,
         )?),
@@ -1818,6 +1842,27 @@ mod tests {
         assert_eq!(rename["declarations_changed"], 1);
         assert_eq!(rename["references_changed"], 1);
         assert_eq!(rename["external_references"], false);
+        let keys = directory.join("Keys.dconf");
+        let key_raw = "Mock = type=p12,base64=bW9jaw==,password=mock-secret\n";
+        std::fs::write(&keys, format!("[Keystore]\n{key_raw}")).unwrap();
+        let keystore_profile = directory.join("Keystore.conf");
+        std::fs::write(
+            &keystore_profile,
+            "[Keystore]\n#!include Keys.dconf\n[MITM]\nca-keystore-name = Mock\n",
+        )
+        .unwrap();
+        let key_plan = request(
+            &json!({"command":"plan_file_keystore_rename", "path":keystore_profile,
+            "source_path":keys, "line":2, "expected_raw_line":key_raw, "name":"Renamed"})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(key_plan["declarations_changed"], 1);
+        assert_eq!(key_plan["references_changed"], 1);
+        assert_eq!(
+            std::fs::read_to_string(keys).unwrap(),
+            format!("[Keystore]\n{key_raw}")
+        );
         std::fs::write(&nodes, "[Proxy]\nOther = direct\n").unwrap();
         assert!(
             !request(&input).unwrap()["errors"]

@@ -11,6 +11,7 @@ mod group_editor;
 mod group_schema;
 mod host_editor;
 mod keystore_editor;
+mod keystore_rename;
 mod managed;
 mod mitm;
 mod mitm_editor;
@@ -98,7 +99,9 @@ pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_
 pub use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
 };
-pub use policy_file_rename::{PolicyFileEdit, PolicyFileRenamePlan, plan_file_policy_rename};
+pub use policy_file_rename::{
+    PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_rename,
+};
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,

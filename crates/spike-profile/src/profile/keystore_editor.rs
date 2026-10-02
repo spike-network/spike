@@ -244,6 +244,28 @@ fn declaration(name: &str, definition: &KeystoreDefinition) -> Result<String, St
     Ok(result)
 }
 
+pub(super) fn validate_keystore_name(
+    profile: &Profile,
+    name: &str,
+    except: &str,
+) -> Result<(), String> {
+    let definition = KeystoreDefinition {
+        parameters: vec![("base64".into(), "bW9jaw==".into())],
+    };
+    declaration(name, &definition)?;
+    if profile
+        .sections_named("Keystore")
+        .flat_map(|section| &section.entries)
+        .any(|entry| {
+            matches!(entry, Entry::Named { name: existing, .. }
+            if existing.eq_ignore_ascii_case(name) && !existing.eq_ignore_ascii_case(except))
+        })
+    {
+        return Err("Keystore name already exists".into());
+    }
+    Ok(())
+}
+
 pub fn edit_keystore_profile_entry(
     source: &str,
     mutation: &KeystoreProfileMutation,
