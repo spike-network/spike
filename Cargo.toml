@@ -26,6 +26,8 @@ members = [
   "crates/spike-app",
   "crates/spike-ffi",
 ]
+# spike-ffi is omitted: nothing in the CLI depends on it, and its staticlib
+# target relinks every upstream rlib. Build it explicitly with `-p spike-ffi`.
 default-members = [
   ".",
   "crates/spike-profile",
@@ -40,7 +42,6 @@ default-members = [
   "crates/spike-anytls",
   "crates/spike-quic",
   "crates/spike-app",
-  "crates/spike-ffi",
 ]
 resolver = "3"
 
