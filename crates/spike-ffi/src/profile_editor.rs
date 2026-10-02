@@ -306,6 +306,15 @@ enum Request {
         arg: Option<String>,
         expected_binding: Option<String>,
     },
+    CachedSourceDocument {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: String,
+        arg: Option<String>,
+        source_id: String,
+        expected_binding: String,
+    },
     PlanProfileImport {
         path: std::path::PathBuf,
     },
@@ -428,6 +437,24 @@ enum Request {
         line: usize,
         expected_raw_line: String,
     },
+}
+
+fn cached_editor_request<F: std::future::Future<Output = Result<Value>>>(
+    make_work: impl FnOnce() -> F + Send + 'static,
+) -> Result<Value> {
+    // Static editor reads can be called from an existing Tokio executor.
+    std::thread::spawn(move || -> Result<Value> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), make_work())
+                    .await
+                    .context("Cached configuration preview timed out")?
+            })
+    })
+    .join()
+    .map_err(|_| anyhow!("Cached configuration preview failed"))?
 }
 
 pub(super) fn request(source: &str) -> Result<Value> {
@@ -1262,32 +1289,37 @@ pub(super) fn request(source: &str) -> Result<Value> {
             section,
             arg,
             expected_binding,
-        } => {
-            // The static FFI may be called from an existing Tokio executor.
-            // Own a small executor on a separate thread, without a data plane.
-            std::thread::spawn(move || -> Result<Value> {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(async {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(15),
-                            spike_core::runtime::profile_section_preview::read_cached_section_view(
-                                &path,
-                                &cache_dir,
-                                installed_dir.as_deref(),
-                                &section,
-                                arg.as_deref(),
-                                expected_binding.as_deref(),
-                            ),
-                        )
-                        .await
-                        .context("Cached configuration preview timed out")?
-                    })
-            })
-            .join()
-            .map_err(|_| anyhow!("Cached configuration preview failed"))?
-        }
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::read_cached_section_view(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &section,
+                arg.as_deref(),
+                expected_binding.as_deref(),
+            )
+            .await
+        }),
+        Request::CachedSourceDocument {
+            path,
+            cache_dir,
+            installed_dir,
+            section,
+            arg,
+            source_id,
+            expected_binding,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::read_cached_source_document(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &section,
+                arg.as_deref(),
+                &source_id,
+                &expected_binding,
+            )
+            .await
+        }),
         Request::FileSectionSource { path, section, arg } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let source = spike_core::profile::profile_section_view_source(

@@ -985,6 +985,7 @@ mod tests {
                     false,
                     None,
                     &crate::runtime::stats::RuntimeMetrics::new(),
+                    false,
                 )
                 .await
                 .unwrap();

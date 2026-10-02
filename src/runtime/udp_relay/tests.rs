@@ -2534,6 +2534,7 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
         false,
         None,
         &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
     )
     .await
     .unwrap();

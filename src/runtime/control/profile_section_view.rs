@@ -1,5 +1,6 @@
 use super::ControlPlane;
 use crate::profile::{Profile, profile_section_view_source};
+use crate::runtime::provider::remote_include::RemoteProfileDocuments;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -7,6 +8,55 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
+    pub async fn read_profile_source_document(
+        &self,
+        expected_profile: &Path,
+        expected_revision: u64,
+        section: &str,
+        arg: Option<&str>,
+        source_id: &str,
+    ) -> Result<Value> {
+        let _guard = self.reload_lock.lock().await;
+        let snapshot = self.state.load_full();
+        ensure!(
+            self.active_profile_path() == expected_profile
+                && snapshot.profile_path == expected_profile,
+            "Active configuration changed; retry the operation"
+        );
+        ensure!(
+            snapshot.revision == expected_revision,
+            "Loaded configuration changed; reload the sources"
+        );
+        source_document_view(
+            &snapshot.profile,
+            &snapshot.profile_path,
+            Some(snapshot.revision),
+            &snapshot.remote_profile_documents,
+            section,
+            arg,
+            source_id,
+        )
+    }
+
+    pub async fn read_cached_profile_source_document(
+        &self,
+        profile_path: &Path,
+        section: &str,
+        arg: Option<&str>,
+        source_id: &str,
+        expected_binding: &str,
+    ) -> Result<Value> {
+        crate::runtime::profile_section_preview::read_cached_source_document(
+            profile_path,
+            &self.directories.cache_dir,
+            Some(&self.directories.state_dir.join("modules")),
+            section,
+            arg,
+            source_id,
+            expected_binding,
+        )
+        .await
+    }
     pub async fn read_cached_profile_section_view(
         &self,
         profile_path: &Path,
@@ -51,6 +101,7 @@ impl ControlPlane {
             snapshot.revision,
             section,
             arg,
+            &snapshot.remote_profile_documents,
         )
     }
 }
@@ -61,11 +112,25 @@ pub(crate) fn loaded_section_view(
     revision: u64,
     section: &str,
     arg: Option<&str>,
+    documents: &RemoteProfileDocuments,
 ) -> Result<Value> {
     let source =
         profile_section_view_source(profile, section, arg, None).map_err(|error| anyhow!(error))?;
     let mut origins = Vec::<PathBuf>::new();
     let mut seen = BTreeSet::new();
+    for origin in &profile.expanded_includes {
+        if documents
+            .get(origin.to_string_lossy().as_ref())
+            .is_some_and(|document| document.contains_section(section, arg))
+            && seen.insert(origin.clone())
+        {
+            ensure!(
+                origins.len() < 128,
+                "Loaded section exceeds the remote source limit"
+            );
+            origins.push(origin.clone());
+        }
+    }
     for block in profile
         .sections_named(section)
         .filter(|block| block.arg.as_deref() == arg)
@@ -83,6 +148,19 @@ pub(crate) fn loaded_section_view(
             }
         }
     }
+    for origin in documents.keys() {
+        if documents
+            .get(origin.as_str())
+            .is_some_and(|document| document.contains_section(section, arg))
+            && seen.insert(PathBuf::from(origin.as_str()))
+        {
+            ensure!(
+                origins.len() < 128,
+                "Loaded section exceeds the remote source limit"
+            );
+            origins.push(PathBuf::from(origin.as_str()));
+        }
+    }
     let mut remote_sources = Vec::new();
     for (index, origin) in origins.iter().enumerate() {
         let raw = origin.to_string_lossy();
@@ -93,14 +171,43 @@ pub(crate) fn loaded_section_view(
         let id = hex::encode(Sha256::digest(raw.as_bytes()));
         let source = profile_section_view_source(profile, section, arg, Some(origin))
             .map_err(|error| anyhow!(error))?;
-        remote_sources
-            .push(json!({"id":id,"host":host,"index":index + 1,"read_only":true,"source":source}));
+        remote_sources.push(
+            json!({"id":id,"host":host,"index":index + 1,"read_only":true,"source":source,
+                "document_available":documents.contains_key(raw.as_ref())}),
+        );
     }
     let value = json!({"kind":"loaded","profile_path":path,"revision":revision,"section":section,"arg":arg,
         "source":source,"policies":profile.all_policy_names(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
     ensure!(
         serde_json::to_vec(&value)?.len() <= 60 * 1024 * 1024,
         "Loaded section view exceeds the size limit"
+    );
+    Ok(value)
+}
+
+pub(crate) fn source_document_view(
+    profile: &Profile,
+    path: &Path,
+    revision: Option<u64>,
+    documents: &RemoteProfileDocuments,
+    section: &str,
+    arg: Option<&str>,
+    source_id: &str,
+) -> Result<Value> {
+    profile_section_view_source(profile, section, arg, None).map_err(anyhow::Error::msg)?;
+    let document = documents
+        .iter()
+        .find(|(origin, document)| {
+            document.contains_section(section, arg)
+                && hex::encode(Sha256::digest(origin.as_bytes())) == source_id
+        })
+        .map(|(_, document)| document)
+        .ok_or_else(|| anyhow!("Remote source document is unavailable; reload the sources"))?;
+    let value = json!({"profile_path":path,"revision":revision,"kind":if revision.is_some(){"loaded"}else{"cached"},
+        "section":section,"arg":arg,"id":source_id,"read_only":true,"source":document.text.as_ref()});
+    ensure!(
+        serde_json::to_vec(&value)?.len() <= 60 * 1024 * 1024,
+        "Source document exceeds the size limit"
     );
     Ok(value)
 }
@@ -130,7 +237,8 @@ mod tests {
         ])).unwrap();
         // A loaded read must remain independent of subsequent disk changes.
         std::fs::remove_dir_all(root).unwrap();
-        let result = loaded_section_view(&profile, &path, 7, "Host", None).unwrap();
+        let result =
+            loaded_section_view(&profile, &path, 7, "Host", None, &Default::default()).unwrap();
         assert_eq!(result["revision"], 7);
         assert_eq!(
             result["source"],
@@ -150,7 +258,20 @@ mod tests {
         );
         assert!(!sources[0].to_string().contains("mock-secret"));
         assert!(!sources[0]["source"].as_str().unwrap().contains("Unused"));
-        assert!(loaded_section_view(&profile, &path, 7, "Host", Some("bad")).is_err());
-        assert!(loaded_section_view(&profile, &path, 7, "Host]\n[Proxy", None).is_err());
+        assert!(
+            loaded_section_view(&profile, &path, 7, "Host", Some("bad"), &Default::default())
+                .is_err()
+        );
+        assert!(
+            loaded_section_view(
+                &profile,
+                &path,
+                7,
+                "Host]\n[Proxy",
+                None,
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 }

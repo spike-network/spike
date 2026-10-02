@@ -7,8 +7,9 @@ use crate::profile::{
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{self, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const REMOTE_INCLUDE_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -40,6 +41,27 @@ struct IncludeReference {
 struct LoadedDocument {
     document: RemoteIncludeDocument,
     discovery: Profile,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RetainedRemoteDocument {
+    pub(crate) text: Arc<str>,
+    sections: Vec<(String, Option<String>)>,
+}
+
+impl RetainedRemoteDocument {
+    pub(crate) fn contains_section(&self, section: &str, arg: Option<&str>) -> bool {
+        self.sections.iter().any(|(name, argument)| {
+            name.eq_ignore_ascii_case(section) && argument.as_deref() == arg
+        })
+    }
+}
+
+pub(crate) type RemoteProfileDocuments = BTreeMap<String, RetainedRemoteDocument>;
+
+pub(crate) struct ProfileWithDocuments {
+    pub(crate) profile: Profile,
+    pub(crate) remote_documents: RemoteProfileDocuments,
 }
 
 /// Parse a Profile and expand local plus safely fetched remote includes.
@@ -110,6 +132,33 @@ pub(crate) async fn load_profile_with_module_sources(
     installed_dir: Option<&Path>,
     source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
 ) -> Result<Profile> {
+    Ok(load_profile_documents(
+        path,
+        options,
+        cache_root,
+        cache_only,
+        cache_writes,
+        fetch_policy,
+        installed_dir,
+        source_overrides,
+        false,
+    )
+    .await?
+    .profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_profile_documents(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+    cache_only: bool,
+    cache_writes: bool,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
+    installed_dir: Option<&Path>,
+    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
+    retain_documents: bool,
+) -> Result<ProfileWithDocuments> {
     let module_base = options
         .base_dir
         .as_deref()
@@ -125,7 +174,10 @@ pub(crate) async fn load_profile_with_module_sources(
         lease.validate()?;
     }
     if !options.expand_includes {
-        return Ok(discovered);
+        return Ok(ProfileWithDocuments {
+            profile: discovered,
+            remote_documents: BTreeMap::new(),
+        });
     }
 
     let mut pending = Vec::new();
@@ -143,7 +195,16 @@ pub(crate) async fn load_profile_with_module_sources(
         });
     }
     if pending.is_empty() {
-        return apply_loaded_modules(discovered, path, options, installed_dir, source_overrides);
+        return Ok(ProfileWithDocuments {
+            profile: apply_loaded_modules(
+                discovered,
+                path,
+                options,
+                installed_dir,
+                source_overrides,
+            )?,
+            remote_documents: BTreeMap::new(),
+        });
     }
 
     let cache_read = if fetch_policy.pinned_cache {
@@ -293,6 +354,28 @@ pub(crate) async fn load_profile_with_module_sources(
         }
     }
 
+    let remote_documents = if retain_documents {
+        loaded
+            .iter()
+            .map(|(url, document)| {
+                let mut sections = processed
+                    .iter()
+                    .filter(|(origin, _)| origin == url)
+                    .map(|(_, section)| (section.name.clone(), section.arg.clone()))
+                    .collect::<Vec<_>>();
+                sections.sort();
+                (
+                    url.clone(),
+                    RetainedRemoteDocument {
+                        text: Arc::from(document.document.text.as_str()),
+                        sections,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let documents = loaded
         .into_iter()
         .map(|(url, loaded)| (url, loaded.document))
@@ -302,7 +385,10 @@ pub(crate) async fn load_profile_with_module_sources(
     if let Some(lease) = &module_lease {
         lease.validate()?;
     }
-    apply_loaded_modules(expanded, path, options, installed_dir, source_overrides)
+    Ok(ProfileWithDocuments {
+        profile: apply_loaded_modules(expanded, path, options, installed_dir, source_overrides)?,
+        remote_documents,
+    })
 }
 
 fn apply_loaded_modules(

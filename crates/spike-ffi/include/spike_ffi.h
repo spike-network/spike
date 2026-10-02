@@ -71,6 +71,15 @@ char *spike_tun_prepare(const char *config_json);
  * and accepts {profile_path,section,arg?,expected_binding?}. Both return kind=cached,
  * revision=null and an opaque binding; loaded views return kind=loaded. Cached
  * projections remain read-only; missing dependencies and stale bindings fail.
+ * Runtime read_profile_source_document {profile_path,expected_revision,section,arg?,source_id}
+ * reads a retained remote include verbatim from the immutable embedded snapshot.
+ * Runtime read_cached_profile_source_document {profile_path,section,arg?,source_id,expected_binding}
+ * and static cached_source_document {path,cache_dir,installed_dir?,section,arg?,source_id,expected_binding}
+ * read only the matching cached generation/input binding. Replies carry kind,
+ * revision, binding (cached only), profile_path, section, arg, id, read_only and source.
+ * Source ids must belong to the requested section; no arbitrary URL is accepted.
+ * Section source rows advertise document_available, including empty origins.
+ * Raw documents are private editor data and must never be logged or published.
  * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
  * Each source has {path,display_path,read_only,local_declarations}; documents contain
  * guarded original/source snapshots. Reads only physical local files in the profile

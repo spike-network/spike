@@ -18,6 +18,82 @@ pub async fn read_cached_section_view(
     arg: Option<&str>,
     expected_binding: Option<&str>,
 ) -> Result<Value> {
+    let cached = load_cached_sources(
+        path,
+        cache_root,
+        installed_dir,
+        section,
+        arg,
+        expected_binding,
+    )
+    .await?;
+    let mut view = super::control::loaded_section_view(
+        &cached.loaded.profile,
+        &cached.root,
+        0,
+        section,
+        arg,
+        &cached.loaded.remote_documents,
+    )?;
+    view["kind"] = "cached".into();
+    view["revision"] = Value::Null;
+    view["binding"] = cached.binding.into();
+    ensure!(
+        serde_json::to_vec(&view)?.len() <= 60 * 1024 * 1024,
+        "Cached section view exceeds the size limit"
+    );
+    Ok(view)
+}
+
+pub async fn read_cached_source_document(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    section: &str,
+    arg: Option<&str>,
+    source_id: &str,
+    expected_binding: &str,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        path,
+        cache_root,
+        installed_dir,
+        section,
+        arg,
+        Some(expected_binding),
+    )
+    .await?;
+    let mut view = super::control::source_document_view(
+        &cached.loaded.profile,
+        &cached.root,
+        None,
+        &cached.loaded.remote_documents,
+        section,
+        arg,
+        source_id,
+    )?;
+    view["binding"] = cached.binding.into();
+    ensure!(
+        serde_json::to_vec(&view)?.len() <= 60 * 1024 * 1024,
+        "Source document exceeds the size limit"
+    );
+    Ok(view)
+}
+
+struct CachedSources {
+    root: PathBuf,
+    loaded: remote_include::ProfileWithDocuments,
+    binding: String,
+}
+
+async fn load_cached_sources(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    section: &str,
+    arg: Option<&str>,
+    expected_binding: Option<&str>,
+) -> Result<CachedSources> {
     // Validate the editor section before performing any dependency traversal.
     let empty = Profile {
         path: None,
@@ -38,20 +114,21 @@ pub async fn read_cached_section_view(
     policy.pinned_cache = true;
     let options = ParseOptions::default();
     let first = load(&root, &options, &lease.root, installed_dir, &policy).await?;
-    let inputs = input_fingerprints(&first, &root, &lease.root, installed_dir)
+    let inputs = input_fingerprints(&first.profile, &root, &lease.root, installed_dir)
         .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
     let second = load(&root, &options, &lease.root, installed_dir, &policy).await?;
-    let current_inputs = input_fingerprints(&second, &root, &lease.root, installed_dir)
+    let current_inputs = input_fingerprints(&second.profile, &root, &lease.root, installed_dir)
         .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
     ensure!(
-        serde_json::to_value(&first)? == serde_json::to_value(&second)?
+        serde_json::to_value(&first.profile)? == serde_json::to_value(&second.profile)?
+            && first.remote_documents == second.remote_documents
             && inputs == current_inputs
             && fingerprint(path)? == original_root
             && index.as_deref().map(optional_fingerprint).transpose()? == original_index,
         "Cached configuration sources changed; reload the sources"
     );
     let mut digest = Sha256::new();
-    digest.update(serde_json::to_vec(&first)?);
+    digest.update(serde_json::to_vec(&first.profile)?);
     digest.update(serde_json::to_vec(&inputs)?);
     digest.update(serde_json::to_vec(&original_index)?);
     let binding = hex::encode(digest.finalize());
@@ -59,15 +136,11 @@ pub async fn read_cached_section_view(
         expected_binding.is_none_or(|expected| expected == binding),
         "Cached configuration sources changed; reload the sources"
     );
-    let mut view = super::control::loaded_section_view(&first, &root, 0, section, arg)?;
-    view["kind"] = "cached".into();
-    view["revision"] = Value::Null;
-    view["binding"] = binding.into();
-    ensure!(
-        serde_json::to_vec(&view)?.len() <= 60 * 1024 * 1024,
-        "Cached section view exceeds the size limit"
-    );
-    Ok(view)
+    Ok(CachedSources {
+        root,
+        loaded: first,
+        binding,
+    })
 }
 
 async fn load(
@@ -76,9 +149,9 @@ async fn load(
     cache_root: &Path,
     installed_dir: Option<&Path>,
     policy: &remote_cache::RemoteFetchPolicy,
-) -> Result<Profile> {
-    remote_include::load_profile_with_cache_mode(
-        path, options, cache_root, true, false, policy, installed_dir,
+) -> Result<remote_include::ProfileWithDocuments> {
+    remote_include::load_profile_documents(
+        path, options, cache_root, true, false, policy, installed_dir, None, true,
     )
     .await
     // Parser and loader contexts can contain source URLs or raw declarations.
@@ -264,6 +337,82 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_documents_preserve_raw_bytes_empty_origins_and_section_bindings() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Profile.conf");
+        let cache = fixture.0.join("cache");
+        let empty_url = "https://config.example.test/empty";
+        let full_url = "https://config.example.test/full?token=mock-secret";
+        fs::write(
+            &root,
+            format!("[Host]\n#!include {empty_url}, {full_url}\n"),
+        )
+        .unwrap();
+        let empty = "# empty source comment\r\n[Host]\r\n# no mappings\r\n";
+        let full = "# original source comment\r\n[Host]\r\nremote.example.test = 192.0.2.2 #!MACOS-ONLY\r\n[Proxy]\r\nUnused = direct\r\n";
+        fixture.cache(&cache, empty_url, empty);
+        let full_path = fixture.cache(&cache, full_url, full);
+        let view = read_cached_section_view(&root, &cache, None, "Host", None, None)
+            .await
+            .unwrap();
+        let sources = view["remote_sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources
+                .iter()
+                .all(|source| source["document_available"] == true)
+        );
+        let binding = view["binding"].as_str().unwrap();
+        let empty_id = hex::encode(Sha256::digest(empty_url.as_bytes()));
+        let full_id = hex::encode(Sha256::digest(full_url.as_bytes()));
+        assert_eq!(sources[0]["id"], empty_id);
+        let empty_view =
+            read_cached_source_document(&root, &cache, None, "Host", None, &empty_id, binding)
+                .await
+                .unwrap();
+        assert_eq!(empty_view["source"], empty);
+        assert_eq!(empty_view["read_only"], true);
+        assert!(empty_view["revision"].is_null());
+        let document =
+            read_cached_source_document(&root, &cache, None, "Host", None, &full_id, binding)
+                .await
+                .unwrap();
+        assert_eq!(document["source"], full);
+        assert_eq!(document["binding"], binding);
+        assert!(!view["source"].as_str().unwrap().contains("Unused"));
+        assert!(
+            read_cached_source_document(&root, &cache, None, "Proxy", None, &full_id, binding)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_cached_source_document(
+                &root,
+                &cache,
+                None,
+                "Host",
+                None,
+                &"0".repeat(64),
+                binding
+            )
+            .await
+            .is_err()
+        );
+        fs::write(
+            full_path,
+            full.replace("original source comment", "changed comment only"),
+        )
+        .unwrap();
+        assert!(
+            read_cached_source_document(&root, &cache, None, "Host", None, &full_id, binding)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
         );
     }
 

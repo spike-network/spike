@@ -74,6 +74,7 @@ impl EstablishedFlowFixture {
                 false,
                 None,
                 &crate::runtime::stats::RuntimeMetrics::new(),
+                false,
             )
             .await
             .expect("load benchmark profile");

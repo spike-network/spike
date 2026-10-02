@@ -111,6 +111,27 @@ The private runtime FFI counterpart `read_cached_profile_section_view` accepts
 the owning runtime's cache and installed-module directories. It can preview an
 inactive configuration and does not switch or reload the active profile.
 
+Embedded snapshots also retain the original remote include documents, bounded
+by the loader's 128-document and 32 MiB limits. Ordinary CLI snapshots and
+validation candidates do not retain this extra copy. Retained documents have no
+serialization or debug representation and are not part of the public profile
+AST. Section source rows advertise `document_available`; empty remote origins
+are included when the loader traversed them for the requested section.
+
+`read_profile_source_document` requires `profile_path`, `expected_revision`,
+`section`, optional `arg`, and an opaque `source_id`. It returns the original
+document, including comments, line endings and unused sections, from the same
+loaded snapshot without disk or network access. The source id must belong to the
+requested section. The private runtime `read_cached_profile_source_document`
+uses `expected_binding` instead of a revision. Static `cached_source_document`
+also requires `path`, `cache_dir` and optional `installed_dir`. Cached reads pin
+the generation and compare retained document bytes as well as parsed inputs;
+even comment-only edits invalidate the binding. Responses carry `kind`,
+`profile_path`, `revision`, cached `binding`, `section`, `arg`, `id`,
+`read_only: true`, and `source`, limited to 60 MiB when encoded. No arbitrary URL,
+fetch, script execution, writable remote document or HTTP endpoint is provided.
+These original documents can contain private material and must never be logged.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent

@@ -295,6 +295,20 @@ enum RuntimeRequest {
         arg: Option<String>,
         expected_binding: Option<String>,
     },
+    ReadProfileSourceDocument {
+        profile_path: PathBuf,
+        expected_revision: u64,
+        section: String,
+        arg: Option<String>,
+        source_id: String,
+    },
+    ReadCachedProfileSourceDocument {
+        profile_path: PathBuf,
+        section: String,
+        arg: Option<String>,
+        source_id: String,
+        expected_binding: String,
+    },
     EncryptionBenchmark {
         #[serde(default = "default_benchmark_data_size_mib")]
         data_size_mib: u16,
@@ -720,6 +734,40 @@ impl SpikeRuntime {
                 }
                 RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
                     plane.encryption_benchmark(data_size_mib).await
+                }
+                RuntimeRequest::ReadProfileSourceDocument {
+                    profile_path,
+                    expected_revision,
+                    section,
+                    arg,
+                    source_id,
+                } => {
+                    plane
+                        .read_profile_source_document(
+                            &profile_path,
+                            expected_revision,
+                            &section,
+                            arg.as_deref(),
+                            &source_id,
+                        )
+                        .await
+                }
+                RuntimeRequest::ReadCachedProfileSourceDocument {
+                    profile_path,
+                    section,
+                    arg,
+                    source_id,
+                    expected_binding,
+                } => {
+                    plane
+                        .read_cached_profile_source_document(
+                            &profile_path,
+                            &section,
+                            arg.as_deref(),
+                            &source_id,
+                            &expected_binding,
+                        )
+                        .await
                 }
             }
         })

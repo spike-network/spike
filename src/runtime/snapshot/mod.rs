@@ -24,6 +24,8 @@ pub struct RuntimeSnapshot {
     cache_generation: Option<Arc<crate::runtime::provider::cache_generation::CacheGeneration>>,
     pub revision: u64,
     pub profile: Arc<crate::profile::Profile>,
+    pub(crate) remote_profile_documents:
+        crate::runtime::provider::remote_include::RemoteProfileDocuments,
     pub general: Arc<GeneralSettings>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,

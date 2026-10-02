@@ -33,6 +33,7 @@ pub(crate) async fn load_snapshot(
     disable_skip_proxy: bool,
     transparent_hijack_port: Option<u16>,
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
+    retain_profile_documents: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
     let snapshot = load_snapshot_at_revision(
         profile_path,
@@ -55,6 +56,7 @@ pub(crate) async fn load_snapshot(
             policy_path_cache_only: true,
             remote_cache_only: false,
             remote_cache_writes: true,
+            retain_profile_documents,
             refresh_geoip: false,
             cache_generation: None,
             provider_refresh_progress: None,
@@ -87,6 +89,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) policy_path_cache_only: bool,
     pub(in crate::runtime) remote_cache_only: bool,
     pub(in crate::runtime) remote_cache_writes: bool,
+    pub(in crate::runtime) retain_profile_documents: bool,
     pub(in crate::runtime) refresh_geoip: bool,
     pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
     pub(in crate::runtime) provider_refresh_progress: Option<&'a ProviderRefreshProgress>,
@@ -149,7 +152,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         .installed_modules_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| directories.state_dir.join("modules"));
-    let profile = crate::runtime::provider::remote_include::load_profile_with_module_sources(
+    let loaded = crate::runtime::provider::remote_include::load_profile_documents(
         profile_path,
         &ParseOptions {
             expand_includes: true,
@@ -161,9 +164,11 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         &fetch_policy,
         Some(installed_dir.as_path()),
         options.module_source_overrides,
+        options.retain_profile_documents,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;
+    let profile = loaded.profile;
 
     if options.activate_runtime_state
         && let Some(error) = device_store.take_load_warning()
@@ -472,6 +477,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         cache_generation,
         revision,
         profile: Arc::new(profile),
+        remote_profile_documents: loaded.remote_documents,
         general: Arc::new(general),
         router,
         engine,

@@ -730,6 +730,7 @@ async fn run_with_shutdown_source(
         .as_ref()
         .filter(|config| config.mode == TproxyMode::Managed)
         .and_then(|config| config.dns_redirect_port);
+    let embedded_host = matches!(&shutdown_source, ShutdownSource::Embedded(_));
     let snap = snapshot::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
@@ -741,6 +742,7 @@ async fn run_with_shutdown_source(
         opts.disable_skip_proxy,
         transparent_hijack_port,
         &runtime_metrics,
+        embedded_host,
     )
     .await?;
 
@@ -994,7 +996,6 @@ async fn run_with_shutdown_source(
     let (live_listeners, accepted_rx, port_forward_accepted_rx) =
         LiveListenerSet::new(Arc::clone(&conn_sem), Arc::clone(&readiness));
     let stop_token = CancellationToken::new();
-    let embedded_host = matches!(&shutdown_source, ShutdownSource::Embedded(_));
     let plane = Arc::new(ControlPlane::new(
         Arc::clone(&state),
         Arc::clone(&conn_log),
