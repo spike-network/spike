@@ -4094,6 +4094,17 @@ impl ControlPlane {
                 })
                 .await;
         }
+        if let Some(name) = body.get("name").and_then(Value::as_str)
+            && let Some(enabled) = body.get("enabled").and_then(Value::as_bool)
+        {
+            let name = name.to_owned();
+            return self
+                .commit_module_update(expected_profile, move |catalog| {
+                    catalog.set_enabled(&name, enabled)?;
+                    Ok(())
+                })
+                .await;
+        }
         let mut toggles = Vec::new();
         if let Some(object) = body.as_object() {
             for (name, value) in object {

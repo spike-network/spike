@@ -733,6 +733,25 @@ fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
     assert_eq!(initial["argument_defaults"]["host"], "default.example.test");
     assert_eq!(initial["arguments"]["host"], "initial.example.test");
     post(
+        "disable-named-module",
+        serde_json::json!({"name":"Example","enabled":false}),
+    );
+    assert_eq!(
+        wait_module_task(&client, &runtime, "disable-named-module")["status"],
+        "succeeded"
+    );
+    let disabled = read_native(&client, &runtime, "modules")["modules"][0].clone();
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["arguments"], initial["arguments"]);
+    post(
+        "enable-named-module",
+        serde_json::json!({"name":"Example","enabled":true}),
+    );
+    assert_eq!(
+        wait_module_task(&client, &runtime, "enable-named-module")["status"],
+        "succeeded"
+    );
+    post(
         "change-arguments",
         serde_json::json!({"name":"Example","arguments":{"host":"updated.example.test"}}),
     );

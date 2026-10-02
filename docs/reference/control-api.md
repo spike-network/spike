@@ -206,6 +206,10 @@ Metadata inspection does not
 load script resources or evaluate requirement/platform conditions.
 
 Both `POST /spike/modules` and asynchronous task `changes` accept
+`{"name":"Example","enabled":false}` to toggle one installed module without
+altering its parameters. This named form also supports module names that overlap
+control field names, such as `name` or `url`.
+They also accept
 `{"name":"Example","arguments":{"host":"ads.example.test"}}`. This replaces
 the complete instance override map; `{}` restores module defaults. Optional
 `enabled` applies in the same transaction. Installation with `name` and `url`
