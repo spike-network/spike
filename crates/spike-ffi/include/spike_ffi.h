@@ -120,6 +120,12 @@ char *spike_tun_prepare(const char *config_json);
  * Host moves stay within one section; inserts default to the section end.
  * Callers must validate the expanded file for DNS script references before saving.
  * rule_schema {} returns {types,flags}; rule_modifiers {body} parses quoted modifier CSV.
+ * ruleset_schema {} returns member rule types/flags without FINAL/pre-matching.
+ * ruleset_entries {source,name} reads ordered physical members without policy.
+ * serialize_ruleset {definition:{rule_type,value,modifiers}} validates member fields.
+ * edit_ruleset_entry {source,name,mutation:{operation,...}} supports add/update/delete/move;
+ * line mutations require expected_raw_line, and add accepts before_line plus expected_raw_line.
+ * validate_ruleset_file {path,name,installed_dir?} validates local/installed sources without fetching.
  * serialize_rule {definition} returns {body} with rule syntax/value validation.
  * update_rule_entry {source,line,expected_raw_line,definition}, delete_rule_entry
  * {source,line,expected_raw_line}, move_rule_entry {source,line,expected_raw_line,direction}

@@ -27,6 +27,7 @@ mod rewrite_editor;
 mod rule_editor;
 mod rule_schema;
 mod ruleset;
+mod ruleset_editor;
 mod script_editor;
 mod source_catalog;
 mod tailscale_editor;
@@ -139,6 +140,11 @@ pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
     RemoteRuleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
     expand_set_reference, host_set_reference, validate_rulesets,
+};
+pub use ruleset_editor::{
+    RulesetDefinition, RulesetProfileEntry, RulesetProfileMutation, edit_ruleset_profile_entry,
+    parse_ruleset_definition, ruleset_profile_entries, serialize_ruleset_definition,
+    validate_ruleset_file,
 };
 pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,

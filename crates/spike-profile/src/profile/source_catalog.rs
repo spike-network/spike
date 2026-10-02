@@ -100,10 +100,11 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "Port Forwarding"
             | "WireGuard"
             | "Tailscale"
+            | "Ruleset"
     ) {
         return Err("unsupported section for structured viewing".into());
     }
-    if !matches!(section, "WireGuard" | "Tailscale") && arg.is_some() {
+    if !matches!(section, "WireGuard" | "Tailscale" | "Ruleset") && arg.is_some() {
         return Err("only named section sources accept a section name".into());
     }
     if section == "WireGuard" {
@@ -117,6 +118,9 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             "",
             arg.ok_or("Tailscale sources require a section name")?,
         )?;
+    }
+    if section == "Ruleset" {
+        super::ruleset_profile_entries("", arg.ok_or("Ruleset sources require a section name")?)?;
     }
     Ok(())
 }
@@ -152,7 +156,7 @@ pub fn profile_section_view_source(
         if blocks > 0
             && (matches!(
                 section,
-                "MITM" | "Keystore" | "WireGuard" | "Tailscale" | "Testing"
+                "MITM" | "Keystore" | "WireGuard" | "Tailscale" | "Testing" | "Ruleset"
             ) || super::REWRITE_EDITOR_SECTIONS.contains(&section))
         {
             source.push_str(&format!("[{header}]\n"));

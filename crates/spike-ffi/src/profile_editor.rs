@@ -254,6 +254,24 @@ enum Request {
         source: String,
     },
     RuleSchema {},
+    RulesetSchema {},
+    RulesetEntries {
+        source: String,
+        name: String,
+    },
+    SerializeRuleset {
+        definition: spike_core::profile::RulesetDefinition,
+    },
+    EditRulesetEntry {
+        source: String,
+        name: String,
+        mutation: spike_core::profile::RulesetProfileMutation,
+    },
+    ValidateRulesetFile {
+        path: std::path::PathBuf,
+        name: String,
+        installed_dir: Option<std::path::PathBuf>,
+    },
     RuleModifiers {
         body: String,
     },
@@ -527,6 +545,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::DeleteHostEntry { .. }
         | Request::MoveHostEntry { .. }
         | Request::RuleEntries { .. }
+        | Request::RulesetEntries { .. }
+        | Request::EditRulesetEntry { .. }
         | Request::UpdateRuleEntry { .. }
         | Request::AddRuleEntry { .. }
         | Request::DeleteRuleEntry { .. }
@@ -1038,6 +1058,40 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::RuleEntries { source } => Ok(
             json!({ "entries": spike_core::profile::rule_profile_entries(&source).map_err(|error| anyhow!(error))? }),
         ),
+        Request::RulesetEntries { source, name } => Ok(json!({ "entries":
+            spike_core::profile::ruleset_profile_entries(&source, &name).map_err(|error| anyhow!(error))? })),
+        Request::RulesetSchema {} => {
+            let types: Vec<_> = spike_core::profile::RULE_TYPES.iter().filter(|schema|
+                !matches!(schema.arity, spike_core::profile::RuleArity::Final | spike_core::profile::RuleArity::PolicyOnly)
+            ).map(|schema| json!({ "name": schema.name, "requires_value": true,
+                "logical": matches!(schema.arity, spike_core::profile::RuleArity::Logical),
+                "modifiers": schema.modifiers.iter().filter(|flag| !flag.eq_ignore_ascii_case("pre-matching")).collect::<Vec<_>>() })).collect();
+            let flags: Vec<_> = spike_core::profile::FLAG_MODIFIERS
+                .iter()
+                .filter(|flag| {
+                    !flag.eq_ignore_ascii_case("pre-matching")
+                        && !flag.eq_ignore_ascii_case("dns-failed")
+                })
+                .collect();
+            Ok(json!({ "types": types, "flags": flags }))
+        }
+        Request::SerializeRuleset { definition } => Ok(json!({ "body":
+            spike_core::profile::serialize_ruleset_definition(&definition).map_err(|error| anyhow!(error))? })),
+        Request::EditRulesetEntry {
+            source,
+            name,
+            mutation,
+        } => Ok(json!({ "source":
+            spike_core::profile::edit_ruleset_profile_entry(&source, &name, &mutation).map_err(|error| anyhow!(error))? })),
+        Request::ValidateRulesetFile {
+            path,
+            name,
+            installed_dir,
+        } => {
+            spike_core::profile::validate_ruleset_file(&path, &name, installed_dir.as_deref())
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "valid": true }))
+        }
         Request::RuleSchema {} => {
             let types: Vec<_> = spike_core::profile::RULE_TYPES.iter().map(|schema| json!({ "name": schema.name,
                 "requires_value": !matches!(schema.arity, spike_core::profile::RuleArity::Final | spike_core::profile::RuleArity::PolicyOnly),
@@ -1193,11 +1247,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Port Forwarding"
                         | "WireGuard"
                         | "Tailscale"
+                        | "Ruleset"
                 ),
                 "unknown editable section"
             );
             ensure!(
-                matches!(section.as_str(), "WireGuard" | "Tailscale") || arg.is_none(),
+                matches!(section.as_str(), "WireGuard" | "Tailscale" | "Ruleset") || arg.is_none(),
                 "Only named section edits accept a section name"
             );
             if section == "WireGuard" {
@@ -1215,6 +1270,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         .ok_or_else(|| anyhow!("Tailscale edits require a section name"))?,
                 )
                 .map_err(|_| anyhow!("Invalid Tailscale section name"))?;
+            }
+            if section == "Ruleset" {
+                let name = arg
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Ruleset edits require a section name"))?;
+                let previous = spike_core::profile::ruleset_profile_entries(&original, name)
+                    .map_err(|error| anyhow!(error))?;
+                for entry in spike_core::profile::ruleset_profile_entries(&source, name)
+                    .map_err(|error| anyhow!(error))?
+                {
+                    if !previous.iter().any(|old| old.body == entry.body) {
+                        let definition = entry
+                            .definition
+                            .ok_or_else(|| anyhow!("Invalid Ruleset member"))?;
+                        spike_core::profile::serialize_ruleset_definition(&definition)
+                            .map_err(|error| anyhow!(error))?;
+                    }
+                }
             }
             let outside_section = |source: &str| -> Result<Value> {
                 let profile = parse_str(
@@ -1254,7 +1327,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             // one newline to terminate its last physical line. Permit only
             // that delimiter, retaining all original bytes and metadata.
             let first_named_section_delimiter =
-                matches!(section.as_str(), "WireGuard" | "Tailscale")
+                matches!(section.as_str(), "WireGuard" | "Tailscale" | "Ruleset")
                     && before["outside"].as_str() == Some(original.as_str())
                     && !original.is_empty()
                     && !original.ends_with('\n')
@@ -1748,6 +1821,118 @@ mod tests {
         plan["documents"][0]["source"] = json!("[Rule]\nFINAL,REJECT\n");
         assert!(request(&json!({"command":"validate_profile_rename_plan","plan":plan,"protected_paths":[path]}).to_string()).is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn named_ruleset_requests_preserve_scope_and_reject_policy_injection() {
+        let source = "[Ruleset First]\r\nDOMAIN,one.example.test #!MACOS-ONLY\r\n[Ruleset Second]\r\nDOMAIN,other.example.test\r\n";
+        let entries = request(
+            &json!({"command":"ruleset_entries","source":source,"name":"First"}).to_string(),
+        )
+        .unwrap();
+        let entry = &entries["entries"][0];
+        assert_eq!(entry["requirement"], "#!MACOS-ONLY");
+        let definition = json!({"rule_type":"DOMAIN","value":"new.example.test","modifiers":["extended-matching"]});
+        let edited = request(&json!({"command":"edit_ruleset_entry","source":source,"name":"First","mutation":{
+            "operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"definition":definition
+        }}).to_string()).unwrap();
+        let updated = edited["source"].as_str().unwrap();
+        assert_eq!(
+            updated,
+            source.replace(
+                "DOMAIN,one.example.test",
+                "DOMAIN,new.example.test,extended-matching"
+            )
+        );
+        request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"Ruleset","arg":"First"}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","original":source,"source":updated.replace("other.example.test", "changed.example.test"),"section":"Ruleset","arg":"First"}).to_string()).is_err());
+        assert!(
+            request(
+                &json!({"command":"ruleset_entries","source":source,"name":"first"}).to_string()
+            )
+            .is_err()
+        );
+        assert!(request(&json!({"command":"serialize_ruleset","definition":{"rule_type":"DOMAIN","value":"example.test","modifiers":[],"policy":"DIRECT"}}).to_string()).is_err());
+        let schema = request(r#"{"command":"ruleset_schema"}"#).unwrap();
+        assert!(
+            !schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "FINAL")
+        );
+        assert!(
+            !schema["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|flag| flag == "pre-matching")
+        );
+    }
+
+    #[test]
+    fn named_ruleset_file_validation_expands_sources_and_rejects_cycles_without_fetching() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ruleset-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let root = directory.join("Example.conf");
+        let child = directory.join("Members.list");
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Ruleset Nested]\nDOMAIN,nested.example.test\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(&child, "[Ruleset First]\nDOMAIN,example.test\nRULE-SET,Nested\nRULE-SET,https://sets.example.test/members.list\n").unwrap();
+        let validate =
+            json!({"command":"validate_ruleset_file","path":root,"name":"First"}).to_string();
+        request(&validate).unwrap();
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Ruleset Nested]\nFINAL,DIRECT\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(request(&validate).is_err());
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Module]\nFeature = feature.sgmodule\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(
+            directory.join("feature.sgmodule"),
+            "#!name=Feature\n[Ruleset Nested]\nDOMAIN,module.example.test\n",
+        )
+        .unwrap();
+        request(&validate).unwrap();
+        let catalog =
+            spike_core::profile::profile_section_source_catalog(&root, "Ruleset", Some("First"))
+                .unwrap();
+        assert!(
+            catalog
+                .sources
+                .iter()
+                .any(|source| source.path == child.canonicalize().unwrap())
+        );
+        let installed = directory.join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(
+            installed.join("Feature.sgmodule"),
+            "#!name=Feature\n[Ruleset Nested]\nDOMAIN,module.example.test\n",
+        )
+        .unwrap();
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(request(&validate).is_err());
+        request(&json!({"command":"validate_ruleset_file","path":root,"name":"First","installed_dir":installed}).to_string()).unwrap();
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Module]\nFeature = feature.sgmodule\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        for invalid in [
+            "RULE-SET,First\n",
+            "FINAL,DIRECT\n",
+            "DOMAIN,example.test,DIRECT\n",
+            "DEST-PORT,invalid\n",
+            "RULE-SET,Missing\n",
+        ] {
+            std::fs::write(&child, format!("[Ruleset First]\n{invalid}")).unwrap();
+            assert!(request(&validate).is_err(), "{invalid}");
+        }
+        std::fs::write(&child, "[Ruleset First]\nPROTOCOL,TCP\n").unwrap();
+        std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Rule]\nRULE-SET,First,REJECT,pre-matching\nFINAL,DIRECT\n").unwrap();
+        assert!(request(&validate).is_err());
+        std::fs::remove_file(&child).unwrap();
+        assert!(request(&validate).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
