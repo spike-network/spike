@@ -40,6 +40,7 @@ enum EditableSection<'a> {
     General,
     Mitm,
     Mtproto,
+    Testing,
     WireGuard(&'a str),
     Tailscale(&'a str),
 }
@@ -50,6 +51,7 @@ impl<'a> EditableSection<'a> {
             Self::General => "General",
             Self::Mitm => "MITM",
             Self::Mtproto => "MTProto",
+            Self::Testing => "Testing",
             Self::WireGuard(_) => "WireGuard",
             Self::Tailscale(_) => "Tailscale",
         }
@@ -85,6 +87,7 @@ impl<'a> EditableSection<'a> {
             Self::WireGuard(_) => self.check_key(key)?,
             Self::Mtproto => self.check_key(key)?,
             Self::Tailscale(_) => self.check_key(key)?,
+            Self::Testing => self.check_key(key)?,
         }
         Ok(())
     }
@@ -104,11 +107,22 @@ impl<'a> EditableSection<'a> {
             Self::Tailscale(_) => super::tailscale_editor::TAILSCALE_EDITOR_KEYS
                 .iter()
                 .any(|spec| spec.key.eq_ignore_ascii_case(key)),
+            Self::Testing => super::testing_editor::TESTING_EDITOR_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
         };
         if known {
             Ok(())
         } else {
             Err(format!("unknown {} key `{key}`", self.name()))
+        }
+    }
+
+    fn validate_source_edit(self, original: &str, source: &str) -> Result<(), String> {
+        if matches!(self, Self::Testing) {
+            super::editor::validate_testing_source_edit(original, source)
+        } else {
+            super::editor::validate_profile_source_edit(original, source)
         }
     }
 }
@@ -164,7 +178,7 @@ fn update_entry_values(
         lines[entry.line - 1] = updated;
     }
     let result = lines.concat();
-    super::editor::validate_profile_source_edit(source, &result)?;
+    section.validate_source_edit(source, &result)?;
     Ok(result)
 }
 
@@ -178,6 +192,24 @@ pub fn mitm_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, S
 
 pub fn mtproto_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
     key_value_entries(source, EditableSection::Mtproto)
+}
+
+pub fn testing_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::Testing)
+}
+
+pub fn update_testing_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::Testing)
+}
+
+pub fn update_testing_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::Testing)
 }
 
 pub fn update_mtproto_profile_values(
@@ -412,7 +444,7 @@ fn update_values(
             }
         }
     }
-    super::editor::validate_profile_source_edit(source, &result)?;
+    section.validate_source_edit(source, &result)?;
     Ok(result)
 }
 

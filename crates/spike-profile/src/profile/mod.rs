@@ -31,6 +31,7 @@ mod script_editor;
 mod source_catalog;
 mod tailscale_editor;
 mod testing;
+mod testing_editor;
 mod validate;
 mod wireguard_editor;
 
@@ -49,7 +50,7 @@ pub use editor::{
     ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
     duplicate_proxy_profile_entry, local_profile_copy, new_profile_source, parse_proxy_definition,
     proxy_profile_entries, serialize_proxy_definition, update_proxy_profile_entry,
-    validate_profile_source_edit, validate_rule_source_edit,
+    validate_profile_source_edit, validate_rule_source_edit, validate_testing_source_edit,
 };
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
@@ -64,6 +65,9 @@ pub use general_editor::{
     update_tailscale_profile_entry_values, update_tailscale_profile_values,
     update_wireguard_profile_entry_values, update_wireguard_profile_values,
     wireguard_profile_entries,
+};
+pub use general_editor::{
+    testing_profile_entries, update_testing_profile_entry_values, update_testing_profile_values,
 };
 pub use group_editor::{
     GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
@@ -150,6 +154,9 @@ pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
     MAX_THROUGHPUT_CONCURRENCY, MAX_THROUGHPUT_DURATION, MAX_THROUGHPUT_TRANSFER_BYTES,
     TestingConfig,
+};
+pub use testing_editor::{
+    testing_editor_fields, update_testing_editor_source, validate_testing_editor_file,
 };
 pub use validate::{ValidateOptions, validate};
 pub use wireguard_editor::{WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec};

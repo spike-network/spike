@@ -140,6 +140,13 @@ char *spike_tun_prepare(const char *config_json);
  * affected profile paths. validate_profile_rename_plan {plan,protected_paths}
  * rechecks the complete plan. Neither command writes files or switches runtime
  * bindings. Argument-generated paths that cannot be safely edited are rejected.
+ * testing_schema {} returns {fields:[{key,kind,sensitive,default_value}]};
+ * testing_entries {source} reads physical declarations. update_testing_source
+ * {source,changes,declarations,fragment?:false} preserves comments, conditions
+ * and include lines; fragment mode validates local fields. validate_testing_file
+ * {path} checks the expanded configuration with the throughput settings parser.
+ * Editing never starts a throughput test or accesses test URLs. Requests may
+ * contain private URL queries; never log their sources, changes or responses.
  * tailscale_schema {} returns {fields:[{key,kind,sensitive}]}; tailscale_entries
  * {source,name} reads exactly one named section. update_tailscale_source
  * {source,name,changes,declarations,fragment?:false} retains physical formatting;

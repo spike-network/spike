@@ -91,6 +91,7 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "Scripting"
             | "MITM"
             | "MTProto"
+            | "Testing"
             | "Keystore"
             | "URL Rewrite"
             | "Header Rewrite"
@@ -149,8 +150,10 @@ pub fn profile_section_view_source(
         // Repeated blocks are meaningful to these section editors. Keep the
         // boundaries used by the existing expanded file view.
         if blocks > 0
-            && (matches!(section, "MITM" | "Keystore" | "WireGuard" | "Tailscale")
-                || super::REWRITE_EDITOR_SECTIONS.contains(&section))
+            && (matches!(
+                section,
+                "MITM" | "Keystore" | "WireGuard" | "Tailscale" | "Testing"
+            ) || super::REWRITE_EDITOR_SECTIONS.contains(&section))
         {
             source.push_str(&format!("[{header}]\n"));
         }

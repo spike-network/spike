@@ -17,6 +17,20 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    TestingSchema {},
+    TestingEntries {
+        source: String,
+    },
+    UpdateTestingSource {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+        #[serde(default)]
+        fragment: bool,
+    },
+    ValidateTestingFile {
+        path: String,
+    },
     TailscaleSchema {},
     TailscaleEntries {
         source: String,
@@ -730,6 +744,26 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )?;
             Ok(json!({ "valid": true }))
         }
+        Request::TestingSchema {} => {
+            Ok(json!({"fields": spike_core::profile::testing_editor_fields()}))
+        }
+        Request::TestingEntries { source } => Ok(json!({
+            "entries": spike_core::profile::testing_profile_entries(&source)
+                .map_err(|_| anyhow!("Invalid Testing source declarations"))?
+        })),
+        Request::UpdateTestingSource {
+            source,
+            changes,
+            declarations,
+            fragment,
+        } => Ok(json!({
+            "source": spike_core::profile::update_testing_editor_source(&source, &changes, &declarations, fragment).map_err(|error| anyhow!(error))?
+        })),
+        Request::ValidateTestingFile { path } => {
+            spike_core::profile::validate_testing_editor_file(std::path::Path::new(&path))
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({"valid": true}))
+        }
         Request::MtprotoSchema {} => Ok(json!({
             "fields": spike_core::runtime::MTPROTO_EDITOR_FIELDS
         })),
@@ -1150,6 +1184,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Scripting"
                         | "MITM"
                         | "MTProto"
+                        | "Testing"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1234,6 +1269,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             if section == "Rule" {
                 spike_core::profile::validate_rule_source_edit(&original, &source)
                     .map_err(|error| anyhow!(error))?;
+            } else if section == "Testing" {
+                spike_core::profile::validate_testing_source_edit(&original, &source)
+                    .map_err(|_| anyhow!("Invalid Testing section edit"))?;
             } else {
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             }
@@ -1806,6 +1844,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn testing_form_requests_share_defaults_bounds_and_source_guards() {
+        let repeated = parse_str(
+            "[Testing]\ndownload-concurrency = 4\n[Testing]\nupload-concurrency = 3\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let view =
+            spike_core::profile::profile_section_view_source(&repeated, "Testing", None, None)
+                .unwrap();
+        assert_eq!(view.matches("[Testing]").count(), 2);
+        let schema = request(r#"{"command":"testing_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 9);
+        assert!(
+            schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |field| field["key"] == "download-concurrency" && field["default_value"] == "4"
+                )
+        );
+        let source = "[Testing]\r\ndownload-concurrency = 4 // keep\r\nupload-duration-limit = 10s #!MACOS-ONLY\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries =
+            request(&json!({"command":"testing_entries","source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(entries["entries"][1]["requirement"], "#!MACOS-ONLY");
+        let updated = request(&json!({"command":"update_testing_source","source":source,"changes":[{"key":"download-concurrency","expected_value":"4","value":"3"}],"declarations":[]}).to_string()).unwrap();
+        let updated = updated["source"].as_str().unwrap();
+        assert_eq!(updated, source.replace("= 4", "= 3"));
+        request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"Testing"}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","original":source,"source":updated.replace("FINAL,DIRECT", "FINAL,REJECT"),"section":"Testing"}).to_string()).is_err());
+        assert!(request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"Testing","arg":"unexpected"}).to_string()).is_err());
+        let error = request(&json!({"command":"update_testing_source","source":source,"changes":[{"key":"upload-url","expected_value":"","value":"https://mock-user:invalid-mock-secret@upload.example.test/"}],"declarations":[]}).to_string()).unwrap_err().to_string();
+        assert!(!error.contains("invalid-mock-secret"));
     }
 
     #[test]

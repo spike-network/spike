@@ -448,12 +448,18 @@ pub fn local_profile_copy(source: &str) -> Result<String, String> {
 
 /// Validate a complete local source edit without resolving external documents.
 pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
-    validate_source_edit(original, source, true)
+    validate_source_edit(original, source, true, false)
+}
+
+/// Validate physical Testing declarations; callers must validate the expanded
+/// file before publishing, since includes are not available in this view.
+pub fn validate_testing_source_edit(original: &str, source: &str) -> Result<(), String> {
+    validate_source_edit(original, source, true, true)
 }
 
 /// Validate local rule syntax; callers must validate the expanded file's policy graph.
 pub fn validate_rule_source_edit(original: &str, source: &str) -> Result<(), String> {
-    validate_source_edit(original, source, false)?;
+    validate_source_edit(original, source, false, false)?;
     // Apply the editor's serialization checks to changed bodies without
     // evaluating their conditions or rejecting unchanged legacy declarations.
     let previous = super::rule_profile_entries(original)?;
@@ -474,6 +480,7 @@ fn validate_source_edit(
     original: &str,
     source: &str,
     check_rule_policies: bool,
+    local_testing_sources: bool,
 ) -> Result<(), String> {
     if super::profile_source_metadata(original)?
         .iter()
@@ -485,12 +492,25 @@ fn validate_source_edit(
         expand_includes: false,
         ..Default::default()
     };
-    let candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
+    let mut candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
     // A malformed original has no reliable semantic baseline; a repair must
     // pass validation against an empty document rather than retain old errors.
-    let original = parse_str(original, &options)
+    let mut original = parse_str(original, &options)
         .or_else(|_| parse_str("", &options))
         .map_err(|error| error.to_string())?;
+    if local_testing_sources {
+        for profile in [&mut original, &mut candidate] {
+            for section in profile
+                .sections
+                .iter_mut()
+                .filter(|section| section.name == "Testing")
+            {
+                section
+                    .entries
+                    .retain(|entry| !matches!(entry, super::Entry::Include { .. }));
+            }
+        }
+    }
     validate_local_edit_with_policies(&original, &candidate, check_rule_policies)?;
     if super::parse_port_forwarding(&original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
