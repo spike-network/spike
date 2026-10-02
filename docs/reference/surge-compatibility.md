@@ -174,6 +174,8 @@ WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {so
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
+WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
+
 | 类型或参数 | 状态 | 当前行为与限制 |
 |------------|------|----------------|
 | Shadowsocks `encrypt-method` | 🟡 按值生效 | 八种 AEAD/2022、十一种 legacy stream 方法及免密码 `none` 已有 TCP/UDP reference CI。legacy 方法缺少现代完整性保护，仅用于兼容旧服务，`none` 不提供加密；`auto` 不受支持 |

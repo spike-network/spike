@@ -101,8 +101,10 @@ char *spike_tun_prepare(const char *config_json);
  * general_schema {} returns typed fields and declared capability status/reason.
  * wireguard_schema {} returns {fields,peer_fields}; wireguard_entries {source,name}
  * returns declarations from exactly one named section, retaining raw lines and
- * annotations. parse_wireguard_peers {value} returns {peers:[{fields:{key:value}}]};
- * serialize_wireguard_peers {peers} returns {value} after runtime parser and
+ * annotations. parse_wireguard_peers {value} returns peers with effective fields
+ * and ordered parameters:[[key,value]], preserving duplicates and case precedence;
+ * serialize_wireguard_peers {peers} updates effective fields in those parameters
+ * and returns {value} after runtime parser and
  * semantic round-trip validation. update_wireguard_source {source,name,changes,
  * declarations} returns {source}; changes use {key,expected_value,value}, and
  * declarations use {line,expected_raw_line,value}. Repeated or conditional keys

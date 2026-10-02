@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct WireGuardPeerEditorDefinition {
     pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub parameters: Vec<(String, String)>,
 }
 
 pub fn parse_wireguard_editor_peers(value: &str) -> Result<Vec<WireGuardPeerEditorDefinition>> {
@@ -20,8 +22,13 @@ pub fn parse_wireguard_editor_peers(value: &str) -> Result<Vec<WireGuardPeerEdit
             parse_peer(&body).map_err(|_| anyhow!("Invalid WireGuard peer: check keys, endpoint, allowed-ips, keepalive and client-id"))?;
             let parsed = profile::parse_proxy_body(&format!("wireguard,{body}"))
                 .map_err(|_| anyhow!("Invalid WireGuard peer fields"))?;
-            Ok(WireGuardPeerEditorDefinition { fields: parsed.params.into_iter()
-                .map(|(key, value)| (key.to_ascii_lowercase(), value)).collect() })
+            let mut fields = BTreeMap::new();
+            // Runtime uses the first case-insensitive match in the sorted map;
+            // exact-case duplicates have already taken their last value.
+            for (key, value) in parsed.params {
+                fields.entry(key.to_ascii_lowercase()).or_insert(value);
+            }
+            Ok(WireGuardPeerEditorDefinition { fields, parameters: parsed.ordered_params })
         }).collect()
 }
 
@@ -48,13 +55,45 @@ pub fn serialize_wireguard_editor_peers(peers: &[WireGuardPeerEditorDefinition])
                     .all(|value| !value.contains(['\r', '\n', '\0'])),
                 "WireGuard peer fields must be single-line text"
             );
-            let body = peer
-                .fields
+            let mut parameters = peer.parameters.clone();
+            let keys: std::collections::BTreeSet<_> = parameters
+                .iter()
+                .map(|(key, _)| key.to_ascii_lowercase())
+                .chain(peer.fields.keys().cloned())
+                .collect();
+            for key in keys {
+                let selected_key = parameters
+                    .iter()
+                    .filter(|(existing, _)| existing.eq_ignore_ascii_case(&key))
+                    .map(|(existing, _)| existing.clone())
+                    .min();
+                match peer.fields.get(&key) {
+                    Some(value) => {
+                        if let Some(selected) = selected_key {
+                            let index = parameters
+                                .iter()
+                                .rposition(|(key, _)| *key == selected)
+                                .expect("selected peer parameter");
+                            parameters[index].1 = value.clone();
+                        } else {
+                            parameters.push((key, value.clone()));
+                        }
+                    }
+                    None => parameters.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&key)),
+                }
+            }
+            let body = parameters
                 .iter()
                 .map(|(key, value)| {
+                    ensure!(
+                        !key.contains(['\r', '\n', '\0']) && !value.contains(['\r', '\n', '\0']),
+                        "WireGuard peer fields must be single-line text"
+                    );
+                    let encoded_key = profile::encode_profile_csv_token(key)
+                        .map_err(|_| anyhow!("Invalid WireGuard peer field text"))?;
                     let encoded = profile::encode_profile_csv_token(value)
                         .map_err(|_| anyhow!("Invalid WireGuard peer field text"))?;
-                    Ok(format!("{key}={encoded}"))
+                    Ok(format!("{encoded_key}={encoded}"))
                 })
                 .collect::<Result<Vec<_>>>()?
                 .join(", ");
@@ -223,6 +262,7 @@ mod tests {
         }
         let mut definition = WireGuardPeerEditorDefinition {
             fields: BTreeMap::new(),
+            parameters: Vec::new(),
         };
         definition
             .fields
@@ -233,5 +273,33 @@ mod tests {
                 .to_string()
                 .contains("mock-secret")
         );
+    }
+
+    #[test]
+    fn peer_edits_preserve_duplicate_parameters_and_runtime_case_precedence() {
+        let key = "01".repeat(32);
+        let other = "02".repeat(32);
+        let body = format!(
+            "(Public-Key={key},public-key={other},allowed-ips=192.0.2.0/24,Endpoint=old.example.test:51820,Endpoint=wg.example.test:51820,endpoint=ignored.example.test:51820,keepalive=0,keepalive=25)"
+        );
+        let mut peers = parse_wireguard_editor_peers(&body).unwrap();
+        assert_eq!(peers[0].fields["public-key"], key);
+        assert_eq!(peers[0].fields["endpoint"], "wg.example.test:51820");
+        assert_eq!(peers[0].fields["keepalive"], "25");
+        let original = parse_peer(&split_peer_groups(&body).unwrap()[0]).unwrap();
+        peers[0].fields.insert("keepalive".into(), "30".into());
+        let encoded = serialize_wireguard_editor_peers(&peers).unwrap();
+        let reparsed = parse_wireguard_editor_peers(&encoded).unwrap();
+        assert_eq!(reparsed[0].parameters.len(), peers[0].parameters.len());
+        assert!(encoded.contains("Public-Key="));
+        assert!(encoded.contains("public-key="));
+        let updated = parse_peer(&split_peer_groups(&encoded).unwrap()[0]).unwrap();
+        assert_eq!(updated.public_key, original.public_key);
+        assert_eq!(updated.endpoint_host, original.endpoint_host);
+        assert_eq!(updated.keepalive, Some(30));
+        assert!(encoded.contains("keepalive=0, keepalive=30"));
+        peers[0].fields.remove("keepalive");
+        let removed = serialize_wireguard_editor_peers(&peers).unwrap();
+        assert!(!removed.contains("keepalive="));
     }
 }
