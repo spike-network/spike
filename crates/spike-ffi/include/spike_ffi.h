@@ -199,6 +199,9 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * limited to 128 messages/64 KiB total/4 KiB each. Does not save the source.
  * Executed scripts retain normal host APIs and their side effects.
  */
+/* mitm_state returns loaded snapshot options, host lists and live activation.
+ * ca_certificate_base64 contains public DER only; no private archive/password.
+ * revision/profile identify the snapshot, including module/include overlays. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path}, module_update_tasks,
  * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.

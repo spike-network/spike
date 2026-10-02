@@ -11,6 +11,7 @@
     "group_test_tasks": 1,
     "http_capture": 1,
     "module_update_tasks": 1,
+    "mitm_state": 1,
     "operational_event_metadata": 1,
     "provider_refresh_tasks": 3,
     "reload_preview": 1,

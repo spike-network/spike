@@ -141,6 +141,7 @@ impl ControlApiInfo {
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 3),
                 ("module_update_tasks".into(), 1),
+                ("mitm_state".into(), 1),
                 ("reload_preview".into(), 1),
                 ("operational_event_metadata".into(), 1),
                 ("runtime_event_stream".into(), 1),
@@ -268,6 +269,27 @@ pub struct ControlFeatures {
     pub schema_version: u32,
     pub ok: bool,
     pub features: Vec<ControlFeature>,
+}
+
+/// Loaded MITM declarations and live activation state, without private CA material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMitmState {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub profile: String,
+    pub configured: bool,
+    pub configured_enabled: bool,
+    pub available: bool,
+    pub enabled: bool,
+    pub hostnames: Vec<String>,
+    pub disabled_hostnames: Vec<String>,
+    pub client_source_addresses: Vec<String>,
+    pub skip_server_cert_verify: bool,
+    pub auto_quic_block: bool,
+    pub h2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_certificate_base64: Option<String>,
 }
 
 /// Passive network environment used by `spike summary`.

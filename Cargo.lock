@@ -4050,6 +4050,9 @@ name = "spike-ffi"
 version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "p12-keystore",
+ "rcgen",
  "serde",
  "serde_json",
  "spike-core",

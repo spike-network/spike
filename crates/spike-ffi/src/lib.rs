@@ -248,6 +248,7 @@ enum RuntimeRequest {
         id: u64,
     },
     Features,
+    MitmState,
     SetFeature {
         name: String,
         enabled: bool,
@@ -602,6 +603,9 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown throughput test task {id}"))?,
                 )
                 .context("serialize cancelled throughput test"),
+                RuntimeRequest::MitmState => {
+                    serde_json::to_value(plane.mitm_state()).context("serialize runtime MITM state")
+                }
                 RuntimeRequest::Features => serde_json::to_value(json!({
                     "ok": true,
                     "features": plane.feature_states(),
@@ -1094,6 +1098,10 @@ mod tests {
     }
 
     fn start_test_runtime() -> (SpikeRuntime, PathBuf, u16) {
+        start_test_runtime_with_mitm("")
+    }
+
+    fn start_test_runtime_with_mitm(mitm: &str) -> (SpikeRuntime, PathBuf, u16) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1107,7 +1115,7 @@ mod tests {
         let profile = root.join("profile.conf");
         std::fs::write(
             &profile,
-            "[General]\nloglevel = error\n[Proxy Group]\nPROXY = select, DIRECT, REJECT\n[Rule]\nFINAL,PROXY\n",
+            format!("[General]\nloglevel = error\n[Proxy Group]\nPROXY = select, DIRECT, REJECT\n[Rule]\nFINAL,PROXY\n{mitm}"),
         )
         .unwrap();
         let port = reserve_port();
@@ -1127,11 +1135,123 @@ mod tests {
     }
 
     #[test]
+    fn embedded_mitm_state_does_not_load_disabled_ca_or_pending_disk_edits() {
+        let (runtime, root, port) = start_test_runtime_with_mitm(
+            "[MITM]\nenabled = false\nhostname = *.example.test, api.example.test\nhostname-disabled = api.example.test\nclient-source-address = 203.0.113.0/24\nh2 = true\nauto-quic-block = false\nca-p12 = mock-invalid-archive\nca-passphrase = mock-secret\n",
+        );
+        let before = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(before["configured"], true);
+        assert_eq!(before["configured_enabled"], false);
+        assert_eq!(before["available"], false);
+        assert_eq!(before["enabled"], false);
+        assert_eq!(
+            before["hostnames"],
+            json!(["*.example.test", "api.example.test"])
+        );
+        assert_eq!(before["disabled_hostnames"], json!(["api.example.test"]));
+        assert_eq!(before["client_source_addresses"], json!(["203.0.113.0/24"]));
+        assert_eq!(before["h2"], true);
+        assert_eq!(before["auto_quic_block"], false);
+        assert!(before.get("ca_certificate_base64").is_none());
+        assert!(!before.to_string().contains("mock-secret"));
+        assert!(!before.to_string().contains("mock-invalid-archive"));
+        std::fs::write(root.join("profile.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert_eq!(runtime.request(RuntimeRequest::MitmState).unwrap(), before);
+
+        for (authorization, expected) in
+            [("", "401"), ("Authorization: Bearer test-token\r\n", "200")]
+        {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            write!(stream, "GET /spike/mitm HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Connection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+            if expected == "200" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        response.split_once("\r\n\r\n").unwrap().1
+                    )
+                    .unwrap(),
+                    before
+                );
+            }
+        }
+        runtime.request(RuntimeRequest::Reload).unwrap();
+        let after = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(after["configured"], false);
+        assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_mitm_state_retains_only_public_certificate_when_paused() {
+        use base64::Engine as _;
+        let mut params = rcgen::CertificateParams::new(vec!["ca.example.test".into()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca = rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let chain = p12_keystore::PrivateKeyChain::new(
+            "mock-ca",
+            p12_keystore::PrivateKey::from_der(&ca.key().serialize_der()).unwrap(),
+            [p12_keystore::Certificate::from_der(ca.der()).unwrap()],
+        );
+        let mut store = p12_keystore::KeyStore::new();
+        store.add_entry(
+            "mock-ca",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(chain),
+        );
+        let archive = base64::engine::general_purpose::STANDARD
+            .encode(store.writer("mock-secret").write().unwrap());
+        let (runtime, root, _) = start_test_runtime_with_mitm(&format!(
+            "[MITM]\nhostname = *.example.test\nca-p12 = {archive}\nca-passphrase = mock-secret\n"
+        ));
+        let before = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(before["enabled"], true);
+        assert_eq!(before["available"], true);
+        assert_eq!(
+            before["ca_certificate_base64"],
+            base64::engine::general_purpose::STANDARD.encode(ca.der())
+        );
+        assert!(!before.to_string().contains(&archive));
+        assert!(!before.to_string().contains("mock-secret"));
+        assert!(before.get("ca_p12").is_none());
+        assert!(before.get("ca_passphrase").is_none());
+        runtime
+            .request(RuntimeRequest::SetFeature {
+                name: "mitm".into(),
+                enabled: false,
+            })
+            .unwrap();
+        let after = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(after["enabled"], false);
+        assert_eq!(after["configured_enabled"], true);
+        assert_eq!(after["available"], true);
+        assert_eq!(
+            after["ca_certificate_base64"],
+            before["ca_certificate_base64"]
+        );
+        assert_eq!(after["revision"], before["revision"]);
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn embedded_module_tasks_share_catalog_metadata_arguments_and_reload() {
-        let (runtime, root, _) = start_test_runtime();
+        let (runtime, root, _) = start_test_runtime_with_mitm(
+            "[MITM]\nenabled = false\nhostname = source.example.test\n",
+        );
         let modules = root.join("state/modules");
         std::fs::create_dir_all(&modules).unwrap();
-        std::fs::write(modules.join("Example.sgmodule"),"#!name=Example Module\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n").unwrap();
+        std::fs::write(modules.join("Example.sgmodule"),"#!name=Example Module\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n[MITM]\nhostname = %host%\nskip-server-cert-verify = true\n").unwrap();
+        let initial_mitm = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(initial_mitm["hostnames"], json!(["source.example.test"]));
         std::fs::write(modules.join("index.json"),r#"{"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false}]}"#).unwrap();
         let inventory = runtime.request(RuntimeRequest::Modules).unwrap();
         assert_eq!(inventory["modules"][0]["display_name"], "Example Module");
@@ -1152,7 +1272,7 @@ mod tests {
                 })
                 .unwrap();
             if task["status"] != "running" {
-                assert_eq!(task["status"], "succeeded");
+                assert_eq!(task["status"], "succeeded", "{task}");
                 break;
             }
             assert!(Instant::now() < deadline, "module task did not settle");
@@ -1164,6 +1284,19 @@ mod tests {
             "updated.example.test"
         );
         assert_eq!(modules["enabled"], json!(["Example"]));
+        let effective_mitm = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(effective_mitm["configured"], true);
+        assert_eq!(effective_mitm["hostnames"], json!(["updated.example.test"]));
+        assert_eq!(effective_mitm["skip_server_cert_verify"], true);
+        assert!(
+            effective_mitm["revision"].as_u64().unwrap()
+                > initial_mitm["revision"].as_u64().unwrap()
+        );
+        assert!(
+            !std::fs::read_to_string(root.join("profile.conf"))
+                .unwrap()
+                .contains("updated.example.test")
+        );
         assert!(
             runtime
                 .request(RuntimeRequest::ModuleUpdate {

@@ -288,6 +288,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/metrics.json", get(control_metrics_json))
         .route("/performance", get(control_performance))
         .route("/features", get(control_features).post(control_feature_set))
+        .route("/mitm", get(control_mitm_state))
         .route("/summary", get(control_network_summary))
         .route("/profiles/diff", get(control_profile_diff))
         .route("/script-log", get(control_script_log))
@@ -950,6 +951,10 @@ async fn control_features(State(state): State<ControlApiState>) -> Response {
             features: state.plane.feature_states(),
         },
     )
+}
+
+async fn control_mitm_state(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.mitm_state())
 }
 
 async fn control_environment(State(state): State<ControlApiState>) -> Response {

@@ -1419,6 +1419,55 @@ impl ControlPlane {
             .map(|feature| feature.enabled)
     }
 
+    pub fn mitm_state(&self) -> crate::runtime::ControlMitmState {
+        use base64::Engine as _;
+
+        let snap = self.current();
+        let settings = crate::profile::MitmProfileSettings::from_profile(&snap.profile);
+        let list = |value: Option<&str>| {
+            value
+                .into_iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        crate::runtime::ControlMitmState {
+            schema_version: 1,
+            ok: true,
+            revision: snap.revision,
+            profile: snap.profile_path.display().to_string(),
+            configured: settings.is_some(),
+            configured_enabled: settings.as_ref().is_some_and(|value| value.enabled),
+            available: snap.http_inspect.mitm_available(),
+            enabled: snap.http_inspect.mitm_enabled(),
+            hostnames: list(
+                settings
+                    .as_ref()
+                    .and_then(|value| value.hostname.as_deref()),
+            ),
+            disabled_hostnames: list(
+                settings
+                    .as_ref()
+                    .and_then(|value| value.hostname_disabled.as_deref()),
+            ),
+            client_source_addresses: list(
+                settings
+                    .as_ref()
+                    .and_then(|value| value.client_source_address.as_deref()),
+            ),
+            skip_server_cert_verify: settings
+                .as_ref()
+                .is_some_and(|value| value.skip_server_cert_verify),
+            auto_quic_block: settings.as_ref().is_none_or(|value| value.auto_quic_block),
+            h2: settings.as_ref().is_some_and(|value| value.h2),
+            ca_certificate_base64: snap.http_inspect.mitm.as_ref().map(|runtime| {
+                base64::engine::general_purpose::STANDARD.encode(runtime.public_ca_certificate())
+            }),
+        }
+    }
+
     pub fn feature_states(&self) -> Vec<crate::runtime::ControlFeature> {
         let snap = self.current();
         let host_features = *self.host_features.lock().unwrap_or_else(|e| e.into_inner());

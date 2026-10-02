@@ -290,6 +290,10 @@ impl std::fmt::Debug for MitmCaMaterial {
 }
 
 impl MitmRuntime {
+    pub(crate) fn public_ca_certificate(&self) -> &[u8] {
+        self.ca_certificate.as_ref()
+    }
+
     pub(crate) fn from_profile(profile: &Profile) -> Result<Option<Arc<Self>>> {
         let Some(settings) = MitmProfileSettings::from_profile(profile) else {
             return Ok(None);

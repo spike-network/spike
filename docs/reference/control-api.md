@@ -57,6 +57,25 @@ requires host-managed proxy cleanup or a Core restart, so `POST /spike/features`
 rejects these names instead of applying a partial change. A headless runtime
 reports both as unavailable.
 
+## Loaded MITM state
+
+`features.mitm_state = 1` advertises `GET /spike/mitm` and the embedded
+`{"command":"mitm_state"}` request. The read-only response identifies one loaded
+snapshot by `revision` and `profile`, including module/include overlays. It does
+not reread configuration files or apply pending disk edits.
+
+`configured` reports a loaded MITM section; `configured_enabled` reports its
+declaration. `available` reports whether a usable MITM runtime was constructed,
+and `enabled` includes the live feature switch. Pausing the feature does not
+remove its loaded certificate. Hostname, disabled-hostname and client-source
+lists describe loaded declarations, not a per-connection matching verdict.
+The response also carries `skip_server_cert_verify`, `auto_quic_block` and `h2`.
+
+`ca_certificate_base64`, when available, is only the loaded public CA certificate
+in DER format. The endpoint never exposes a PKCS#12 archive, password or private
+key and does not load CA material from a disabled configuration. Clients must
+discard cached state on disconnect and reconcile revision/profile when reloading.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent
