@@ -5,15 +5,20 @@ use spike_core::profile::{
     COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GROUP_TYPES, GroupDefinition, PROXY_TYPES,
     ParseOptions, ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
-    duplicate_proxy_profile_entry, group_profile_entries, parse_group_definition,
-    parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
-    rename_policy_profile_entries, serialize_group_definition, serialize_proxy_definition,
-    update_group_profile_entry, update_proxy_profile_entry, validate_profile_source_edit,
+    duplicate_proxy_profile_entry, group_profile_entries, local_profile_copy, new_profile_source,
+    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
+    proxy_profile_entries, rename_policy_profile_entries, serialize_group_definition,
+    serialize_proxy_definition, update_group_profile_entry, update_proxy_profile_entry,
+    validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    NewDocument {},
+    LocalDocumentCopy {
+        source: String,
+    },
     ValidateDocumentEdit {
         original: String,
         source: String,
@@ -109,6 +114,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::NewDocument {} => Ok(json!({ "source": new_profile_source() })),
+        Request::LocalDocumentCopy { source } => {
+            let source = local_profile_copy(&source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
         Request::ValidateDocumentEdit { original, source } => {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
@@ -297,6 +307,31 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_creation_and_local_copy_preserve_unrelated_source() {
+        let created = request(r#"{"command":"new_document"}"#).unwrap();
+        let source = created["source"].as_str().unwrap();
+        validate_profile_source_edit("", source).unwrap();
+        assert!(source.contains("FINAL,DIRECT"));
+        let source = "#!name=Example\r\n#!MANAGED-CONFIG https://config.example.test/profile interval=60\r\n#!managed-config https://config.example.test/other\r\n# #!MANAGED-CONFIG keep comment\r\n[Proxy]\r\n#!include detached.dconf\r\n[Proxy Group]\r\nGroup = select,DIRECT #!MACOS-ONLY\r\n[Rule]\r\nFINAL,Group";
+        let copy =
+            request(&json!({ "command": "local_document_copy", "source": source }).to_string())
+                .unwrap();
+        let copy = copy["source"].as_str().unwrap();
+        let expected = source
+            .replace(
+                "#!MANAGED-CONFIG https://config.example.test/profile interval=60\r\n",
+                "",
+            )
+            .replace("#!managed-config https://config.example.test/other\r\n", "");
+        assert_eq!(copy, expected);
+        assert_eq!(
+            request(&json!({ "command": "document_info", "source": copy }).to_string()).unwrap()["managed"],
+            false
+        );
+        assert_eq!(local_profile_copy(copy).unwrap(), copy);
+    }
 
     #[test]
     fn document_edit_validation_rejects_new_errors_and_preserves_existing_external_references() {

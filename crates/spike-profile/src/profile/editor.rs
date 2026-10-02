@@ -398,6 +398,35 @@ pub fn delete_proxy_profile_entry(
     Ok(result)
 }
 
+/// Minimal editable document using runtime defaults and direct final routing.
+pub fn new_profile_source() -> &'static str {
+    "[General]\nloglevel = info\n\n[Proxy]\n\n[Proxy Group]\n\n[Rule]\nFINAL,DIRECT\n"
+}
+
+/// Make an editable local copy, retaining detached sources and annotations.
+pub fn local_profile_copy(source: &str) -> Result<String, String> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let managed_lines: std::collections::BTreeSet<_> = profile
+        .meta
+        .iter()
+        .filter(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+        .map(|meta| meta.line)
+        .collect();
+    Ok(source
+        .split_inclusive('\n')
+        .enumerate()
+        .filter(|(index, _)| !managed_lines.contains(&(index + 1)))
+        .map(|(_, raw)| raw)
+        .collect())
+}
+
 /// Validate a complete local source edit without resolving external documents.
 pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
     let options = ParseOptions {
