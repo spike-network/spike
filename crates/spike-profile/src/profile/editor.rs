@@ -314,7 +314,8 @@ pub fn duplicate_proxy_profile_entry(
     Err("proxy source cannot be duplicated without changing its annotations".into())
 }
 
-/// Remove only the selected declaration. Reference validation belongs to reload.
+/// Remove only the selected declaration, rejecting newly invalid local references.
+/// Includes and external resources are never opened by this offline editor.
 pub fn delete_proxy_profile_entry(
     source: &str,
     line: usize,
@@ -335,6 +336,45 @@ pub fn delete_proxy_profile_entry(
     let mut result = source.to_string();
     result.replace_range(offset..offset + selected.raw_line.len(), "");
     proxy_profile_entries(&result)?;
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let validation = super::ValidateOptions {
+        check_rulesets: false,
+        ..Default::default()
+    };
+    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
+    let candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
+    if !candidate
+        .all_policy_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&selected.name))
+    {
+        for entry in proxy_profile_entries(&result)? {
+            if let Some(definition) = entry.definition
+                && definition.parameters.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("underlying-proxy")
+                        && value.eq_ignore_ascii_case(&selected.name)
+                })
+            {
+                return Err(
+                    "cannot delete proxy: another proxy uses it as underlying-proxy".into(),
+                );
+            }
+        }
+    }
+    let previous = super::validate(&original, &validation);
+    for diagnostic in super::validate(&candidate, &validation).diagnostics {
+        if diagnostic.severity == super::Severity::Error
+            && !previous
+                .diagnostics
+                .iter()
+                .any(|old| old.severity == diagnostic.severity && old.message == diagnostic.message)
+        {
+            return Err(format!("cannot delete proxy: {}", diagnostic.message));
+        }
+    }
     Ok(result)
 }
 
@@ -483,6 +523,25 @@ mod tests {
             duplicate_proxy_profile_entry(source, row.line, &row.raw_line, "example", &definition)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn deletion_rejects_new_broken_references_without_rejecting_existing_errors() {
+        for reference in [
+            "[Proxy Group]\nGroup = select, Example\n",
+            "[Rule]\nFINAL,Example\n",
+            "[Proxy]\nOther = http, proxy.example.test, 8080, underlying-proxy=Example\n",
+        ] {
+            let source = format!("[Proxy]\nExample = direct\n{reference}");
+            let row = proxy_profile_entries(&source).unwrap().remove(0);
+            assert!(
+                delete_proxy_profile_entry(&source, row.line, &row.raw_line).is_err(),
+                "accepted deletion with reference: {reference}"
+            );
+        }
+        let source = "[Proxy]\nUnused = direct\n[Proxy Group]\nGroup = select, Missing\n";
+        let row = proxy_profile_entries(source).unwrap().remove(0);
+        assert!(delete_proxy_profile_entry(source, row.line, &row.raw_line).is_ok());
     }
 
     #[test]
