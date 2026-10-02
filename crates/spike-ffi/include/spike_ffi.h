@@ -38,7 +38,8 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
-/* Offline codec: proxy_schema, parse_proxy {body}, serialize_proxy {definition},
+/* Offline codec: document_info {source} returns {managed} without exposing URLs.
+ * proxy_schema, parse_proxy {body}, serialize_proxy {definition},
  * proxy_entries {source}, update_proxy_entry {source,line,expected_raw_line,definition}.
  * add_proxy_entry {source,name,definition},
  * duplicate_proxy_entry {source,line,expected_raw_line,name,definition},

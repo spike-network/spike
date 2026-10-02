@@ -14,6 +14,9 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    DocumentInfo {
+        source: String,
+    },
     PreviewPolicyRename {
         source: String,
         line: usize,
@@ -102,6 +105,20 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::DocumentInfo { source } => {
+            let profile = parse_str(
+                &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )?;
+            let managed = profile
+                .meta
+                .iter()
+                .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
+            Ok(json!({ "managed": managed }))
+        }
         Request::PreviewPolicyRename {
             source,
             line,
@@ -272,6 +289,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_info_identifies_managed_metadata_without_loading_resources() {
+        for source in [
+            "#!MANAGED-CONFIG https://config.example.test/profile\n[Rule]\nFINAL,DIRECT\n",
+            "#!managed-config https://config.example.test/profile\n[Proxy]\n#!include missing.example.test\n",
+        ] {
+            let result =
+                request(&json!({ "command": "document_info", "source": source }).to_string())
+                    .unwrap();
+            assert_eq!(result, json!({ "managed": true }));
+            assert!(!result.to_string().contains("config.example.test"));
+        }
+        let result = request(&json!({ "command": "document_info", "source": "# note: #!MANAGED-CONFIG\n[Rule]\nFINAL,DIRECT\n" }).to_string()).unwrap();
+        assert_eq!(result, json!({ "managed": false }));
+    }
 
     #[test]
     fn policy_rename_preview_and_external_acknowledgement_are_separate() {
