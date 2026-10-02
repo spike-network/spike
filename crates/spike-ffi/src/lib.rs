@@ -732,7 +732,8 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
 }
 
 #[unsafe(no_mangle)]
-/// Offline profile editing codec. Does not create a runtime or access files.
+/// Offline profile editing codec. File commands read local sources; no files
+/// are written, network requests made, or application runtime started.
 /// # Safety
 /// `request_json` points to a live NUL-terminated UTF-8 JSON string.
 /// The returned envelope must be released with `spike_string_free`.

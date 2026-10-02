@@ -127,7 +127,17 @@ char *spike_tun_prepare(const char *config_json);
  * preview_policy_rename {source,line,expected_raw_line,name}; rename_policy with
  * the same fields and optional allow_external_references. External references
  * require explicit acknowledgement. Rename results include source and counts.
- * Source commands do not access files; file commands and import planning read
+ * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
+ * returns {path,content,sha256,read_only}. plan_script_source_edit adds
+ * {expected_script_path,expected_sha256,content} and returns {documents:[{path,original,source}]}.
+ * The declaration must belong to the profile's local include graph; relative
+ * script paths use the main profile directory. Managed context is read-only.
+ * Remote/inline sources and profile document aliases are rejected. Source reads
+ * are bounded to 8 MiB; plans include unchanged profile snapshots as guards.
+ * validate_script_source_syntax {content} compiles JavaScript without execution.
+ * Script source commands never write files; hosts publish and reload atomically.
+ * They may contain private source text and must not be logged.
+ * Other source commands do not access files; file commands and import planning read
  * local paths. No runtime is started and no network requests are made.
  * Returns {ok,result,error}.
  * Release the returned string with spike_string_free.

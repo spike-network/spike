@@ -9,6 +9,7 @@ mod engine;
 mod http_client;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod parse;
+mod source_editor;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod store;
 
@@ -29,6 +30,10 @@ pub use parse::{
     serialize_script_editor_definition,
 };
 pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
+pub use source_editor::{
+    ScriptSourceDocument, ScriptSourceEditPlan, plan_script_source_edit, read_script_source,
+    validate_script_source_syntax,
+};
 pub(crate) use store::ScriptStore;
 
 #[cfg(feature = "scripting")]

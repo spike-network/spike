@@ -17,6 +17,24 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ReadScriptSource {
+        path: std::path::PathBuf,
+        source_path: std::path::PathBuf,
+        line: usize,
+        expected_raw_line: String,
+    },
+    PlanScriptSourceEdit {
+        path: std::path::PathBuf,
+        source_path: std::path::PathBuf,
+        line: usize,
+        expected_raw_line: String,
+        expected_sha256: String,
+        expected_script_path: std::path::PathBuf,
+        content: String,
+    },
+    ValidateScriptSourceSyntax {
+        content: String,
+    },
     MitmSourceConfiguration {
         source: String,
     },
@@ -270,10 +288,50 @@ enum Request {
 
 pub(super) fn request(source: &str) -> Result<Value> {
     ensure!(
-        source.len() <= 1024 * 1024,
+        source.len() <= 64 * 1024 * 1024,
         "profile editor request is too large"
     );
-    match serde_json::from_str::<Request>(source)? {
+    let request = serde_json::from_str::<Request>(source)?;
+    ensure!(
+        source.len() <= 1024 * 1024
+            || matches!(
+                &request,
+                Request::PlanScriptSourceEdit { .. } | Request::ValidateScriptSourceSyntax { .. }
+            ),
+        "profile editor request is too large"
+    );
+    match request {
+        Request::ReadScriptSource {
+            path,
+            source_path,
+            line,
+            expected_raw_line,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::read_script_source(&path, &source_path, line, &expected_raw_line)?,
+        )?),
+        Request::PlanScriptSourceEdit {
+            path,
+            source_path,
+            line,
+            expected_raw_line,
+            expected_sha256,
+            expected_script_path,
+            content,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::plan_script_source_edit(
+                &path,
+                &source_path,
+                line,
+                &expected_raw_line,
+                &expected_script_path,
+                &expected_sha256,
+                &content,
+            )?,
+        )?),
+        Request::ValidateScriptSourceSyntax { content } => {
+            spike_core::runtime::validate_script_source_syntax(&content)?;
+            Ok(json!({"valid":true}))
+        }
         Request::MitmSourceConfiguration { source } => {
             let profile = parse_str(
                 &source,
@@ -1066,6 +1124,38 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_source_commands_bind_files_and_never_publish_the_plan() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-script-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Example.conf");
+        let script = directory.join("example.js");
+        let raw = "Example = type=generic,script-path=example.js\n";
+        std::fs::write(&path, format!("[Script]\n{raw}")).unwrap();
+        std::fs::write(&script, "$done({});").unwrap();
+        let document = request(&json!({"command":"read_script_source","path":path,"source_path":path,"line":2,"expected_raw_line":raw}).to_string()).unwrap();
+        assert_eq!(document["content"], "$done({});");
+        assert_eq!(document["read_only"], false);
+        let plan = request(&json!({"command":"plan_script_source_edit","path":path,"source_path":path,"line":2,"expected_raw_line":raw,"expected_script_path":document["path"],"expected_sha256":document["sha256"],"content":"while (true) {}"}).to_string()).unwrap();
+        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(script).unwrap(), "$done({});");
+        assert!(
+            request(
+                &json!({"command":"validate_script_source_syntax","content":"const x = ;"})
+                    .to_string()
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn module_metadata_inspection_is_offline_and_preserves_requirements() {

@@ -594,7 +594,7 @@ mod editor_tests {
     }
 }
 
-fn constant_body(raw: &str) -> Option<ScriptBody> {
+pub(super) fn constant_body(raw: &str) -> Option<ScriptBody> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("spike-eval:") {
         return Some(ScriptBody::SpikeEval(rest.to_string()));

@@ -1,0 +1,470 @@
+//! Bound script-source edits. Plans contain unchanged profile snapshots for the
+//! host's atomic write/reload transaction; no script is executed or file written.
+
+use super::inspect_script_declaration;
+use crate::profile::{Entry, ParseOptions, PolicyFileEdit, Profile, parse_file, parse_str};
+use crate::runtime::provider::remote_cache::{looks_like_url, resolve_local};
+use anyhow::{Result, bail, ensure};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONTEXT_FILES: usize = 128;
+const MAX_CONTEXT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Serialize)]
+pub struct ScriptSourceDocument {
+    pub path: PathBuf,
+    pub content: String,
+    pub sha256: String,
+    pub read_only: bool,
+}
+
+#[derive(Serialize)]
+pub struct ScriptSourceEditPlan {
+    pub documents: Vec<PolicyFileEdit>,
+}
+
+struct ScriptSourceContext {
+    snapshots: BTreeMap<PathBuf, String>,
+    source: ScriptSourceDocument,
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "script sources must be regular files"
+    );
+    let mut bytes = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_SOURCE_BYTES,
+        "script source exceeds the 8 MiB size limit"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("script source must be UTF-8 text"))
+}
+
+fn fingerprint(content: &str) -> String {
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+fn context_paths(profile_path: &Path, profile: &Profile) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![profile_path.canonicalize()?];
+    for path in &profile.expanded_includes {
+        paths.push(path.canonicalize()?);
+    }
+    paths.sort();
+    paths.dedup();
+    ensure!(
+        paths.len() <= MAX_CONTEXT_FILES,
+        "script source context has too many files"
+    );
+    Ok(paths)
+}
+
+fn is_managed(source: &str) -> Result<bool> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )?;
+    Ok(profile
+        .meta
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG")))
+}
+
+fn load_context(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    raw_line: &str,
+) -> Result<ScriptSourceContext> {
+    ensure!(line > 0, "script declaration line must be positive");
+    let discovery = parse_file(profile_path, &ParseOptions::default())?;
+    let paths = context_paths(profile_path, &discovery)?;
+    let mut snapshots = BTreeMap::new();
+    let mut bytes = 0usize;
+    for path in &paths {
+        let content = read_text(path)?;
+        bytes = bytes
+            .checked_add(content.len())
+            .filter(|bytes| *bytes <= MAX_CONTEXT_BYTES)
+            .ok_or_else(|| anyhow::anyhow!("script source context exceeds the size limit"))?;
+        snapshots.insert(path.clone(), content);
+    }
+    let profile = parse_file(profile_path, &ParseOptions::default())?;
+    ensure!(
+        paths == context_paths(profile_path, &profile)?,
+        "profile sources changed; reopen the editor"
+    );
+    let selected_path = selected_path.canonicalize()?;
+    let selected_source = snapshots
+        .get(&selected_path)
+        .ok_or_else(|| anyhow::anyhow!("script declaration is not part of this profile"))?;
+    ensure!(
+        selected_source.split_inclusive('\n').nth(line - 1) == Some(raw_line),
+        "script declaration changed; reopen the editor"
+    );
+    let mut declaration = None;
+    for section in profile
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Script" | "Scripting"))
+    {
+        for entry in &section.entries {
+            if entry.line() != line {
+                continue;
+            }
+            let Some(file) = entry.file() else { continue };
+            if file.canonicalize()? != selected_path {
+                continue;
+            }
+            if let Entry::Named { body, .. } = entry {
+                declaration = Some(body.as_str());
+            }
+        }
+    }
+    let inspection = inspect_script_declaration(
+        declaration.ok_or_else(|| anyhow::anyhow!("script declaration moved or was removed"))?,
+    )?;
+    let path = inspection
+        .source
+        .ok_or_else(|| anyhow::anyhow!("inline scripts are edited through their declaration"))?;
+    ensure!(
+        !looks_like_url(&path),
+        "remote script sources cannot be edited as local files"
+    );
+    let base = profile_path.parent().unwrap_or_else(|| Path::new("."));
+    let path = resolve_local(base, &path).canonicalize()?;
+    ensure!(
+        !snapshots.contains_key(&path),
+        "a profile document cannot be edited as script source"
+    );
+    let content = read_text(&path)?;
+    // Included managed sources also protect edits through an intermediate source.
+    let read_only = snapshots.values().try_fold(false, |managed, source| {
+        Ok::<_, anyhow::Error>(managed || is_managed(source)?)
+    })?;
+    for (path, content) in &snapshots {
+        ensure!(
+            &read_text(path)? == content,
+            "profile sources changed; reopen the editor"
+        );
+    }
+    Ok(ScriptSourceContext {
+        snapshots,
+        source: ScriptSourceDocument {
+            path,
+            sha256: fingerprint(&content),
+            content,
+            read_only,
+        },
+    })
+}
+
+pub fn read_script_source(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    raw_line: &str,
+) -> Result<ScriptSourceDocument> {
+    Ok(load_context(profile_path, selected_path, line, raw_line)?.source)
+}
+
+pub fn plan_script_source_edit(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    raw_line: &str,
+    expected_script_path: &Path,
+    expected_sha256: &str,
+    source: &str,
+) -> Result<ScriptSourceEditPlan> {
+    let context = load_context(profile_path, selected_path, line, raw_line)?;
+    ensure!(
+        context.source.path == expected_script_path,
+        "script source path changed; reopen the editor"
+    );
+    ensure!(
+        !context.source.read_only,
+        "managed script sources are read-only"
+    );
+    ensure!(
+        context.source.sha256 == expected_sha256,
+        "script source changed; reopen the editor"
+    );
+    ensure!(
+        source.len() <= MAX_SOURCE_BYTES,
+        "script source exceeds the 8 MiB size limit"
+    );
+    validate_script_source_syntax(source)?;
+    let mut documents: Vec<_> = context
+        .snapshots
+        .into_iter()
+        .map(|(path, original)| PolicyFileEdit {
+            path,
+            source: original.clone(),
+            original,
+        })
+        .collect();
+    documents.push(PolicyFileEdit {
+        path: context.source.path,
+        original: context.source.content,
+        source: source.into(),
+    });
+    Ok(ScriptSourceEditPlan { documents })
+}
+
+pub fn validate_script_source_syntax(source: &str) -> Result<()> {
+    ensure!(
+        source.len() <= MAX_SOURCE_BYTES,
+        "script source exceeds the 8 MiB size limit"
+    );
+    ensure!(
+        !source.contains('\0'),
+        "script source must not contain NUL bytes"
+    );
+    // Constant scripts are a supported Core extension, not JavaScript syntax.
+    if super::parse::constant_body(source).is_some() {
+        return Ok(());
+    }
+    compile_javascript(source)
+}
+
+#[cfg(not(feature = "scripting"))]
+fn compile_javascript(_: &str) -> Result<()> {
+    bail!("JavaScript syntax validation is disabled in this build")
+}
+
+#[cfg(feature = "scripting")]
+fn compile_javascript(source: &str) -> Result<()> {
+    use rquickjs::{Context, Runtime, Value, qjs};
+    let runtime = Runtime::new()?;
+    runtime.set_memory_limit(64 * 1024 * 1024);
+    runtime.set_max_stack_size(512 * 1024);
+    let context = Context::full(&runtime)?;
+    let source = std::ffi::CString::new(source)?;
+    context.with(|ctx| {
+        // SAFETY: both C strings are NUL-terminated and alive for the call,
+        // the context owns the returned value, and COMPILE_ONLY never runs code.
+        let value = unsafe {
+            let raw = qjs::JS_Eval(
+                ctx.as_raw().as_ptr(),
+                source.as_ptr(),
+                source.as_bytes().len() as _,
+                c"script-editor.js".as_ptr(),
+                (qjs::JS_EVAL_TYPE_GLOBAL
+                    | qjs::JS_EVAL_FLAG_STRICT
+                    | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
+            );
+            Value::from_raw(ctx.clone(), raw)
+        };
+        if value.is_exception() {
+            // Discard the exception rather than exposing source snippets/secrets.
+            let _ = ctx.catch();
+            bail!("script source has invalid JavaScript syntax or exceeds compiler limits");
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spike-script-editor-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn write(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "scripting")]
+    fn detached_sources_use_root_directory_and_plans_guard_every_document() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "Example.conf",
+            "[Script]\n#!include nested/Scripts.dconf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let raw = "Example = type=generic,script-path=example.js #!MACOS-ONLY\r\n";
+        let selected = fixture.write("nested/Scripts.dconf", &format!("[Script]\r\n{raw}"));
+        let script = fixture.write("example.js", "$done({});\n");
+        fixture.write("nested/example.js", "wrong directory");
+        let document = read_script_source(&root, &selected, 2, raw).unwrap();
+        assert_eq!(document.path, script.canonicalize().unwrap());
+        assert_eq!(document.sha256.len(), 64);
+        assert!(!document.read_only);
+        let plan = plan_script_source_edit(
+            &root,
+            &selected,
+            2,
+            raw,
+            &document.path,
+            &document.sha256,
+            "$done({updated:true});\n",
+        )
+        .unwrap();
+        assert_eq!(plan.documents.len(), 3);
+        assert_eq!(
+            plan.documents
+                .iter()
+                .filter(|doc| doc.original != doc.source)
+                .count(),
+            1
+        );
+        for doc in &plan.documents {
+            assert_eq!(std::fs::read_to_string(&doc.path).unwrap(), doc.original);
+        }
+        fixture.write("example.js", "$done({external:true});\n");
+        assert!(
+            plan_script_source_edit(
+                &root,
+                &selected,
+                2,
+                raw,
+                &document.path,
+                &document.sha256,
+                "$done({});"
+            )
+            .is_err()
+        );
+        assert!(read_script_source(&root, &selected, 2, raw.trim()).is_err());
+    }
+
+    #[test]
+    fn bound_absolute_paths_are_allowed_but_profile_aliases_are_rejected() {
+        let fixture = Fixture::new();
+        let script = fixture.write("example.js", "$done({});");
+        let raw = format!("Example = type=generic,script-path={}\n", script.display());
+        let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+        assert_eq!(
+            read_script_source(&root, &root, 2, &raw).unwrap().content,
+            "$done({});"
+        );
+        let alias = "Example = type=generic,script-path=Example.conf\n";
+        fixture.write("Example.conf", &format!("[Script]\n{alias}"));
+        assert!(read_script_source(&root, &root, 2, alias).is_err());
+        let unrelated = fixture.write("Unrelated.conf", &format!("[Script]\n{raw}"));
+        assert!(read_script_source(&root, &unrelated, 2, &raw).is_err());
+    }
+
+    #[test]
+    fn managed_intermediate_sources_prevent_edits() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Example.conf", "[Script]\n#!include Parent.dconf\n");
+        fixture.write("Parent.dconf", "#!MANAGED-CONFIG https://config.example.test/profile\n[Script]\n#!include Child.dconf\n");
+        let raw = "Example = type=generic,script-path=example.js\n";
+        let selected = fixture.write("Child.dconf", &format!("[Script]\n{raw}"));
+        fixture.write("example.js", "$done({});");
+        let document = read_script_source(&root, &selected, 2, raw).unwrap();
+        assert!(document.read_only);
+        assert!(
+            plan_script_source_edit(
+                &root,
+                &selected,
+                2,
+                raw,
+                &document.path,
+                &document.sha256,
+                "$done({});"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(all(unix, feature = "scripting"))]
+    fn changing_a_symlink_target_with_identical_contents_invalidates_the_plan() {
+        let fixture = Fixture::new();
+        let raw = "Example = type=generic,script-path=example.js\n";
+        let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+        let first = fixture.write("first.js", "$done({});");
+        let second = fixture.write("second.js", "$done({});");
+        let link = fixture.0.join("example.js");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let document = read_script_source(&root, &root, 2, raw).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        assert!(
+            plan_script_source_edit(
+                &root,
+                &root,
+                2,
+                raw,
+                &document.path,
+                &document.sha256,
+                "$done({updated:true});"
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(second).unwrap(), document.content);
+    }
+
+    #[test]
+    fn remote_inline_non_utf8_and_oversized_sources_fail_visibly() {
+        let fixture = Fixture::new();
+        for body in [
+            "type=generic,script-path=https://scripts.example.test/example.js",
+            "true",
+        ] {
+            let raw = format!("Example = {body}\n");
+            let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+            assert!(read_script_source(&root, &root, 2, &raw).is_err());
+        }
+        let raw = "Example = type=generic,script-path=example.js\n";
+        let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+        let script = fixture.write("example.js", "");
+        std::fs::write(&script, [0xff]).unwrap();
+        assert!(read_script_source(&root, &root, 2, raw).is_err());
+        std::fs::write(&script, vec![b' '; MAX_SOURCE_BYTES + 1]).unwrap();
+        assert!(read_script_source(&root, &root, 2, raw).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "scripting")]
+    fn syntax_validation_compiles_without_running_code_or_revealing_source() {
+        for source in [
+            "while (true) {}",
+            "$done({});",
+            "throw new Error('mock-secret');",
+            "globalThis.sideEffect = true;",
+        ] {
+            validate_script_source_syntax(source).unwrap();
+        }
+        for source in ["const mockSecret = ;", "return 1;", "with ({}) {}"] {
+            let error = validate_script_source_syntax(source)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains(source));
+        }
+        assert!(validate_script_source_syntax("\0").is_err());
+        validate_script_source_syntax("return true;").unwrap();
+        validate_script_source_syntax("spike-eval:DOMAIN,example.test").unwrap();
+    }
+}
