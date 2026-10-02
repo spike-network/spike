@@ -3,19 +3,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
     COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GENERAL_KEYS, GROUP_TYPES, GeneralPlatform,
-    GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions, ProxyDefinition, ProxyLayout,
-    add_group_profile_entry, add_proxy_profile_entry, check_general_value,
-    delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
-    duplicate_proxy_profile_entry, group_profile_entries, local_profile_copy, lookup_general_key,
-    new_profile_source, parse_group_definition, parse_proxy_definition, parse_str,
-    proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
-    serialize_group_definition, serialize_proxy_definition, update_group_profile_entry,
+    GeneralValueChange, GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions,
+    ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
+    check_general_value, delete_group_profile_entry, delete_proxy_profile_entry,
+    duplicate_group_profile_entry, duplicate_proxy_profile_entry, general_profile_entries,
+    group_profile_entries, local_profile_copy, lookup_general_key, new_profile_source,
+    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
+    proxy_profile_entries, rename_policy_profile_entries, serialize_group_definition,
+    serialize_proxy_definition, update_general_profile_values, update_group_profile_entry,
     update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    GeneralEntries {
+        source: String,
+    },
+    UpdateGeneralValues {
+        source: String,
+        changes: Vec<GeneralValueChange>,
+    },
     GeneralSchema {},
     ValidateGeneralValues {
         values: std::collections::BTreeMap<String, String>,
@@ -120,6 +128,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::GeneralEntries { source } => {
+            let entries = general_profile_entries(&source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "entries": entries }))
+        }
+        Request::UpdateGeneralValues { source, changes } => {
+            let source =
+                update_general_profile_values(&source, &changes).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
         Request::GeneralSchema {} => {
             use spike_core::runtime::{CapabilityCategory, capability_inventory};
             let inventory = capability_inventory();
@@ -369,6 +386,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_source_requests_preserve_comments_and_guard_changed_values() {
+        let source = "[General]\r\nDNS-Server = system # keep\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries =
+            request(&json!({ "command": "general_entries", "source": source }).to_string())
+                .unwrap();
+        assert_eq!(entries["entries"][0]["value"], "system");
+        assert_eq!(
+            entries["entries"][0]["raw_line"],
+            "DNS-Server = system # keep\r\n"
+        );
+        let change =
+            json!({ "key": "dns-server", "expected_value": "system", "value": "192.0.2.53" });
+        let mut input =
+            json!({ "command": "update_general_values", "source": source, "changes": [change] });
+        assert_eq!(
+            request(&input.to_string()).unwrap()["source"],
+            source.replace("system", "192.0.2.53")
+        );
+        input["changes"][0]["expected_value"] = json!("changed");
+        assert!(request(&input.to_string()).is_err());
+    }
 
     #[test]
     fn general_form_validation_preserves_conditional_and_repeated_declarations() {

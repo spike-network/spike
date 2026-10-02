@@ -39,6 +39,9 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
 char *spike_tun_prepare(const char *config_json);
 
 /* Offline codec: document_info {source} returns {managed} without exposing URLs.
+ * general_entries {source} returns local key/value declarations and annotations.
+ * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
+ * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
  * validate_general_values {values,source?} checks changed known values; empty removes overrides.
  * With source, rejects editing conditional or repeated declarations through a flat form.
