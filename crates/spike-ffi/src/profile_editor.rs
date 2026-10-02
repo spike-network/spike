@@ -310,6 +310,16 @@ enum Request {
         plan: spike_core::runtime::profile_file_management::ProfileTrashPlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
+    PlanProfileRename {
+        directory: std::path::PathBuf,
+        path: std::path::PathBuf,
+        name: String,
+        protected_paths: Vec<std::path::PathBuf>,
+    },
+    ValidateProfileRenamePlan {
+        plan: spike_core::runtime::profile_rename::ProfileRenamePlan,
+        protected_paths: Vec<std::path::PathBuf>,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -474,7 +484,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::UpdateProxyEntry { .. }
         | Request::AddProxyEntry { .. }
         | Request::DuplicateProxyEntry { .. }
-        | Request::DeleteProxyEntry { .. } => 64 * 1024 * 1024,
+        | Request::DeleteProxyEntry { .. }
+        | Request::ValidateProfileRenamePlan { .. } => 64 * 1024 * 1024,
         Request::KeystoreFormValues { .. }
         | Request::UpdateKeystoreFields { .. }
         | Request::ParseKeystoreDefinition { .. }
@@ -1201,6 +1212,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::PlanProfileImport { path } => Ok(serde_json::to_value(
             spike_core::runtime::profile_import::plan_profile_import(&path)?,
         )?),
+        Request::PlanProfileRename {
+            directory,
+            path,
+            name,
+            protected_paths,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::profile_rename::plan_profile_rename(
+                &directory,
+                &path,
+                &name,
+                &protected_paths,
+            )?,
+        )?),
+        Request::ValidateProfileRenamePlan {
+            plan,
+            protected_paths,
+        } => {
+            spike_core::runtime::profile_rename::validate_profile_rename_plan(
+                &plan,
+                &protected_paths,
+            )?;
+            Ok(json!({"valid": true}))
+        }
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
@@ -1582,6 +1616,66 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_rename_requests_plan_without_writes_and_reject_forged_sources() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-rename-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Old.conf");
+        std::fs::write(&path, "[Host]\nexample.test = 203.0.113.1\n").unwrap();
+        let root = directory.join("Root.conf");
+        std::fs::write(&root, "[Host]\n#!include Old.conf # keep\n").unwrap();
+        let mut plan = request(&json!({"command":"plan_profile_rename","directory":directory,"path":path,"name":"New","protected_paths":[path]}).to_string()).unwrap();
+        assert!(plan["documents"].as_array().unwrap().iter().any(|doc| {
+            doc["source"]
+                .as_str()
+                .unwrap()
+                .contains("#!include New.conf # keep")
+        }));
+        assert!(path.exists());
+        assert!(!directory.join("New.conf").exists());
+        let result = request(
+            &json!({"command":"validate_profile_rename_plan","plan":plan,"protected_paths":[path]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(result["valid"], true);
+        plan["documents"][0]["source"] = json!("[Rule]\nFINAL,REJECT\n");
+        assert!(request(&json!({"command":"validate_profile_rename_plan","plan":plan,"protected_paths":[path]}).to_string()).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_rename_confirmation_accepts_bounded_source_snapshots_above_one_megabyte() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-rename-large-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Old.conf");
+        let source = format!("{}[Rule]\nFINAL,DIRECT\n", "# keep\n".repeat(80_000));
+        std::fs::write(&path, source).unwrap();
+        let plan = request(&json!({"command":"plan_profile_rename","directory":directory,"path":path,"name":"New","protected_paths":[]}).to_string()).unwrap();
+        let confirmation =
+            json!({"command":"validate_profile_rename_plan","plan":plan,"protected_paths":[]})
+                .to_string();
+        assert!(confirmation.len() > 1024 * 1024);
+        assert_eq!(request(&confirmation).unwrap()["valid"], true);
+        assert!(path.exists());
+        assert!(!directory.join("New.conf").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn profile_trash_requests_are_read_only_and_never_return_source_contents() {

@@ -113,6 +113,11 @@ char *spike_tun_prepare(const char *config_json);
  * and content/identity snapshot. validate_profile_trash_plan {plan,protected_paths}
  * rechecks the inventory, source snapshots and active/startup bindings, rejects
  * referenced files, and returns {valid:true}. Neither command moves any file.
+ * plan_profile_rename {directory,path,name,protected_paths} returns destination,
+ * physical documents with original/updated source, identities and hashes, and
+ * affected profile paths. validate_profile_rename_plan {plan,protected_paths}
+ * rechecks the complete plan. Neither command writes files or switches runtime
+ * bindings. Argument-generated paths that cannot be safely edited are rejected.
  * mtproto_schema {} returns {fields:[{key,kind,sensitive}]}; mtproto_entries
  * {source} returns physical declarations. update_mtproto_source {source,changes,
  * declarations,fragment?} retains source formatting and validates listener fields;

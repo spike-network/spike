@@ -31,6 +31,10 @@ mod policy;
 mod process;
 pub mod profile_file_management;
 pub mod profile_import;
+#[doc(hidden)]
+pub mod profile_reference_editor;
+#[doc(hidden)]
+pub mod profile_rename;
 mod provider;
 mod reject;
 mod router;

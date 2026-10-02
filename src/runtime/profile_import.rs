@@ -181,7 +181,9 @@ fn collect_resources(
             }
         }
     }
-    for path in super::http_inspect::map_local::MapLocalRules::local_files(profile, base)? {
+    for path in
+        super::http_inspect::map_local::MapLocalRules::local_files(profile, base, relocating)?
+    {
         ensure!(
             !relocating || !path.is_absolute() || path.starts_with(base),
             "Map Local resource is outside the profile directory"
@@ -247,6 +249,7 @@ fn add_root_resource(
 pub(super) struct LocalProfileDependencies {
     pub paths: BTreeSet<PathBuf>,
     pub documents: BTreeMap<PathBuf, Vec<u8>>,
+    pub configurations: BTreeSet<PathBuf>,
 }
 
 /// Discover local dependencies without relocation restrictions or remote reads.
@@ -260,6 +263,7 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
     let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
     paths.extend(modules.iter().cloned());
     paths.insert(path.to_path_buf());
+    let configurations = paths.clone();
     let mut documents = BTreeMap::new();
     let mut total = 0;
     for document in &paths {
@@ -325,7 +329,11 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
             "profile dependencies changed during discovery"
         );
     }
-    Ok(LocalProfileDependencies { paths, documents })
+    Ok(LocalProfileDependencies {
+        paths,
+        documents,
+        configurations,
+    })
 }
 
 fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {

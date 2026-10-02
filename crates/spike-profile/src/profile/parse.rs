@@ -567,7 +567,7 @@ pub(super) fn looks_like_url(s: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-pub(super) fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> PathBuf {
+pub fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> PathBuf {
     let p = Path::new(path_str);
     if p.is_absolute() {
         // Confine absolute paths to base_dir

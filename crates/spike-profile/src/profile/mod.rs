@@ -99,7 +99,8 @@ pub use module::{
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]
 pub use parse::{
-    RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
+    RemoteIncludeDocument, parse_file_with_remote_includes, resolve_include_path,
+    resolve_remote_include_url,
 };
 pub use policy_file_rename::{
     PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_rename,

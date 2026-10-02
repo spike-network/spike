@@ -1,0 +1,557 @@
+//! Offline rename plans. Native clients execute guarded file operations and
+//! migrate runtime/startup bindings; file-reference semantics stay in Core.
+
+use super::profile_file_management::{ProfileFileFingerprint, fingerprint, roots};
+use super::profile_reference_editor::{self as editor, FileProfileReference, FileReferenceKind};
+use crate::profile;
+use anyhow::{Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileRenameDocument {
+    pub fingerprint: ProfileFileFingerprint,
+    pub original: String,
+    pub source: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileRenamePlan {
+    pub directory: PathBuf,
+    pub path: PathBuf,
+    pub destination: PathBuf,
+    pub profiles: Vec<PathBuf>,
+    pub protected_paths: Vec<PathBuf>,
+    pub documents: Vec<ProfileRenameDocument>,
+    pub affected_profiles: Vec<PathBuf>,
+}
+
+fn destination(directory: &Path, selected: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty()
+            && name.trim() == name
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', ':'])
+            && !name.contains("..")
+            && !name.chars().any(char::is_control),
+        "Configuration name must be a visible file name without path separators"
+    );
+    let name = if name.ends_with(".conf") {
+        name.to_string()
+    } else {
+        format!("{name}.conf")
+    };
+    ensure!(
+        name.len() <= 255,
+        "Configuration file name exceeds the size limit"
+    );
+    let destination = directory.join(&name);
+    ensure!(
+        destination != selected,
+        "Configuration already has this name"
+    );
+    match std::fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            // On a case-insensitive volume, the new spelling can resolve to
+            // the original file. A hardlink or symlink is still a collision.
+            ensure!(
+                metadata.is_file()
+                    && destination
+                        .canonicalize()
+                        .is_ok_and(|path| path == selected)
+                    && selected
+                        .file_name()
+                        .is_some_and(|old| old.to_string_lossy().eq_ignore_ascii_case(&name)),
+                "A file with this configuration name already exists"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(anyhow!("Cannot verify the new configuration path")),
+    }
+    Ok(destination)
+}
+
+fn resolve_reference(
+    reference: &FileProfileReference,
+    root: &Path,
+    document: &Path,
+    profile: &profile::Profile,
+) -> Option<PathBuf> {
+    let base = root.parent()?;
+    let value = &reference.value;
+    match reference.kind {
+        FileReferenceKind::Include => Some(profile::resolve_include_path(base, document, value)),
+        FileReferenceKind::RuleSet | FileReferenceKind::DomainSet => {
+            if profile::BUILTIN_RULESETS
+                .iter()
+                .any(|builtin| builtin.eq_ignore_ascii_case(value))
+                || profile.sections.iter().any(|section| {
+                    section.name == "Ruleset" && section.arg.as_deref() == Some(value)
+                })
+            {
+                return None;
+            }
+            let candidate = document.parent()?.join(value);
+            Some(if candidate.exists() {
+                candidate
+            } else {
+                base.join(value)
+            })
+        }
+        FileReferenceKind::PolicyPath
+        | FileReferenceKind::ScriptPath
+        | FileReferenceKind::MapLocalData => Some(base.join(value)),
+    }
+}
+
+fn rewrite_document(
+    source: &str,
+    root: &Path,
+    document: &Path,
+    selected: &Path,
+    destination: &Path,
+    context: (&profile::Profile, bool),
+) -> Result<String> {
+    let (profile, configuration) = context;
+    let references = if configuration {
+        editor::file_profile_references(source)?
+    } else {
+        editor::ruleset_file_references(source)?
+    };
+    let mut updated = source.to_string();
+    for reference in references {
+        if !resolve_reference(&reference, root, document, profile)
+            .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == selected))
+        {
+            continue;
+        }
+        let replacement =
+            Path::new(&reference.value).with_file_name(destination.file_name().unwrap());
+        let replacement = replacement
+            .to_str()
+            .ok_or_else(|| anyhow!("File reference cannot be represented as text"))?;
+        let raw = updated
+            .split_inclusive('\n')
+            .nth(reference.line - 1)
+            .ok_or_else(|| anyhow!("File reference moved; reopen the file action"))?;
+        updated = if configuration {
+            editor::update_file_profile_reference(&updated, &reference, raw, replacement)?
+        } else {
+            editor::update_ruleset_file_reference(&updated, &reference, raw, replacement)?
+        };
+    }
+    Ok(updated)
+}
+
+/// Plans local, parser-known references without moving files or downloading
+/// remote content. Argument-generated references that cannot be tied to a
+/// physical field fail visibly instead of being left broken after a rename.
+pub fn plan_profile_rename(
+    directory: &Path,
+    path: &Path,
+    name: &str,
+    protected_paths: &[PathBuf],
+) -> Result<ProfileRenamePlan> {
+    ensure!(
+        protected_paths.len() <= 128,
+        "Too many protected configuration paths"
+    );
+    let directory = directory
+        .canonicalize()
+        .map_err(|_| anyhow!("Configuration directory is unreadable"))?;
+    let selected = path
+        .canonicalize()
+        .map_err(|_| anyhow!("Selected configuration is unreadable"))?;
+    ensure!(
+        selected.parent() == Some(directory.as_path())
+            && path
+                .file_name()
+                .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+            && std::fs::symlink_metadata(path)?.file_type().is_file(),
+        "Select a regular configuration in the profiles folder"
+    );
+    let profiles = roots(&directory)?;
+    ensure!(
+        profiles.contains(&selected),
+        "Selected configuration is not in the profiles folder"
+    );
+    let destination = destination(&directory, &selected, name)?;
+    let mut bindings = BTreeSet::new();
+    for path in protected_paths {
+        ensure!(
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()),
+            "Cannot verify active or startup configuration sources; select a valid configuration first"
+        );
+        bindings.insert(
+            path.canonicalize()
+                .map_err(|_| anyhow!("Cannot verify active or startup configuration sources"))?,
+        );
+    }
+    let mut documents: BTreeMap<PathBuf, ProfileRenameDocument> = BTreeMap::new();
+    let mut affected = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    let dependency_roots: BTreeSet<_> = profiles.iter().chain(&bindings).cloned().collect();
+    for root in &dependency_roots {
+        let discovery = super::profile_import::local_profile_dependencies(root)
+            .map_err(|_| anyhow!("Could not verify local configuration references; repair the profiles before renaming"))?;
+        let parsed = profile::parse_file(root, &profile::ParseOptions::default())
+            .map_err(|_| anyhow!("Could not verify local configuration references"))?;
+        let mut changed = false;
+        let mut managed = false;
+        let mut argument_references = false;
+        for (logical, bytes) in &discovery.documents {
+            ensure!(
+                std::fs::symlink_metadata(logical)?.file_type().is_file(),
+                "Renaming requires regular configuration sources without symlinks"
+            );
+            let document = logical
+                .canonicalize()
+                .map_err(|_| anyhow!("Configuration source path changed"))?;
+            let source = std::str::from_utf8(bytes)
+                .map_err(|_| anyhow!("Configuration source is not UTF-8"))?;
+            let configuration = discovery.configurations.contains(logical);
+            if configuration {
+                managed |= profile::profile_source_metadata(source)
+                    .map_err(|_| anyhow!("Cannot inspect configuration source metadata"))?
+                    .iter()
+                    .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
+                if logical
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("sgmodule"))
+                {
+                    argument_references |= editor::file_profile_references(source)?
+                        .iter()
+                        .any(|reference| reference.value.split('%').count() >= 3);
+                }
+            }
+            let updated = rewrite_document(
+                source,
+                root,
+                logical,
+                &selected,
+                &destination,
+                (&parsed, configuration),
+            )?;
+            changed |= updated != source;
+            let fingerprint = fingerprint(&document, Some(bytes))?;
+            if let Some(previous) = documents.get(&document) {
+                ensure!(
+                    previous.fingerprint == fingerprint && previous.original == source,
+                    "Configuration sources changed; reopen the file action"
+                );
+                ensure!(
+                    previous.source == updated,
+                    "Shared configuration sources resolve file references differently; rename them manually"
+                );
+            } else {
+                total_bytes = total_bytes
+                    .checked_add(source.len() + updated.len())
+                    .filter(|size| *size <= 64 * 1024 * 1024)
+                    .ok_or_else(|| {
+                        anyhow!("Configuration rename snapshots exceed the size limit")
+                    })?;
+                ensure!(
+                    documents.len() < 128,
+                    "Configuration rename snapshots exceed the file limit"
+                );
+                documents.insert(
+                    document,
+                    ProfileRenameDocument {
+                        fingerprint,
+                        original: source.to_string(),
+                        source: updated,
+                    },
+                );
+            }
+        }
+        let depends_on_selected = root != &selected
+            && discovery
+                .paths
+                .iter()
+                .any(|path| path.canonicalize().is_ok_and(|path| path == selected));
+        ensure!(
+            !depends_on_selected || (changed && !argument_references),
+            "A file reference is generated by module arguments or cannot be edited safely; update that source before renaming"
+        );
+        ensure!(
+            !managed || !changed,
+            "Renaming would modify a managed configuration or its sources; create a local copy first"
+        );
+        if changed || root == &selected {
+            affected.insert(root.clone());
+        }
+    }
+    ensure!(
+        roots(&directory)? == profiles,
+        "Configuration list changed; reopen the file action"
+    );
+    for document in documents.values() {
+        ensure!(
+            fingerprint(&document.fingerprint.path, None)? == document.fingerprint,
+            "Configuration sources changed; reopen the file action"
+        );
+    }
+    ensure!(
+        self::destination(&directory, &selected, name)? == destination,
+        "New configuration path changed; reopen the file action"
+    );
+    let plan = ProfileRenamePlan {
+        directory,
+        path: selected,
+        destination,
+        profiles,
+        protected_paths: bindings.into_iter().collect(),
+        documents: documents.into_values().collect(),
+        affected_profiles: affected.into_iter().collect(),
+    };
+    // Reserve space for the command envelope and fresh protected paths. A
+    // preview that cannot be sent back through the bounded FFI is unusable.
+    ensure!(
+        serde_json::to_vec(&plan)?.len() <= 60 * 1024 * 1024,
+        "Encoded configuration rename plan exceeds the size limit"
+    );
+    Ok(plan)
+}
+
+pub fn validate_profile_rename_plan(
+    plan: &ProfileRenamePlan,
+    protected_paths: &[PathBuf],
+) -> Result<()> {
+    let name = plan
+        .destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("Invalid new configuration name"))?;
+    let current = plan_profile_rename(&plan.directory, &plan.path, name, protected_paths)?;
+    ensure!(
+        current == *plan,
+        "Configuration sources or bindings changed; reopen the file action"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spike-file-rename-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+        fn write(&self, name: &str, source: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, source).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn plans_root_include_rename_without_writes_and_validates_full_snapshots() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Host]\nexample.test = 203.0.113.1\n");
+        let root = f.write(
+            "Root.conf",
+            "[Host]\n#!include Old.conf # Old.conf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let plan =
+            plan_profile_rename(&f.0, &selected, "New", std::slice::from_ref(&selected)).unwrap();
+        assert_eq!(plan.destination, f.0.join("New.conf"));
+        assert_eq!(plan.affected_profiles, vec![selected.clone(), root.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&root).unwrap(),
+            "[Host]\n#!include Old.conf # Old.conf\n[Rule]\nFINAL,DIRECT\n"
+        );
+        assert!(!plan.destination.exists());
+        assert!(
+            plan.documents
+                .iter()
+                .any(|doc| doc.source.contains("#!include New.conf # Old.conf"))
+        );
+        validate_profile_rename_plan(&plan, std::slice::from_ref(&selected)).unwrap();
+        f.write(
+            "Root.conf",
+            "[Host]\n#!include Old.conf\n[Rule]\nFINAL,REJECT\n",
+        );
+        assert!(validate_profile_rename_plan(&plan, &[selected]).is_err());
+    }
+
+    #[test]
+    fn rewrites_rules_hosts_groups_scripts_and_nested_resources() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nDOMAIN,example.test,DIRECT\n");
+        f.write("nested.rules", "RULE-SET,Old.conf,DIRECT # Old.conf\n");
+        f.write("Root.conf", "[Rule]\nRULE-SET,nested.rules,DIRECT\nDOMAIN-SET,Old.conf,DIRECT\n[Host]\nRULE-SET:Old.conf = server:system\n[Proxy Group]\nChoice = select,DIRECT,policy-path=Old.conf\n[Script]\nMock = type=rule,script-path=Old.conf\n");
+        let plan = plan_profile_rename(&f.0, &selected, "New.conf", &[]).unwrap();
+        let root = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path.ends_with("Root.conf"))
+            .unwrap();
+        for token in [
+            "DOMAIN-SET,New.conf",
+            "RULE-SET:New.conf",
+            "policy-path=New.conf",
+            "script-path=New.conf",
+        ] {
+            assert!(root.source.contains(token));
+        }
+        let nested = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path.ends_with("nested.rules"))
+            .unwrap();
+        assert_eq!(nested.source, "RULE-SET,New.conf,DIRECT # Old.conf\n");
+    }
+
+    #[test]
+    fn map_local_paths_are_rewritten_but_absolute_import_remains_rejected() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nDOMAIN,example.test,DIRECT\n");
+        let root = f.write(
+            "Root.conf",
+            &format!(
+                "[Map Local]\n^https://example.test/file data=\"{}\"\n",
+                selected.display()
+            ),
+        );
+        assert!(super::super::profile_import::plan_profile_import(&root).is_err());
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        let document = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path == root)
+            .unwrap();
+        assert!(
+            document
+                .source
+                .contains(&format!("data=\"{}\"", f.0.join("New.conf").display()))
+        );
+    }
+
+    #[test]
+    fn refuses_argument_generated_paths_even_when_another_direct_reference_is_editable() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nDOMAIN,example.test,DIRECT\n");
+        f.write(
+            "Rules.sgmodule",
+            "#!arguments=path=Old.conf\n[Rule]\nRULE-SET,%path%,DIRECT\n",
+        );
+        f.write(
+            "Root.conf",
+            "[Module]\nRules = Rules.sgmodule\n[Rule]\nRULE-SET,Old.conf,DIRECT\n",
+        );
+        let error = plan_profile_rename(&f.0, &selected, "New", &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("module arguments"));
+        assert!(selected.exists());
+        assert!(!f.0.join("New.conf").exists());
+    }
+
+    #[test]
+    fn executing_owned_fixture_plan_keeps_expanded_include_configuration_valid() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Host]\nexample.test = 203.0.113.1\n");
+        let root = f.write(
+            "Root.conf",
+            "[Host]\n#!include Old.conf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let before = profile::parse_file(&root, &profile::ParseOptions::default()).unwrap();
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        validate_profile_rename_plan(&plan, &[]).unwrap();
+        for document in &plan.documents {
+            if document.original != document.source {
+                std::fs::write(&document.fingerprint.path, &document.source).unwrap();
+            }
+        }
+        std::fs::rename(&plan.path, &plan.destination).unwrap();
+        let after = profile::parse_file(&root, &profile::ParseOptions::default()).unwrap();
+        assert_eq!(before.sections.len(), after.sections.len());
+        assert_eq!(
+            before.sections[0].entries.len(),
+            after.sections[0].entries.len()
+        );
+        assert!(profile::validate(&after, &profile::ValidateOptions::default()).ok());
+    }
+
+    #[test]
+    fn checks_collisions_inventory_bindings_and_managed_ancestors() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        for name in [
+            "", ".hidden", "../New", "a/b", "a:b", "a..b", " New ", "Old.conf",
+        ] {
+            assert!(
+                plan_profile_rename(&f.0, &selected, name, &[]).is_err(),
+                "{name}"
+            );
+        }
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        assert!(validate_profile_rename_plan(&plan, std::slice::from_ref(&selected)).is_err());
+        f.write("New.conf", "[Rule]\nFINAL,DIRECT\n");
+        assert!(validate_profile_rename_plan(&plan, &[]).is_err());
+        std::fs::remove_file(f.0.join("New.conf")).unwrap();
+        f.write("Managed.conf", "#!MANAGED-CONFIG https://config.example.test/profile?token=mock-secret\n[Rule]\n#!include Old.conf\n");
+        let error = plan_profile_rename(&f.0, &selected, "New", &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.to_ascii_lowercase().contains("managed"));
+        assert!(!error.contains("mock-secret"));
+    }
+
+    #[test]
+    fn handles_case_only_rename_and_protected_roots_outside_folder() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nDOMAIN,example.test,DIRECT\n");
+        let plan = plan_profile_rename(&f.0, &selected, "OLD.conf", &[]).unwrap();
+        assert_eq!(plan.destination.file_name().unwrap(), "OLD.conf");
+        let outside = Fixture::new();
+        let root = outside.write(
+            "Active.conf",
+            &format!("[Rule]\nRULE-SET,{},DIRECT\n", selected.display()),
+        );
+        let plan =
+            plan_profile_rename(&f.0, &selected, "New", std::slice::from_ref(&root)).unwrap();
+        assert!(plan.affected_profiles.contains(&root));
+        assert!(
+            plan.documents
+                .iter()
+                .any(|doc| doc.fingerprint.path == root && doc.source.contains("New.conf"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_and_hardlink_destinations_and_source_replacement() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        std::os::unix::fs::symlink(&selected, f.0.join("New.conf")).unwrap();
+        assert!(plan_profile_rename(&f.0, &selected, "New", &[]).is_err());
+        std::fs::remove_file(f.0.join("New.conf")).unwrap();
+        std::fs::hard_link(&selected, f.0.join("New.conf")).unwrap();
+        assert!(plan_profile_rename(&f.0, &selected, "New", &[]).is_err());
+        std::fs::remove_file(f.0.join("New.conf")).unwrap();
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        std::fs::rename(&selected, f.0.join("Original.conf")).unwrap();
+        f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        assert!(validate_profile_rename_plan(&plan, &[]).is_err());
+    }
+}

@@ -62,7 +62,11 @@ impl MappedResponse {
 }
 
 impl MapLocalRules {
-    pub(crate) fn local_files(profile: &Profile, base_dir: &Path) -> Result<Vec<PathBuf>> {
+    pub(crate) fn local_files(
+        profile: &Profile,
+        base_dir: &Path,
+        relocating: bool,
+    ) -> Result<Vec<PathBuf>> {
         for section in profile.sections_named("Map Local") {
             for entry in &section.entries {
                 if let Entry::List { value, .. } = entry {
@@ -78,7 +82,8 @@ impl MapLocalRules {
                         .find(|(key, _)| key.eq_ignore_ascii_case("data-type"))
                         .map(|(_, value)| *value)
                         .unwrap_or("file");
-                    if data_type == "file"
+                    if relocating
+                        && data_type == "file"
                         && let Some((_, value)) = params
                             .iter()
                             .rev()
@@ -324,7 +329,7 @@ fn parse_mapped_headers(raw: &str) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-pub(super) fn tokenize_map_local(line: &str) -> Vec<String> {
+pub(crate) fn tokenize_map_local(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut chars = line.chars().peekable();
