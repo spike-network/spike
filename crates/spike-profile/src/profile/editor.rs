@@ -340,10 +340,6 @@ pub fn delete_proxy_profile_entry(
         expand_includes: false,
         ..Default::default()
     };
-    let validation = super::ValidateOptions {
-        check_rulesets: false,
-        ..Default::default()
-    };
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
     let candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
     if !candidate
@@ -364,18 +360,33 @@ pub fn delete_proxy_profile_entry(
             }
         }
     }
-    let previous = super::validate(&original, &validation);
-    for diagnostic in super::validate(&candidate, &validation).diagnostics {
+    validate_local_edit(&original, &candidate)?;
+    Ok(result)
+}
+
+pub(super) fn validate_local_edit(
+    original: &super::Profile,
+    candidate: &super::Profile,
+) -> Result<(), String> {
+    let validation = super::ValidateOptions {
+        check_rulesets: false,
+        ..Default::default()
+    };
+    let previous = super::validate(original, &validation);
+    for diagnostic in super::validate(candidate, &validation).diagnostics {
         if diagnostic.severity == super::Severity::Error
             && !previous
                 .diagnostics
                 .iter()
                 .any(|old| old.severity == diagnostic.severity && old.message == diagnostic.message)
         {
-            return Err(format!("cannot delete proxy: {}", diagnostic.message));
+            return Err(format!(
+                "profile edit would invalidate configuration: {}",
+                diagnostic.message
+            ));
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 pub fn parse_proxy_definition(body: &str) -> Result<ProxyDefinition, String> {

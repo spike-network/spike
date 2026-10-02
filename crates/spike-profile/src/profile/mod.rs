@@ -6,6 +6,7 @@ mod device;
 mod diag;
 mod editor;
 mod general;
+mod group_editor;
 mod group_schema;
 mod managed;
 mod module;
@@ -37,6 +38,10 @@ pub use editor::{
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
     is_known_general_key, lookup_general_key, validate_general_keys,
+};
+pub use group_editor::{
+    GroupDefinition, GroupProfileEntry, group_profile_entries, parse_group_definition,
+    serialize_group_definition, update_group_profile_entry,
 };
 pub use group_schema::{
     COMMON_GROUP_PARAMS, GROUP_TYPES, GroupTypeSchema, ParsedGroup, lookup_group_type,

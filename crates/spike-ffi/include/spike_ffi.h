@@ -43,6 +43,8 @@ char *spike_tun_prepare(const char *config_json);
  * add_proxy_entry {source,name,definition},
  * duplicate_proxy_entry {source,line,expected_raw_line,name,definition},
  * delete_proxy_entry {source,line,expected_raw_line}.
+ * Group commands: group_schema, parse_group {body}, serialize_group {definition},
+ * group_entries {source}, update_group_entry {source,line,expected_raw_line,definition}.
  * No runtime, file access or network traffic. Returns {ok,result,error}.
  * Release the returned string with spike_string_free.
  */

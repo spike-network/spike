@@ -2,15 +2,33 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
-    COMMON_PROXY_PARAMS, PROXY_TYPES, ProxyDefinition, ProxyLayout, add_proxy_profile_entry,
-    delete_proxy_profile_entry, duplicate_proxy_profile_entry, parse_proxy_definition,
-    proxy_parameter_choices, proxy_profile_entries, serialize_proxy_definition,
-    update_proxy_profile_entry,
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GROUP_TYPES, GroupDefinition, PROXY_TYPES,
+    ParseOptions, ProxyDefinition, ProxyLayout, add_proxy_profile_entry,
+    delete_proxy_profile_entry, duplicate_proxy_profile_entry, group_profile_entries,
+    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
+    proxy_profile_entries, serialize_group_definition, serialize_proxy_definition,
+    update_group_profile_entry, update_proxy_profile_entry,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    GroupSchema {},
+    ParseGroup {
+        body: String,
+    },
+    SerializeGroup {
+        definition: GroupDefinition,
+    },
+    GroupEntries {
+        source: String,
+    },
+    UpdateGroupEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        definition: GroupDefinition,
+    },
     ProxySchema {},
     ParseProxy {
         body: String,
@@ -52,6 +70,45 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::GroupSchema {} => Ok(json!({
+            "types": GROUP_TYPES.iter().map(|schema| json!({
+                "name": schema.name,
+                "parameters": schema.params,
+                "requires_member": schema.requires_member,
+            })).collect::<Vec<_>>(),
+            "common_parameters": COMMON_GROUP_PARAMS,
+            "parameter_choices": (["include-all-proxies", "hidden", "no-alert", "evaluate-before-use", "persistent"]
+                .into_iter().map(|key| (key, ["true", "false"]))
+                .collect::<std::collections::BTreeMap<_, _>>()),
+        })),
+        Request::ParseGroup { body } => Ok(serde_json::to_value(
+            parse_group_definition(&body).map_err(|error| anyhow!(error))?,
+        )?),
+        Request::SerializeGroup { definition } => Ok(json!({
+            "body": serialize_group_definition(&definition).map_err(|error| anyhow!(error))?,
+        })),
+        Request::GroupEntries { source } => {
+            let profile = parse_str(
+                &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )?;
+            Ok(json!({
+                "entries": group_profile_entries(&source).map_err(|error| anyhow!(error))?,
+                "policies": profile.all_policy_names(),
+            }))
+        }
+        Request::UpdateGroupEntry {
+            source,
+            line,
+            expected_raw_line,
+            definition,
+        } => Ok(json!({
+            "source": update_group_profile_entry(&source, line, &expected_raw_line, &definition)
+                .map_err(|error| anyhow!(error))?,
+        })),
         Request::ProxySchema {} => Ok(json!({
             "types": PROXY_TYPES.iter().map(|schema| json!({
                 "name": schema.name,
@@ -135,6 +192,35 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_requests_expose_schema_and_preserve_source_annotations() {
+        let schema = request(r#"{"command":"group_schema"}"#).unwrap();
+        assert_eq!(schema["types"].as_array().unwrap().len(), GROUP_TYPES.len());
+        let source = "[Proxy Group]\nGroup = select, DIRECT # keep\n";
+        let rows =
+            request(&json!({ "command": "group_entries", "source": source }).to_string()).unwrap();
+        let row = &rows["entries"][0];
+        let mut definition = row["definition"].clone();
+        definition["members"] = json!(["DIRECT", "REJECT"]);
+        let rendered =
+            request(&json!({ "command": "serialize_group", "definition": definition }).to_string())
+                .unwrap();
+        let parsed =
+            request(&json!({ "command": "parse_group", "body": rendered["body"] }).to_string())
+                .unwrap();
+        assert_eq!(parsed, definition);
+        let updated = request(
+            &json!({ "command": "update_group_entry", "source": source,
+            "line": row["line"], "expected_raw_line": row["raw_line"], "definition": definition })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated["source"],
+            source.replace("select, DIRECT", "select, DIRECT, REJECT")
+        );
+    }
 
     #[test]
     fn exposes_schema_and_round_trips_ordered_parameters_without_runtime() {
