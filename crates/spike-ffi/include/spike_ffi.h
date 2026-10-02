@@ -40,6 +40,9 @@ char *spike_tun_prepare(const char *config_json);
 
 /* Offline codec: proxy_schema, parse_proxy {body}, serialize_proxy {definition},
  * proxy_entries {source}, update_proxy_entry {source,line,expected_raw_line,definition}.
+ * add_proxy_entry {source,name,definition},
+ * duplicate_proxy_entry {source,line,expected_raw_line,name,definition},
+ * delete_proxy_entry {source,line,expected_raw_line}.
  * No runtime, file access or network traffic. Returns {ok,result,error}.
  * Release the returned string with spike_string_free.
  */

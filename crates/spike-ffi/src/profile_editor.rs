@@ -2,7 +2,8 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
-    COMMON_PROXY_PARAMS, PROXY_TYPES, ProxyDefinition, ProxyLayout, parse_proxy_definition,
+    COMMON_PROXY_PARAMS, PROXY_TYPES, ProxyDefinition, ProxyLayout, add_proxy_profile_entry,
+    delete_proxy_profile_entry, duplicate_proxy_profile_entry, parse_proxy_definition,
     proxy_parameter_choices, proxy_profile_entries, serialize_proxy_definition,
     update_proxy_profile_entry,
 };
@@ -25,6 +26,23 @@ enum Request {
         line: usize,
         expected_raw_line: String,
         definition: ProxyDefinition,
+    },
+    AddProxyEntry {
+        source: String,
+        name: String,
+        definition: ProxyDefinition,
+    },
+    DuplicateProxyEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        definition: ProxyDefinition,
+    },
+    DeleteProxyEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
     },
 }
 
@@ -73,6 +91,41 @@ pub(super) fn request(source: &str) -> Result<Value> {
             definition,
         } => {
             let source = update_proxy_profile_entry(&source, line, &expected_raw_line, &definition)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
+        Request::AddProxyEntry {
+            source,
+            name,
+            definition,
+        } => {
+            let source = add_proxy_profile_entry(&source, &name, &definition)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
+        Request::DuplicateProxyEntry {
+            source,
+            line,
+            expected_raw_line,
+            name,
+            definition,
+        } => {
+            let source = duplicate_proxy_profile_entry(
+                &source,
+                line,
+                &expected_raw_line,
+                &name,
+                &definition,
+            )
+            .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
+        Request::DeleteProxyEntry {
+            source,
+            line,
+            expected_raw_line,
+        } => {
+            let source = delete_proxy_profile_entry(&source, line, &expected_raw_line)
                 .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
@@ -134,5 +187,38 @@ mod tests {
         assert_eq!(changed["source"], source.replace("8080", "8888"));
         update["expected_raw_line"] = json!("changed");
         assert!(request(&update.to_string()).is_err());
+    }
+
+    #[test]
+    fn source_mutation_requests_add_duplicate_and_delete() {
+        let definition = request(r#"{"command":"parse_proxy","body":"direct"}"#).unwrap();
+        let added = request(
+            &json!({ "command": "add_proxy_entry", "source": "",
+            "name": "Example", "definition": definition })
+            .to_string(),
+        )
+        .unwrap();
+        let rows =
+            request(&json!({ "command": "proxy_entries", "source": added["source"] }).to_string())
+                .unwrap();
+        let row = &rows["entries"][0];
+        let copied = request(
+            &json!({ "command": "duplicate_proxy_entry", "source": added["source"],
+            "line": row["line"], "expected_raw_line": row["raw_line"], "name": "Copy",
+            "definition": row["definition"] })
+            .to_string(),
+        )
+        .unwrap();
+        let rows =
+            request(&json!({ "command": "proxy_entries", "source": copied["source"] }).to_string())
+                .unwrap();
+        let copy = &rows["entries"][1];
+        let deleted = request(
+            &json!({ "command": "delete_proxy_entry", "source": copied["source"],
+            "line": copy["line"], "expected_raw_line": copy["raw_line"] })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(deleted["source"], added["source"]);
     }
 }

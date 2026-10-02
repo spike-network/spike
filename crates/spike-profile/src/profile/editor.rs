@@ -1,6 +1,9 @@
 //! Lossless structural proxy editing shared by native clients.
 
-use super::{Entry, ParseOptions, ProxyLayout, lookup_proxy_type, parse_proxy_body, parse_str};
+use super::{
+    BUILTIN_POLICIES, Entry, ParseOptions, ProxyLayout, lookup_proxy_type, parse_proxy_body,
+    parse_str,
+};
 use serde::{Deserialize, Serialize};
 
 /// Editable proxy parts. Ordered parameters retain duplicate declarations.
@@ -125,6 +128,216 @@ pub fn update_proxy_profile_entry(
     Err("proxy source cannot be edited without changing its annotations".into())
 }
 
+fn validate_new_proxy_name(source: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name || name.contains(['\r', '\n', '\0', '=']) {
+        return Err("proxy name must be nonempty single-line text without '='".into());
+    }
+    if BUILTIN_POLICIES
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(name))
+    {
+        return Err("proxy name conflicts with a built-in policy".into());
+    }
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if profile.sections.iter().filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
+        .flat_map(|section| &section.entries)
+        .any(|entry| matches!(entry, Entry::Named { name: existing, .. } if existing.eq_ignore_ascii_case(name))) {
+        return Err("proxy name conflicts with an existing policy".into());
+    }
+    Ok(())
+}
+
+/// Insert into the first local Proxy section, creating one when absent.
+pub fn add_proxy_profile_entry(
+    source: &str,
+    name: &str,
+    definition: &ProxyDefinition,
+) -> Result<String, String> {
+    validate_new_proxy_name(source, name)?;
+    let body = serialize_proxy_definition(definition)?;
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let declaration = format!("{name} = {body}{newline}");
+    let parsed = proxy_profile_entries(&format!("[Proxy]{newline}{declaration}"))?;
+    if parsed.len() != 1
+        || parsed[0].name != name
+        || parsed[0].requirement.is_some()
+        || parsed[0].definition.as_ref() != Some(definition)
+    {
+        return Err(
+            "proxy name or fields cannot be represented without changing their meaning".into(),
+        );
+    }
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let mut result = source.to_string();
+    if let Some(index) = profile
+        .sections
+        .iter()
+        .position(|section| section.name == "Proxy")
+    {
+        let offset = profile
+            .sections
+            .get(index + 1)
+            .map_or(source.len(), |section| {
+                source
+                    .split_inclusive('\n')
+                    .take(section.line - 1)
+                    .map(str::len)
+                    .sum()
+            });
+        let prefix = if offset > 0 && !source[..offset].ends_with('\n') {
+            newline
+        } else {
+            ""
+        };
+        result.insert_str(offset, &format!("{prefix}{declaration}"));
+    } else {
+        if !result.is_empty() {
+            if !result.ends_with('\n') {
+                result.push_str(newline);
+            }
+            result.push_str(newline);
+        }
+        result.push_str(&format!("[Proxy]{newline}{declaration}"));
+    }
+    // Reparse the whole candidate before exposing it to the file transaction.
+    let added = proxy_profile_entries(&result)?;
+    if !added
+        .iter()
+        .any(|entry| entry.name == name && entry.definition.as_ref() == Some(definition))
+    {
+        return Err("proxy insertion did not produce the expected declaration".into());
+    }
+    Ok(result)
+}
+
+/// Duplicate one physical declaration, retaining its annotations and order.
+pub fn duplicate_proxy_profile_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+    definition: &ProxyDefinition,
+) -> Result<String, String> {
+    validate_new_proxy_name(source, name)?;
+    let selected = proxy_profile_entries(source)?
+        .into_iter()
+        .find(|entry| entry.line == line)
+        .ok_or("proxy declaration moved or was removed; reopen the editor")?;
+    if selected.raw_line != expected_raw_line {
+        return Err("proxy declaration changed outside the editor; reopen the editor".into());
+    }
+    let newline = if selected.raw_line.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let header = format!("[Proxy]{newline}");
+    let renamed = selected
+        .raw_line
+        .match_indices(&selected.name)
+        .map(|(start, _)| {
+            let mut copy = selected.raw_line.clone();
+            copy.replace_range(start..start + selected.name.len(), name);
+            copy
+        });
+    // A leading requirement has no delimiter before a multiword name. Use the
+    // equivalent trailing form for the copy when retaining that form is ambiguous.
+    let trailing = selected
+        .raw_line
+        .match_indices(&selected.body)
+        .filter(|_| {
+            selected
+                .raw_line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("#!requirement")
+                && selected.requirement.is_some()
+        })
+        .map(|(start, _)| {
+            let indent_length = selected.raw_line.len() - selected.raw_line.trim_start().len();
+            format!(
+                "{}{name} = {} {}{}",
+                &selected.raw_line[..indent_length],
+                selected.body,
+                selected.requirement.as_deref().unwrap_or_default(),
+                &selected.raw_line[start + selected.body.len()..]
+            )
+        });
+    for mut copy in renamed.chain(trailing) {
+        if !copy.ends_with('\n') {
+            copy.push_str(newline);
+        }
+        let document = format!("{header}{copy}");
+        let Ok(rows) = proxy_profile_entries(&document) else {
+            continue;
+        };
+        if rows.len() != 1
+            || rows[0].name != name
+            || rows[0].body != selected.body
+            || rows[0].requirement != selected.requirement
+        {
+            continue;
+        }
+        let updated = update_proxy_profile_entry(&document, 2, &rows[0].raw_line, definition)?;
+        let declaration = updated
+            .strip_prefix(&header)
+            .ok_or("duplicate header changed")?;
+        let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+        let prefix = if source[..offset].ends_with('\n') {
+            ""
+        } else {
+            newline
+        };
+        let mut result = source.to_string();
+        result.insert_str(offset, &format!("{prefix}{declaration}"));
+        proxy_profile_entries(&result)?;
+        return Ok(result);
+    }
+    Err("proxy source cannot be duplicated without changing its annotations".into())
+}
+
+/// Remove only the selected declaration. Reference validation belongs to reload.
+pub fn delete_proxy_profile_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+) -> Result<String, String> {
+    let selected = proxy_profile_entries(source)?
+        .into_iter()
+        .find(|entry| entry.line == line)
+        .ok_or("proxy declaration moved or was removed; reopen the editor")?;
+    if selected.raw_line != expected_raw_line {
+        return Err("proxy declaration changed outside the editor; reopen the editor".into());
+    }
+    let offset: usize = source
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum();
+    let mut result = source.to_string();
+    result.replace_range(offset..offset + selected.raw_line.len(), "");
+    proxy_profile_entries(&result)?;
+    Ok(result)
+}
+
 pub fn parse_proxy_definition(body: &str) -> Result<ProxyDefinition, String> {
     let parsed = parse_proxy_body(body)?;
     Ok(ProxyDefinition {
@@ -194,6 +407,100 @@ fn encode_token(value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::profile::{Entry, ParseOptions, parse_str};
+
+    #[test]
+    fn insertion_preserves_existing_bytes_and_rejects_name_collisions() {
+        let definition = parse_proxy_definition("http, proxy.example.test, 8080").unwrap();
+        let source =
+            "[General]\r\nloglevel = info\r\n[Proxy]\r\nOld = direct\r\n[Rule]\r\nFINAL,Old\r\n";
+        let added = add_proxy_profile_entry(source, "New", &definition).unwrap();
+        assert_eq!(
+            added,
+            source.replace("[Rule]", "New = http, proxy.example.test, 8080\r\n[Rule]")
+        );
+        assert!(add_proxy_profile_entry(&added, "new", &definition).is_err());
+        assert!(add_proxy_profile_entry(source, "DIRECT", &definition).is_err());
+        assert!(
+            add_proxy_profile_entry(
+                "[Proxy Group]\nGroup = select,DIRECT\n",
+                "group",
+                &definition
+            )
+            .is_err()
+        );
+        for name in [
+            "",
+            "bad\nname",
+            "bad=name",
+            "# comment",
+            "Node #!MACOS-ONLY",
+        ] {
+            assert!(
+                add_proxy_profile_entry(source, name, &definition).is_err(),
+                "accepted {name:?}"
+            );
+        }
+        let empty = add_proxy_profile_entry("", "Example", &definition).unwrap();
+        assert_eq!(empty, "[Proxy]\nExample = http, proxy.example.test, 8080\n");
+        let missing =
+            add_proxy_profile_entry("[Rule]\nFINAL,DIRECT", "Example", &definition).unwrap();
+        assert!(missing.starts_with("[Rule]\nFINAL,DIRECT\n\n[Proxy]\n"));
+    }
+
+    #[test]
+    fn duplication_preserves_annotations_and_checks_for_external_edits() {
+        let source = "[Proxy]\r\n#!REQUIREMENT CORE_VERSION>=22 Example = http, proxy.example.test, 8080 # keep\r\n[Rule]\r\nFINAL,Example\r\n";
+        let row = proxy_profile_entries(source).unwrap().remove(0);
+        let mut definition = row.definition.unwrap();
+        definition.port = Some(8888);
+        let copy = duplicate_proxy_profile_entry(
+            source,
+            row.line,
+            &row.raw_line,
+            "Example Copy",
+            &definition,
+        )
+        .unwrap();
+        assert_eq!(copy, source.replace("[Rule]", "Example Copy = http, proxy.example.test, 8888 #!REQUIREMENT CORE_VERSION>=22 # keep\r\n[Rule]"));
+        let rows = proxy_profile_entries(&copy).unwrap();
+        assert_eq!(rows[1].requirement, rows[0].requirement);
+        let compact = duplicate_proxy_profile_entry(
+            source,
+            row.line,
+            &row.raw_line,
+            "CompactCopy",
+            &definition,
+        )
+        .unwrap();
+        assert!(compact.contains(
+            "#!REQUIREMENT CORE_VERSION>=22 CompactCopy = http, proxy.example.test, 8888 # keep\r\n"
+        ));
+        assert!(
+            duplicate_proxy_profile_entry(source, row.line, "changed", "Copy", &definition)
+                .is_err()
+        );
+        assert!(
+            duplicate_proxy_profile_entry(source, row.line, &row.raw_line, "example", &definition)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deletion_targets_one_conditional_declaration_and_retains_other_lines() {
+        let source = "[Proxy]\n# note\nExample = direct\nExample = reject #!MACOS-ONLY\n[Rule]\nFINAL,Example\n";
+        let row = proxy_profile_entries(source).unwrap().remove(1);
+        let deleted = delete_proxy_profile_entry(source, row.line, &row.raw_line).unwrap();
+        assert_eq!(
+            deleted,
+            source.replace("Example = reject #!MACOS-ONLY\n", "")
+        );
+        assert!(delete_proxy_profile_entry(source, row.line, "changed").is_err());
+        let eof = "[Proxy]\nExample = direct";
+        assert_eq!(
+            delete_proxy_profile_entry(eof, 2, "Example = direct").unwrap(),
+            "[Proxy]\n"
+        );
+    }
 
     #[test]
     fn source_edit_preserves_conditional_duplicates_comments_and_crlf() {

@@ -30,7 +30,8 @@ pub use device::{
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use editor::{
-    ProxyDefinition, ProxyProfileEntry, parse_proxy_definition, proxy_profile_entries,
+    ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
+    duplicate_proxy_profile_entry, parse_proxy_definition, proxy_profile_entries,
     serialize_proxy_definition, update_proxy_profile_entry,
 };
 pub use general::{
