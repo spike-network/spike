@@ -140,6 +140,10 @@ enum RuntimeRequest {
         file: String,
         profile_path: String,
     },
+    InstalledModuleSource {
+        name: String,
+        profile_path: String,
+    },
     ModuleUpdateTasks,
     StartModuleUpdate {
         request: spike_core::runtime::ControlModuleUpdateRequest,
@@ -427,7 +431,14 @@ impl SpikeRuntime {
                 RuntimeRequest::Modules => plane.list_modules(),
                 RuntimeRequest::ModuleSource { file, profile_path } => {
                     plane
-                        .read_local_module_source(&json!({"file":file,"profile_path":profile_path}))
+                        .read_module_source(&json!({"file":file,"profile_path":profile_path}))
+                        .await
+                }
+                RuntimeRequest::InstalledModuleSource { name, profile_path } => {
+                    plane
+                        .read_module_source(
+                            &json!({"source":"installed","name":name,"profile_path":profile_path}),
+                        )
                         .await
                 }
                 RuntimeRequest::ModuleUpdateTasks => {
@@ -1132,6 +1143,216 @@ mod tests {
         let runtime = SpikeRuntime::start(config).unwrap();
         runtime.wait_ready(Some(Duration::from_secs(10))).unwrap();
         (runtime, root, port)
+    }
+
+    fn run_module_changes(
+        runtime: &SpikeRuntime,
+        id: &str,
+        changes: serde_json::Value,
+    ) -> serde_json::Value {
+        let tasks = runtime.request(RuntimeRequest::ModuleUpdateTasks).unwrap();
+        let request = serde_json::from_value(
+            json!({"id":id,"task_namespace":tasks["task_namespace"],"changes":changes}),
+        )
+        .unwrap();
+        runtime
+            .request(RuntimeRequest::StartModuleUpdate { request })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = runtime
+                .request(RuntimeRequest::ModuleUpdate { id: id.into() })
+                .unwrap();
+            if task["status"] != "running" {
+                return task;
+            }
+            assert!(Instant::now() < deadline, "module task did not settle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn installed_module_source_edits_preserve_instance_and_reject_stale_or_invalid_content() {
+        let (runtime, root, port) = start_test_runtime_with_mitm(
+            "[MITM]\nenabled = false\nhostname = source.example.test\n",
+        );
+        let profile = root.join("profile.conf");
+        let modules = root.join("state/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let path = modules.join("Example.sgmodule");
+        let original = "#!name=Example Module\r\n#!arguments=host=default.example.test\r\n[MITM]\r\nhostname = %host%\r\n";
+        std::fs::write(&path, original).unwrap();
+        let index = json!({"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false,"arguments":{"host":"updated.example.test"}}]});
+        std::fs::write(
+            modules.join("index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+        let index_before = std::fs::read(modules.join("index.json")).unwrap();
+        let profile_before = std::fs::read(&profile).unwrap();
+        let read = || {
+            runtime.request(serde_json::from_value(json!({"command":"installed_module_source","name":"Example","profile_path":profile})).unwrap()).unwrap()
+        };
+        let source = read();
+        assert_eq!(source["content"], original);
+        assert_eq!(source["source"], "installed");
+        assert_eq!(source["name"], "Example");
+        assert_eq!(source["file"], "Example.sgmodule");
+        assert_eq!(source["source_path"], json!(path.canonicalize().unwrap()));
+        let body =
+            json!({"source":"installed","name":"Example","profile_path":profile}).to_string();
+        for (authorization, expected) in
+            [("", "401"), ("Authorization: Bearer test-token\r\n", "200")]
+        {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            write!(stream, "POST /spike/modules/source HTTP/1.1\r\nHost: 127.0.0.1\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+            if expected == "200" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        response.split_once("\r\n\r\n").unwrap().1
+                    )
+                    .unwrap(),
+                    source
+                );
+            }
+        }
+        let updated = format!("{original}skip-server-cert-verify = true\r\n");
+        let changes = json!({"source":"installed","name":"Example","profile_path":profile,"expected_source_path":source["source_path"],"expected_sha256":source["sha256"],"content":updated});
+        assert_eq!(
+            run_module_changes(&runtime, "edit-disabled", changes.clone())["status"],
+            "succeeded"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        assert_eq!(
+            std::fs::read(modules.join("index.json")).unwrap(),
+            index_before
+        );
+        assert_eq!(
+            runtime.request(RuntimeRequest::MitmState).unwrap()["hostnames"],
+            json!(["source.example.test"])
+        );
+        assert_eq!(
+            run_module_changes(&runtime, "stale-edit", changes)["status"],
+            "failed"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        assert_eq!(
+            run_module_changes(
+                &runtime,
+                "enable-edited",
+                json!({"name":"Example","enabled":true})
+            )["status"],
+            "succeeded"
+        );
+        let state = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(state["hostnames"], json!(["updated.example.test"]));
+        assert_eq!(state["skip_server_cert_verify"], true);
+        let enabled_index = std::fs::read(modules.join("index.json")).unwrap();
+        let source = read();
+        let updated = original.replace("%host%", "active.example.test");
+        let mut changes = json!({"source":"installed","name":"Example","profile_path":profile,"expected_source_path":source["source_path"],"expected_sha256":source["sha256"],"content":updated});
+        assert_eq!(
+            run_module_changes(&runtime, "edit-active", changes.clone())["status"],
+            "succeeded"
+        );
+        assert_eq!(
+            runtime.request(RuntimeRequest::MitmState).unwrap()["hostnames"],
+            json!(["active.example.test"])
+        );
+        let source = read();
+        changes["expected_sha256"] = source["sha256"].clone();
+        changes["content"] = json!("[MITM]\nca-passphrase = mock-secret\n");
+        let before = runtime.request(RuntimeRequest::MitmState).unwrap();
+        assert_eq!(
+            run_module_changes(&runtime, "invalid-active", changes.clone())["status"],
+            "failed"
+        );
+        assert_eq!(runtime.request(RuntimeRequest::MitmState).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        changes["content"] = json!(updated);
+        changes["enabled"] = json!(false);
+        assert_eq!(
+            run_module_changes(&runtime, "mixed-edit", changes.clone())["status"],
+            "failed"
+        );
+        changes.as_object_mut().unwrap().remove("enabled");
+        changes["expected_source_path"] = json!(root.join("Different.sgmodule"));
+        assert_eq!(
+            run_module_changes(&runtime, "changed-path", changes.clone())["status"],
+            "failed"
+        );
+        changes["expected_source_path"] = source["source_path"].clone();
+        changes["profile_path"] = json!(root.join("Different.conf"));
+        assert_eq!(
+            run_module_changes(&runtime, "changed-profile", changes)["status"],
+            "failed"
+        );
+        assert_eq!(
+            std::fs::read(modules.join("index.json")).unwrap(),
+            enabled_index
+        );
+        assert_eq!(std::fs::read(&profile).unwrap(), profile_before);
+        assert!(
+            runtime
+                .request(RuntimeRequest::ModuleSource {
+                    file: "state/modules/Example.sgmodule".into(),
+                    profile_path: profile.display().to_string()
+                })
+                .is_err()
+        );
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_module_source_rejects_catalog_traversal_and_symlinks() {
+        let (runtime, root, _) = start_test_runtime();
+        let modules = root.join("state/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        let outside = root.join("Outside.sgmodule");
+        std::fs::write(&outside, "[Rule]\nDOMAIN,example.test,REJECT\n").unwrap();
+        for file in [
+            "../../Outside.sgmodule",
+            "../Outside.sgmodule",
+            "index.json",
+        ] {
+            std::fs::write(modules.join("index.json"), serde_json::to_vec(&json!({"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":file,"enabled":false}]})).unwrap()).unwrap();
+            assert!(
+                runtime
+                    .request(RuntimeRequest::InstalledModuleSource {
+                        name: "Example".into(),
+                        profile_path: root.join("profile.conf").display().to_string()
+                    })
+                    .is_err()
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, modules.join("Alias.sgmodule")).unwrap();
+            std::fs::write(modules.join("index.json"), serde_json::to_vec(&json!({"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Alias.sgmodule","enabled":false}]})).unwrap()).unwrap();
+            assert!(
+                runtime
+                    .request(RuntimeRequest::InstalledModuleSource {
+                        name: "Example".into(),
+                        profile_path: root.join("profile.conf").display().to_string()
+                    })
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "[Rule]\nDOMAIN,example.test,REJECT\n"
+        );
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

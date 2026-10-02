@@ -141,6 +141,7 @@ impl ControlApiInfo {
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 3),
                 ("module_update_tasks".into(), 1),
+                ("installed_module_source_edit".into(), 1),
                 ("mitm_state".into(), 1),
                 ("reload_preview".into(), 1),
                 ("operational_event_metadata".into(), 1),

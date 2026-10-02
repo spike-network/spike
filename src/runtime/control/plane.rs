@@ -4141,12 +4141,10 @@ impl ControlPlane {
         body: &Value,
         expected_profile: Option<&Path>,
     ) -> Result<Value> {
+        if body.get("content").is_some() {
+            return self.update_module_source(body, expected_profile).await;
+        }
         if body.get("source").and_then(Value::as_str) == Some("local") {
-            if body.get("content").is_some() {
-                return self
-                    .update_local_module_source(body, expected_profile)
-                    .await;
-            }
             let profile_path = body
                 .get("profile_path")
                 .map(|value| {

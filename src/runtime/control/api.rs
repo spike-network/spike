@@ -2206,7 +2206,7 @@ async fn control_module_source(State(state): State<ControlApiState>, body: Bytes
         Ok(request) => request,
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid module source request"),
     };
-    match state.plane.read_local_module_source(&request).await {
+    match state.plane.read_module_source(&request).await {
         Ok(value) => control_json(StatusCode::OK, value),
         Err(_) => control_error(
             StatusCode::BAD_REQUEST,

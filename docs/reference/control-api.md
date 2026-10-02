@@ -260,7 +260,15 @@ discovery does not recursively walk arbitrary subdirectories.
 `POST /spike/modules/source` with `{"file":"Feature.sgmodule","profile_path":"/path/to/profile.conf"}`
 reads a local module's UTF-8 `content`, `sha256` fingerprint, and canonical
 `source_path`. This authenticated read requires the active profile context;
-installed catalog sources and paths outside the profile tree are rejected.
+installed catalog sources cannot be addressed through the local-file form and
+paths outside the profile tree are rejected.
+
+`features.installed_module_source_edit = 1` advertises installed source access.
+Use `{"source":"installed","name":"Example","profile_path":"/path/to/profile.conf"}`
+with the same endpoint, or the embedded `installed_module_source` command with
+`name` and `profile_path`. The response also identifies `source: "installed"`
+and `name`. Core resolves only the named catalog entry; caller-provided paths,
+catalog traversal and symlink source files are not accepted.
 
 Module update tasks also accept local source changes:
 `{"source":"local","file":"Feature.sgmodule","profile_path":"/path/to/profile.conf","content":"...","expected_sha256":"..."}`.
@@ -277,6 +285,18 @@ enabled. Inactive source validation checks parameter substitution, syntax, local
 includes and allowed module sections; complete runtime semantics are checked
 when enabling it. Both operations retain the 1 MiB UTF-8 source limit, preserve
 existing permissions when editing, and leave the profile text unchanged.
+
+Installed source changes use
+`{"source":"installed","name":"Example","profile_path":"/path/to/profile.conf","content":"...","expected_source_path":"...","expected_sha256":"..."}`
+in module update tasks. The canonical path and fingerprint must match the source
+read response. Core stages and validates the edit with the installed instance's
+arguments, including the complete runtime candidate when active, then publishes
+and reloads through the same rollback path. A changed catalog identity during
+validation rejects the edit. URL, catalog filename, enable state and parameter
+overrides remain unchanged; source mutations cannot combine with installation,
+uninstall, import or instance-state mutations. Disabled/shadowed modules remain
+inactive. A later reinstall/update from the installation URL can overwrite local
+source edits. This operation neither fetches that URL nor writes profile text.
 
 Both `POST /spike/modules` and asynchronous task `changes` accept
 `{"name":"Example","enabled":false}` to toggle one installed module without

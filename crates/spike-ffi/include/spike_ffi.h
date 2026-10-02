@@ -203,8 +203,11 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * ca_certificate_base64 contains public DER only; no private archive/password.
  * revision/profile identify the snapshot, including module/include overlays. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
-/* Module runtime commands: modules, module_source {file,profile_path}, module_update_tasks,
+/* Module runtime commands: modules, module_source {file,profile_path},
+ * installed_module_source {name,profile_path}, module_update_tasks,
  * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.
+ * Installed source changes use {source:"installed",name,profile_path,content,
+ * expected_source_path,expected_sha256}; catalog URL/state/arguments stay intact.
  * Changes use the Control API module contract. Core owns execution and rollback.
  * Accepted tasks outlive client requests; IDs and namespaces must be reconciled
  * after reconnect rather than silently replayed. */
