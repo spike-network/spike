@@ -2,16 +2,16 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
-    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GENERAL_KEYS, GROUP_TYPES, GeneralPlatform,
-    GeneralValueChange, GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions,
-    ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GENERAL_KEYS, GROUP_TYPES, GeneralEntryValueChange,
+    GeneralPlatform, GeneralValueChange, GeneralValueKind, GroupDefinition, PROXY_TYPES,
+    ParseOptions, ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
     check_general_value, delete_group_profile_entry, delete_proxy_profile_entry,
     duplicate_group_profile_entry, duplicate_proxy_profile_entry, general_profile_entries,
     group_profile_entries, local_profile_copy, lookup_general_key, new_profile_source,
     parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
     proxy_profile_entries, rename_policy_profile_entries, serialize_group_definition,
-    serialize_proxy_definition, update_general_profile_values, update_group_profile_entry,
-    update_proxy_profile_entry, validate_profile_source_edit,
+    serialize_proxy_definition, update_general_profile_entry_values, update_general_profile_values,
+    update_group_profile_entry, update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
@@ -25,6 +25,10 @@ enum Request {
         changes: Vec<GeneralValueChange>,
     },
     GeneralSchema {},
+    UpdateGeneralEntryValues {
+        source: String,
+        changes: Vec<GeneralEntryValueChange>,
+    },
     ValidateGeneralValues {
         values: std::collections::BTreeMap<String, String>,
         source: Option<String>,
@@ -180,6 +184,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     "status": capability.map(|item| item.status), "reason": capability.map(|item| item.reason) })
             }).collect();
             Ok(json!({ "fields": fields }))
+        }
+        Request::UpdateGeneralEntryValues { source, changes } => {
+            let source = update_general_profile_entry_values(&source, &changes)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
         }
         Request::ValidateGeneralValues { values, source } => {
             if let Some(source) = source {
@@ -703,6 +712,19 @@ mod tests {
             source.replace("system", "192.0.2.53")
         );
         input["changes"][0]["expected_value"] = json!("changed");
+        assert!(request(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn general_entry_requests_update_one_conditional_declaration() {
+        let source = "[General]\nipv6 = false #!MACOS-ONLY\nipv6 = false #!IOS-ONLY\n";
+        let mut input = json!({"command": "update_general_entry_values", "source": source,
+            "changes": [{"line": 3, "expected_raw_line": "ipv6 = false #!IOS-ONLY\n", "value": "true"}]});
+        assert_eq!(
+            request(&input.to_string()).unwrap()["source"],
+            source.replace("false #!IOS-ONLY", "true #!IOS-ONLY")
+        );
+        input["changes"][0]["line"] = json!(2);
         assert!(request(&input.to_string()).is_err());
     }
 

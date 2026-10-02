@@ -23,6 +23,54 @@ pub struct GeneralValueChange {
     pub value: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralEntryValueChange {
+    pub line: usize,
+    pub expected_raw_line: String,
+    pub value: String,
+}
+
+pub fn update_general_profile_entry_values(
+    source: &str,
+    changes: &[GeneralEntryValueChange],
+) -> Result<String, String> {
+    let entries = general_profile_entries(source)?;
+    let mut changed_lines = BTreeSet::new();
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    let mut result_bytes = source.len();
+    for change in changes {
+        if !changed_lines.insert(change.line) {
+            return Err("General edit contains the same declaration more than once".into());
+        }
+        let entry = entries
+            .iter()
+            .find(|entry| entry.line == change.line)
+            .ok_or("General declaration changed outside the editor; reopen the editor")?;
+        if entry.raw_line != change.expected_raw_line {
+            return Err("General declaration changed outside the editor; reopen the editor".into());
+        }
+        let spec = lookup_general_key(&entry.key)
+            .ok_or("unknown General declarations must be edited as text")?;
+        if change.value.contains(['\r', '\n', '\0']) {
+            return Err("General values must be single-line text".into());
+        }
+        if let Some(error) = check_general_value(spec, &change.value) {
+            return Err(error);
+        }
+        let updated = if change.value == entry.value {
+            entry.raw_line.clone()
+        } else {
+            replace_value(entry, &change.value)?
+        };
+        reserve_size(&mut result_bytes, entry.raw_line.len(), updated.len())?;
+        lines[entry.line - 1] = updated;
+    }
+    let result = lines.concat();
+    super::editor::validate_profile_source_edit(source, &result)?;
+    Ok(result)
+}
+
 pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>, String> {
     let profile = parse_str(
         source,
@@ -189,10 +237,22 @@ fn reserve_size(bytes: &mut usize, old: usize, new: usize) -> Result<(), String>
 }
 
 fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, String> {
-    let after_equals = entry
-        .raw_line
-        .find('=')
-        .ok_or("General declaration is missing '='")?
+    let content = entry.raw_line.trim_end_matches(['\r', '\n']);
+    let code_part = super::strip_inline_comment(content).0.trim();
+    let (declaration, _) = super::comment::split_requirement(code_part);
+    // Locate '=' in the declaration, not in a leading requirement expression.
+    let code_offset = if code_part.starts_with(&declaration) {
+        0
+    } else if code_part.ends_with(&declaration) {
+        code_part.len() - declaration.len()
+    } else {
+        return Err("General declaration moved outside the editor".into());
+    };
+    let after_equals = code_part.as_ptr() as usize - content.as_ptr() as usize
+        + code_offset
+        + declaration
+            .find('=')
+            .ok_or("General declaration is missing '='")?
         + 1;
     let start = if entry.value.is_empty() {
         after_equals
@@ -207,11 +267,7 @@ fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, Str
                 .ok_or("General value moved outside the editor")?
     };
     let mut result = entry.raw_line.clone();
-    let replacement = if entry.value.is_empty()
-        && super::strip_inline_comment(entry.raw_line.trim_end_matches(['\r', '\n']))
-            .1
-            .is_some()
-    {
+    let replacement = if entry.value.is_empty() && start < content.len() {
         format!("{value} ")
     } else {
         value.to_string()
@@ -246,6 +302,99 @@ fn retained_comment(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_edits_keep_repeated_keys_conditions_and_physical_lines() {
+        let source = "# keep\r\n[General]\r\n  IPV6\t= false  #!MACOS-ONLY\r\nipv6 = true #!IOS-ONLY\r\n[General]\r\ntest-timeout = 5 //!REQUIREMENT VERSION >= 5\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries = general_profile_entries(source).unwrap();
+        let change = |index: usize, value: &str| GeneralEntryValueChange {
+            line: entries[index].line,
+            expected_raw_line: entries[index].raw_line.clone(),
+            value: value.into(),
+        };
+        let updated =
+            update_general_profile_entry_values(source, &[change(0, "true"), change(2, "10")])
+                .unwrap();
+        assert_eq!(
+            updated,
+            source
+                .replacen("false", "true", 1)
+                .replace("test-timeout = 5", "test-timeout = 10")
+        );
+        let updated_entries = general_profile_entries(&updated).unwrap();
+        for (before, after) in entries.iter().zip(&updated_entries) {
+            assert_eq!(before.line, after.line);
+            assert_eq!(before.key, after.key);
+            assert_eq!(before.requirement, after.requirement);
+        }
+        assert_eq!(updated_entries.len(), entries.len());
+        assert!(
+            update_general_profile_entry_values(source, &[change(0, "true"), change(1, "invalid")])
+                .is_err()
+        );
+        assert!(
+            update_general_profile_entry_values(source, &[change(0, "true"), change(0, "false")])
+                .is_err()
+        );
+        assert!(
+            update_general_profile_entry_values(
+                &source.replace("  #!MACOS-ONLY", " # changed"),
+                &[change(0, "true")]
+            )
+            .is_err()
+        );
+        let managed = format!("#!MANAGED-CONFIG https://config.example.test/profile\r\n{source}");
+        let managed_entry = &general_profile_entries(&managed).unwrap()[0];
+        assert!(
+            update_general_profile_entry_values(
+                &managed,
+                &[GeneralEntryValueChange {
+                    line: managed_entry.line,
+                    expected_raw_line: managed_entry.raw_line.clone(),
+                    value: "true".into()
+                }]
+            )
+            .is_err()
+        );
+        let leading = "[General]\n#!REQUIREMENT CORE_VERSION>=22 test-timeout = 22 # note\n";
+        let entry = &general_profile_entries(leading).unwrap()[0];
+        assert_eq!(
+            update_general_profile_entry_values(
+                leading,
+                &[GeneralEntryValueChange {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line.clone(),
+                    value: "10".into()
+                }]
+            )
+            .unwrap(),
+            leading.replace("test-timeout = 22", "test-timeout = 10")
+        );
+    }
+
+    #[test]
+    fn declaration_value_changes_cannot_inject_annotations_or_new_sections() {
+        let source = "[General]\ndns-server = system # note\ndns-server = system\n";
+        let entry = &general_profile_entries(source).unwrap()[0];
+        for value in [
+            "system\n[Rule]",
+            "system #!IOS-ONLY",
+            "system\0",
+            "system # new comment",
+        ] {
+            assert!(
+                update_general_profile_entry_values(
+                    source,
+                    &[GeneralEntryValueChange {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line.clone(),
+                        value: value.into()
+                    }]
+                )
+                .is_err()
+            );
+        }
+    }
 
     fn change(key: &str, expected: &str, value: Option<&str>) -> GeneralValueChange {
         GeneralValueChange {

@@ -59,6 +59,8 @@ char *spike_tun_prepare(const char *config_json);
  * validate_section_edit {original, source, section} preserves unrelated sections
  * and file metadata while applying offline source validation.
  * general_entries {source} returns local key/value declarations and annotations.
+ * update_general_entry_values {source,changes:[{line,expected_raw_line,value}]}
+ * updates individual General declarations, retaining conditions, comments and order.
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.

@@ -44,7 +44,8 @@ pub use general::{
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
 pub use general_editor::{
-    GeneralProfileEntry, GeneralValueChange, general_profile_entries, update_general_profile_values,
+    GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, general_profile_entries,
+    update_general_profile_entry_values, update_general_profile_values,
 };
 pub use group_editor::{
     GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
