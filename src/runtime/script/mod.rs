@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime};
 use tracing::{debug, warn};
 
 pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_id};
+pub use parse::dns_script_names;
 pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
 pub(crate) use store::ScriptStore;
 

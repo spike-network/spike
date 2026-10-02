@@ -165,6 +165,7 @@ pub use control::socket::{
 };
 pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
+pub use dns::{dns_script_names, inspect_host_mapping};
 pub use engine::{
     LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,
 };

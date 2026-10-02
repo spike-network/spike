@@ -775,6 +775,25 @@ fn parse_host_action(body: &str) -> HostMappingAction {
         .map_or(HostMappingAction::Invalid, HostMappingAction::Alias)
 }
 
+/// Inspect an editor-supplied mapping with the runtime grammar, without DNS I/O.
+pub fn inspect_host_mapping(name: &str, value: &str) -> Result<&'static str> {
+    let name = name.trim();
+    if let Some((_, reference)) = host_set_reference(name) {
+        if reference.is_empty() {
+            bail!("Host set reference must not be empty");
+        }
+    } else if name.is_empty() || name.len() > 253 || name.chars().any(char::is_whitespace) {
+        bail!("Host pattern must be a nonempty hostname or wildcard pattern");
+    }
+    match parse_host_action(value) {
+        HostMappingAction::Addresses(_) => Ok("addresses"),
+        HostMappingAction::Alias(_) => Ok("alias"),
+        HostMappingAction::Resolvers(_) => Ok("resolvers"),
+        HostMappingAction::Script(_) => Ok("script"),
+        HostMappingAction::Invalid => bail!("invalid Host mapping value"),
+    }
+}
+
 fn collect_host_set_bindings(profile: &Profile) -> Vec<HostSetBinding> {
     let mut bindings = Vec::new();
     let mut direct_mappings = 0;

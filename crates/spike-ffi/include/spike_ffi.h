@@ -49,8 +49,10 @@ char *spike_tun_prepare(const char *config_json);
  * are not downloaded and ruleset resources are not checked.
  * file_policy_names {path} returns {policies} from the main profile and expanded
  * local includes. Remote resources are not downloaded.
+ * file_dns_script_names {path} returns {names} of DNS scripts from local sources,
+ * using the runtime declaration grammar without loading or executing scripts.
  * file_section_source {path, section} returns {source}, a synthesized read-only
- * General/Proxy/Proxy Group/Rule section in local include order with annotations retained.
+ * General/Proxy/Proxy Group/Rule/Host section in local include order with annotations retained.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
@@ -62,6 +64,13 @@ char *spike_tun_prepare(const char *config_json);
  * file_errors on the complete expanded profile and roll back new errors.
  * general_entries {source} returns local key/value declarations and annotations.
  * rule_entries {source} returns physical rules with conditions, definitions and errors.
+ * host_entries {source} returns physical mappings with conditions, kind and errors.
+ * serialize_host {definition:{name,value}} returns {body,kind} using runtime grammar.
+ * update_host_entry {source,line,expected_raw_line,definition}, delete_host_entry
+ * {source,line,expected_raw_line}, move_host_entry {source,line,expected_raw_line,direction}
+ * and add_host_entry {source,definition,before_line?,expected_raw_line?} return {source}.
+ * Host moves stay within one section; inserts default to the section end.
+ * Callers must validate the expanded file for DNS script references before saving.
  * rule_schema {} returns {types,flags}; rule_modifiers {body} parses quoted modifier CSV.
  * serialize_rule {definition} returns {body} with rule syntax/value validation.
  * update_rule_entry {source,line,expected_raw_line,definition}, delete_rule_entry
@@ -92,7 +101,9 @@ char *spike_tun_prepare(const char *config_json);
  * preview_policy_rename {source,line,expected_raw_line,name}; rename_policy with
  * the same fields and optional allow_external_references. External references
  * require explicit acknowledgement. Rename results include source and counts.
- * No runtime, file access or network traffic. Returns {ok,result,error}.
+ * Source commands do not access files; file commands and import planning read
+ * local paths. No runtime is started and no network requests are made.
+ * Returns {ok,result,error}.
  * Release the returned string with spike_string_free.
  */
 char *spike_profile_editor_request(const char *request_json);

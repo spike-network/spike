@@ -17,6 +17,35 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    HostEntries {
+        source: String,
+    },
+    SerializeHost {
+        definition: spike_core::profile::HostDefinition,
+    },
+    UpdateHostEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        definition: spike_core::profile::HostDefinition,
+    },
+    AddHostEntry {
+        source: String,
+        definition: spike_core::profile::HostDefinition,
+        before_line: Option<usize>,
+        expected_raw_line: Option<String>,
+    },
+    DeleteHostEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+    },
+    MoveHostEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        direction: i32,
+    },
     RuleEntries {
         source: String,
     },
@@ -81,6 +110,9 @@ enum Request {
         path: std::path::PathBuf,
     },
     FilePolicyNames {
+        path: std::path::PathBuf,
+    },
+    FileDnsScriptNames {
         path: std::path::PathBuf,
     },
     FileSectionSource {
@@ -190,6 +222,72 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::HostEntries { source } => {
+            let mut entries = Vec::new();
+            for entry in spike_core::profile::host_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?
+            {
+                let kind = spike_core::runtime::inspect_host_mapping(
+                    &entry.definition.name,
+                    &entry.definition.value,
+                );
+                let mut value = serde_json::to_value(entry)?;
+                value["kind"] = kind.as_ref().map_or(Value::Null, |kind| json!(kind));
+                value["error"] = kind
+                    .err()
+                    .map_or(Value::Null, |error| json!(error.to_string()));
+                entries.push(value);
+            }
+            Ok(json!({"entries": entries}))
+        }
+        Request::SerializeHost { definition } => {
+            let kind =
+                spike_core::runtime::inspect_host_mapping(&definition.name, &definition.value)?;
+            Ok(
+                json!({"body": spike_core::profile::serialize_host_definition(&definition).map_err(|error| anyhow!(error))?, "kind": kind}),
+            )
+        }
+        Request::UpdateHostEntry {
+            source,
+            line,
+            expected_raw_line,
+            definition,
+        } => {
+            spike_core::runtime::inspect_host_mapping(&definition.name, &definition.value)?;
+            Ok(
+                json!({"source": spike_core::profile::update_host_profile_entry(&source, line, &expected_raw_line, &definition).map_err(|error| anyhow!(error))?}),
+            )
+        }
+        Request::AddHostEntry {
+            source,
+            definition,
+            before_line,
+            expected_raw_line,
+        } => {
+            ensure!(
+                before_line.is_some() == expected_raw_line.is_some(),
+                "Host insertion requires both anchor line and raw line"
+            );
+            spike_core::runtime::inspect_host_mapping(&definition.name, &definition.value)?;
+            Ok(
+                json!({"source": spike_core::profile::add_host_profile_entry(&source, &definition, before_line.zip(expected_raw_line.as_deref())).map_err(|error| anyhow!(error))?}),
+            )
+        }
+        Request::DeleteHostEntry {
+            source,
+            line,
+            expected_raw_line,
+        } => Ok(
+            json!({"source": spike_core::profile::delete_host_profile_entry(&source, line, &expected_raw_line).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::MoveHostEntry {
+            source,
+            line,
+            expected_raw_line,
+            direction,
+        } => Ok(
+            json!({"source": spike_core::profile::move_host_profile_entry(&source, line, &expected_raw_line, direction).map_err(|error| anyhow!(error))?}),
+        ),
         Request::RuleEntries { source } => Ok(
             json!({ "entries": spike_core::profile::rule_profile_entries(&source).map_err(|error| anyhow!(error))? }),
         ),
@@ -329,7 +427,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule"
+                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host"
                 ),
                 "unknown editable section"
             );
@@ -401,11 +499,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
         }
+        Request::FileDnsScriptNames { path } => {
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            Ok(json!({"names": spike_core::runtime::dns_script_names(&profile)}))
+        }
         Request::FileSectionSource { path, section } => {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule"
+                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host"
                 ),
                 "unsupported section for structured viewing"
             );
@@ -441,12 +543,36 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     ..Default::default()
                 },
             );
-            let errors: Vec<_> = result
+            let mut errors: Vec<_> = result
                 .diagnostics
                 .iter()
                 .filter(|diagnostic| diagnostic.severity == spike_core::profile::Severity::Error)
-                .map(|diagnostic| &diagnostic.message)
+                .map(|diagnostic| diagnostic.message.clone())
                 .collect();
+            let scripts = spike_core::runtime::dns_script_names(&profile);
+            for section in profile.sections_named("Host") {
+                for entry in &section.entries {
+                    let (name, value) = match entry {
+                        spike_core::profile::Entry::Named { name, body, .. } => (name, body),
+                        spike_core::profile::Entry::KeyValue { key, value, .. } => (key, value),
+                        _ => continue,
+                    };
+                    let label = spike_core::profile::host_set_reference(name)
+                        .map_or(name.as_str(), |(kind, _)| kind);
+                    match spike_core::runtime::inspect_host_mapping(name, value) {
+                        Err(error) => {
+                            errors.push(format!("invalid Host mapping `{label}`: {error}"))
+                        }
+                        Ok("script") => {
+                            let script = value.split_once(':').map_or("", |(_, name)| name.trim());
+                            if !scripts.iter().any(|name| name == script) {
+                                errors.push(format!("Host mapping `{label}` references undefined DNS script `{script}`"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Ok(json!({ "errors": errors }))
         }
         Request::DocumentInfo { source } => {
@@ -659,6 +785,127 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_requests_share_runtime_semantics_and_guard_raw_lines() {
+        for (name, value, kind) in [
+            ("*.example.test", "192.0.2.1, 2001:db8::1", "addresses"),
+            ("alias.example.test", "target.example.test", "alias"),
+            (
+                "example.test",
+                "server:system, 192.0.2.53:5353",
+                "resolvers",
+            ),
+            (
+                "example.test",
+                "server:https://dns.example.test/dns-query",
+                "resolvers",
+            ),
+            ("example.test", "script:Resolver", "script"),
+            ("DOMAIN-SET:domains.list", "server:syslib", "resolvers"),
+        ] {
+            let definition = json!({"name": name, "value": value});
+            let encoded =
+                request(&json!({"command":"serialize_host", "definition":definition}).to_string())
+                    .unwrap();
+            let source = format!("[Host]\n{}\n", encoded["body"].as_str().unwrap());
+            let entries =
+                request(&json!({"command":"host_entries", "source":source}).to_string()).unwrap();
+            assert_eq!(entries["entries"][0]["kind"], kind);
+            assert_eq!(entries["entries"][0]["definition"], definition);
+        }
+        for value in [
+            "server:",
+            "server:invalid endpoint",
+            "script:",
+            "192.0.2.1, invalid",
+            "bad alias",
+        ] {
+            assert!(request(&json!({"command":"serialize_host", "definition":{"name":"example.test", "value":value}}).to_string()).is_err());
+        }
+        let source = "[Host]\nexample.test = 192.0.2.1 #!MACOS-ONLY\n";
+        let entry = request(&json!({"command":"host_entries", "source":source}).to_string())
+            .unwrap()["entries"][0]
+            .clone();
+        let updated = request(&json!({"command":"update_host_entry", "source":source, "line":entry["line"], "expected_raw_line":entry["raw_line"], "definition":{"name":"example.test", "value":"server:force-syslib"}}).to_string()).unwrap();
+        assert!(
+            updated["source"]
+                .as_str()
+                .unwrap()
+                .contains("server:force-syslib #!MACOS-ONLY")
+        );
+        assert!(request(&json!({"command":"delete_host_entry", "source":updated["source"], "line":entry["line"], "expected_raw_line":entry["raw_line"]}).to_string()).is_err());
+    }
+
+    #[test]
+    fn expanded_host_errors_and_script_catalog_use_local_include_definitions() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-host-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let root = directory.join("Example.conf");
+        std::fs::write(&root, "[Script]\n#!include Scripts.dconf\n[Host]\n#!include Hosts.dconf\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(directory.join("Scripts.dconf"), "[Script]\nResolver = type=dns,script-path=script.js\nOther = type=cron,script-path=other.js\n").unwrap();
+        std::fs::write(
+            directory.join("Hosts.dconf"),
+            "[Host]\nexample.test = script:Resolver\n",
+        )
+        .unwrap();
+        let errors = || {
+            request(&json!({"command":"file_errors", "path":root}).to_string()).unwrap()["errors"]
+                .clone()
+        };
+        assert_eq!(errors(), json!([]));
+        let names =
+            request(&json!({"command":"file_dns_script_names", "path":root}).to_string()).unwrap();
+        assert_eq!(names["names"], json!(["Resolver"]));
+        std::fs::write(
+            directory.join("Hosts.dconf"),
+            "[Host]\nexample.test = script:Other\n",
+        )
+        .unwrap();
+        assert!(
+            errors()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().unwrap().contains("undefined DNS script"))
+        );
+        std::fs::write(
+            directory.join("Hosts.dconf"),
+            "[Host]\nexample.test = server:invalid endpoint\n",
+        )
+        .unwrap();
+        assert!(
+            errors()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().unwrap().contains("invalid Host mapping"))
+        );
+        let projection = request(
+            &json!({"command":"file_section_source", "path":root, "section":"Host"}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            projection["source"]
+                .as_str()
+                .unwrap()
+                .contains("example.test = server:invalid endpoint")
+        );
+    }
 
     #[test]
     fn rule_requests_preserve_conditions_and_scope_validation() {

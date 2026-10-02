@@ -325,6 +325,33 @@ async fn load_script_source(
     ))
 }
 
+/// List DNS declarations using the same parameter grammar, without loading sources.
+pub fn dns_script_names(profile: &Profile) -> Vec<String> {
+    let mut names = Vec::new();
+    for section in profile
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Script" | "Scripting"))
+    {
+        for entry in &section.entries {
+            let (name, body) = match entry {
+                Entry::Named { name, body, .. } => (name, body),
+                Entry::KeyValue { key, value, .. } => (key, value),
+                _ => continue,
+            };
+            if let Ok(params) = parse_parameters(body)
+                && params.get("type").is_some_and(|kind| {
+                    ScriptKind::parse(kind).is_ok_and(|kind| kind == ScriptKind::Dns)
+                })
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
 fn constant_body(raw: &str) -> Option<ScriptBody> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("spike-eval:") {

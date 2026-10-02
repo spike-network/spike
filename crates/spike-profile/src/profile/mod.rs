@@ -9,6 +9,7 @@ mod general;
 mod general_editor;
 mod group_editor;
 mod group_schema;
+mod host_editor;
 mod managed;
 mod module;
 mod parse;
@@ -56,6 +57,11 @@ pub use group_editor::{
 pub use group_schema::{
     COMMON_GROUP_PARAMS, GROUP_TYPES, GroupTypeSchema, ParsedGroup, lookup_group_type,
     parse_group_body, validate_groups,
+};
+pub use host_editor::{
+    HostDefinition, HostProfileEntry, add_host_profile_entry, delete_host_profile_entry,
+    host_profile_entries, move_host_profile_entry, serialize_host_definition,
+    update_host_profile_entry,
 };
 pub use managed::ManagedConfig;
 #[doc(hidden)]
