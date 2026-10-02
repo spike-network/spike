@@ -93,8 +93,8 @@ pub use module::{
     ModuleSourceOverrides, apply_profile_modules_with_arguments,
     apply_profile_modules_with_installs, apply_profile_modules_with_source_arguments,
     apply_profile_modules_with_sources, inspect_module_source, parse_module_source_with_arguments,
-    profile_local_module_import, profile_module_names, resolve_profile_module_sources,
-    validate_module_argument_overrides,
+    profile_has_remote_modules, profile_local_module_import, profile_module_names,
+    resolve_profile_module_sources, validate_module_argument_overrides,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]

@@ -195,6 +195,13 @@ pub fn profile_local_module_import(
     )
 }
 
+/// Whether offline expansion leaves module definitions unresolved.
+pub fn profile_has_remote_modules(profile: &Profile) -> Result<bool, ParseError> {
+    Ok(module_references(profile)?
+        .iter()
+        .any(|reference| looks_like_url(&reference.path)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_profile_modules(
     mut profile: Profile,

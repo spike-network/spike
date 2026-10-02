@@ -89,7 +89,11 @@ fn resolve_reference(
                 .iter()
                 .any(|builtin| builtin.eq_ignore_ascii_case(value))
                 || profile.sections.iter().any(|section| {
-                    section.name == "Ruleset" && section.arg.as_deref() == Some(value)
+                    section.name == "Ruleset"
+                        && section
+                            .arg
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(value))
                 })
             {
                 return None;
@@ -199,6 +203,25 @@ pub fn plan_profile_rename(
             .map_err(|_| anyhow!("Could not verify local configuration references; repair the profiles before renaming"))?;
         let parsed = profile::parse_file(root, &profile::ParseOptions::default())
             .map_err(|_| anyhow!("Could not verify local configuration references"))?;
+        ensure!(
+            !profile::profile_has_remote_modules(&parsed)
+                .map_err(|_| anyhow!("Could not verify module sources"))?,
+            "Remote module sources must be resolved before renaming configuration files"
+        );
+        let (parsed, _) =
+            profile::profile_local_module_import(parsed, root, &profile::ParseOptions::default())
+                .map_err(|_| anyhow!("Could not verify local module references"))?;
+        ensure!(
+            !parsed
+                .sections
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(
+                    |entry| matches!(entry, profile::Entry::Include { paths, .. }
+                if paths.iter().any(|path| super::provider::remote_cache::looks_like_url(path)))
+                ),
+            "Remote include sources must be resolved before renaming configuration files"
+        );
         let mut changed = false;
         let mut managed = false;
         let mut argument_references = false;
@@ -463,6 +486,55 @@ mod tests {
         assert!(error.contains("module arguments"));
         assert!(selected.exists());
         assert!(!f.0.join("New.conf").exists());
+    }
+
+    #[test]
+    fn module_defined_ruleset_names_are_not_paths_even_when_matching_files_exist() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        f.write(
+            "Named.sgmodule",
+            "[Ruleset OLD.CONF]\nDOMAIN,example.test\n",
+        );
+        let root = f.write("Root.conf", "[Module]\nNamed = Named.sgmodule\n[Rule]\nRULE-SET,Old.conf,DIRECT\n[Host]\nRULE-SET:Old.conf = server:system\n");
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        let document = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path == root)
+            .unwrap();
+        assert_eq!(document.original, document.source);
+        assert!(!plan.affected_profiles.contains(&root));
+        let discovery = super::super::profile_import::local_profile_dependencies(&root).unwrap();
+        assert!(!discovery.paths.contains(&selected));
+        let imported = super::super::profile_import::plan_profile_import(&root).unwrap();
+        assert!(
+            !imported
+                .files
+                .iter()
+                .any(|file| file.relative_path == Path::new("Old.conf"))
+        );
+    }
+
+    #[test]
+    fn unresolved_remote_namespaces_are_rejected_without_fetching_or_exposing_urls() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        for source in [
+            "[Module]\nRemote = https://config.example.test/module?token=mock-secret\n[Rule]\nRULE-SET,Old.conf,DIRECT\n",
+            "[Rule]\n#!include https://config.example.test/section?token=mock-secret\nRULE-SET,Old.conf,DIRECT\n",
+        ] {
+            f.write("Root.conf", source);
+            let error = plan_profile_rename(&f.0, &selected, "New", &[])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("Remote"));
+            assert!(!error.contains("mock-secret"));
+            assert!(!error.contains("example.test"));
+            assert!(selected.exists());
+            assert!(!f.0.join("New.conf").exists());
+        }
     }
 
     #[test]

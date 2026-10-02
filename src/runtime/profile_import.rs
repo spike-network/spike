@@ -45,7 +45,6 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     paths.extend(module_sources);
     paths.insert(path.clone());
     let mut sets = Vec::new();
-    collect_resources(&first, base, &mut paths, &mut sets, true)?;
     collect_resources(&module_profile, base, &mut paths, &mut sets, true)?;
     let mut total = 0usize;
     let mut inspected_sets = BTreeSet::new();
@@ -70,7 +69,7 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
                 && let Some(reference) = rule.value
             {
                 add_set(
-                    &first,
+                    &module_profile,
                     base,
                     Some(&set),
                     &reference,
@@ -207,10 +206,13 @@ fn add_set(
         || profile::BUILTIN_RULESETS
             .iter()
             .any(|builtin| builtin.eq_ignore_ascii_case(reference))
-        || profile
-            .sections
-            .iter()
-            .any(|section| section.name == "Ruleset" && section.arg.as_deref() == Some(reference))
+        || profile.sections.iter().any(|section| {
+            section.name == "Ruleset"
+                && section
+                    .arg
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(reference))
+        })
     {
         return Ok(());
     }
@@ -275,7 +277,6 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
         )?;
     }
     let mut sets = Vec::new();
-    collect_resources(&first, base, &mut paths, &mut sets, false)?;
     collect_resources(&merged, base, &mut paths, &mut sets, false)?;
     let mut inspected = BTreeSet::new();
     while let Some(set) = sets.pop() {
@@ -298,7 +299,7 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
                 && let Some(reference) = rule.value
             {
                 add_set(
-                    &first,
+                    &merged,
                     base,
                     Some(&set),
                     &reference,
