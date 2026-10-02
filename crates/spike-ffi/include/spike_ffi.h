@@ -196,8 +196,15 @@ char *spike_tun_prepare(const char *config_json);
  * {expected_script_path,expected_sha256,content} and returns {documents:[{path,original,source}]}.
  * The declaration must belong to the profile's local include graph; relative
  * script paths use the main profile directory. Managed context is read-only.
- * Remote/inline sources and profile document aliases are rejected. Source reads
+ * Remote sources and profile document aliases are rejected. Source reads
  * are bounded to 8 MiB; plans include unchanged profile snapshots as guards.
+ * plan_script_source_copy adds {expected_script_path,expected_sha256,
+ * original_content,content,destination} to the source binding and returns
+ * {documents:[{path,original,source}],creations:[{path,source}]}.
+ * Copies remote/local/inline text into a new absolute local path and rewrites
+ * the bound declaration while preserving its type, parameters and annotations.
+ * Managed declarations and existing destinations (including symlinks) are rejected.
+ * The host creates exclusively and rolls back new files along with declarations.
  * validate_script_source_syntax {content} compiles JavaScript without execution.
  * Script source commands never write files; hosts publish and reload atomically.
  * They may contain private source text and must not be logged.

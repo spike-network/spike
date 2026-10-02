@@ -111,6 +111,10 @@ enum Request {
     ValidateScriptSourceSyntax {
         content: String,
     },
+    PlanScriptSourceCopy {
+        #[serde(flatten)]
+        request: spike_core::runtime::ScriptSourceCopyRequest,
+    },
     MitmSourceConfiguration {
         source: String,
     },
@@ -384,6 +388,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
         Request::PlanScriptSourceEdit { .. }
+        | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
         | Request::UpdateWireguardSource { .. }
         | Request::ValidateScriptSourceSyntax { .. }
@@ -544,6 +549,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 &expected_sha256,
                 &content,
             )?,
+        )?),
+        Request::PlanScriptSourceCopy { request } => Ok(serde_json::to_value(
+            spike_core::runtime::plan_script_source_copy(request)?,
         )?),
         Request::ValidateScriptSourceSyntax { content } => {
             spike_core::runtime::validate_script_source_syntax(&content)?;
@@ -1512,6 +1520,16 @@ mod tests {
         let inline = request(&json!({"command":"read_script_source","path":path,"source_path":path,"line":2,"expected_raw_line":inline_raw}).to_string()).unwrap();
         assert_eq!(inline["kind"], "inline");
         assert_eq!(inline["content"], "true");
+        let destination = directory.join("local.js");
+        let copy = request(&json!({"command":"plan_script_source_copy","path":path,"source_path":path,"line":2,"expected_raw_line":inline_raw,"expected_script_path":inline["path"],"expected_sha256":inline["sha256"],"original_content":"true","content":"false","destination":destination}).to_string()).unwrap();
+        assert_eq!(copy["creations"][0]["source"], "false");
+        assert!(
+            copy["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("type=rule,script-path=")
+        );
+        assert!(!destination.exists());
         let inline_plan = request(&json!({"command":"plan_script_source_edit","path":path,"source_path":path,"line":2,"expected_raw_line":inline_raw,"expected_script_path":inline["path"],"expected_sha256":inline["sha256"],"content":"false"}).to_string()).unwrap();
         assert_eq!(inline_plan["documents"].as_array().unwrap().len(), 1);
         assert_eq!(

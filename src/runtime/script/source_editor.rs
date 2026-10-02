@@ -30,6 +30,40 @@ pub struct ScriptSourceEditPlan {
     pub documents: Vec<PolicyFileEdit>,
 }
 
+#[derive(Serialize)]
+pub struct ScriptSourceCopyPlan {
+    pub documents: Vec<PolicyFileEdit>,
+    pub creations: Vec<ScriptSourceCreation>,
+}
+
+#[derive(Serialize)]
+pub struct ScriptSourceCreation {
+    pub path: PathBuf,
+    pub source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptSourceCopyRequest {
+    pub path: PathBuf,
+    pub source_path: PathBuf,
+    pub line: usize,
+    pub expected_raw_line: String,
+    pub expected_script_path: PathBuf,
+    pub expected_sha256: String,
+    pub original_content: String,
+    pub content: String,
+    pub destination: PathBuf,
+}
+
+impl std::fmt::Debug for ScriptSourceCopyRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScriptSourceCopyRequest")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptSourceReadRequest {
@@ -313,6 +347,140 @@ pub fn read_script_source(
     raw_line: &str,
 ) -> Result<ScriptSourceDocument> {
     Ok(load_context(profile_path, selected_path, line, raw_line)?.source)
+}
+
+pub fn plan_script_source_copy(request: ScriptSourceCopyRequest) -> Result<ScriptSourceCopyPlan> {
+    let mut context = load_declaration_context(
+        &request.path,
+        &request.source_path,
+        request.line,
+        &request.expected_raw_line,
+    )?;
+    ensure!(
+        !context.read_only,
+        "managed script declarations are read-only"
+    );
+    ensure!(
+        request.original_content.len() <= MAX_SOURCE_BYTES,
+        "script source exceeds the 8 MiB size limit"
+    );
+    ensure!(
+        fingerprint(&request.original_content) == request.expected_sha256,
+        "script source fingerprint does not match"
+    );
+    let inspection = inspect_script_declaration(&context.body)?;
+    if context.source.as_deref().is_some_and(looks_like_url) {
+        ensure!(
+            context.source.as_deref() == request.expected_script_path.to_str(),
+            "script source path changed; reopen the editor"
+        );
+    } else {
+        let current = load_context(
+            &request.path,
+            &request.source_path,
+            request.line,
+            &request.expected_raw_line,
+        )?;
+        ensure!(
+            current.snapshots == context.snapshots,
+            "profile sources changed; reopen the editor"
+        );
+        ensure!(
+            current.source.path == request.expected_script_path
+                && current.source.sha256 == request.expected_sha256,
+            "script source changed; reopen the editor"
+        );
+        if current.source.kind == "local" {
+            context
+                .snapshots
+                .insert(current.source.path, current.source.content);
+        }
+    }
+    validate_script_source_syntax(&request.content)?;
+    ensure!(
+        request.destination.is_absolute(),
+        "local script destination must be absolute"
+    );
+    let parent = request
+        .destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("local script destination has no parent"))?
+        .canonicalize()?;
+    let filename = request
+        .destination
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("local script destination has no filename"))?;
+    let destination = parent.join(filename);
+    match std::fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => bail!("local script destination already exists or cannot be inspected"),
+    }
+    let script_path = destination
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("local script destination is not UTF-8"))?
+        .to_string();
+    let mut definition = inspection.definition;
+    if definition.raw_body.is_some() {
+        definition.raw_body = None;
+        definition.parameters = vec![
+            ["type".into(), inspection.kind.into()],
+            ["script-path".into(), script_path],
+        ];
+    } else {
+        for [key, value] in &mut definition.parameters {
+            if key.eq_ignore_ascii_case("script-path") {
+                *value = script_path.clone();
+            }
+        }
+    }
+    let body = super::serialize_script_editor_definition(&definition)?;
+    let updated = inspect_script_declaration(&body)?;
+    ensure!(
+        updated.kind == inspection.kind,
+        "local script copy cannot change the script type"
+    );
+    let original = context
+        .snapshots
+        .get(&context.selected_path)
+        .ok_or_else(|| anyhow::anyhow!("script declaration source is missing"))?;
+    let source = crate::profile::update_script_profile_entry(
+        original,
+        request.line,
+        &request.expected_raw_line,
+        &crate::profile::ScriptSourceDefinition {
+            name: context.name,
+            body,
+        },
+    )
+    .map_err(|_| {
+        anyhow::anyhow!("local script copy would change annotations or other declarations")
+    })?;
+    for (path, original) in &context.snapshots {
+        ensure!(
+            &read_text(path)? == original,
+            "profile sources changed; reopen the editor"
+        );
+    }
+    let documents = context
+        .snapshots
+        .into_iter()
+        .map(|(path, original)| PolicyFileEdit {
+            source: if path == context.selected_path {
+                source.clone()
+            } else {
+                original.clone()
+            },
+            path,
+            original,
+        })
+        .collect();
+    Ok(ScriptSourceCopyPlan {
+        documents,
+        creations: vec![ScriptSourceCreation {
+            path: destination,
+            source: request.content,
+        }],
+    })
 }
 
 pub fn plan_script_source_edit(
@@ -609,6 +777,118 @@ mod tests {
         assert!(read_script_source(&root, &root, 2, raw).is_err());
         std::fs::write(&script, vec![b' '; MAX_SOURCE_BYTES + 1]).unwrap();
         assert!(read_script_source(&root, &root, 2, raw).is_err());
+    }
+
+    #[test]
+    fn local_copy_preserves_remote_parameters_and_detached_annotations_without_writes() {
+        let fixture = Fixture::new();
+        let raw = "  Example = type=http-request,pattern=^https://example.test,script-path=https://scripts.example.test/a.js?token=mock-secret,argument=mock-secret,timeout=7,debug=true,custom=value  #!MACOS-ONLY # keep\r\n";
+        let root = fixture.write("Example.conf", "[Script]\n#!include Scripts.dconf\n");
+        let selected = fixture.write(
+            "Scripts.dconf",
+            &format!("[Script]\r\n{raw}Other = true\r\n"),
+        );
+        let destination = fixture.0.join("local,script.js");
+        let content = "$done({});\n";
+        let request = ScriptSourceCopyRequest {
+            path: root.clone(),
+            source_path: selected.clone(),
+            line: 2,
+            expected_raw_line: raw.into(),
+            expected_script_path: "https://scripts.example.test/a.js?token=mock-secret".into(),
+            expected_sha256: fingerprint(content),
+            original_content: content.into(),
+            content: content.into(),
+            destination: destination.clone(),
+        };
+        assert!(!format!("{request:?}").contains("mock-secret"));
+        let plan = plan_script_source_copy(request).unwrap();
+        assert!(!destination.exists());
+        let canonical_destination = destination
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(destination.file_name().unwrap());
+        assert_eq!(plan.creations[0].path, canonical_destination);
+        assert_eq!(plan.creations[0].source, content);
+        let edit = plan
+            .documents
+            .iter()
+            .find(|edit| edit.path == selected.canonicalize().unwrap())
+            .unwrap();
+        assert!(
+            edit.source
+                .contains("#!MACOS-ONLY # keep\r\nOther = true\r\n")
+        );
+        let entries = crate::profile::script_profile_entries(&edit.source).unwrap();
+        let inspection = inspect_script_declaration(&entries[0].definition.body).unwrap();
+        assert_eq!(inspection.kind, "http-request");
+        assert_eq!(inspection.fields["argument"], "mock-secret");
+        assert_eq!(inspection.fields["timeout"], "7");
+        assert_eq!(inspection.fields["custom"], "value");
+        assert_eq!(
+            inspection.source.unwrap(),
+            canonical_destination.to_str().unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(selected).unwrap(), edit.original);
+        assert_eq!(
+            std::fs::read_to_string(root).unwrap(),
+            "[Script]\n#!include Scripts.dconf\n"
+        );
+    }
+
+    #[test]
+    fn local_copy_supports_multiline_inline_and_guards_sources_and_destination() {
+        let fixture = Fixture::new();
+        let raw = "Example = $done({});\n";
+        let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+        let document = read_script_source(&root, &root, 2, raw).unwrap();
+        let request = || ScriptSourceCopyRequest {
+            path: root.clone(),
+            source_path: root.clone(),
+            line: 2,
+            expected_raw_line: raw.into(),
+            expected_script_path: document.path.clone(),
+            expected_sha256: document.sha256.clone(),
+            original_content: document.content.clone(),
+            content: "const result = {};\n$done(result);\n".into(),
+            destination: fixture.0.join("local.js"),
+        };
+        let plan = plan_script_source_copy(request()).unwrap();
+        let entries = crate::profile::script_profile_entries(&plan.documents[0].source).unwrap();
+        assert_eq!(
+            inspect_script_declaration(&entries[0].definition.body)
+                .unwrap()
+                .kind,
+            "generic"
+        );
+        let mut changed = request();
+        changed.expected_sha256 = "stale".into();
+        assert!(plan_script_source_copy(changed).is_err());
+        let mut invalid = request();
+        invalid.content = "function (".into();
+        assert!(plan_script_source_copy(invalid).is_err());
+        let mut relative = request();
+        relative.destination = "local.js".into();
+        assert!(plan_script_source_copy(relative).is_err());
+        fixture.write("local.js", "existing");
+        assert!(plan_script_source_copy(request()).is_err());
+        std::fs::remove_file(fixture.0.join("local.js")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fixture.0.join("missing.js"), fixture.0.join("local.js"))
+                .unwrap();
+            assert!(plan_script_source_copy(request()).is_err());
+            std::fs::remove_file(fixture.0.join("local.js")).unwrap();
+        }
+        fixture.write(
+            "Example.conf",
+            &format!("#!MANAGED-CONFIG https://config.example.test/profile\n[Script]\n{raw}"),
+        );
+        assert!(plan_script_source_copy(request()).is_err());
+        fixture.write("Example.conf", "[Script]\nExample = false\n");
+        assert!(plan_script_source_copy(request()).is_err());
     }
 
     #[tokio::test]
