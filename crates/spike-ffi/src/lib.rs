@@ -1,5 +1,7 @@
 //! Stable C ABI for hosting the runtime in a native application process.
 
+mod profile_editor;
+
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -692,6 +694,18 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
         .unwrap_or(ptr::null_mut());
     // SAFETY: A non-null error_out is caller-owned storage for one pointer.
     unsafe { *error_out = message };
+}
+
+#[unsafe(no_mangle)]
+/// Offline profile editing codec. Does not create a runtime or access files.
+/// # Safety
+/// `request_json` points to a live NUL-terminated UTF-8 JSON string.
+/// The returned envelope must be released with `spike_string_free`.
+pub unsafe extern "C" fn spike_profile_editor_request(request_json: *const c_char) -> *mut c_char {
+    response((|| {
+        let source = unsafe { parse_c_string(request_json, "request_json") }?;
+        profile_editor::request(source)
+    })())
 }
 
 #[unsafe(no_mangle)]

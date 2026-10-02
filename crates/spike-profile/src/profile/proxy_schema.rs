@@ -104,6 +104,25 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+const BOOLEAN_PROXY_PARAMS: &[&str] = &[
+    "udp-relay",
+    "reuse",
+    "ws",
+    "vmess-aead",
+    "always-use-connect",
+    "h3",
+];
+
+/// Preferred editor choices. Existing alternative boolean spellings remain valid.
+pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
+    param_enum_values(key).or_else(|| {
+        BOOLEAN_PROXY_PARAMS
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(key))
+            .then_some(&["true", "false"][..])
+    })
+}
+
 /// Known proxy protocol schemas.
 pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
@@ -951,14 +970,7 @@ fn validate_one_proxy(
     }
 
     // Bool-like flags light check
-    for flag in [
-        "udp-relay",
-        "reuse",
-        "ws",
-        "vmess-aead",
-        "always-use-connect",
-        "h3",
-    ] {
+    for &flag in BOOLEAN_PROXY_PARAMS {
         if let Some(v) = parsed
             .params
             .iter()

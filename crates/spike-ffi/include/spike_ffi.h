@@ -38,6 +38,12 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
+/* Offline codec: proxy_schema, parse_proxy {body}, serialize_proxy {definition}.
+ * No runtime, file access or network traffic. Returns {ok,result,error}.
+ * Release the returned string with spike_string_free.
+ */
+char *spike_profile_editor_request(const char *request_json);
+
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);

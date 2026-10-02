@@ -4,6 +4,7 @@ mod ast;
 mod comment;
 mod device;
 mod diag;
+mod editor;
 mod general;
 mod group_schema;
 mod managed;
@@ -28,6 +29,7 @@ pub use device::{
     validate_device_name,
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
+pub use editor::{ProxyDefinition, parse_proxy_definition, serialize_proxy_definition};
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
     is_known_general_key, lookup_general_key, validate_general_keys,
@@ -47,7 +49,7 @@ pub use parse::{
 pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
-    parse_proxy_body, validate_proxies,
+    parse_proxy_body, proxy_parameter_choices, validate_proxies,
 };
 #[doc(hidden)]
 pub use rule_schema::validate_expanded_pre_matching_rule;

@@ -1,0 +1,92 @@
+use anyhow::{Result, anyhow, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spike_core::profile::{
+    COMMON_PROXY_PARAMS, PROXY_TYPES, ProxyDefinition, ProxyLayout, parse_proxy_definition,
+    proxy_parameter_choices, serialize_proxy_definition,
+};
+
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    ProxySchema {},
+    ParseProxy { body: String },
+    SerializeProxy { definition: ProxyDefinition },
+}
+
+pub(super) fn request(source: &str) -> Result<Value> {
+    ensure!(
+        source.len() <= 1024 * 1024,
+        "profile editor request is too large"
+    );
+    match serde_json::from_str::<Request>(source)? {
+        Request::ProxySchema {} => Ok(json!({
+            "types": PROXY_TYPES.iter().map(|schema| json!({
+                "name": schema.name,
+                "layout": match schema.layout {
+                    ProxyLayout::ServerPort => "server_port",
+                    ProxyLayout::ParamsOnly => "params_only",
+                    ProxyLayout::TypeOnly => "type_only",
+                },
+                "required_parameters": schema.required_params,
+                "optional_parameters": schema.optional_params,
+                "supports_udp_flag": schema.supports_udp_flag,
+            })).collect::<Vec<_>>(),
+            "common_parameters": COMMON_PROXY_PARAMS,
+            "credential_parameters": ["username", "password"],
+            "parameter_choices": PROXY_TYPES.iter()
+                .flat_map(|schema| schema.required_params.iter().chain(schema.optional_params.iter()))
+                .chain(COMMON_PROXY_PARAMS.iter())
+                .filter_map(|key| proxy_parameter_choices(key).map(|choices| (*key, choices)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        })),
+        Request::ParseProxy { body } => {
+            let definition = parse_proxy_definition(&body).map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(definition)?)
+        }
+        Request::SerializeProxy { definition } => {
+            let body = serialize_proxy_definition(&definition).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "body": body }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposes_schema_and_round_trips_ordered_parameters_without_runtime() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let types = schema["types"].as_array().unwrap();
+        assert_eq!(types.len(), PROXY_TYPES.len());
+        assert!(
+            types
+                .iter()
+                .any(|entry| entry["name"] == "wireguard" && entry["layout"] == "params_only")
+        );
+        let definition = request(
+            &json!({
+                "command": "parse_proxy",
+                "body": "external, exec=/opt/mock, local-port=8080, args=one, args=two",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(definition["parameters"].as_array().unwrap().len(), 4);
+        let rendered =
+            request(&json!({ "command": "serialize_proxy", "definition": definition }).to_string())
+                .unwrap();
+        assert_eq!(
+            rendered["body"],
+            "external, exec=/opt/mock, local-port=8080, args=one, args=two"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_requests_and_oversized_input() {
+        assert!(request(r#"{"command":"proxy_schema","unknown":true}"#).is_err());
+        assert!(request(r#"{"command":"run"}"#).is_err());
+        assert!(request(&" ".repeat(1024 * 1024 + 1)).is_err());
+    }
+}
