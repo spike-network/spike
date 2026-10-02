@@ -17,6 +17,40 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ScriptEntries {
+        source: String,
+        section: Option<String>,
+    },
+    ScriptSchema {},
+    SerializeScript {
+        definition: spike_core::runtime::ScriptEditorDefinition,
+    },
+    UpdateScriptEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        definition: spike_core::runtime::ScriptEditorDefinition,
+    },
+    AddScriptEntry {
+        source: String,
+        name: String,
+        definition: spike_core::runtime::ScriptEditorDefinition,
+        section: String,
+        before_line: Option<usize>,
+        expected_raw_line: Option<String>,
+    },
+    DeleteScriptEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+    },
+    MoveScriptEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        direction: i32,
+    },
     HostEntries {
         source: String,
     },
@@ -222,6 +256,131 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::ScriptEntries { source, section } => {
+            ensure!(
+                section
+                    .as_ref()
+                    .is_none_or(|section| matches!(section.as_str(), "Script" | "Scripting")),
+                "unknown script section"
+            );
+            let mut entries = Vec::new();
+            for entry in spike_core::profile::script_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?
+            {
+                if section
+                    .as_ref()
+                    .is_some_and(|section| *section != entry.section)
+                {
+                    continue;
+                }
+                let inspection =
+                    spike_core::runtime::inspect_script_declaration(&entry.definition.body);
+                let mut value = serde_json::to_value(entry)?;
+                value["inspection"] = inspection
+                    .as_ref()
+                    .map_or(Value::Null, |result| json!(result));
+                value["error"] = inspection
+                    .err()
+                    .map_or(Value::Null, |error| json!(error.to_string()));
+                entries.push(value);
+            }
+            Ok(json!({"entries":entries}))
+        }
+        Request::ScriptSchema {} => {
+            let timeout = spike_core::runtime::SCRIPT_DEFAULT_TIMEOUT_SECS.to_string();
+            let interval = spike_core::runtime::SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS.to_string();
+            let max_body = spike_core::runtime::SCRIPT_DEFAULT_MAX_BODY.to_string();
+            let fields = [
+                ("script-path", "text", "", vec![], "active"),
+                ("pattern", "text", "", vec![], "active"),
+                ("cronexp", "text", "", vec![], "active"),
+                ("event-name", "choice", "", vec!["network-changed", "notification"], "active"),
+                ("timeout", "number", timeout.as_str(), vec![], "active"),
+                ("script-update-interval", "integer", interval.as_str(), vec![], "active"),
+                ("argument", "text", "", vec![], "active"),
+                ("requires-body", "boolean", "false", vec![], "active"),
+                ("max-size", "integer", max_body.as_str(), vec![], "active"),
+                ("binary-body-mode", "boolean", "false", vec![], "active"),
+                ("full-header-mode", "boolean", "false", vec![], "active"),
+                ("engine", "choice", "auto", vec!["auto", "jsc", "webview"], "preserved"),
+                ("debug", "boolean", "false", vec![], "preserved"),
+            ].into_iter().map(|(key, kind, default, choices, capability)| json!({"key":key,"kind":kind,"default_value":default,"choices":choices,"capability":capability})).collect::<Vec<_>>();
+            Ok(
+                json!({"types":["http-request","http-response","rule","dns","event","cron","generic"],"fields":fields}),
+            )
+        }
+        Request::SerializeScript { definition } => Ok(
+            json!({"body":spike_core::runtime::serialize_script_editor_definition(&definition)?}),
+        ),
+        Request::UpdateScriptEntry {
+            source,
+            line,
+            expected_raw_line,
+            name,
+            definition,
+        } => {
+            let entries = spike_core::profile::script_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?;
+            let entry = entries
+                .iter()
+                .find(|entry| entry.line == line && entry.raw_line == expected_raw_line)
+                .ok_or_else(|| {
+                    anyhow!("Script entry changed outside the editor; reopen the editor")
+                })?;
+            if entry.definition.name == name
+                && ((definition.parameters.is_empty()
+                    && definition.raw_body.as_deref() == Some(entry.definition.body.as_str()))
+                    || spike_core::runtime::inspect_script_declaration(&entry.definition.body)
+                        .is_ok_and(|info| info.definition == definition))
+            {
+                validate_profile_source_edit(&source, &source).map_err(|error| anyhow!(error))?;
+                return Ok(json!({"source":source}));
+            }
+            let body = spike_core::runtime::serialize_script_editor_definition(&definition)?;
+            Ok(
+                json!({"source": spike_core::profile::update_script_profile_entry(&source,line,&expected_raw_line,&spike_core::profile::ScriptSourceDefinition {name,body}).map_err(|error| anyhow!(error))?}),
+            )
+        }
+        Request::AddScriptEntry {
+            source,
+            name,
+            definition,
+            section,
+            before_line,
+            expected_raw_line,
+        } => {
+            ensure!(
+                before_line.is_some() == expected_raw_line.is_some(),
+                "script insertion requires both anchor line and raw line"
+            );
+            let body = spike_core::runtime::serialize_script_editor_definition(&definition)?;
+            let entries = spike_core::profile::script_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?;
+            ensure!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.definition.name.eq_ignore_ascii_case(&name)),
+                "script name already exists in this source"
+            );
+            Ok(
+                json!({"source": spike_core::profile::add_script_profile_entry(&source,&spike_core::profile::ScriptSourceDefinition {name,body},&section,before_line.zip(expected_raw_line.as_deref())).map_err(|error| anyhow!(error))?}),
+            )
+        }
+        Request::DeleteScriptEntry {
+            source,
+            line,
+            expected_raw_line,
+        } => Ok(
+            json!({"source":spike_core::profile::delete_script_profile_entry(&source,line,&expected_raw_line).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::MoveScriptEntry {
+            source,
+            line,
+            expected_raw_line,
+            direction,
+        } => Ok(
+            json!({"source":spike_core::profile::move_script_profile_entry(&source,line,&expected_raw_line,direction).map_err(|error| anyhow!(error))?}),
+        ),
         Request::HostEntries { source } => {
             let mut entries = Vec::new();
             for entry in spike_core::profile::host_profile_entries(&source)
@@ -427,7 +586,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host"
+                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host" | "Script" | "Scripting"
                 ),
                 "unknown editable section"
             );
@@ -507,7 +666,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host"
+                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host" | "Script" | "Scripting"
                 ),
                 "unsupported section for structured viewing"
             );
@@ -550,6 +709,49 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .map(|diagnostic| diagnostic.message.clone())
                 .collect();
             let scripts = spike_core::runtime::dns_script_names(&profile);
+            let mut script_kinds = std::collections::BTreeMap::new();
+            let mut unconditional_names = std::collections::BTreeSet::new();
+            for section in profile
+                .sections
+                .iter()
+                .filter(|section| matches!(section.name.as_str(), "Script" | "Scripting"))
+            {
+                for entry in &section.entries {
+                    let spike_core::profile::Entry::Named {
+                        name,
+                        body,
+                        requirement,
+                        ..
+                    } = entry
+                    else {
+                        continue;
+                    };
+                    let key = name.to_ascii_lowercase();
+                    if requirement.is_none() && !unconditional_names.insert(key.clone()) {
+                        errors.push(format!("duplicate Script declaration `{name}`"));
+                    }
+                    match spike_core::runtime::inspect_script_declaration(body) {
+                        Ok(info) => {
+                            script_kinds.entry(key).or_insert(info.kind);
+                        }
+                        Err(_) => errors.push(format!("invalid Script declaration `{name}`")),
+                    }
+                }
+            }
+            for (rule, _, _) in spike_core::profile::collect_rules(&profile) {
+                match spike_core::profile::referenced_rule_scripts(&rule) {
+                    Ok(names) => {
+                        for name in names {
+                            if script_kinds.get(&name.to_ascii_lowercase()) != Some(&"rule") {
+                                errors.push(format!(
+                                    "rule references undefined rule script `{name}`"
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => errors.push(error),
+                }
+            }
             for section in profile.sections_named("Host") {
                 for entry in &section.entries {
                     let (name, value) = match entry {
@@ -565,7 +767,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         }
                         Ok("script") => {
                             let script = value.split_once(':').map_or("", |(_, name)| name.trim());
-                            if !scripts.iter().any(|name| name == script) {
+                            if !scripts.iter().any(|name| name.eq_ignore_ascii_case(script)) {
                                 errors.push(format!("Host mapping `{label}` references undefined DNS script `{script}`"));
                             }
                         }
@@ -787,6 +989,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_edits_preserve_noop_legacy_bytes_and_validate_fields() {
+        let source = "[Script]\r\nExample  = http-request ^https://example.test/, script-path=missing.js, timeout=1, timeout=2, requires-body=YES #!MACOS-ONLY\r\n[Scripting]\r\nOther = const:true\r\n";
+        let list = request(
+            &json!({"command":"script_entries","source":source,"section":"Script"}).to_string(),
+        )
+        .unwrap();
+        let entry = &list["entries"][0];
+        assert_eq!(list["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["inspection"]["kind"], "http-request");
+        let definition = entry["inspection"]["definition"].clone();
+        let edit = |definition: Value| {
+            request(&json!({"command":"update_script_entry","source":source,"line":entry["line"],"expected_raw_line":entry["raw_line"],"name":"Example","definition":definition}).to_string())
+        };
+        assert_eq!(edit(definition.clone()).unwrap()["source"], source);
+        let mut changed = definition.clone();
+        changed["parameters"][4][1] = json!("3");
+        let updated = edit(changed).unwrap();
+        assert!(
+            updated["source"]
+                .as_str()
+                .unwrap()
+                .contains("timeout=1,timeout=3,requires-body=YES #!MACOS-ONLY\r\n")
+        );
+        assert!(request(&json!({"command":"delete_script_entry","source":updated["source"],"line":entry["line"],"expected_raw_line":entry["raw_line"]}).to_string()).is_err());
+        for body in [
+            "type=cron,script-path=missing.js",
+            "type=cron,cronexp=invalid,script-path=missing.js",
+            "type=http-request,pattern=[,script-path=missing.js",
+            "type=dns,requires-body=invalid,script-path=missing.js",
+        ] {
+            assert!(request(&json!({"command":"serialize_script","definition":{"parameters":[],"raw_body":body}}).to_string()).is_err());
+        }
+        let managed = format!("#!MANAGED-CONFIG https://config.example.test/profile\n{source}");
+        let entry = request(&json!({"command":"script_entries","source":managed}).to_string())
+            .unwrap()["entries"][0]
+            .clone();
+        assert!(request(&json!({"command":"update_script_entry","source":managed,"line":entry["line"],"expected_raw_line":entry["raw_line"],"name":"Example","definition":definition}).to_string()).is_err());
+        let schema = request(r#"{"command":"script_schema"}"#).unwrap();
+        assert_eq!(schema["types"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            schema["fields"][4]["default_value"],
+            spike_core::runtime::SCRIPT_DEFAULT_TIMEOUT_SECS.to_string()
+        );
+    }
+
+    #[test]
     fn host_requests_share_runtime_semantics_and_guard_raw_lines() {
         for (name, value, kind) in [
             ("*.example.test", "192.0.2.1, 2001:db8::1", "addresses"),
@@ -857,7 +1105,7 @@ mod tests {
         let _cleanup = Cleanup(directory.clone());
         let root = directory.join("Example.conf");
         std::fs::write(&root, "[Script]\n#!include Scripts.dconf\n[Host]\n#!include Hosts.dconf\n[Rule]\nFINAL,DIRECT\n").unwrap();
-        std::fs::write(directory.join("Scripts.dconf"), "[Script]\nResolver = type=dns,script-path=script.js\nOther = type=cron,script-path=other.js\n").unwrap();
+        std::fs::write(directory.join("Scripts.dconf"), "[Script]\nResolver = type=dns,script-path=script.js\nOther = type=generic,script-path=other.js\n").unwrap();
         std::fs::write(
             directory.join("Hosts.dconf"),
             "[Host]\nexample.test = script:Resolver\n",
@@ -868,6 +1116,17 @@ mod tests {
                 .clone()
         };
         assert_eq!(errors(), json!([]));
+        std::fs::write(&root, "[Script]\n#!include Scripts.dconf\n[Scripting]\nCheck = type=rule,script-path=missing.js\n[Host]\n#!include Hosts.dconf\n[Rule]\nAND,((SCRIPT,check),(DOMAIN,example.test)),DIRECT\nFINAL,DIRECT\n").unwrap();
+        assert_eq!(errors(), json!([]));
+        std::fs::write(&root, "[Script]\n#!include Scripts.dconf\n[Scripting]\nCheck = type=dns,script-path=missing.js\n[Host]\n#!include Hosts.dconf\n[Rule]\nAND,((SCRIPT,check),(DOMAIN,example.test)),DIRECT\nFINAL,DIRECT\n").unwrap();
+        assert!(
+            errors()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().unwrap().contains("undefined rule script"))
+        );
+        std::fs::write(&root, "[Script]\n#!include Scripts.dconf\n[Host]\n#!include Hosts.dconf\n[Rule]\nFINAL,DIRECT\n").unwrap();
         let names =
             request(&json!({"command":"file_dns_script_names", "path":root}).to_string()).unwrap();
         assert_eq!(names["names"], json!(["Resolver"]));

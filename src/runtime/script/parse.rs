@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,11 +12,142 @@ use crate::runtime::provider::remote_cache::{
     self, RemoteCacheOptions, RemoteFetchPolicy, looks_like_url,
 };
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(86_400);
-const DEFAULT_MAX_BODY: usize = 1024 * 1024;
+pub const SCRIPT_DEFAULT_TIMEOUT_SECS: u64 = 5;
+pub const SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS: u64 = 86_400;
+pub const SCRIPT_DEFAULT_MAX_BODY: usize = 1024 * 1024;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(SCRIPT_DEFAULT_TIMEOUT_SECS);
+const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS);
+const DEFAULT_MAX_BODY: usize = SCRIPT_DEFAULT_MAX_BODY;
 const HARD_MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_REGEX_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptEditorDefinition {
+    pub parameters: Vec<[String; 2]>,
+    pub raw_body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScriptEditorInspection {
+    pub definition: ScriptEditorDefinition,
+    pub kind: &'static str,
+    pub fields: BTreeMap<String, String>,
+    pub source: Option<String>,
+}
+
+/// Inspect declarations without reading script files or evaluating JavaScript.
+pub fn inspect_script_declaration(raw: &str) -> Result<ScriptEditorInspection> {
+    if raw.trim().is_empty() || raw.contains(['\r', '\n', '\0']) {
+        bail!("script declaration must be nonempty single-line text");
+    }
+    if constant_body(raw).is_some() {
+        return Ok(ScriptEditorInspection {
+            definition: ScriptEditorDefinition {
+                parameters: Vec::new(),
+                raw_body: Some(raw.into()),
+            },
+            kind: "rule",
+            fields: BTreeMap::new(),
+            source: None,
+        });
+    }
+    let options = parse_script_options(raw)?;
+    if let Some(expression) = &options.cronexp {
+        croner::Cron::new(expression)
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid cron expression"))?;
+    }
+    let source = options.params.get("script-path").cloned();
+    if source.as_ref().is_some_and(|path| path.trim().is_empty())
+        || (source.is_none() && !looks_like_javascript(raw))
+    {
+        bail!("script-path is required");
+    }
+    let mut fields = options.params;
+    fields
+        .entry("type".into())
+        .or_insert_with(|| options.kind.as_str().into());
+    if matches!(
+        options.kind,
+        ScriptKind::HttpRequest | ScriptKind::HttpResponse
+    ) && !fields.contains_key("pattern")
+        && let Some(value) = fields.get("_value").cloned()
+    {
+        fields.insert("pattern".into(), value);
+    }
+    let definition = if source.is_none() {
+        ScriptEditorDefinition {
+            parameters: Vec::new(),
+            raw_body: Some(raw.into()),
+        }
+    } else {
+        ScriptEditorDefinition {
+            parameters: parse_ordered_parameters(raw)?,
+            raw_body: None,
+        }
+    };
+    Ok(ScriptEditorInspection {
+        definition,
+        kind: options.kind.as_str(),
+        fields,
+        source,
+    })
+}
+
+pub fn serialize_script_editor_definition(definition: &ScriptEditorDefinition) -> Result<String> {
+    if let Some(raw) = &definition.raw_body {
+        if !definition.parameters.is_empty() {
+            bail!("raw script declarations cannot also contain parameters");
+        }
+        inspect_script_declaration(raw)?;
+        crate::profile::serialize_script_source_definition(
+            &crate::profile::ScriptSourceDefinition {
+                name: "Example".into(),
+                body: raw.clone(),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
+        return Ok(raw.clone());
+    }
+    let mut tokens = Vec::new();
+    for [key, value] in &definition.parameters {
+        if key.is_empty()
+            || key.trim() != key
+            || key.contains([',', '=', '\r', '\n', '\0', '"', '\'', '#', ';'])
+            || value.contains(['\r', '\n', '\0'])
+        {
+            bail!("invalid script parameter name or multiline value");
+        }
+        let encoded = if value.contains([',', '#', ';', '"', '\'']) || value.trim() != value {
+            if !value.contains('"') {
+                format!("\"{value}\"")
+            } else if !value.contains('\'') {
+                format!("'{value}'")
+            } else {
+                bail!("script value cannot be quoted without changing its meaning");
+            }
+        } else {
+            value.clone()
+        };
+        tokens.push(format!("{key}={encoded}"));
+    }
+    let body = tokens.join(",");
+    if parse_ordered_parameters(&body)? != definition.parameters {
+        bail!("script fields cannot be represented without changing their meaning");
+    }
+    inspect_script_declaration(&body)?;
+    let projection =
+        crate::profile::script_profile_entries(&format!("[Script]\nExample = {body}\n"))
+            .map_err(|error| anyhow::anyhow!(error))?;
+    if projection.len() != 1
+        || projection[0].definition.body != body
+        || projection[0].requirement.is_some()
+    {
+        bail!("script fields cannot introduce comments or conditions");
+    }
+    Ok(body)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScriptKind {
@@ -210,6 +342,74 @@ async fn load_definition(
         });
     }
 
+    let ParsedScriptOptions {
+        params,
+        kind,
+        timeout,
+        argument,
+        engine,
+        debug,
+        requires_body,
+        max_size,
+        binary_body_mode,
+        full_header_mode,
+        cronexp,
+        event_name,
+        update_interval,
+        pattern,
+    } = parse_script_options(raw)?;
+
+    let (body, local_path) = if let Some(path) = params.get("script-path") {
+        load_script_source(path, base_dir, update_interval, cache_opts, fetch_policy).await?
+    } else if looks_like_javascript(raw) {
+        (
+            ScriptBody::JavaScript {
+                source: raw.to_string(),
+                origin: format!("inline:{name}"),
+            },
+            None,
+        )
+    } else {
+        bail!("script-path is required");
+    };
+
+    Ok(ScriptDefinition {
+        name: name.to_string(),
+        kind,
+        body,
+        timeout,
+        argument,
+        engine,
+        debug,
+        pattern,
+        requires_body,
+        max_size,
+        binary_body_mode,
+        full_header_mode,
+        cronexp,
+        event_name,
+        local_path,
+    })
+}
+
+struct ParsedScriptOptions {
+    params: BTreeMap<String, String>,
+    kind: ScriptKind,
+    timeout: Duration,
+    argument: Option<String>,
+    engine: ScriptEnginePref,
+    debug: bool,
+    requires_body: bool,
+    max_size: usize,
+    binary_body_mode: bool,
+    full_header_mode: bool,
+    cronexp: Option<String>,
+    event_name: Option<String>,
+    update_interval: Duration,
+    pattern: Option<Regex>,
+}
+
+fn parse_script_options(raw: &str) -> Result<ParsedScriptOptions> {
     let params = parse_parameters(raw)?;
     let kind = ScriptKind::parse(params.get("type").map(String::as_str).unwrap_or(""))?;
     let timeout = parse_timeout(params.get("timeout").map(String::as_str))?;
@@ -249,36 +449,21 @@ async fn load_definition(
         bail!("event scripts require event-name");
     }
 
-    let (body, local_path) = if let Some(path) = params.get("script-path") {
-        load_script_source(path, base_dir, update_interval, cache_opts, fetch_policy).await?
-    } else if looks_like_javascript(raw) {
-        (
-            ScriptBody::JavaScript {
-                source: raw.to_string(),
-                origin: format!("inline:{name}"),
-            },
-            None,
-        )
-    } else {
-        bail!("script-path is required");
-    };
-
-    Ok(ScriptDefinition {
-        name: name.to_string(),
+    Ok(ParsedScriptOptions {
+        params,
         kind,
-        body,
         timeout,
         argument,
         engine,
         debug,
-        pattern,
         requires_body,
         max_size,
         binary_body_mode,
         full_header_mode,
         cronexp,
         event_name,
-        local_path,
+        update_interval,
+        pattern,
     })
 }
 
@@ -328,6 +513,7 @@ async fn load_script_source(
 /// List DNS declarations using the same parameter grammar, without loading sources.
 pub fn dns_script_names(profile: &Profile) -> Vec<String> {
     let mut names = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for section in profile
         .sections
         .iter()
@@ -339,17 +525,73 @@ pub fn dns_script_names(profile: &Profile) -> Vec<String> {
                 Entry::KeyValue { key, value, .. } => (key, value),
                 _ => continue,
             };
+            if name.trim().is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
             if let Ok(params) = parse_parameters(body)
                 && params.get("type").is_some_and(|kind| {
                     ScriptKind::parse(kind).is_ok_and(|kind| kind == ScriptKind::Dns)
                 })
-                && !names.contains(name)
             {
                 names.push(name.clone());
             }
         }
     }
     names
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn editor_codec_preserves_order_repetitions_quotes_and_legacy_semantics() {
+        for body in [
+            "type=dns,script-path=resolver.js,argument=\"one,two\",argument='three=four',timeout=2.5",
+            "type=cron,cronexp=\"0 5,17 * * *\",script-path=cron.js",
+            "http-response ^https://example.test script-path=response.js,requires-body=yes",
+            "true",
+            "const result = true; $done(result);",
+        ] {
+            let info = inspect_script_declaration(body).unwrap();
+            let encoded = serialize_script_editor_definition(&info.definition).unwrap();
+            let roundtrip = inspect_script_declaration(&encoded).unwrap();
+            assert_eq!(roundtrip.kind, info.kind);
+            assert_eq!(roundtrip.fields, info.fields);
+            assert_eq!(roundtrip.definition, info.definition);
+        }
+        let info = inspect_script_declaration(
+            "type=dns,script-path=resolver.js,argument=first,argument=last",
+        )
+        .unwrap();
+        assert_eq!(
+            info.definition
+                .parameters
+                .iter()
+                .filter(|pair| pair[0] == "argument")
+                .count(),
+            2
+        );
+        assert_eq!(info.fields["argument"], "last");
+    }
+
+    #[test]
+    fn inspector_validates_metadata_without_reading_or_running_sources() {
+        for body in [
+            "type=unknown,script-path=missing.js",
+            "type=dns,script-path=",
+            "type=http-request,script-path=missing.js",
+            "type=http-request,pattern=[,script-path=missing.js",
+            "type=cron,cronexp=invalid,script-path=missing.js",
+            "type=event,script-path=missing.js",
+            "type=dns,script-path=missing.js,requires-body=invalid",
+        ] {
+            assert!(inspect_script_declaration(body).is_err(), "accepted {body}");
+        }
+        assert!(inspect_script_declaration("type=event,event-name=network-changed,script-path=https://scripts.example.test/event.js").is_ok());
+        let profile = crate::profile::parse_str("[Script]\nFirst = type=cron,cronexp=\"* * * * *\",script-path=missing.js\nFIRST = type=dns,script-path=missing.js\nResolver = type=dns,script-path=missing.js\nresolver = type=dns,script-path=other.js\n",&crate::profile::ParseOptions::default()).unwrap();
+        assert_eq!(dns_script_names(&profile), ["Resolver"]);
+    }
 }
 
 fn constant_body(raw: &str) -> Option<ScriptBody> {
@@ -387,15 +629,22 @@ fn looks_like_javascript(raw: &str) -> bool {
 }
 
 fn parse_parameters(raw: &str) -> Result<BTreeMap<String, String>> {
-    let mut params = BTreeMap::new();
+    Ok(parse_ordered_parameters(raw)?
+        .into_iter()
+        .map(|[key, value]| (key.to_ascii_lowercase(), value))
+        .collect())
+}
+
+fn parse_ordered_parameters(raw: &str) -> Result<Vec<[String; 2]>> {
+    let mut params = Vec::new();
     let (head, tail) = split_legacy(raw);
     if let Some(head) = head {
         let mut parts = head.splitn(3, char::is_whitespace);
         if let Some(kind) = parts.next() {
-            params.insert("type".into(), kind.to_string());
+            params.push(["type".into(), kind.to_string()]);
         }
         if let Some(value) = parts.next() {
-            params.insert("_value".into(), value.to_string());
+            params.push(["_value".into(), value.to_string()]);
         }
         parse_kv_list(parts.next().unwrap_or(""), &mut params)?;
         parse_kv_list(tail, &mut params)?;
@@ -431,7 +680,7 @@ fn split_legacy(raw: &str) -> (Option<&str>, &str) {
     (None, raw)
 }
 
-fn parse_kv_list(raw: &str, params: &mut BTreeMap<String, String>) -> Result<()> {
+fn parse_kv_list(raw: &str, params: &mut Vec<[String; 2]>) -> Result<()> {
     if raw.trim().is_empty() {
         return Ok(());
     }
@@ -458,7 +707,7 @@ fn parse_kv_list(raw: &str, params: &mut BTreeMap<String, String>) -> Result<()>
     Ok(())
 }
 
-fn take_kv(token: &str, params: &mut BTreeMap<String, String>) -> Result<()> {
+fn take_kv(token: &str, params: &mut Vec<[String; 2]>) -> Result<()> {
     let token = token.trim();
     if token.is_empty() {
         return Ok(());
@@ -466,11 +715,11 @@ fn take_kv(token: &str, params: &mut BTreeMap<String, String>) -> Result<()> {
     let Some((key, value)) = token.split_once('=') else {
         bail!("script parameter `{token}` is not key=value");
     };
-    let key = key.trim().to_ascii_lowercase();
+    let key = key.trim();
     if key.is_empty() {
         bail!("script parameter is missing a name");
     }
-    params.insert(key, unquote(value.trim()));
+    params.push([key.to_string(), unquote(value.trim())]);
     Ok(())
 }
 

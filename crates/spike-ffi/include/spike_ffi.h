@@ -52,7 +52,7 @@ char *spike_tun_prepare(const char *config_json);
  * file_dns_script_names {path} returns {names} of DNS scripts from local sources,
  * using the runtime declaration grammar without loading or executing scripts.
  * file_section_source {path, section} returns {source}, a synthesized read-only
- * General/Proxy/Proxy Group/Rule/Host section in local include order with annotations retained.
+ * General/Proxy/Proxy Group/Rule/Host/Script/Scripting section in local include order.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
@@ -65,6 +65,18 @@ char *spike_tun_prepare(const char *config_json);
  * general_entries {source} returns local key/value declarations and annotations.
  * rule_entries {source} returns physical rules with conditions, definitions and errors.
  * host_entries {source} returns physical mappings with conditions, kind and errors.
+ * script_entries {source,section?} returns physical Script/Scripting declarations
+ * with ordered parameters, conditions and offline inspection errors.
+ * script_schema {} returns {types,fields} with runtime defaults and capability.
+ * serialize_script {definition:{parameters:[[key,value]],raw_body:null|string}}
+ * returns {body} without reading files, fetching resources or executing scripts.
+ * update_script_entry {source,line,expected_raw_line,name,definition},
+ * delete_script_entry {source,line,expected_raw_line},
+ * move_script_entry {source,line,expected_raw_line,direction}, and
+ * add_script_entry {source,name,definition,section,before_line?,expected_raw_line?}
+ * return {source}. Moves stay within one section. Unchanged edits retain bytes.
+ * Callers must validate the complete local profile and roll back new reference
+ * errors before saving; remote rulesets and module script references are not checked.
  * serialize_host {definition:{name,value}} returns {body,kind} using runtime grammar.
  * update_host_entry {source,line,expected_raw_line,definition}, delete_host_entry
  * {source,line,expected_raw_line}, move_host_entry {source,line,expected_raw_line,direction}

@@ -1001,6 +1001,34 @@ fn strip_logical_outer_parens(value: &str) -> &str {
     }
 }
 
+/// Inspect SCRIPT references, including bounded nested logical rules.
+pub fn referenced_rule_scripts(rule: &ParsedRule) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    let mut pending = vec![(rule.rtype.clone(), rule.value.clone(), 0)];
+    while let Some((kind, value, depth)) = pending.pop() {
+        if kind.eq_ignore_ascii_case("SCRIPT") {
+            if let Some(value) = value {
+                names.insert(unquote_token(&value));
+            }
+        } else if matches!(kind.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT") {
+            if depth >= 32 {
+                return Err("script reference inspection exceeds the logical nesting limit".into());
+            }
+            for child in split_logical_children(value.as_deref().unwrap_or("")) {
+                let parts = split_rule_csv(strip_logical_outer_parens(child))?;
+                if let Some(kind) = parts.first() {
+                    pending.push((
+                        (*kind).to_string(),
+                        parts.get(1).map(|value| (*value).to_string()),
+                        depth + 1,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// Collect parsed rules from profile (non-include lines only).
 pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBuf>)> {
     let mut out = Vec::new();
@@ -1021,6 +1049,25 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_references_include_nested_and_quoted_names() {
+        let rule = parse_rule_line(
+            "AND,((SCRIPT,\"Check, One\"),(OR,((SCRIPT,Other),(DOMAIN,example.test)))),DIRECT",
+        )
+        .unwrap();
+        assert_eq!(
+            referenced_rule_scripts(&rule).unwrap(),
+            BTreeSet::from(["Check, One".into(), "Other".into()])
+        );
+        let mut value = "((SCRIPT,Example))".to_string();
+        for _ in 0..34 {
+            value = format!("((NOT,{value}))");
+        }
+        let mut rule = parse_rule_line("NOT,((SCRIPT,Example)),DIRECT").unwrap();
+        rule.value = Some(value);
+        assert!(referenced_rule_scripts(&rule).is_err());
+    }
 
     #[test]
     fn parse_domain_suffix() {

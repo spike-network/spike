@@ -22,6 +22,7 @@ mod proxy_schema;
 mod rule_editor;
 mod rule_schema;
 mod ruleset;
+mod script_editor;
 mod testing;
 mod validate;
 
@@ -89,13 +90,18 @@ pub use rule_editor::{
 pub use rule_schema::validate_expanded_pre_matching_rule;
 pub use rule_schema::{
     FLAG_MODIFIERS, ParsedRule, RULE_TYPES, RuleArity, RuleTypeSchema, collect_rules,
-    lookup_rule_type, parse_rule_line, split_rule_csv, supports_pre_matching, validate_rule_line,
-    validate_rules,
+    lookup_rule_type, parse_rule_line, referenced_rule_scripts, split_rule_csv,
+    supports_pre_matching, validate_rule_line, validate_rules,
 };
 pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
     RemoteRuleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
     expand_set_reference, host_set_reference, validate_rulesets,
+};
+pub use script_editor::{
+    ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
+    delete_script_profile_entry, move_script_profile_entry, script_profile_entries,
+    serialize_script_source_definition, update_script_profile_entry,
 };
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
