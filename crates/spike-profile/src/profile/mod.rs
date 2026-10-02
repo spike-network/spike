@@ -21,6 +21,7 @@ pub mod policy_priority;
 mod policy_rename;
 mod port_forwarding;
 mod proxy_schema;
+mod rewrite_editor;
 mod rule_editor;
 mod rule_schema;
 mod ruleset;
@@ -88,10 +89,16 @@ pub use parse::{
 };
 pub use policy_file_rename::{PolicyFileEdit, PolicyFileRenamePlan, plan_file_policy_rename};
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
-pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
+pub use port_forwarding::{
+    PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
+};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, proxy_parameter_choices, validate_proxies,
+};
+pub use rewrite_editor::{
+    REWRITE_EDITOR_SECTIONS, RewriteProfileEntry, RewriteProfileMutation,
+    edit_rewrite_profile_entry, rewrite_profile_entries,
 };
 pub use rule_editor::{
     RuleDefinition, RuleProfileEntry, add_rule_profile_entry, delete_rule_profile_entry,

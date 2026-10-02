@@ -55,7 +55,7 @@ pub fn parse_port_forwarding(profile: &Profile) -> Result<Vec<PortForwardingConf
     Ok(configs)
 }
 
-pub(super) fn parse_line(value: &str) -> Result<PortForwardingConfig> {
+pub fn parse_line(value: &str) -> Result<PortForwardingConfig> {
     let mut fields = value.split_whitespace();
     let listen = fields.next().context("missing listen address")?;
     let target = fields.next().context("missing target address")?;

@@ -160,6 +160,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 `file_mitm_ca_material` 是本地编辑器专用的 FFI 读取接口，展开本地 include 后复用 runtime 的 CA 解析，支持内联证书及 Keystore 引用，引用错误不会回退到内联材料。无证书声明时返回空材料；不下载远程来源、不叠加模块、不求值条件。结果包含私钥归档和密码，禁止记录日志或公开到控制 API。macOS 客户端可用其检查证书、导出公钥证书及按用户操作安装信任，不改写 Keystore 引用。
 
+重写与映射的本地编辑接口覆盖 URL Rewrite、Header Rewrite、Body Rewrite、Map Local 和 Port Forwarding。`rewrite_entries` 保留物理行、条件声明和段落边界，并报告各条规则的引擎语法错误；`edit_rewrite_entry` 提供新增、更新、复制、删除和段内排序，使用原始行前置条件，更新保留声明旁的注释和条件。复制可在保存前修改规则正文并保留原注释及条件。`validate_rewrite_body` 复用数据面解析器，只检查单条语法，不读取本地映射文件、不下载 URL、不执行 jq，也不校验跨配置的策略引用。保存仍必须校验完整展开配置，包括端口转发策略和监听冲突，并走重载事务。`rewrite_source_configuration` 共用 General 默认值与优先级，不叠加模块或求值条件。`file_section_source` 支持这五类规则的本地合成只读视图，保留重复段边界；这些接口不改变引擎的兼容能力。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

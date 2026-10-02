@@ -17,6 +17,22 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RewriteSourceConfiguration {
+        source: String,
+    },
+    RewriteEntries {
+        source: String,
+        section: String,
+    },
+    ValidateRewriteBody {
+        section: String,
+        body: String,
+    },
+    EditRewriteEntry {
+        source: String,
+        section: String,
+        mutation: spike_core::profile::RewriteProfileMutation,
+    },
     ScriptEditorEnvironment {
         mock_type: String,
         declaration: Option<String>,
@@ -308,6 +324,32 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match request {
+        Request::RewriteSourceConfiguration { source } => {
+            let profile = parse_str(
+                &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )?;
+            Ok(
+                json!({"enabled": spike_core::runtime::GeneralSettings::from_profile(&profile).http_rewrite_enabled}),
+            )
+        }
+        Request::RewriteEntries { source, section } => {
+            Ok(json!({"entries": spike_core::runtime::rewrite_editor_entries(&source, &section)?}))
+        }
+        Request::ValidateRewriteBody { section, body } => {
+            spike_core::runtime::validate_rewrite_editor_body(&section, &body)?;
+            Ok(json!({"valid":true}))
+        }
+        Request::EditRewriteEntry {
+            source,
+            section,
+            mutation,
+        } => Ok(
+            json!({"source": spike_core::runtime::edit_rewrite_editor_entry(&source, &section, &mutation)?}),
+        ),
         Request::ScriptEditorEnvironment {
             mock_type,
             declaration,
@@ -751,6 +793,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "URL Rewrite"
+                        | "Header Rewrite"
+                        | "Body Rewrite"
+                        | "Map Local"
+                        | "Port Forwarding"
                 ),
                 "unknown editable section"
             );
@@ -838,16 +885,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "URL Rewrite"
+                        | "Header Rewrite"
+                        | "Body Rewrite"
+                        | "Map Local"
+                        | "Port Forwarding"
                 ),
                 "unsupported section for structured viewing"
             );
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let mut source = format!("[{section}]\n");
             for (index, block) in profile.sections_named(&section).enumerate() {
-                // MITM runtime reads the first section. Keep later blocks
-                // separate even in a read-only, expanded source view.
-                if section == "MITM" && index > 0 {
-                    source.push_str("[MITM]\n");
+                // Keep runtime precedence and physical ordering boundaries
+                // visible in the read-only, expanded source view.
+                if (section == "MITM"
+                    || spike_core::profile::REWRITE_EDITOR_SECTIONS.contains(&section.as_str()))
+                    && index > 0
+                {
+                    source.push_str(&format!("[{section}]\n"));
                 }
                 for entry in &block.entries {
                     match entry {
@@ -1585,6 +1640,87 @@ mod tests {
         .unwrap();
         assert_eq!(configuration["settings"]["h2"], false);
         assert_eq!(configuration["hostnames"], json!(["*.example.test"]));
+    }
+
+    #[test]
+    fn rewrite_composite_source_views_preserve_include_order_and_repeated_blocks() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-rewrite-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let root = directory.join("Example.conf");
+        for section in spike_core::profile::REWRITE_EDITOR_SECTIONS {
+            std::fs::write(
+                &root,
+                format!(
+                    "[{section}]\nfirst\n#!include Extra.dconf\n[{section}]\nlast #!MACOS-ONLY\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join("Extra.dconf"),
+                format!("[{section}]\nmiddle\n"),
+            )
+            .unwrap();
+            let result = request(
+                &json!({"command":"file_section_source", "path":root, "section":section})
+                    .to_string(),
+            )
+            .unwrap();
+            let source = result["source"].as_str().unwrap();
+            let entries = spike_core::profile::rewrite_profile_entries(source, section).unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.body.as_str())
+                    .collect::<Vec<_>>(),
+                ["first", "middle", "last"]
+            );
+            assert_ne!(entries[0].section_line, entries[2].section_line);
+            assert_eq!(entries[2].requirement.as_deref(), Some("#!MACOS-ONLY"));
+        }
+    }
+
+    #[test]
+    fn rewrite_requests_use_engine_grammar_and_guard_physical_declarations() {
+        let source = "[URL Rewrite]\r\n  ^https://example.test/old _ reject #!MACOS-ONLY # keep\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries = request(
+            &json!({"command":"rewrite_entries", "source":source, "section":"URL Rewrite"})
+                .to_string(),
+        )
+        .unwrap();
+        let entry = &entries["entries"][0];
+        assert_eq!(entry["requirement"], "#!MACOS-ONLY");
+        assert!(entry["error"].is_null());
+        let edit = |mutation| {
+            request(&json!({"command":"edit_rewrite_entry", "source":source, "section":"URL Rewrite", "mutation":mutation}).to_string())
+        };
+        let update = json!({"operation":"update", "line":entry["line"], "expected_raw_line":entry["raw_line"], "body":"^https://example.test/new _ reject"});
+        assert_eq!(
+            edit(update).unwrap()["source"],
+            source.replace("/old", "/new")
+        );
+        assert!(
+            edit(json!({"operation":"delete", "line":2, "expected_raw_line":"stale"})).is_err()
+        );
+        assert!(edit(json!({"operation":"add", "body":"^https://example.test"})).is_err());
+        assert!(edit(json!({"operation":"move", "line":2, "expected_raw_line":entry["raw_line"], "direction":0})).is_err());
+        assert!(request(&json!({"command":"validate_rewrite_body", "section":"Map Local", "body":"^https://example.test data-type=file data=https://example.test/mock.json"}).to_string()).is_ok());
+        assert!(request(&json!({"command":"validate_rewrite_body", "section":"Port Forwarding", "body":"127.0.0.1:12345 example.test:443 policy=Mock"}).to_string()).is_ok());
+        let config = request(&json!({"command":"rewrite_source_configuration", "source":"[General]\nhttp-rewrite-enabled = true\nhttp-rewrite-enabled = false #!MACOS-ONLY\n"}).to_string()).unwrap();
+        assert_eq!(config["enabled"], false);
     }
 
     #[test]

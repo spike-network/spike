@@ -54,8 +54,9 @@ char *spike_tun_prepare(const char *config_json);
  * file_dns_script_names {path} returns {names} of DNS scripts from local sources,
  * using the runtime declaration grammar without loading or executing scripts.
  * file_section_source {path, section} returns {source}, a synthesized read-only
- * General/Proxy/Proxy Group/Rule/Host/Script/Scripting/MITM in local include order.
- * MITM keeps separate section blocks to retain first-section runtime precedence.
+ * General/Proxy/Proxy Group/Rule/Host/Script/Scripting/MITM and URL/Header/Body Rewrite,
+ * Map Local/Port Forwarding in local include order. MITM and rewrite/mapping views
+ * keep separate section blocks to retain declaration and ordering boundaries.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
@@ -108,6 +109,19 @@ char *spike_tun_prepare(const char *config_json);
  * when no CA is declared. Resolves local includes and Keystore references using
  * runtime precedence, without module overlays, downloads or condition evaluation.
  * Invalid references return an error. Private local editor use only; never log it.
+ * rewrite_entries {source,section} returns physical declarations with raw lines,
+ * conditions, section boundaries and per-entry engine grammar errors for URL Rewrite,
+ * Header Rewrite, Body Rewrite, Map Local and Port Forwarding.
+ * validate_rewrite_body {section,body} checks a single bare rule through the engine
+ * parser without fetching Map Local data, executing jq or validating policy references.
+ * edit_rewrite_entry {source,section,mutation} returns source. Mutation operations:
+ * update {line,expected_raw_line,body}; add {body,before_line?,expected_raw_line?};
+ * delete/duplicate {line,expected_raw_line}; duplicate also accepts a replacement body
+ * while keeping annotations; move {line,expected_raw_line,direction:-1|1}.
+ * Moves stay within a physical section. Complete-profile validation remains mandatory
+ * before saving, including port-forwarding policy references and listener collisions.
+ * rewrite_source_configuration {source} returns {enabled} using General runtime
+ * precedence/defaults, without includes, modules or condition evaluation.
  * update_mitm_values {source,changes:[{key,expected_value,value}]} and
  * update_mitm_entry_values {source,changes:[{line,expected_raw_line,value}]}
  * use the same source-preserving contract as General. Flat edits reject repeated

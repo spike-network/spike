@@ -173,6 +173,10 @@ pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
 };
 pub use group::PolicyEngine;
+pub use http_inspect::editor::{
+    RewriteEditorEntry, edit_rewrite_editor_entry, rewrite_editor_entries,
+    validate_rewrite_editor_body,
+};
 pub use http_inspect::mitm::{MitmCaMaterial, load_mitm_ca_material};
 pub use limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
