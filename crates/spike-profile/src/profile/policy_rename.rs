@@ -25,8 +25,7 @@ pub fn rename_policy_profile_entries(
         ..Default::default()
     };
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
-    let mut result_bytes = source.len();
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
     let (selected_section, old) = original
         .sections
         .iter()
@@ -42,11 +41,30 @@ pub fn rename_policy_profile_entries(
             })
         })
         .ok_or("policy declaration moved or was removed; reopen the editor")?;
-    if lines.get(line - 1).map(String::as_str) != Some(expected_raw_line) {
+    if lines.get(line - 1).copied() != Some(expected_raw_line) {
         return Err("policy declaration changed outside the editor; reopen the editor".into());
     }
     super::editor::validate_policy_name(&original, name, Some(old))?;
-    let external_references = has_external_references(&original);
+    let result = rename_policy_source(source, &original, selected_section, old, name, None)?;
+    let candidate = parse_str(&result.source, &options).map_err(|error| error.to_string())?;
+    super::editor::validate_local_edit(&original, &candidate)?;
+    if super::parse_port_forwarding(&original).is_ok() {
+        super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
+    }
+    Ok(result)
+}
+
+pub(super) fn rename_policy_source(
+    source: &str,
+    original: &Profile,
+    selected_section: &str,
+    old: &str,
+    name: &str,
+    selected_lines: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<PolicyRenameResult, String> {
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    let mut result_bytes = source.len();
+    let external_references = has_external_references(original);
     let mut result = PolicyRenameResult {
         source: source.to_string(),
         external_references,
@@ -58,6 +76,9 @@ pub fn rename_policy_profile_entries(
     }
     for section in &original.sections {
         for entry in &section.entries {
+            if selected_lines.is_some_and(|selected| !selected.contains(&entry.line())) {
+                continue;
+            }
             let index = entry.line() - 1;
             let raw = lines
                 .get(index)
@@ -156,16 +177,10 @@ pub fn rename_policy_profile_entries(
         }
     }
     result.source = lines.concat();
-    let candidate = parse_str(&result.source, &options).map_err(|error| error.to_string())?;
-    super::editor::validate_local_edit(&original, &candidate)?;
-    // Port forwarding has its own typed validator outside the general report.
-    if super::parse_port_forwarding(&original).is_ok() {
-        super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
-    }
     Ok(result)
 }
 
-fn has_external_references(profile: &Profile) -> bool {
+pub(super) fn has_external_references(profile: &Profile) -> bool {
     profile.sections.iter().any(|section| {
         matches!(section.name.as_str(), "Module" | "Script") && !section.entries.is_empty()
             || section.entries.iter().any(|entry| match entry {

@@ -46,6 +46,13 @@ enum Request {
     FilePolicyNames {
         path: std::path::PathBuf,
     },
+    PlanFilePolicyRename {
+        path: std::path::PathBuf,
+        source_path: std::path::PathBuf,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+    },
     ValidateSectionEdit {
         original: String,
         source: String,
@@ -260,6 +267,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             );
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
+        }
+        Request::PlanFilePolicyRename {
+            path,
+            source_path,
+            line,
+            expected_raw_line,
+            name,
+        } => {
+            let result = spike_core::profile::plan_file_policy_rename(
+                &path,
+                &source_path,
+                line,
+                &expected_raw_line,
+                &name,
+            )
+            .map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(result)?)
         }
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
@@ -526,6 +550,16 @@ mod tests {
         for name in ["RootOnly", "Example", "Group", "DIRECT", "REJECT"] {
             assert!(policies.contains(&json!(name)));
         }
+        let rename = request(
+            &json!({ "command": "plan_file_policy_rename", "path": path, "source_path": nodes,
+            "line": 2, "expected_raw_line": "Example = direct\n", "name": "Renamed" })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(rename["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(rename["declarations_changed"], 1);
+        assert_eq!(rename["references_changed"], 1);
+        assert_eq!(rename["external_references"], false);
         std::fs::write(&nodes, "[Proxy]\nOther = direct\n").unwrap();
         assert!(
             !request(&input).unwrap()["errors"]
