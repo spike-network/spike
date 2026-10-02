@@ -1,0 +1,385 @@
+//! Private, cache-only editor projections. No data plane is constructed.
+
+use crate::profile::{ParseOptions, Profile};
+use crate::runtime::provider::{cache_generation::CacheRead, remote_cache, remote_include};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Preview an arbitrary profile using only locally available documents. The
+/// binding identifies the projection's inputs, not a loaded runtime revision.
+pub async fn read_cached_section_view(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    section: &str,
+    arg: Option<&str>,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    // Validate the editor section before performing any dependency traversal.
+    let empty = Profile {
+        path: None,
+        meta: Vec::new(),
+        sections: Vec::new(),
+        expanded_includes: Vec::new(),
+    };
+    crate::profile::profile_section_view_source(&empty, section, arg, None)
+        .map_err(anyhow::Error::msg)?;
+    let root = path
+        .canonicalize()
+        .context("Configuration is unavailable")?;
+    let original_root = fingerprint(path)?;
+    let index = installed_dir.map(|dir| dir.join("index.json"));
+    let original_index = index.as_deref().map(optional_fingerprint).transpose()?;
+    let lease = CacheRead::open(cache_root).await?;
+    let mut policy = remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let options = ParseOptions::default();
+    let first = load(&root, &options, &lease.root, installed_dir, &policy).await?;
+    let inputs = input_fingerprints(&first, &root, &lease.root, installed_dir)
+        .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
+    let second = load(&root, &options, &lease.root, installed_dir, &policy).await?;
+    let current_inputs = input_fingerprints(&second, &root, &lease.root, installed_dir)
+        .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
+    ensure!(
+        serde_json::to_value(&first)? == serde_json::to_value(&second)?
+            && inputs == current_inputs
+            && fingerprint(path)? == original_root
+            && index.as_deref().map(optional_fingerprint).transpose()? == original_index,
+        "Cached configuration sources changed; reload the sources"
+    );
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&first)?);
+    digest.update(serde_json::to_vec(&inputs)?);
+    digest.update(serde_json::to_vec(&original_index)?);
+    let binding = hex::encode(digest.finalize());
+    ensure!(
+        expected_binding.is_none_or(|expected| expected == binding),
+        "Cached configuration sources changed; reload the sources"
+    );
+    let mut view = super::control::loaded_section_view(&first, &root, 0, section, arg)?;
+    view["kind"] = "cached".into();
+    view["revision"] = Value::Null;
+    view["binding"] = binding.into();
+    ensure!(
+        serde_json::to_vec(&view)?.len() <= 60 * 1024 * 1024,
+        "Cached section view exceeds the size limit"
+    );
+    Ok(view)
+}
+
+async fn load(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    policy: &remote_cache::RemoteFetchPolicy,
+) -> Result<Profile> {
+    remote_include::load_profile_with_cache_mode(
+        path, options, cache_root, true, false, policy, installed_dir,
+    )
+    .await
+    // Parser and loader contexts can contain source URLs or raw declarations.
+    // This private editor error must be safe for native UI presentation.
+    .map_err(|_| anyhow::anyhow!("Cached configuration sources are unavailable or invalid; update the resources and retry"))
+}
+
+fn input_fingerprints(
+    profile: &Profile,
+    root: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let mut paths = BTreeSet::from([root.to_path_buf()]);
+    paths.extend(profile.expanded_includes.iter().cloned());
+    for section in &profile.sections {
+        paths.extend(section.file.iter().cloned());
+        paths.extend(
+            section
+                .entries
+                .iter()
+                .filter_map(|entry| entry.file().cloned()),
+        );
+    }
+    // Module parsing uses this synthetic origin; the resolved physical module
+    // documents below are the inputs to fingerprint instead.
+    paths.remove(Path::new("<string>"));
+    // Include empty/overridden module documents, which may have no remaining
+    // declarations in the merged profile.
+    let mut discovery = crate::profile::parse_file(root, &ParseOptions::default())?;
+    if let Some(dir) = installed_dir {
+        let catalog = super::modules::ModuleCatalog::at(dir);
+        catalog.merge_enabled_into_profile(&mut discovery)?;
+        catalog.merge_enabled_local_into_profile(&mut discovery, root)?;
+    }
+    paths.extend(
+        crate::profile::resolve_profile_module_sources(
+            &discovery,
+            root,
+            &ParseOptions::default(),
+            installed_dir,
+        )?
+        .into_iter()
+        .map(|source| source.path),
+    );
+    ensure!(
+        paths.len() <= 256,
+        "Cached section exceeds the source limit"
+    );
+    let mut total = 0usize;
+    paths
+        .into_iter()
+        .map(|path| {
+            let physical = if remote_cache::looks_like_url(&path.to_string_lossy()) {
+                remote_cache::cache_file(cache_root, "include", &path.to_string_lossy())
+            } else {
+                path.clone()
+            };
+            let bytes = super::profile_import::read_file(&physical)?;
+            total = total
+                .checked_add(bytes.len())
+                .context("Cached source size overflow")?;
+            ensure!(
+                total <= 64 * 1024 * 1024,
+                "Cached section exceeds the size limit"
+            );
+            Ok((path, fingerprint_bytes(&physical, &bytes)?))
+        })
+        .collect()
+}
+
+fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
+    let canonical = path.canonicalize()?;
+    let metadata = std::fs::metadata(path)?;
+    let mut digest = Sha256::new();
+    digest.update(canonical.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        digest.update(metadata.dev().to_le_bytes());
+        digest.update(metadata.ino().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    digest.update(bytes);
+    Ok(hex::encode(digest.finalize()))
+}
+
+fn fingerprint(path: &Path) -> Result<String> {
+    fingerprint_bytes(path, &super::profile_import::read_file(path)?)
+}
+
+fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => fingerprint(path).map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spike-cached-editor-{:032x}",
+                rand::random::<u128>()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn cache(&self, root: &Path, url: &str, text: &str) -> PathBuf {
+            fs::create_dir_all(root.join("include")).unwrap();
+            let path = remote_cache::cache_file(root, "include", url);
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_cached_preview_never_connects_and_binding_rejects_changed_sources() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/main?token=mock-secret",
+            server.local_addr().unwrap()
+        );
+        let nested = format!("http://{}/nested", server.local_addr().unwrap());
+        let path = fixture.0.join("Inactive.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(
+            &path,
+            format!("[Host]\nlocal.example.test = 192.0.2.1\n#!include {url}\n"),
+        )
+        .unwrap();
+        let cached = fixture.cache(
+            &cache,
+            &url,
+            "[Host]\nremote.example.test = 192.0.2.2 #!MACOS-ONLY\n#!include nested\n",
+        );
+        fixture.cache(&cache, &nested, "[Host]\nnested.example.test = 192.0.2.3\n");
+        let modified = fs::metadata(&cached).unwrap().modified().unwrap();
+        let view = read_cached_section_view(
+            &path,
+            &cache,
+            Some(&fixture.0.join("missing-modules")),
+            "Host",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(view["kind"], "cached");
+        assert!(view["revision"].is_null());
+        assert_eq!(view["remote_sources"].as_array().unwrap().len(), 2);
+        assert!(view["source"].as_str().unwrap().contains("#!MACOS-ONLY"));
+        assert!(!view["remote_sources"].to_string().contains("mock-secret"));
+        assert_eq!(fs::metadata(&cached).unwrap().modified().unwrap(), modified);
+        assert!(!cache.join("remote-cache.lock").exists());
+        assert!(!fixture.0.join("missing-modules").exists());
+        let binding = view["binding"].as_str().unwrap();
+        read_cached_section_view(&path, &cache, None, "Host", None, Some(binding))
+            .await
+            .unwrap();
+        fs::write(&cached, "[Host]\nchanged.example.test = 192.0.2.4\n").unwrap();
+        assert!(
+            read_cached_section_view(&path, &cache, None, "Host", None, Some(binding))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_cache_is_read_only_and_does_not_expose_resource_credentials() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = fixture.0.join("Inactive.conf");
+        let cache = fixture.0.join("missing-cache");
+        fs::write(
+            &path,
+            format!(
+                "[Host]\n#!include http://{}/private?token=mock-secret\n",
+                server.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = read_cached_section_view(&path, &cache, None, "Host", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unavailable"));
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("private"));
+        assert!(!cache.exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_and_installed_module_sources_are_bound_without_runtime_startup() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Profile.conf");
+        fs::write(
+            &path,
+            "[Host]\n#!include https://config.example.test/host\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let cache = fixture.0.join("cache");
+        let generation = cache.join("remote-generations/g-00000000000000000000000000000001");
+        fixture.cache(
+            &generation,
+            "https://config.example.test/host",
+            "[Host]\nfirst.example.test = 192.0.2.1\n",
+        );
+        fs::write(generation.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        let modules = fixture.0.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://config.example.test/module",
+                b"#!name=Mock\n[General]\nloglevel = verbose\n",
+            )
+            .unwrap();
+        let index = fs::read(modules.join("index.json")).unwrap();
+        let view = read_cached_section_view(&path, &cache, Some(&modules), "General", None, None)
+            .await
+            .unwrap();
+        assert!(
+            view["source"]
+                .as_str()
+                .unwrap()
+                .contains("loglevel = verbose")
+        );
+        assert_eq!(fs::read(modules.join("index.json")).unwrap(), index);
+        let successor = cache.join("remote-generations/g-00000000000000000000000000000002");
+        fixture.cache(
+            &successor,
+            "https://config.example.test/host",
+            "[Host]\nsecond.example.test = 192.0.2.2\n",
+        );
+        fs::write(successor.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000002"}"#,
+        )
+        .unwrap();
+        assert!(
+            read_cached_section_view(
+                &path,
+                &cache,
+                Some(&modules),
+                "General",
+                None,
+                view["binding"].as_str()
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
+        );
+        let current =
+            read_cached_section_view(&path, &cache, Some(&modules), "General", None, None)
+                .await
+                .unwrap();
+        catalog.set_enabled("Mock", false).unwrap();
+        assert!(
+            read_cached_section_view(
+                &path,
+                &cache,
+                Some(&modules),
+                "General",
+                None,
+                current["binding"].as_str()
+            )
+            .await
+            .is_err()
+        );
+    }
+}

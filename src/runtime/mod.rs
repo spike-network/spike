@@ -35,6 +35,8 @@ pub mod profile_import;
 pub mod profile_reference_editor;
 #[doc(hidden)]
 pub mod profile_rename;
+#[doc(hidden)]
+pub mod profile_section_preview;
 mod provider;
 mod reject;
 mod router;

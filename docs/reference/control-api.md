@@ -96,6 +96,21 @@ endpoint, and its results must not be logged or exposed via the public API.
 Local file edits still require physical source membership and fresh guarded
 snapshots. The complete encoded view is limited to 60 MiB and 128 remote origins.
 
+The static profile-editor FFI also accepts `cached_section_view` with `path`,
+`cache_dir`, optional `installed_dir`, `section`, optional `arg`, and optional
+`expected_binding`. It constructs no runtime and uses no network or cache writes.
+The response uses `kind: "cached"`, a null `revision`, and an opaque `binding`;
+loaded views use `kind: "loaded"`. Cache previews pin the current cache generation,
+repeat parsing and compare bounded source fingerprints and the installed module
+index before returning. An expected binding rejects changed inputs. This is a
+read-only projection of available resources, not proof that the profile is active,
+an atomic filesystem snapshot, or a writable remote document. Missing or invalid
+dependencies fail visibly without fetching them.
+The private runtime FFI counterpart `read_cached_profile_section_view` accepts
+`profile_path`, `section`, optional `arg`, and optional `expected_binding`, using
+the owning runtime's cache and installed-module directories. It can preview an
+inactive configuration and does not switch or reload the active profile.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent

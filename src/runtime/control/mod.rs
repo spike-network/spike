@@ -13,6 +13,7 @@ mod module_tasks;
 mod performance;
 mod platform;
 mod profile_section_view;
+pub(crate) use profile_section_view::loaded_section_view;
 pub(crate) mod readiness;
 mod reload;
 mod scheduler;

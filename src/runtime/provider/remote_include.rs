@@ -166,6 +166,7 @@ pub(crate) async fn load_profile_with_module_sources(
         cache_dir: cache_root.to_path_buf(),
         cache_only,
         cache_writes,
+        redact_resource_urls: cache_only && !cache_writes,
         ..Default::default()
     };
     let mut loaded = HashMap::<String, LoadedDocument>::new();

@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
@@ -297,6 +297,14 @@ enum Request {
         path: std::path::PathBuf,
         section: String,
         arg: Option<String>,
+    },
+    CachedSectionView {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: String,
+        arg: Option<String>,
+        expected_binding: Option<String>,
     },
     PlanProfileImport {
         path: std::path::PathBuf,
@@ -1247,6 +1255,39 @@ pub(super) fn request(source: &str) -> Result<Value> {
             spike_core::profile::profile_section_source_catalog(&path, &section, arg.as_deref())
                 .map_err(|error| anyhow!(error))?,
         )?),
+        Request::CachedSectionView {
+            path,
+            cache_dir,
+            installed_dir,
+            section,
+            arg,
+            expected_binding,
+        } => {
+            // The static FFI may be called from an existing Tokio executor.
+            // Own a small executor on a separate thread, without a data plane.
+            std::thread::spawn(move || -> Result<Value> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            spike_core::runtime::profile_section_preview::read_cached_section_view(
+                                &path,
+                                &cache_dir,
+                                installed_dir.as_deref(),
+                                &section,
+                                arg.as_deref(),
+                                expected_binding.as_deref(),
+                            ),
+                        )
+                        .await
+                        .context("Cached configuration preview timed out")?
+                    })
+            })
+            .join()
+            .map_err(|_| anyhow!("Cached configuration preview failed"))?
+        }
         Request::FileSectionSource { path, section, arg } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let source = spike_core::profile::profile_section_view_source(

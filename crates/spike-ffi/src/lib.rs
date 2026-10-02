@@ -289,6 +289,12 @@ enum RuntimeRequest {
         section: String,
         arg: Option<String>,
     },
+    ReadCachedProfileSectionView {
+        profile_path: PathBuf,
+        section: String,
+        arg: Option<String>,
+        expected_binding: Option<String>,
+    },
     EncryptionBenchmark {
         #[serde(default = "default_benchmark_data_size_mib")]
         data_size_mib: u16,
@@ -694,6 +700,21 @@ impl SpikeRuntime {
                             expected_revision,
                             &section,
                             arg.as_deref(),
+                        )
+                        .await
+                }
+                RuntimeRequest::ReadCachedProfileSectionView {
+                    profile_path,
+                    section,
+                    arg,
+                    expected_binding,
+                } => {
+                    plane
+                        .read_cached_profile_section_view(
+                            &profile_path,
+                            &section,
+                            arg.as_deref(),
+                            expected_binding.as_deref(),
                         )
                         .await
                 }
@@ -1500,6 +1521,38 @@ mod tests {
             .unwrap();
         assert_eq!(current["source"], "[Rule]\nFINAL,REJECT\n");
         assert!(current["revision"].as_u64().unwrap() > revision);
+        let inactive = root.join("Inactive.conf");
+        std::fs::write(&inactive, "[Host]\nother.example.test = 192.0.2.4\n").unwrap();
+        let cached = runtime
+            .request(RuntimeRequest::ReadCachedProfileSectionView {
+                profile_path: inactive.clone(),
+                section: "Host".into(),
+                arg: None,
+                expected_binding: None,
+            })
+            .unwrap();
+        assert_eq!(cached["kind"], "cached");
+        assert!(cached["revision"].is_null());
+        assert_eq!(cached["source"], "[Host]\nother.example.test = 192.0.2.4\n");
+        assert_eq!(
+            runtime.request(RuntimeRequest::Status).unwrap()["profile"],
+            status["profile"]
+        );
+        // Static editor calls also work from an existing Tokio context.
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let static_view = executor.block_on(async {
+            profile_editor::request(
+                &json!({"command":"cached_section_view", "path":inactive,
+                "cache_dir":root.join("absent-editor-cache"), "section":"Host"})
+                .to_string(),
+            )
+            .unwrap()
+        });
+        assert_eq!(static_view["source"], cached["source"]);
+        assert!(!root.join("absent-editor-cache").exists());
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

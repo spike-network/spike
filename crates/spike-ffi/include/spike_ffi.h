@@ -65,6 +65,12 @@ char *spike_tun_prepare(const char *config_json);
  * without exposing URL credentials or query strings. These are read-only section
  * projections, not original writable documents. Raw source is private editor data:
  * never log it or expose this command through the public Control API.
+ * cached_section_view {path,cache_dir,installed_dir?,section,arg?,expected_binding?}
+ * reads bounded local and cached inputs without starting a runtime or fetching.
+ * Runtime read_cached_profile_section_view uses the owning runtime's directories
+ * and accepts {profile_path,section,arg?,expected_binding?}. Both return kind=cached,
+ * revision=null and an opaque binding; loaded views return kind=loaded. Cached
+ * projections remain read-only; missing dependencies and stale bindings fail.
  * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
  * Each source has {path,display_path,read_only,local_declarations}; documents contain
  * guarded original/source snapshots. Reads only physical local files in the profile

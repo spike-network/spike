@@ -7,6 +7,24 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
+    pub async fn read_cached_profile_section_view(
+        &self,
+        profile_path: &Path,
+        section: &str,
+        arg: Option<&str>,
+        expected_binding: Option<&str>,
+    ) -> Result<Value> {
+        crate::runtime::profile_section_preview::read_cached_section_view(
+            profile_path,
+            &self.directories.cache_dir,
+            Some(&self.directories.state_dir.join("modules")),
+            section,
+            arg,
+            expected_binding,
+        )
+        .await
+    }
+
     /// Private embedded editor read. The immutable, loaded profile is the only
     /// source; this command never fetches resources or opens cache files.
     pub async fn read_profile_section_view(
@@ -37,7 +55,7 @@ impl ControlPlane {
     }
 }
 
-fn loaded_section_view(
+pub(crate) fn loaded_section_view(
     profile: &Profile,
     path: &Path,
     revision: u64,
@@ -78,7 +96,7 @@ fn loaded_section_view(
         remote_sources
             .push(json!({"id":id,"host":host,"index":index + 1,"read_only":true,"source":source}));
     }
-    let value = json!({"profile_path":path,"revision":revision,"section":section,"arg":arg,
+    let value = json!({"kind":"loaded","profile_path":path,"revision":revision,"section":section,"arg":arg,
         "source":source,"policies":profile.all_policy_names(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
     ensure!(
         serde_json::to_vec(&value)?.len() <= 60 * 1024 * 1024,
