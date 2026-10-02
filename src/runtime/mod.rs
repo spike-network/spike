@@ -46,6 +46,7 @@ mod state;
 mod stats;
 mod stream;
 mod systemd;
+mod tailscale_editor;
 mod throughput_tasks;
 pub(crate) mod transport;
 pub(crate) mod udp_relay;
@@ -225,3 +226,4 @@ pub use spike_control_types::{
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
     ControlModuleUpdateTasks,
 };
+pub use tailscale_editor::{update_tailscale_editor_source, validate_tailscale_editor_file};

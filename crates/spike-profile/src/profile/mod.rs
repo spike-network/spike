@@ -29,6 +29,7 @@ mod rule_schema;
 mod ruleset;
 mod script_editor;
 mod source_catalog;
+mod tailscale_editor;
 mod testing;
 mod validate;
 mod wireguard_editor;
@@ -57,9 +58,10 @@ pub use general::{
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
     ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
-    mtproto_profile_entries, update_general_profile_entry_values, update_general_profile_values,
-    update_mitm_profile_entry_values, update_mitm_profile_values,
+    mtproto_profile_entries, tailscale_profile_entries, update_general_profile_entry_values,
+    update_general_profile_values, update_mitm_profile_entry_values, update_mitm_profile_values,
     update_mtproto_profile_entry_values, update_mtproto_profile_values,
+    update_tailscale_profile_entry_values, update_tailscale_profile_values,
     update_wireguard_profile_entry_values, update_wireguard_profile_values,
     wireguard_profile_entries,
 };
@@ -143,6 +145,7 @@ pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_section_source_catalog,
     profile_section_view_source,
 };
+pub use tailscale_editor::{TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec};
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
     MAX_THROUGHPUT_CONCURRENCY, MAX_THROUGHPUT_DURATION, MAX_THROUGHPUT_TRANSFER_BYTES,

@@ -140,6 +140,13 @@ char *spike_tun_prepare(const char *config_json);
  * affected profile paths. validate_profile_rename_plan {plan,protected_paths}
  * rechecks the complete plan. Neither command writes files or switches runtime
  * bindings. Argument-generated paths that cannot be safely edited are rejected.
+ * tailscale_schema {} returns {fields:[{key,kind,sensitive}]}; tailscale_entries
+ * {source,name} reads exactly one named section. update_tailscale_source
+ * {source,name,changes,declarations,fragment?:false} retains physical formatting;
+ * fragment mode permits required values in other files. validate_tailscale_file
+ * {path,name} validates the expanded section with the runtime parser without
+ * network access, daemon startup or interactive login. Auth keys are sensitive.
+ * file_section_source/validate_section_edit require arg for Tailscale sections.
  * mtproto_schema {} returns {fields:[{key,kind,sensitive}]}; mtproto_entries
  * {source} returns physical declarations. update_mtproto_source {source,changes,
  * declarations,fragment?} retains source formatting and validates listener fields;

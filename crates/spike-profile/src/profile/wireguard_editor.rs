@@ -58,28 +58,39 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
 ];
 
 pub(super) fn check_wireguard_editor_target(source: &str, name: &str) -> Result<(), String> {
+    check_named_editor_target(source, "WireGuard", name)
+}
+
+pub(super) fn check_named_editor_target(
+    source: &str,
+    section: &str,
+    name: &str,
+) -> Result<(), String> {
     let options = ParseOptions {
         expand_includes: false,
         ..Default::default()
     };
-    let header = parse_str(&format!("[WireGuard {name}]\n"), &options)
-        .map_err(|_| "invalid WireGuard section name")?;
+    let header = parse_str(&format!("[{section} {name}]\n"), &options)
+        .map_err(|_| format!("invalid {section} section name"))?;
     if name.is_empty()
         || name.contains(['\r', '\n', '\0', '[', ']'])
         || header.sections.len() != 1
-        || header.sections[0].name != "WireGuard"
+        || header.sections[0].name != section
         || header.sections[0].arg.as_deref() != Some(name)
         || !header.sections[0].entries.is_empty()
     {
-        return Err("invalid WireGuard section name".into());
+        return Err(format!("invalid {section} section name"));
     }
-    let profile = parse_str(source, &options).map_err(|_| "invalid WireGuard source syntax")?;
+    let profile =
+        parse_str(source, &options).map_err(|_| format!("invalid {section} source syntax"))?;
     let sections: Vec<_> = profile
-        .sections_named("WireGuard")
+        .sections_named(section)
         .filter(|section| section.arg.as_deref() == Some(name))
         .collect();
     if sections.len() > 1 {
-        return Err("WireGuard section has repeated headers; edit the configuration text".into());
+        return Err(format!(
+            "{section} section has repeated headers; edit the configuration text"
+        ));
     }
     if sections.iter().any(|section| {
         section
@@ -87,7 +98,9 @@ pub(super) fn check_wireguard_editor_target(source: &str, name: &str) -> Result<
             .iter()
             .any(|entry| matches!(entry, Entry::Include { .. }))
     }) {
-        return Err("WireGuard section has detached content; edit its source file".into());
+        return Err(format!(
+            "{section} section has detached content; edit its source file"
+        ));
     }
     Ok(())
 }

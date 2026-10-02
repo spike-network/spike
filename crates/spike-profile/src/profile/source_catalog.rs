@@ -98,16 +98,23 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "Map Local"
             | "Port Forwarding"
             | "WireGuard"
+            | "Tailscale"
     ) {
         return Err("unsupported section for structured viewing".into());
     }
-    if section != "WireGuard" && arg.is_some() {
-        return Err("only WireGuard sources accept a section name".into());
+    if !matches!(section, "WireGuard" | "Tailscale") && arg.is_some() {
+        return Err("only named section sources accept a section name".into());
     }
     if section == "WireGuard" {
         super::wireguard_profile_entries(
             "",
             arg.ok_or("WireGuard sources require a section name")?,
+        )?;
+    }
+    if section == "Tailscale" {
+        super::tailscale_profile_entries(
+            "",
+            arg.ok_or("Tailscale sources require a section name")?,
         )?;
     }
     Ok(())
@@ -142,7 +149,7 @@ pub fn profile_section_view_source(
         // Repeated blocks are meaningful to these section editors. Keep the
         // boundaries used by the existing expanded file view.
         if blocks > 0
-            && (matches!(section, "MITM" | "Keystore" | "WireGuard")
+            && (matches!(section, "MITM" | "Keystore" | "WireGuard" | "Tailscale")
                 || super::REWRITE_EDITOR_SECTIONS.contains(&section))
         {
             source.push_str(&format!("[{header}]\n"));

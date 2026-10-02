@@ -41,6 +41,7 @@ enum EditableSection<'a> {
     Mitm,
     Mtproto,
     WireGuard(&'a str),
+    Tailscale(&'a str),
 }
 
 impl<'a> EditableSection<'a> {
@@ -50,12 +51,13 @@ impl<'a> EditableSection<'a> {
             Self::Mitm => "MITM",
             Self::Mtproto => "MTProto",
             Self::WireGuard(_) => "WireGuard",
+            Self::Tailscale(_) => "Tailscale",
         }
     }
 
     fn arg(self) -> Option<&'a str> {
         match self {
-            Self::WireGuard(name) => Some(name),
+            Self::WireGuard(name) | Self::Tailscale(name) => Some(name),
             _ => None,
         }
     }
@@ -82,6 +84,7 @@ impl<'a> EditableSection<'a> {
             Self::Mitm => super::mitm_editor::check_mitm_editor_value(key, value)?,
             Self::WireGuard(_) => self.check_key(key)?,
             Self::Mtproto => self.check_key(key)?,
+            Self::Tailscale(_) => self.check_key(key)?,
         }
         Ok(())
     }
@@ -98,6 +101,9 @@ impl<'a> EditableSection<'a> {
             Self::Mtproto => ["interface", "port", "secret", "ipv6", "dc-config-url"]
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
+            Self::Tailscale(_) => super::tailscale_editor::TAILSCALE_EDITOR_KEYS
+                .iter()
+                .any(|spec| spec.key.eq_ignore_ascii_case(key)),
         };
         if known {
             Ok(())
@@ -194,6 +200,32 @@ pub fn wireguard_profile_entries(
 ) -> Result<Vec<ProfileKeyValueEntry>, String> {
     super::wireguard_editor::check_wireguard_editor_target(source, name)?;
     key_value_entries(source, EditableSection::WireGuard(name))
+}
+
+pub fn tailscale_profile_entries(
+    source: &str,
+    name: &str,
+) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    key_value_entries(source, EditableSection::Tailscale(name))
+}
+
+pub fn update_tailscale_profile_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    update_values(source, changes, EditableSection::Tailscale(name))
+}
+
+pub fn update_tailscale_profile_entry_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    update_entry_values(source, changes, EditableSection::Tailscale(name))
 }
 
 pub fn update_wireguard_profile_values(

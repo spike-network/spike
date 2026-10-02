@@ -17,6 +17,23 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    TailscaleSchema {},
+    TailscaleEntries {
+        source: String,
+        name: String,
+    },
+    UpdateTailscaleSource {
+        source: String,
+        name: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+        #[serde(default)]
+        fragment: bool,
+    },
+    ValidateTailscaleFile {
+        path: String,
+        name: String,
+    },
     MtprotoSchema {},
     MtprotoEntries {
         source: String,
@@ -690,6 +707,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
             };
             Ok(json!({"material": material}))
         }
+        Request::TailscaleSchema {} => {
+            Ok(json!({ "fields": spike_core::profile::TAILSCALE_EDITOR_KEYS }))
+        }
+        Request::TailscaleEntries { source, name } => Ok(json!({
+            "entries": spike_core::profile::tailscale_profile_entries(&source, &name)
+                .map_err(|_| anyhow!("Invalid Tailscale source declarations or section name"))?
+        })),
+        Request::UpdateTailscaleSource {
+            source,
+            name,
+            changes,
+            declarations,
+            fragment,
+        } => Ok(json!({
+            "source": spike_core::runtime::update_tailscale_editor_source(&source, &name, &changes, &declarations, fragment)?
+        })),
+        Request::ValidateTailscaleFile { path, name } => {
+            spike_core::runtime::validate_tailscale_editor_file(
+                std::path::Path::new(&path),
+                &name,
+            )?;
+            Ok(json!({ "valid": true }))
+        }
         Request::MtprotoSchema {} => Ok(json!({
             "fields": spike_core::runtime::MTPROTO_EDITOR_FIELDS
         })),
@@ -1117,12 +1157,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Map Local"
                         | "Port Forwarding"
                         | "WireGuard"
+                        | "Tailscale"
                 ),
                 "unknown editable section"
             );
             ensure!(
-                section == "WireGuard" || arg.is_none(),
-                "Only WireGuard edits accept a section name"
+                matches!(section.as_str(), "WireGuard" | "Tailscale") || arg.is_none(),
+                "Only named section edits accept a section name"
             );
             if section == "WireGuard" {
                 spike_core::profile::wireguard_profile_entries(
@@ -1131,6 +1172,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         .ok_or_else(|| anyhow!("WireGuard edits require a section name"))?,
                 )
                 .map_err(|error| anyhow!(error))?;
+            }
+            if section == "Tailscale" {
+                spike_core::profile::tailscale_profile_entries(
+                    "",
+                    arg.as_deref()
+                        .ok_or_else(|| anyhow!("Tailscale edits require a section name"))?,
+                )
+                .map_err(|_| anyhow!("Invalid Tailscale section name"))?;
             }
             let outside_section = |source: &str| -> Result<Value> {
                 let profile = parse_str(
@@ -1169,14 +1218,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
             // Appending a first named section to a comment-only file may need
             // one newline to terminate its last physical line. Permit only
             // that delimiter, retaining all original bytes and metadata.
-            let first_named_section_delimiter = section == "WireGuard"
-                && before["outside"].as_str() == Some(original.as_str())
-                && !original.is_empty()
-                && !original.ends_with('\n')
-                && before["metadata"] == after["metadata"]
-                && after["outside"].as_str().is_some_and(|outside| {
-                    outside == format!("{original}\n") || outside == format!("{original}\r\n")
-                });
+            let first_named_section_delimiter =
+                matches!(section.as_str(), "WireGuard" | "Tailscale")
+                    && before["outside"].as_str() == Some(original.as_str())
+                    && !original.is_empty()
+                    && !original.ends_with('\n')
+                    && before["metadata"] == after["metadata"]
+                    && after["outside"].as_str().is_some_and(|outside| {
+                        outside == format!("{original}\n") || outside == format!("{original}\r\n")
+                    });
             ensure!(
                 before == after || first_named_section_delimiter,
                 "section edit would change other sections or profile metadata"
@@ -1711,6 +1761,51 @@ mod tests {
         assert!(path.exists());
         assert!(request(&json!({"command":"validate_profile_trash_plan","plan":plan,"protected_paths":[path]}).to_string()).is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn tailscale_form_requests_bind_named_sources_and_reject_cross_section_edits() {
+        let repeated = spike_core::profile::parse_str(
+            "[Tailscale second]\nauth-key = mock-secret\n[Tailscale second]\nmtu = 1280\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let view = spike_core::profile::profile_section_view_source(
+            &repeated,
+            "Tailscale",
+            Some("second"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(view.matches("[Tailscale second]").count(), 2);
+        let schema = request(r#"{"command":"tailscale_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 11);
+        assert!(
+            schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["key"] == "auth-key" && field["sensitive"] == true)
+        );
+        let source = "[Tailscale first]\r\nauth-key = mock-first\r\n[Tailscale second]\r\nauth-key = mock-secret\r\nmtu = 1280 // keep\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries = request(
+            &json!({"command":"tailscale_entries","source":source,"name":"second"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 2);
+        let updated = request(&json!({"command":"update_tailscale_source","source":source,"name":"second","changes":[{"key":"mtu","expected_value":"1280","value":"1300"}],"declarations":[]}).to_string()).unwrap();
+        let text = updated["source"].as_str().unwrap();
+        assert_eq!(text, source.replace("1280", "1300"));
+        request(&json!({"command":"validate_section_edit","original":source,"source":text,"section":"Tailscale","arg":"second"}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","original":source,"source":text.replace("mock-first", "mock-changed"),"section":"Tailscale","arg":"second"}).to_string()).is_err());
+        assert!(request(&json!({"command":"validate_section_edit","original":source,"source":text,"section":"Tailscale"}).to_string()).is_err());
+        assert!(
+            request(
+                &json!({"command":"tailscale_entries","source":source,"name":"second]\n[Rule"})
+                    .to_string()
+            )
+            .is_err()
+        );
     }
 
     #[test]
