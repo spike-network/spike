@@ -43,6 +43,9 @@ enum Request {
     FileErrors {
         path: std::path::PathBuf,
     },
+    FilePolicyNames {
+        path: std::path::PathBuf,
+    },
     ValidateSectionEdit {
         original: String,
         source: String,
@@ -257,6 +260,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             );
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
+        }
+        Request::FilePolicyNames { path } => {
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            Ok(json!({ "policies": profile.all_policy_names() }))
         }
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
@@ -507,12 +514,18 @@ mod tests {
         let nodes = directory.join("Nodes.dconf");
         std::fs::write(
             &path,
-            "[Proxy]\n#!include Nodes.dconf\n[Rule]\nFINAL,Example\n",
+            "[Proxy]\nRootOnly = direct\n#!include Nodes.dconf\n[Proxy Group]\nGroup = select,Example,RootOnly\n[Rule]\nFINAL,Group\n",
         )
         .unwrap();
         std::fs::write(&nodes, "[Proxy]\nExample = direct\n").unwrap();
         let input = json!({ "command": "file_errors", "path": path }).to_string();
         assert_eq!(request(&input).unwrap()["errors"], json!([]));
+        let catalog =
+            request(&json!({ "command": "file_policy_names", "path": path }).to_string()).unwrap();
+        let policies = catalog["policies"].as_array().unwrap();
+        for name in ["RootOnly", "Example", "Group", "DIRECT", "REJECT"] {
+            assert!(policies.contains(&json!(name)));
+        }
         std::fs::write(&nodes, "[Proxy]\nOther = direct\n").unwrap();
         assert!(
             !request(&input).unwrap()["errors"]

@@ -42,6 +42,8 @@ char *spike_tun_prepare(const char *config_json);
  * includes its name, include paths, and local declaration count without resolving includes.
  * file_errors {path} returns {errors} after expanding local includes; remote sources
  * are not downloaded and ruleset resources are not checked.
+ * file_policy_names {path} returns {policies} from the main profile and expanded
+ * local includes. Remote resources are not downloaded.
  * validate_section_edit {original, source, section} preserves unrelated sections
  * and file metadata while applying offline source validation.
  * general_entries {source} returns local key/value declarations and annotations.
