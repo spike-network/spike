@@ -218,9 +218,12 @@ enum RuntimeRequest {
     CancelGroupTest {
         id: u64,
     },
-    Reload,
+    Reload {
+        expected_profile: Option<PathBuf>,
+    },
     SwitchProfile {
         name: String,
+        expected_profile: Option<PathBuf>,
     },
     TerminateConnection {
         id: u64,
@@ -565,10 +568,20 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown group test task {id}"))?,
                 )
                 .context("serialize cancelled group test"),
-                RuntimeRequest::Reload => {
-                    serde_json::to_value(plane.reload().await?).context("serialize reload result")
+                RuntimeRequest::Reload { expected_profile } => serde_json::to_value(
+                    plane
+                        .reload_if_profile_matches(expected_profile.as_deref())
+                        .await?,
+                )
+                .context("serialize reload result"),
+                RuntimeRequest::SwitchProfile {
+                    name,
+                    expected_profile,
+                } => {
+                    plane
+                        .switch_named_profile_if_matches(&name, expected_profile.as_deref())
+                        .await
                 }
-                RuntimeRequest::SwitchProfile { name } => plane.switch_named_profile(&name).await,
                 RuntimeRequest::TerminateConnection { id } => {
                     serde_json::to_value(plane.terminate_connection(id).await?)
                         .context("serialize connection termination")
@@ -1407,10 +1420,67 @@ mod tests {
                 );
             }
         }
-        runtime.request(RuntimeRequest::Reload).unwrap();
+        runtime
+            .request(RuntimeRequest::Reload {
+                expected_profile: None,
+            })
+            .unwrap();
         let after = runtime.request(RuntimeRequest::MitmState).unwrap();
         assert_eq!(after["configured"], false);
         assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn guarded_profile_mutations_reject_stale_bindings_and_support_physical_rename() {
+        let (runtime, root, _) = start_test_runtime_with_mitm("");
+        let old = runtime.request(RuntimeRequest::Status).unwrap()["profile"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let stale = root.join("Other.conf");
+        let before = runtime.request(RuntimeRequest::Status).unwrap();
+        for request in [
+            RuntimeRequest::Reload {
+                expected_profile: Some(stale.clone()),
+            },
+            RuntimeRequest::SwitchProfile {
+                name: "Renamed".into(),
+                expected_profile: Some(stale),
+            },
+        ] {
+            assert!(runtime.request(request).is_err());
+            assert_eq!(
+                runtime.request(RuntimeRequest::Status).unwrap()["revision"],
+                before["revision"]
+            );
+        }
+        std::fs::rename(root.join("profile.conf"), root.join("Renamed.conf")).unwrap();
+        runtime
+            .request(RuntimeRequest::SwitchProfile {
+                name: "Renamed".into(),
+                expected_profile: Some(PathBuf::from(&old)),
+            })
+            .unwrap();
+        let current = runtime.request(RuntimeRequest::Status).unwrap();
+        assert!(
+            current["profile"]
+                .as_str()
+                .unwrap()
+                .ends_with("Renamed.conf")
+        );
+        assert!(
+            runtime
+                .request(RuntimeRequest::Reload {
+                    expected_profile: Some(PathBuf::from(old))
+                })
+                .is_err()
+        );
+        runtime
+            .request(serde_json::from_value(json!({"command":"reload"})).unwrap())
+            .unwrap();
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

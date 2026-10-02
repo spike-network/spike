@@ -1853,7 +1853,19 @@ impl ControlPlane {
     }
 
     pub async fn reload(&self) -> Result<crate::runtime::ControlReload> {
-        match self.reload_snapshot(false, false, false).await {
+        self.reload_if_profile_matches(None).await
+    }
+
+    pub async fn reload_if_profile_matches(
+        &self,
+        expected: Option<&Path>,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _reload_guard = self.reload_lock.lock().await;
+        ensure!(
+            expected.is_none_or(|path| self.active_profile_path() == path),
+            "Active configuration changed; retry the operation"
+        );
+        match self.reload_snapshot_locked(false, false, false).await {
             Ok(reload) => {
                 self.provider_refresh_notify.notify_one();
                 self.events.publish("runtime.reloaded", &reload);
@@ -2501,21 +2513,6 @@ impl ControlPlane {
         let _reload_guard = self.reload_lock.lock().await;
         self.reload_snapshot_with_provider_locked(true, false, true, Some(provider))
             .await
-    }
-
-    pub(super) async fn reload_snapshot(
-        &self,
-        scheduled_provider_refresh: bool,
-        force_provider_refresh: bool,
-        provider_cache_only: bool,
-    ) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot_with_progress(
-            scheduled_provider_refresh,
-            force_provider_refresh,
-            provider_cache_only,
-            None,
-        )
-        .await
     }
 
     async fn reload_snapshot_with_progress(
@@ -3952,7 +3949,19 @@ impl ControlPlane {
     }
 
     pub async fn switch_named_profile(&self, name: &str) -> Result<Value> {
+        self.switch_named_profile_if_matches(name, None).await
+    }
+
+    pub async fn switch_named_profile_if_matches(
+        &self,
+        name: &str,
+        expected: Option<&Path>,
+    ) -> Result<Value> {
         let _reload_guard = self.reload_lock.lock().await;
+        ensure!(
+            expected.is_none_or(|path| self.active_profile_path() == path),
+            "Active configuration changed; retry the operation"
+        );
         self.check_named_profile(name).await?;
         let next = self.resolve_named_profile(name)?;
         let previous = self.active_profile_path();

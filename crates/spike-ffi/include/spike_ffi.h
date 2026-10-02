@@ -262,6 +262,9 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
 /* mitm_state returns loaded snapshot options, host lists and live activation.
  * ca_certificate_base64 contains public DER only; no private archive/password.
  * revision/profile identify the snapshot, including module/include overlays. */
+/* reload {expected_profile?} and switch_profile {name,expected_profile?} check
+ * the expected active path while holding the reload lock. Omission preserves
+ * existing behavior. A mismatch fails without changing the runtime snapshot. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,
