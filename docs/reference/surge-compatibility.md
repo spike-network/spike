@@ -170,6 +170,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 ## `[Proxy]` 值级兼容边界
 
+WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。
+
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
 | 类型或参数 | 状态 | 当前行为与限制 |

@@ -204,6 +204,15 @@ pub(super) fn insert_profile_declaration(
     section_name: &str,
     declaration: &str,
 ) -> Result<String, String> {
+    insert_named_profile_declaration(source, section_name, None, declaration)
+}
+
+pub(super) fn insert_named_profile_declaration(
+    source: &str,
+    section_name: &str,
+    arg: Option<&str>,
+    declaration: &str,
+) -> Result<String, String> {
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -221,7 +230,7 @@ pub(super) fn insert_profile_declaration(
     if let Some(index) = profile
         .sections
         .iter()
-        .position(|section| section.name == section_name)
+        .position(|section| section.name == section_name && section.arg.as_deref() == arg)
     {
         let offset = profile
             .sections
@@ -239,6 +248,19 @@ pub(super) fn insert_profile_declaration(
             ""
         };
         result.insert_str(offset, &format!("{prefix}{declaration}"));
+    } else if arg.is_some() && !profile.sections.is_empty() {
+        // Keep separators inside the new section, so scoped edits can verify
+        // that every byte outside it (including the preamble) is unchanged.
+        let offset: usize = source
+            .split_inclusive('\n')
+            .take(profile.sections[0].line - 1)
+            .map(str::len)
+            .sum();
+        let header = format!("{section_name} {}", arg.unwrap_or_default());
+        result.insert_str(
+            offset,
+            &format!("[{header}]{newline}{declaration}{newline}"),
+        );
     } else {
         if !result.is_empty() {
             if !result.ends_with('\n') {
@@ -246,7 +268,11 @@ pub(super) fn insert_profile_declaration(
             }
             result.push_str(newline);
         }
-        result.push_str(&format!("[{section_name}]{newline}{declaration}"));
+        let header = arg.map_or_else(
+            || section_name.to_string(),
+            |arg| format!("{section_name} {arg}"),
+        );
+        result.push_str(&format!("[{header}]{newline}{declaration}"));
     }
     Ok(result)
 }

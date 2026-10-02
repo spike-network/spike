@@ -53,7 +53,7 @@ char *spike_tun_prepare(const char *config_json);
  * local includes. Remote resources are not downloaded.
  * file_dns_script_names {path} returns {names} of DNS scripts from local sources,
  * using the runtime declaration grammar without loading or executing scripts.
- * file_section_source {path, section} returns {source}, a synthesized read-only
+ * file_section_source {path, section, arg?} returns {source}, a synthesized read-only
  * General/Proxy/Proxy Group/Rule/Host/Script/Scripting/MITM and URL/Header/Body Rewrite,
  * Map Local/Port Forwarding in local include order. MITM and rewrite/mapping views
  * keep separate section blocks to retain declaration and ordering boundaries.
@@ -62,7 +62,7 @@ char *spike_tun_prepare(const char *config_json);
  * returns {documents, external_references, declarations_changed, references_changed}.
  * Each document contains {path, original, source}; unchanged documents are included
  * for conflict detection. This command validates a plan and does not write files.
- * validate_section_edit {original, source, section} preserves unrelated sections
+ * validate_section_edit {original, source, section, arg?} preserves unrelated sections
  * and file metadata while applying offline source validation. For Rule edits,
  * validates syntax without resolving policy references; callers must also use
  * file_errors on the complete expanded profile and roll back new errors.
@@ -99,6 +99,20 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * wireguard_schema {} returns {fields,peer_fields}; wireguard_entries {source,name}
+ * returns declarations from exactly one named section, retaining raw lines and
+ * annotations. parse_wireguard_peers {value} returns {peers:[{fields:{key:value}}]};
+ * serialize_wireguard_peers {peers} returns {value} after runtime parser and
+ * semantic round-trip validation. update_wireguard_source {source,name,changes,
+ * declarations} returns {source}; changes use {key,expected_value,value}, and
+ * declarations use {line,expected_raw_line,value}. Repeated or conditional keys
+ * require declaration edits. Saving validates keys, peers, local addresses and
+ * tunnel DNS routes without sockets or network access. Complete-file validation
+ * and transactional reload remain mandatory. Includes must be resolved to their
+ * source before editing; repeated matching headers are not flattened. WireGuard
+ * file_section_source/validate_section_edit require arg equal to the section name;
+ * document_info sections include nullable arg. Private and preshared keys are
+ * sensitive; never log these local editor requests or responses.
  * mitm_schema {} returns {fields:[{key,kind,sensitive}]}; mitm_entries {source}
  * returns physical declarations including conditions and raw lines. These contain
  * CA secrets and must not be logged or displayed unmasked.

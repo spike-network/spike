@@ -188,6 +188,10 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::ListenPlan;
+pub use outbound::wireguard::editor::{
+    WireGuardPeerEditorDefinition, parse_wireguard_editor_peers, serialize_wireguard_editor_peers,
+    update_wireguard_editor_source, validate_wireguard_editor_source,
+};
 pub use policy::import_keystore_file;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;

@@ -17,6 +17,23 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    WireguardSchema {},
+    WireguardEntries {
+        source: String,
+        name: String,
+    },
+    ParseWireguardPeers {
+        value: String,
+    },
+    SerializeWireguardPeers {
+        peers: Vec<spike_core::runtime::WireGuardPeerEditorDefinition>,
+    },
+    UpdateWireguardSource {
+        source: String,
+        name: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+    },
     ImportKeystoreFile {
         path: String,
         kind: String,
@@ -250,6 +267,7 @@ enum Request {
     FileSectionSource {
         path: std::path::PathBuf,
         section: String,
+        arg: Option<String>,
     },
     PlanProfileImport {
         path: std::path::PathBuf,
@@ -265,6 +283,7 @@ enum Request {
         original: String,
         source: String,
         section: String,
+        arg: Option<String>,
     },
     PreviewPolicyRename {
         source: String,
@@ -358,6 +377,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
         Request::PlanScriptSourceEdit { .. }
+        | Request::WireguardEntries { .. }
+        | Request::UpdateWireguardSource { .. }
         | Request::ValidateScriptSourceSyntax { .. }
         | Request::KeystoreEntries { .. }
         | Request::EditKeystoreEntry { .. }
@@ -570,6 +591,34 @@ pub(super) fn request(source: &str) -> Result<Value> {
             };
             Ok(json!({"material": material}))
         }
+        Request::WireguardSchema {} => Ok(json!({
+            "fields": spike_core::profile::WIREGUARD_EDITOR_KEYS,
+            "peer_fields": [
+                {"key":"public-key","kind":"string","sensitive":false,"required":true},
+                {"key":"allowed-ips","kind":"string","sensitive":false,"required":true},
+                {"key":"endpoint","kind":"string","sensitive":false,"required":true},
+                {"key":"preshared-key","kind":"string","sensitive":true,"required":false},
+                {"key":"keepalive","kind":"integer","sensitive":false,"required":false},
+                {"key":"client-id","kind":"string","sensitive":false,"required":false}
+            ]
+        })),
+        Request::WireguardEntries { source, name } => Ok(json!({
+            "entries": spike_core::profile::wireguard_profile_entries(&source, &name).map_err(|error| anyhow!(error))?
+        })),
+        Request::ParseWireguardPeers { value } => Ok(json!({
+            "peers": spike_core::runtime::parse_wireguard_editor_peers(&value)?
+        })),
+        Request::SerializeWireguardPeers { peers } => Ok(json!({
+            "value": spike_core::runtime::serialize_wireguard_editor_peers(&peers)?
+        })),
+        Request::UpdateWireguardSource {
+            source,
+            name,
+            changes,
+            declarations,
+        } => Ok(json!({
+            "source": spike_core::runtime::update_wireguard_editor_source(&source, &name, &changes, &declarations)?
+        })),
         Request::MitmSchema {} => Ok(json!({ "fields": spike_core::profile::MITM_EDITOR_KEYS })),
         Request::MitmEntries { source } => {
             let entries = spike_core::profile::mitm_profile_entries(&source)
@@ -915,6 +964,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             original,
             source,
             section,
+            arg,
         } => {
             ensure!(
                 matches!(
@@ -933,9 +983,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Body Rewrite"
                         | "Map Local"
                         | "Port Forwarding"
+                        | "WireGuard"
                 ),
                 "unknown editable section"
             );
+            ensure!(
+                section == "WireGuard" || arg.is_none(),
+                "Only WireGuard edits accept a section name"
+            );
+            if section == "WireGuard" {
+                spike_core::profile::wireguard_profile_entries(
+                    "",
+                    arg.as_deref()
+                        .ok_or_else(|| anyhow!("WireGuard edits require a section name"))?,
+                )
+                .map_err(|error| anyhow!(error))?;
+            }
             let outside_section = |source: &str| -> Result<Value> {
                 let profile = parse_str(
                     source,
@@ -952,7 +1015,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     .map_or(lines.len(), |section| section.line - 1);
                 result.extend(lines[..first].iter().copied());
                 for (index, block) in profile.sections.iter().enumerate() {
-                    if block.name == section {
+                    if block.name == section && block.arg == arg {
                         continue;
                     }
                     let end = profile
@@ -1008,7 +1071,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({"names": spike_core::runtime::dns_script_names(&profile)}))
         }
-        Request::FileSectionSource { path, section } => {
+        Request::FileSectionSource { path, section, arg } => {
             ensure!(
                 matches!(
                     section.as_str(),
@@ -1026,20 +1089,41 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Body Rewrite"
                         | "Map Local"
                         | "Port Forwarding"
+                        | "WireGuard"
                 ),
                 "unsupported section for structured viewing"
             );
+            ensure!(
+                section == "WireGuard" || arg.is_none(),
+                "Only WireGuard views accept a section name"
+            );
+            if section == "WireGuard" {
+                spike_core::profile::wireguard_profile_entries(
+                    "",
+                    arg.as_deref()
+                        .ok_or_else(|| anyhow!("WireGuard views require a section name"))?,
+                )
+                .map_err(|error| anyhow!(error))?;
+            }
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            let mut source = format!("[{section}]\n");
-            for (index, block) in profile.sections_named(&section).enumerate() {
+            let header = arg
+                .as_ref()
+                .map_or_else(|| section.clone(), |arg| format!("{section} {arg}"));
+            let mut source = format!("[{header}]\n");
+            for (index, block) in profile
+                .sections_named(&section)
+                .filter(|block| block.arg == arg)
+                .enumerate()
+            {
                 // Keep runtime precedence and physical ordering boundaries
                 // visible in the read-only, expanded source view.
                 if (section == "MITM"
                     || section == "Keystore"
+                    || section == "WireGuard"
                     || spike_core::profile::REWRITE_EDITOR_SECTIONS.contains(&section.as_str()))
                     && index > 0
                 {
-                    source.push_str(&format!("[{section}]\n"));
+                    source.push_str(&format!("[{header}]\n"));
                 }
                 for entry in &block.entries {
                     match entry {
@@ -1179,7 +1263,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     | spike_core::profile::Entry::Named { .. }
                     | spike_core::profile::Entry::List { .. }
                 )).count();
-                json!({ "name": section.name, "includes": includes, "local_declarations": local_declarations })
+                json!({ "name": section.name, "arg": section.arg, "includes": includes, "local_declarations": local_declarations })
             }).collect();
             Ok(
                 json!({ "managed": managed, "sections": sections, "syntax_valid": true, "syntax_error_line": null }),
@@ -2085,6 +2169,104 @@ mod tests {
         )
         .unwrap();
         assert!(result["settings"].is_null());
+    }
+
+    #[test]
+    fn wireguard_form_requests_validate_runtime_parameters_and_keep_source_boundaries() {
+        let key = "01".repeat(32);
+        let source = format!(
+            "[WireGuard first]\r\nmtu = 1200\r\n[WireGuard test]\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\nmtu = 1280 # keep\r\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820) #!MACOS-ONLY\r\n[Rule]\r\nFINAL,DIRECT"
+        );
+        let schema = request(r#"{"command":"wireguard_schema"}"#).unwrap();
+        assert_eq!(schema["fields"][0]["sensitive"], true);
+        assert!(
+            schema["peer_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["key"] == "preshared-key" && field["sensitive"] == true)
+        );
+        let entries = request(
+            &json!({"command":"wireguard_entries","source":source,"name":"test"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 4);
+        let peer = entries["entries"][3]["value"].as_str().unwrap();
+        let peers =
+            request(&json!({"command":"parse_wireguard_peers","value":peer}).to_string()).unwrap();
+        let serialized = request(
+            &json!({"command":"serialize_wireguard_peers","peers":peers["peers"]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            request(
+                &json!({"command":"parse_wireguard_peers","value":serialized["value"]}).to_string()
+            )
+            .unwrap(),
+            peers
+        );
+        let change = json!({"key":"mtu","expected_value":"1280","value":"1300"});
+        let update = json!({"command":"update_wireguard_source","source":source,"name":"test","changes":[change],"declarations":[]});
+        let updated = request(&update.to_string()).unwrap()["source"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(updated, source.replacen("1280", "1300", 1));
+        let boundary = json!({"command":"validate_section_edit","original":source,"source":updated,"section":"WireGuard","arg":"test"});
+        request(&boundary.to_string()).unwrap();
+        let mut tampered = boundary.clone();
+        tampered["source"] = json!(updated.replace("mtu = 1200", "mtu = 1100"));
+        assert!(request(&tampered.to_string()).is_err());
+        let mut invalid = update.clone();
+        invalid["changes"][0]["value"] = json!("mock-secret");
+        let error = request(&invalid.to_string()).unwrap_err().to_string();
+        assert!(!error.contains("mock-secret"));
+        let mut stale = update;
+        stale["changes"][0]["expected_value"] = json!("1200");
+        assert!(request(&stale.to_string()).is_err());
+    }
+
+    #[test]
+    fn wireguard_named_source_view_selects_exact_detached_section() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-wireguard-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let root = directory.join("profile.conf");
+        let detached = directory.join("wireguard.conf");
+        std::fs::write(&root, "[WireGuard first]\nmtu = 1200\n[WireGuard second]\n#!include wireguard.conf\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(&detached, "[WireGuard second]\nmtu = 1280 #!MACOS-ONLY\n").unwrap();
+        let result = request(&json!({"command":"file_section_source","path":root,"section":"WireGuard","arg":"second"}).to_string()).unwrap();
+        assert_eq!(
+            result["source"],
+            "[WireGuard second]\nmtu = 1280 #!MACOS-ONLY\n"
+        );
+        let metadata = request(
+            &json!({"command":"document_info","source":std::fs::read_to_string(&root).unwrap()})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(metadata["sections"][0]["arg"], "first");
+        assert_eq!(metadata["sections"][1]["arg"], "second");
+        assert!(
+            request(
+                &json!({"command":"file_section_source","path":root,"section":"WireGuard"})
+                    .to_string()
+            )
+            .is_err()
+        );
     }
 
     #[test]

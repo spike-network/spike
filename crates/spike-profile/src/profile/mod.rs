@@ -29,6 +29,7 @@ mod ruleset;
 mod script_editor;
 mod testing;
 mod validate;
+mod wireguard_editor;
 
 pub use ast::{
     BUILTIN_POLICIES, BUILTIN_REJECT_POLICIES, Entry, Meta, Profile, Section, SectionKind,
@@ -56,6 +57,8 @@ pub use general_editor::{
     ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
     update_general_profile_entry_values, update_general_profile_values,
     update_mitm_profile_entry_values, update_mitm_profile_values,
+    update_wireguard_profile_entry_values, update_wireguard_profile_values,
+    wireguard_profile_entries,
 };
 pub use group_editor::{
     GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
@@ -136,3 +139,4 @@ pub use testing::{
     TestingConfig,
 };
 pub use validate::{ValidateOptions, validate};
+pub use wireguard_editor::{WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec};

@@ -6,6 +6,7 @@
 
 use crate::profile::{Entry, Profile};
 mod dns_flight;
+pub(crate) mod editor;
 
 use crate::runtime::dns::{
     AddressAnswer, DnsResolver, parse_address_response, query_address_families,

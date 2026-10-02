@@ -36,17 +36,33 @@ pub type GeneralValueChange = ProfileValueChange;
 pub type GeneralEntryValueChange = ProfileEntryValueChange;
 
 #[derive(Clone, Copy)]
-enum EditableSection {
+enum EditableSection<'a> {
     General,
     Mitm,
+    WireGuard(&'a str),
 }
 
-impl EditableSection {
+impl<'a> EditableSection<'a> {
     fn name(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Mitm => "MITM",
+            Self::WireGuard(_) => "WireGuard",
         }
+    }
+
+    fn arg(self) -> Option<&'a str> {
+        match self {
+            Self::WireGuard(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn header(self) -> String {
+        self.arg().map_or_else(
+            || self.name().to_string(),
+            |arg| format!("{} {arg}", self.name()),
+        )
     }
 
     fn check_value(self, key: &str, value: &str) -> Result<(), String> {
@@ -62,6 +78,7 @@ impl EditableSection {
                 }
             }
             Self::Mitm => super::mitm_editor::check_mitm_editor_value(key, value)?,
+            Self::WireGuard(_) => self.check_key(key)?,
         }
         Ok(())
     }
@@ -70,6 +87,9 @@ impl EditableSection {
         let known = match self {
             Self::General => lookup_general_key(key).is_some(),
             Self::Mitm => super::mitm_editor::MITM_EDITOR_KEYS
+                .iter()
+                .any(|spec| spec.key.eq_ignore_ascii_case(key)),
+            Self::WireGuard(_) => super::wireguard_editor::WIREGUARD_EDITOR_KEYS
                 .iter()
                 .any(|spec| spec.key.eq_ignore_ascii_case(key)),
         };
@@ -98,7 +118,7 @@ pub fn update_mitm_profile_entry_values(
 fn update_entry_values(
     source: &str,
     changes: &[ProfileEntryValueChange],
-    section: EditableSection,
+    section: EditableSection<'_>,
 ) -> Result<String, String> {
     let name = section.name();
     let entries = key_value_entries(source, section)?;
@@ -144,9 +164,35 @@ pub fn mitm_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, S
     key_value_entries(source, EditableSection::Mitm)
 }
 
+pub fn wireguard_profile_entries(
+    source: &str,
+    name: &str,
+) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    super::wireguard_editor::check_wireguard_editor_target(source, name)?;
+    key_value_entries(source, EditableSection::WireGuard(name))
+}
+
+pub fn update_wireguard_profile_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_wireguard_editor_target(source, name)?;
+    update_values(source, changes, EditableSection::WireGuard(name))
+}
+
+pub fn update_wireguard_profile_entry_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_wireguard_editor_target(source, name)?;
+    update_entry_values(source, changes, EditableSection::WireGuard(name))
+}
+
 fn key_value_entries(
     source: &str,
-    target: EditableSection,
+    target: EditableSection<'_>,
 ) -> Result<Vec<ProfileKeyValueEntry>, String> {
     let profile = parse_str(
         source,
@@ -161,7 +207,7 @@ fn key_value_entries(
     for section in profile
         .sections
         .iter()
-        .filter(|section| section.name == target.name())
+        .filter(|section| section.name == target.name() && section.arg.as_deref() == target.arg())
     {
         for entry in &section.entries {
             if let Entry::KeyValue {
@@ -205,7 +251,7 @@ pub fn update_mitm_profile_values(
 fn update_values(
     source: &str,
     changes: &[ProfileValueChange],
-    section: EditableSection,
+    section: EditableSection<'_>,
 ) -> Result<String, String> {
     let name = section.name();
     let entries = key_value_entries(source, section)?;
@@ -279,9 +325,10 @@ fn update_values(
         "\n"
     };
     for addition in additions {
-        result = super::editor::insert_profile_declaration(
+        result = super::editor::insert_named_profile_declaration(
             &result,
             name,
+            section.arg(),
             &format!("{addition}{newline}"),
         )?;
     }
@@ -325,7 +372,7 @@ fn reserve_size(bytes: &mut usize, old: usize, new: usize) -> Result<(), String>
 fn replace_value(
     entry: &ProfileKeyValueEntry,
     value: &str,
-    section: EditableSection,
+    section: EditableSection<'_>,
 ) -> Result<String, String> {
     let content = entry.raw_line.trim_end_matches(['\r', '\n']);
     let code_part = super::strip_inline_comment(content).0.trim();
@@ -363,7 +410,7 @@ fn replace_value(
         value.to_string()
     };
     result.replace_range(start..start + entry.value.len(), &replacement);
-    let entries = key_value_entries(&format!("[{}]\n{result}", section.name()), section)?;
+    let entries = key_value_entries(&format!("[{}]\n{result}", section.header()), section)?;
     if entries.len() != 1
         || entries[0].key != entry.key
         || entries[0].value != value
