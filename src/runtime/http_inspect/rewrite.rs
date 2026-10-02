@@ -159,7 +159,7 @@ fn compile_regex(pattern: &str) -> Result<Regex> {
         .with_context(|| format!("invalid rewrite regular expression `{pattern}`"))
 }
 
-fn parse_url_rewrite(line: &str) -> Result<UrlRewriteRule> {
+pub(super) fn parse_url_rewrite(line: &str) -> Result<UrlRewriteRule> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 {
         bail!("URL rewrite requires a pattern and replacement: `{line}`");
@@ -181,7 +181,7 @@ fn parse_url_rewrite(line: &str) -> Result<UrlRewriteRule> {
     })
 }
 
-fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteRule> {
+pub(super) fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteRule> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
         bail!("empty header rewrite");

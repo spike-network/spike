@@ -170,7 +170,7 @@ fn compile_body_regex(pattern: &str) -> Result<Regex> {
         .with_context(|| format!("invalid body rewrite regular expression `{pattern}`"))
 }
 
-fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
+pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 {
         bail!("body rewrite requires a direction and URL pattern: `{line}`");

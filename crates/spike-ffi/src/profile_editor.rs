@@ -17,6 +17,20 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RewriteFormSchema {
+        section: String,
+    },
+    NewRewriteForm {
+        section: String,
+    },
+    ParseRewriteForm {
+        section: String,
+        body: String,
+    },
+    SerializeRewriteForm {
+        section: String,
+        definition: spike_core::runtime::RewriteFormDefinition,
+    },
     RewriteSourceConfiguration {
         source: String,
     },
@@ -324,6 +338,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match request {
+        Request::RewriteFormSchema { section } => {
+            Ok(json!({"fields": spike_core::runtime::rewrite_form_schema(&section)?}))
+        }
+        Request::NewRewriteForm { section } => Ok(serde_json::to_value(
+            spike_core::runtime::new_rewrite_form_definition(&section)?,
+        )?),
+        Request::ParseRewriteForm { section, body } => Ok(serde_json::to_value(
+            spike_core::runtime::parse_rewrite_form_definition(&section, &body)?,
+        )?),
+        Request::SerializeRewriteForm {
+            section,
+            definition,
+        } => Ok(
+            json!({"body": spike_core::runtime::serialize_rewrite_form_definition(&section, &definition)?}),
+        ),
         Request::RewriteSourceConfiguration { source } => {
             let profile = parse_str(
                 &source,
@@ -1640,6 +1669,57 @@ mod tests {
         .unwrap();
         assert_eq!(configuration["settings"]["h2"], false);
         assert_eq!(configuration["hostnames"], json!(["*.example.test"]));
+    }
+
+    #[test]
+    fn rewrite_form_requests_expose_fields_and_validate_serialization() {
+        for (section, body) in [
+            (
+                "URL Rewrite",
+                "^https://example.test https://other.example.test 307",
+            ),
+            (
+                "Header Rewrite",
+                "http-response ^https://example.test header-replace Server Mock",
+            ),
+            (
+                "Body Rewrite",
+                "http-response ^https://example.test old new next last",
+            ),
+            (
+                "Map Local",
+                "^https://example.test data-type=text data=first data=last status-code=503",
+            ),
+            (
+                "Port Forwarding",
+                "127.0.0.1:12345 example.test:443 policy=Mock",
+            ),
+        ] {
+            let schema =
+                request(&json!({"command":"rewrite_form_schema", "section":section}).to_string())
+                    .unwrap();
+            assert!(!schema["fields"].as_array().unwrap().is_empty());
+            let definition = request(
+                &json!({"command":"parse_rewrite_form", "section":section, "body":body})
+                    .to_string(),
+            )
+            .unwrap();
+            let encoded = request(&json!({"command":"serialize_rewrite_form", "section":section, "definition":definition}).to_string()).unwrap();
+            let decoded = request(
+                &json!({"command":"parse_rewrite_form", "section":section, "body":encoded["body"]})
+                    .to_string(),
+            )
+            .unwrap();
+            assert_eq!(decoded, definition);
+        }
+        let mut definition =
+            request(r#"{"command":"new_rewrite_form","section":"URL Rewrite"}"#).unwrap();
+        definition["values"]["mode"] = json!("reject");
+        definition["values"]["url_pattern"] = json!("^https://example.test");
+        let encoded = request(&json!({"command":"serialize_rewrite_form", "section":"URL Rewrite", "definition":definition}).to_string()).unwrap();
+        assert_eq!(encoded["body"], "^https://example.test _ reject");
+        definition["values"]["extra"] = json!("injected");
+        assert!(request(&json!({"command":"serialize_rewrite_form", "section":"URL Rewrite", "definition":definition}).to_string()).is_err());
     }
 
     #[test]

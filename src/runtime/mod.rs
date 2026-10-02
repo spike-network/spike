@@ -177,6 +177,10 @@ pub use http_inspect::editor::{
     RewriteEditorEntry, edit_rewrite_editor_entry, rewrite_editor_entries,
     validate_rewrite_editor_body,
 };
+pub use http_inspect::editor_form::{
+    RewriteFormDefinition, RewriteFormField, new_rewrite_form_definition,
+    parse_rewrite_form_definition, rewrite_form_schema, serialize_rewrite_form_definition,
+};
 pub use http_inspect::mitm::{MitmCaMaterial, load_mitm_ca_material};
 pub use limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,

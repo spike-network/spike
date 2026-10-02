@@ -162,6 +162,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 重写与映射的本地编辑接口覆盖 URL Rewrite、Header Rewrite、Body Rewrite、Map Local 和 Port Forwarding。`rewrite_entries` 保留物理行、条件声明和段落边界，并报告各条规则的引擎语法错误；`edit_rewrite_entry` 提供新增、更新、复制、删除和段内排序，使用原始行前置条件，更新保留声明旁的注释和条件。复制可在保存前修改规则正文并保留原注释及条件。`validate_rewrite_body` 复用数据面解析器，只检查单条语法，不读取本地映射文件、不下载 URL、不执行 jq，也不校验跨配置的策略引用。保存仍必须校验完整展开配置，包括端口转发策略和监听冲突，并走重载事务。`rewrite_source_configuration` 共用 General 默认值与优先级，不叠加模块或求值条件。`file_section_source` 支持这五类规则的本地合成只读视图，保留重复段边界；这些接口不改变引擎的兼容能力。
 
+`rewrite_form_schema`、`new_rewrite_form`、`parse_rewrite_form` 和 `serialize_rewrite_form` 为这五类规则提供结构化字段、模式选项及语法往返校验。Body Rewrite 替换对和 Map Local 重复参数保留顺序，修改映射字段只更新该参数最后一次声明。jq 模式仅在编译启用对应 feature 时提供。这些接口不执行规则、不读取映射文件、不下载资源，也不替代保存时的完整配置校验。表单及序列化声明可能包含敏感请求头或响应数据，禁止记录日志。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

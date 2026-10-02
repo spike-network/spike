@@ -324,7 +324,7 @@ fn parse_mapped_headers(raw: &str) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-fn tokenize_map_local(line: &str) -> Vec<String> {
+pub(super) fn tokenize_map_local(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut chars = line.chars().peekable();
@@ -358,7 +358,7 @@ fn tokenize_map_local(line: &str) -> Vec<String> {
     tokens
 }
 
-fn unquote(value: &str) -> &str {
+pub(super) fn unquote(value: &str) -> &str {
     value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))

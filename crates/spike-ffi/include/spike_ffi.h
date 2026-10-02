@@ -114,6 +114,15 @@ char *spike_tun_prepare(const char *config_json);
  * Header Rewrite, Body Rewrite, Map Local and Port Forwarding.
  * validate_rewrite_body {section,body} checks a single bare rule through the engine
  * parser without fetching Map Local data, executing jq or validating policy references.
+ * rewrite_form_schema {section} returns {fields:[{key,title,kind,choices,
+ * default_value,visible_when}]}; jq choices depend on the compiled feature set.
+ * new_rewrite_form {section} and parse_rewrite_form {section,body} return a
+ * definition {values:{key:string},pairs:[[pattern,replacement]],parameters:[[key,value]]}.
+ * serialize_rewrite_form {section,definition} returns {body} after engine grammar
+ * validation and semantic round-trip checks. Pairs are ordered Body Rewrite fields;
+ * parameters preserve ordered Map Local duplicates. These local forms do not fetch
+ * resources, read mapping files, execute jq or bind listeners. Header/data fields
+ * may contain secrets: never log form definitions or serialized declarations.
  * edit_rewrite_entry {source,section,mutation} returns source. Mutation operations:
  * update {line,expected_raw_line,body}; add {body,before_line?,expected_raw_line?};
  * delete/duplicate {line,expected_raw_line}; duplicate also accepts a replacement body

@@ -2,6 +2,7 @@
 
 pub(crate) mod body;
 pub(crate) mod editor;
+pub(crate) mod editor_form;
 pub(crate) mod map_local;
 pub(crate) mod mitm;
 pub(crate) mod peek;
