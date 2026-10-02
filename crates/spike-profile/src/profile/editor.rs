@@ -266,7 +266,9 @@ pub(super) fn insert_named_profile_declaration(
             if !result.ends_with('\n') {
                 result.push_str(newline);
             }
-            result.push_str(newline);
+            if arg.is_none() {
+                result.push_str(newline);
+            }
         }
         let header = arg.map_or_else(
             || section_name.to_string(),

@@ -1031,8 +1031,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     .collect();
                 Ok(json!({ "outside": result, "metadata": metadata }))
             };
+            let before = outside_section(&original)?;
+            let after = outside_section(&source)?;
+            // Appending a first named section to a comment-only file may need
+            // one newline to terminate its last physical line. Permit only
+            // that delimiter, retaining all original bytes and metadata.
+            let first_named_section_delimiter = section == "WireGuard"
+                && before["outside"].as_str() == Some(original.as_str())
+                && !original.is_empty()
+                && !original.ends_with('\n')
+                && before["metadata"] == after["metadata"]
+                && after["outside"].as_str().is_some_and(|outside| {
+                    outside == format!("{original}\n") || outside == format!("{original}\r\n")
+                });
             ensure!(
-                outside_section(&original)? == outside_section(&source)?,
+                before == after || first_named_section_delimiter,
                 "section edit would change other sections or profile metadata"
             );
             if section == "Rule" {
@@ -2267,6 +2280,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn first_named_section_preserves_comment_only_sources() {
+        for source in ["", "# keep", "# keep\r\n", "# keep\n"] {
+            let change = json!({"key":"mtu","expected_value":"","value":"1280"});
+            let changes =
+                serde_json::from_value::<Vec<spike_core::profile::ProfileValueChange>>(json!([
+                    change
+                ]))
+                .unwrap();
+            let updated =
+                spike_core::profile::update_wireguard_profile_values(source, "new", &changes)
+                    .unwrap();
+            request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"WireGuard","arg":"new"}).to_string()).unwrap();
+            assert!(updated.starts_with(source));
+            let tampered = updated.replacen("# keep", "# changed", 1);
+            if !source.is_empty() {
+                assert!(request(&json!({"command":"validate_section_edit","original":source,"source":tampered,"section":"WireGuard","arg":"new"}).to_string()).is_err());
+            }
+        }
     }
 
     #[test]
