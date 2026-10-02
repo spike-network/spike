@@ -18,15 +18,8 @@ pub async fn read_cached_section_view(
     arg: Option<&str>,
     expected_binding: Option<&str>,
 ) -> Result<Value> {
-    let cached = load_cached_sources(
-        path,
-        cache_root,
-        installed_dir,
-        section,
-        arg,
-        expected_binding,
-    )
-    .await?;
+    validate_editor_section(section, arg)?;
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
     let mut view = super::control::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
@@ -54,15 +47,9 @@ pub async fn read_cached_source_document(
     source_id: &str,
     expected_binding: &str,
 ) -> Result<Value> {
-    let cached = load_cached_sources(
-        path,
-        cache_root,
-        installed_dir,
-        section,
-        arg,
-        Some(expected_binding),
-    )
-    .await?;
+    validate_editor_section(section, arg)?;
+    let cached =
+        load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
     let mut view = super::control::source_document_view(
         &cached.loaded.profile,
         &cached.root,
@@ -80,6 +67,38 @@ pub async fn read_cached_source_document(
     Ok(view)
 }
 
+pub async fn read_cached_named_section_names(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    section: &str,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    crate::profile::profile_named_section_names(&empty_profile(), section)
+        .map_err(anyhow::Error::msg)?;
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    Ok(
+        serde_json::json!({ "kind": "cached", "profile_path": cached.root,
+        "revision": null, "binding": cached.binding, "section": section,
+        "names": crate::profile::profile_named_section_names(&cached.loaded.profile, section).map_err(anyhow::Error::msg)? }),
+    )
+}
+
+fn empty_profile() -> Profile {
+    Profile {
+        path: None,
+        meta: Vec::new(),
+        sections: Vec::new(),
+        expanded_includes: Vec::new(),
+    }
+}
+
+fn validate_editor_section(section: &str, arg: Option<&str>) -> Result<()> {
+    crate::profile::profile_section_view_source(&empty_profile(), section, arg, None)
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
 struct CachedSources {
     root: PathBuf,
     loaded: remote_include::ProfileWithDocuments,
@@ -90,19 +109,8 @@ async fn load_cached_sources(
     path: &Path,
     cache_root: &Path,
     installed_dir: Option<&Path>,
-    section: &str,
-    arg: Option<&str>,
     expected_binding: Option<&str>,
 ) -> Result<CachedSources> {
-    // Validate the editor section before performing any dependency traversal.
-    let empty = Profile {
-        path: None,
-        meta: Vec::new(),
-        sections: Vec::new(),
-        expanded_includes: Vec::new(),
-    };
-    crate::profile::profile_section_view_source(&empty, section, arg, None)
-        .map_err(anyhow::Error::msg)?;
     let root = path
         .canonicalize()
         .context("Configuration is unavailable")?;
@@ -278,6 +286,68 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn named_inventory_uses_includes_and_installed_modules_without_fetching_or_writing() {
+        let fixture = Fixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/rules?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        fs::write(modules.join("Feature.sgmodule"), "[Ruleset ModuleSet]\nDOMAIN,module.example.test\n[WireGuard Tunnel]\nprivate-key = mock-secret\n").unwrap();
+        fs::write(&root, format!("[Ruleset Root]\nDOMAIN,root.example.test\n#!include Members.conf\n#!include {url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n")).unwrap();
+        let local = fixture.0.join("Members.conf");
+        fs::write(&local, "[Ruleset Root]\nDOMAIN,local.example.test\n").unwrap();
+        let cached = fixture.cache(
+            &cache,
+            &url,
+            "[Ruleset Root]\nDOMAIN,remote.example.test #!MACOS-ONLY\n",
+        );
+        let modified = fs::metadata(&cached).unwrap().modified().unwrap();
+        let result =
+            read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", None)
+                .await
+                .unwrap();
+        assert_eq!(result["names"], serde_json::json!(["Root", "ModuleSet"]));
+        assert_eq!(result["kind"], "cached");
+        assert!(result["revision"].is_null());
+        assert!(!result.to_string().contains("mock-secret"));
+        assert!(!result.to_string().contains("module.example.test"));
+        let binding = result["binding"].as_str().unwrap();
+        read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", Some(binding))
+            .await
+            .unwrap();
+        fs::write(&local, "[Ruleset Root]\nDOMAIN,changed.example.test\n").unwrap();
+        assert!(
+            read_cached_named_section_names(
+                &root,
+                &cache,
+                Some(&modules),
+                "Ruleset",
+                Some(binding)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::metadata(&cached).unwrap().modified().unwrap(), modified);
+        assert!(!cache.join("remote-cache.lock").exists());
+        fs::remove_file(&cached).unwrap();
+        assert!(
+            read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

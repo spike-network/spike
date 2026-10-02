@@ -289,6 +289,16 @@ enum RuntimeRequest {
         section: String,
         arg: Option<String>,
     },
+    ReadProfileNamedSectionNames {
+        profile_path: PathBuf,
+        expected_revision: Option<u64>,
+        section: String,
+    },
+    ReadCachedProfileNamedSectionNames {
+        profile_path: PathBuf,
+        section: String,
+        expected_binding: Option<String>,
+    },
     ReadCachedProfileSectionView {
         profile_path: PathBuf,
         section: String,
@@ -714,6 +724,32 @@ impl SpikeRuntime {
                             expected_revision,
                             &section,
                             arg.as_deref(),
+                        )
+                        .await
+                }
+                RuntimeRequest::ReadProfileNamedSectionNames {
+                    profile_path,
+                    expected_revision,
+                    section,
+                } => {
+                    plane
+                        .read_profile_named_section_names(
+                            &profile_path,
+                            expected_revision,
+                            &section,
+                        )
+                        .await
+                }
+                RuntimeRequest::ReadCachedProfileNamedSectionNames {
+                    profile_path,
+                    section,
+                    expected_binding,
+                } => {
+                    plane
+                        .read_cached_profile_named_section_names(
+                            &profile_path,
+                            &section,
+                            expected_binding.as_deref(),
                         )
                         .await
                 }
@@ -1518,6 +1554,54 @@ mod tests {
         let after = runtime.request(RuntimeRequest::MitmState).unwrap();
         assert_eq!(after["configured"], false);
         assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn named_section_requests_use_loaded_snapshot_and_reject_stale_revision() {
+        let (runtime, root, _) =
+            start_test_runtime_with_mitm("[Ruleset Loaded]\nDOMAIN,loaded.example.test\n");
+        let status = runtime.request(RuntimeRequest::Status).unwrap();
+        let path = PathBuf::from(status["profile"].as_str().unwrap());
+        let revision = status["revision"].as_u64().unwrap();
+        let read = |profile_path, expected_revision| RuntimeRequest::ReadProfileNamedSectionNames {
+            profile_path,
+            expected_revision: Some(expected_revision),
+            section: "Ruleset".into(),
+        };
+        let names = runtime.request(read(path.clone(), revision)).unwrap();
+        assert_eq!(names["names"], json!(["Loaded"]));
+        assert_eq!(names["kind"], "loaded");
+        std::fs::write(
+            &path,
+            "[Ruleset Pending]\nDOMAIN,pending.example.test\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        assert_eq!(
+            runtime.request(read(path.clone(), revision)).unwrap(),
+            names
+        );
+        assert!(
+            runtime
+                .request(read(root.join("Other.conf"), revision))
+                .is_err()
+        );
+        assert!(runtime.request(read(path.clone(), revision + 1)).is_err());
+        runtime
+            .request(RuntimeRequest::Reload {
+                expected_profile: None,
+            })
+            .unwrap();
+        assert!(runtime.request(read(path.clone(), revision)).is_err());
+        let status = runtime.request(RuntimeRequest::Status).unwrap();
+        assert_eq!(
+            runtime
+                .request(read(path, status["revision"].as_u64().unwrap()))
+                .unwrap()["names"],
+            json!(["Pending"])
+        );
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

@@ -152,8 +152,8 @@ pub use script_editor::{
     serialize_script_source_definition, update_script_profile_entry,
 };
 pub use source_catalog::{
-    ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_section_source_catalog,
-    profile_section_view_source,
+    ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_named_section_names,
+    profile_section_source_catalog, profile_section_view_source,
 };
 pub use tailscale_editor::{TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec};
 pub use testing::{

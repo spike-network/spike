@@ -8,6 +8,47 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
+    /// Read names from the loaded snapshot, never from mutable source files.
+    pub async fn read_profile_named_section_names(
+        &self,
+        expected_profile: &Path,
+        expected_revision: Option<u64>,
+        section: &str,
+    ) -> Result<Value> {
+        let _guard = self.reload_lock.lock().await;
+        let snapshot = self.state.load_full();
+        ensure!(
+            self.active_profile_path() == expected_profile
+                && snapshot.profile_path == expected_profile,
+            "Active configuration changed; retry the operation"
+        );
+        ensure!(
+            expected_revision.is_none_or(|revision| revision == snapshot.revision),
+            "Loaded configuration changed; reload the sources"
+        );
+        Ok(
+            json!({ "kind": "loaded", "profile_path": snapshot.profile_path,
+            "revision": snapshot.revision, "binding": null, "section": section,
+            "names": crate::profile::profile_named_section_names(&snapshot.profile, section).map_err(anyhow::Error::msg)? }),
+        )
+    }
+
+    pub async fn read_cached_profile_named_section_names(
+        &self,
+        profile_path: &Path,
+        section: &str,
+        expected_binding: Option<&str>,
+    ) -> Result<Value> {
+        crate::runtime::profile_section_preview::read_cached_named_section_names(
+            profile_path,
+            &self.directories.cache_dir,
+            Some(&self.directories.state_dir.join("modules")),
+            section,
+            expected_binding,
+        )
+        .await
+    }
+
     pub async fn read_profile_source_document(
         &self,
         expected_profile: &Path,

@@ -17,6 +17,13 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CachedNamedSectionNames {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: String,
+        expected_binding: Option<String>,
+    },
     TestingSchema {},
     TestingEntries {
         source: String,
@@ -1478,6 +1485,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 arg.as_deref(),
                 &source_id,
                 &expected_binding,
+            )
+            .await
+        }),
+        Request::CachedNamedSectionNames {
+            path,
+            cache_dir,
+            installed_dir,
+            section,
+            expected_binding,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::read_cached_named_section_names(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &section,
+                expected_binding.as_deref(),
             )
             .await
         }),

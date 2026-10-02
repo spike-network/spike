@@ -5,6 +5,35 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Names in configuration order from an authoritative expanded profile.
+/// Exact duplicates appear once; case collisions remain visible to editors.
+pub fn profile_named_section_names(
+    profile: &super::Profile,
+    section: &str,
+) -> Result<Vec<String>, String> {
+    if !matches!(section, "WireGuard" | "Tailscale" | "Ruleset") {
+        return Err("unsupported named configuration section".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    let mut bytes = 0usize;
+    for block in profile.sections_named(section) {
+        let name = block
+            .arg
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .ok_or("named configuration section has no name")?;
+        if seen.insert(name.to_string()) {
+            bytes = bytes.saturating_add(name.len());
+            if names.len() >= 4096 || bytes > 1024 * 1024 {
+                return Err("named configuration list exceeds the size limit".into());
+            }
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProfileSectionSourceCatalog {
     pub sources: Vec<ProfileSectionPhysicalSource>,
@@ -458,4 +487,29 @@ mod tests {
                 .contains("outside")
         );
     }
+}
+#[test]
+fn named_section_inventory_preserves_order_exact_names_and_size_bounds() {
+    let profile = parse_str("[Ruleset Zeta]\nDOMAIN,example.test\n[Ruleset Alpha]\n[Ruleset Zeta]\n[Ruleset alpha]\n[Tailscale Tail]\nauth-key = mock-secret\n", &ParseOptions { expand_includes: false, ..Default::default() }).unwrap();
+    assert_eq!(
+        profile_named_section_names(&profile, "Ruleset").unwrap(),
+        ["Zeta", "Alpha", "alpha"]
+    );
+    assert_eq!(
+        profile_named_section_names(&profile, "Tailscale").unwrap(),
+        ["Tail"]
+    );
+    assert!(profile_named_section_names(&profile, "General").is_err());
+    let unnamed = parse_str("[Ruleset]\n", &ParseOptions::default()).unwrap();
+    assert!(profile_named_section_names(&unnamed, "Ruleset").is_err());
+    let mut huge = profile.clone();
+    let template = huge.sections[0].clone();
+    huge.sections = (0..4097)
+        .map(|index| {
+            let mut section = template.clone();
+            section.arg = Some(format!("Set{index}"));
+            section
+        })
+        .collect();
+    assert!(profile_named_section_names(&huge, "Ruleset").is_err());
 }

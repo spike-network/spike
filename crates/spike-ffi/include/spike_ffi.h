@@ -120,6 +120,11 @@ char *spike_tun_prepare(const char *config_json);
  * Host moves stay within one section; inserts default to the section end.
  * Callers must validate the expanded file for DNS script references before saving.
  * rule_schema {} returns {types,flags}; rule_modifiers {body} parses quoted modifier CSV.
+ * cached_named_section_names {path,cache_dir,installed_dir?,section,expected_binding?}
+ * returns {kind,profile_path,revision,binding,section,names} from pinned local sources.
+ * Private runtime commands read_profile_named_section_names {profile_path,expected_revision?,section}
+ * and read_cached_profile_named_section_names {profile_path,section,expected_binding?} use
+ * the loaded snapshot or pinned cache respectively; no resources are downloaded.
  * ruleset_schema {} returns member rule types/flags without FINAL/pre-matching.
  * ruleset_entries {source,name} reads ordered physical members without policy.
  * serialize_ruleset {definition:{rule_type,value,modifiers}} validates member fields.
