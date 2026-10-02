@@ -154,6 +154,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 `mitm_source_configuration` 返回源码的 MITM 字段、主机列表和禁用列表，与 runtime 共用第一段 MITM、段内最后一条同名键的优先级及默认值。它不展开来源或叠加模块，不代表活动 snapshot 的有效状态，也不求值条件；调用方先解析本地 detached 来源，重复或带条件的键仍须逐声明编辑。返回包含私有 CA 数据，禁止用于日志或未遮蔽展示。
 
+`file_section_source` 支持多个本地来源的只读 MITM 展示，保留 include 顺序、条件声明和各段 MITM 的边界。该合成源码只能用于查看，不能写回配置文件。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

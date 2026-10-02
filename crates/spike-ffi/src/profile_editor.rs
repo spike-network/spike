@@ -734,29 +734,40 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host" | "Script" | "Scripting"
+                    "General"
+                        | "Proxy"
+                        | "Proxy Group"
+                        | "Rule"
+                        | "Host"
+                        | "Script"
+                        | "Scripting"
+                        | "MITM"
                 ),
                 "unsupported section for structured viewing"
             );
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let mut source = format!("[{section}]\n");
-            for entry in profile
-                .sections_named(&section)
-                .flat_map(|block| &block.entries)
-            {
-                match entry {
-                    spike_core::profile::Entry::KeyValue { raw, .. }
-                    | spike_core::profile::Entry::Named { raw, .. }
-                    | spike_core::profile::Entry::List { raw, .. } => {
-                        source.push_str(raw);
-                        source.push('\n');
+            for (index, block) in profile.sections_named(&section).enumerate() {
+                // MITM runtime reads the first section. Keep later blocks
+                // separate even in a read-only, expanded source view.
+                if section == "MITM" && index > 0 {
+                    source.push_str("[MITM]\n");
+                }
+                for entry in &block.entries {
+                    match entry {
+                        spike_core::profile::Entry::KeyValue { raw, .. }
+                        | spike_core::profile::Entry::Named { raw, .. }
+                        | spike_core::profile::Entry::List { raw, .. } => {
+                            source.push_str(raw);
+                            source.push('\n');
+                        }
+                        spike_core::profile::Entry::Include { .. } => {
+                            return Err(anyhow!(
+                                "this section has unresolved or missing include content"
+                            ));
+                        }
+                        spike_core::profile::Entry::Comment { .. } => {}
                     }
-                    spike_core::profile::Entry::Include { .. } => {
-                        return Err(anyhow!(
-                            "this section has unresolved or missing include content"
-                        ));
-                    }
-                    spike_core::profile::Entry::Comment { .. } => {}
                 }
             }
             Ok(json!({ "source": source }))
@@ -1396,6 +1407,56 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mitm_composite_views_preserve_first_section_and_conditional_entries() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-mitm-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        std::fs::write(
+            &path,
+            "[MITM]\n#!include First.dconf, Second.dconf\n[MITM]\nh2 = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("First.dconf"),
+            "[MITM]\nh2 = false #!MACOS-ONLY\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("Second.dconf"),
+            "[MITM]\nhostname = *.example.test\n",
+        )
+        .unwrap();
+        let result = request(
+            &json!({"command":"file_section_source", "path":path, "section":"MITM"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["source"],
+            "[MITM]\nh2 = false #!MACOS-ONLY\nhostname = *.example.test\n[MITM]\nh2 = true\n"
+        );
+        let configuration = request(
+            &json!({"command":"mitm_source_configuration", "source":result["source"]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(configuration["settings"]["h2"], false);
+        assert_eq!(configuration["hostnames"], json!(["*.example.test"]));
     }
 
     #[test]

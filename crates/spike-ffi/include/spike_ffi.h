@@ -54,7 +54,8 @@ char *spike_tun_prepare(const char *config_json);
  * file_dns_script_names {path} returns {names} of DNS scripts from local sources,
  * using the runtime declaration grammar without loading or executing scripts.
  * file_section_source {path, section} returns {source}, a synthesized read-only
- * General/Proxy/Proxy Group/Rule/Host/Script/Scripting section in local include order.
+ * General/Proxy/Proxy Group/Rule/Host/Script/Scripting/MITM in local include order.
+ * MITM keeps separate section blocks to retain first-section runtime precedence.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
