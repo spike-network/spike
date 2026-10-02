@@ -150,6 +150,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | `[Port Forwarding]` | ✅ 生效 | 每行 `<listen-address:port> <target-host:port> [policy=<name>]` 创建独立 raw TCP listener；显式 policy 固定出站，否则使用普通规则。双栈目标、全局连接上限、TCP idle、连接日志/kill 与优雅排空生效；listener 无应用层认证，非 loopback 暴露会告警；配置 reload 后标记需重启 |
 | 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
 
+MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_mitm_values` 和 `update_mitm_entry_values` 提供。编辑保留物理行、注释、条件声明和换行；平面字段拒绝覆盖重复或带条件的键，逐声明编辑使用原始行前置条件。Schema 标记 `ca-p12` 和 `ca-passphrase` 为敏感字段，读取结果不得记录到日志。编辑接口只检查语法与布尔值形状，不展开 include、不求值条件、不验证证书有效性；保存与激活仍须走完整配置校验和 runtime 事务。此接口不增加 MITM 数据面的兼容能力。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

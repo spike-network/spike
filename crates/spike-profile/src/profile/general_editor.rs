@@ -1,11 +1,11 @@
-//! Physical-line General edits for native forms, without expanding other files.
+//! Physical-line key/value edits for native forms, without expanding other files.
 
 use super::{Entry, ParseOptions, check_general_value, lookup_general_key, parse_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Serialize)]
-pub struct GeneralProfileEntry {
+pub struct ProfileKeyValueEntry {
     pub key: String,
     pub value: String,
     pub line: usize,
@@ -15,7 +15,7 @@ pub struct GeneralProfileEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GeneralValueChange {
+pub struct ProfileValueChange {
     pub key: String,
     /// Empty also represents an absent field in the flat form.
     pub expected_value: String,
@@ -25,43 +25,108 @@ pub struct GeneralValueChange {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GeneralEntryValueChange {
+pub struct ProfileEntryValueChange {
     pub line: usize,
     pub expected_raw_line: String,
     pub value: String,
+}
+
+pub type GeneralProfileEntry = ProfileKeyValueEntry;
+pub type GeneralValueChange = ProfileValueChange;
+pub type GeneralEntryValueChange = ProfileEntryValueChange;
+
+#[derive(Clone, Copy)]
+enum EditableSection {
+    General,
+    Mitm,
+}
+
+impl EditableSection {
+    fn name(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Mitm => "MITM",
+        }
+    }
+
+    fn check_value(self, key: &str, value: &str) -> Result<(), String> {
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(format!("{} values must be single-line text", self.name()));
+        }
+        match self {
+            Self::General => {
+                let spec = lookup_general_key(key)
+                    .ok_or_else(|| format!("unknown General key `{key}`"))?;
+                if let Some(error) = check_general_value(spec, value) {
+                    return Err(error);
+                }
+            }
+            Self::Mitm => super::mitm_editor::check_mitm_editor_value(key, value)?,
+        }
+        Ok(())
+    }
+
+    fn check_key(self, key: &str) -> Result<(), String> {
+        let known = match self {
+            Self::General => lookup_general_key(key).is_some(),
+            Self::Mitm => super::mitm_editor::MITM_EDITOR_KEYS
+                .iter()
+                .any(|spec| spec.key.eq_ignore_ascii_case(key)),
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(format!("unknown {} key `{key}`", self.name()))
+        }
+    }
 }
 
 pub fn update_general_profile_entry_values(
     source: &str,
     changes: &[GeneralEntryValueChange],
 ) -> Result<String, String> {
-    let entries = general_profile_entries(source)?;
+    update_entry_values(source, changes, EditableSection::General)
+}
+
+pub fn update_mitm_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::Mitm)
+}
+
+fn update_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+    section: EditableSection,
+) -> Result<String, String> {
+    let name = section.name();
+    let entries = key_value_entries(source, section)?;
     let mut changed_lines = BTreeSet::new();
     let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
     let mut result_bytes = source.len();
     for change in changes {
         if !changed_lines.insert(change.line) {
-            return Err("General edit contains the same declaration more than once".into());
+            return Err(format!(
+                "{name} edit contains the same declaration more than once"
+            ));
         }
         let entry = entries
             .iter()
             .find(|entry| entry.line == change.line)
-            .ok_or("General declaration changed outside the editor; reopen the editor")?;
+            .ok_or_else(|| {
+                format!("{name} declaration changed outside the editor; reopen the editor")
+            })?;
         if entry.raw_line != change.expected_raw_line {
-            return Err("General declaration changed outside the editor; reopen the editor".into());
+            return Err(format!(
+                "{name} declaration changed outside the editor; reopen the editor"
+            ));
         }
-        let spec = lookup_general_key(&entry.key)
-            .ok_or("unknown General declarations must be edited as text")?;
-        if change.value.contains(['\r', '\n', '\0']) {
-            return Err("General values must be single-line text".into());
-        }
-        if let Some(error) = check_general_value(spec, &change.value) {
-            return Err(error);
-        }
+        section.check_value(&entry.key, &change.value)?;
         let updated = if change.value == entry.value {
             entry.raw_line.clone()
         } else {
-            replace_value(entry, &change.value)?
+            replace_value(entry, &change.value, section)?
         };
         reserve_size(&mut result_bytes, entry.raw_line.len(), updated.len())?;
         lines[entry.line - 1] = updated;
@@ -72,6 +137,17 @@ pub fn update_general_profile_entry_values(
 }
 
 pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>, String> {
+    key_value_entries(source, EditableSection::General)
+}
+
+pub fn mitm_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::Mitm)
+}
+
+fn key_value_entries(
+    source: &str,
+    target: EditableSection,
+) -> Result<Vec<ProfileKeyValueEntry>, String> {
     let profile = parse_str(
         source,
         &ParseOptions {
@@ -85,7 +161,7 @@ pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>,
     for section in profile
         .sections
         .iter()
-        .filter(|section| section.name == "General")
+        .filter(|section| section.name == target.name())
     {
         for entry in &section.entries {
             if let Entry::KeyValue {
@@ -102,7 +178,7 @@ pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>,
                     line: *line,
                     raw_line: lines
                         .get(line - 1)
-                        .ok_or("General source line is missing")?
+                        .ok_or("profile source line is missing")?
                         .to_string(),
                     requirement: requirement.clone(),
                 });
@@ -116,7 +192,23 @@ pub fn update_general_profile_values(
     source: &str,
     changes: &[GeneralValueChange],
 ) -> Result<String, String> {
-    let entries = general_profile_entries(source)?;
+    update_values(source, changes, EditableSection::General)
+}
+
+pub fn update_mitm_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::Mitm)
+}
+
+fn update_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+    section: EditableSection,
+) -> Result<String, String> {
+    let name = section.name();
+    let entries = key_value_entries(source, section)?;
     let mut keys = BTreeSet::new();
     let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
     let mut additions = Vec::new();
@@ -124,17 +216,11 @@ pub fn update_general_profile_values(
     for change in changes {
         let key = change.key.to_ascii_lowercase();
         if !keys.insert(key.clone()) {
-            return Err("General edit contains the same key more than once".into());
+            return Err(format!("{name} edit contains the same key more than once"));
         }
-        let spec =
-            lookup_general_key(&key).ok_or_else(|| format!("unknown General key `{key}`"))?;
+        section.check_key(&key)?;
         if let Some(value) = &change.value {
-            if value.contains(['\r', '\n', '\0']) {
-                return Err("General values must be single-line text".into());
-            }
-            if let Some(error) = check_general_value(spec, value) {
-                return Err(error);
-            }
+            section.check_value(&key, value)?;
         }
         let matches: Vec<_> = entries
             .iter()
@@ -142,12 +228,12 @@ pub fn update_general_profile_values(
             .collect();
         if matches.len() > 1 || matches.iter().any(|entry| entry.requirement.is_some()) {
             return Err(format!(
-                "General key `{key}` has conditional or repeated declarations; edit these declarations in the text editor"
+                "{name} key `{key}` has conditional or repeated declarations; edit these declarations in the text editor"
             ));
         }
         if matches.first().map_or("", |entry| entry.value.as_str()) != change.expected_value {
             return Err(format!(
-                "General key `{key}` changed outside the editor; reopen the editor"
+                "{name} key `{key}` changed outside the editor; reopen the editor"
             ));
         }
         if let Some(entry) = matches.first() {
@@ -170,7 +256,7 @@ pub fn update_general_profile_values(
             }
             let updated = match &change.value {
                 Some(value) if value == &entry.value => entry.raw_line.clone(),
-                Some(value) => replace_value(entry, value)?,
+                Some(value) => replace_value(entry, value, section)?,
                 None => retained_comment(&entry.raw_line),
             };
             if change.value.is_none() {
@@ -195,7 +281,7 @@ pub fn update_general_profile_values(
     for addition in additions {
         result = super::editor::insert_profile_declaration(
             &result,
-            "General",
+            name,
             &format!("{addition}{newline}"),
         )?;
     }
@@ -204,7 +290,7 @@ pub fn update_general_profile_values(
     }
     // Verify every requested logical value: comments or directives in a value
     // must not silently change how the new declaration is interpreted.
-    let updated_entries = general_profile_entries(&result)?;
+    let updated_entries = key_value_entries(&result, section)?;
     for change in changes {
         let matches: Vec<_> = updated_entries
             .iter()
@@ -217,9 +303,9 @@ pub fn update_general_profile_values(
                     && matches[0].requirement.is_none() => {}
             None if matches.is_empty() => {}
             _ => {
-                return Err(
-                    "General edit cannot be represented without changing its meaning".into(),
-                );
+                return Err(format!(
+                    "{name} edit cannot be represented without changing its meaning"
+                ));
             }
         }
     }
@@ -236,7 +322,11 @@ fn reserve_size(bytes: &mut usize, old: usize, new: usize) -> Result<(), String>
     Ok(())
 }
 
-fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, String> {
+fn replace_value(
+    entry: &ProfileKeyValueEntry,
+    value: &str,
+    section: EditableSection,
+) -> Result<String, String> {
     let content = entry.raw_line.trim_end_matches(['\r', '\n']);
     let code_part = super::strip_inline_comment(content).0.trim();
     let (declaration, _) = super::comment::split_requirement(code_part);
@@ -246,13 +336,13 @@ fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, Str
     } else if code_part.ends_with(&declaration) {
         code_part.len() - declaration.len()
     } else {
-        return Err("General declaration moved outside the editor".into());
+        return Err("profile declaration moved outside the editor".into());
     };
     let after_equals = code_part.as_ptr() as usize - content.as_ptr() as usize
         + code_offset
         + declaration
             .find('=')
-            .ok_or("General declaration is missing '='")?
+            .ok_or("profile declaration is missing '='")?
         + 1;
     let start = if entry.value.is_empty() {
         after_equals
@@ -264,7 +354,7 @@ fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, Str
         after_equals
             + entry.raw_line[after_equals..]
                 .find(&entry.value)
-                .ok_or("General value moved outside the editor")?
+                .ok_or("profile value moved outside the editor")?
     };
     let mut result = entry.raw_line.clone();
     let replacement = if entry.value.is_empty() && start < content.len() {
@@ -273,13 +363,13 @@ fn replace_value(entry: &GeneralProfileEntry, value: &str) -> Result<String, Str
         value.to_string()
     };
     result.replace_range(start..start + entry.value.len(), &replacement);
-    let entries = general_profile_entries(&format!("[General]\n{result}"))?;
+    let entries = key_value_entries(&format!("[{}]\n{result}", section.name()), section)?;
     if entries.len() != 1
         || entries[0].key != entry.key
         || entries[0].value != value
         || entries[0].requirement != entry.requirement
     {
-        return Err("General value cannot be changed without altering its annotations".into());
+        return Err("profile value cannot be changed without altering its annotations".into());
     }
     Ok(result)
 }

@@ -97,6 +97,14 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * mitm_schema {} returns {fields:[{key,kind,sensitive}]}; mitm_entries {source}
+ * returns physical declarations including conditions and raw lines. These contain
+ * CA secrets and must not be logged or displayed unmasked.
+ * update_mitm_values {source,changes:[{key,expected_value,value}]} and
+ * update_mitm_entry_values {source,changes:[{line,expected_raw_line,value}]}
+ * use the same source-preserving contract as General. Flat edits reject repeated
+ * or conditional keys. MITM form checks syntax and boolean shape only; callers
+ * must validate the expanded file before saving/activating CA and matching rules.
  * validate_general_values {values,source?} checks changed known values; empty removes overrides.
  * With source, rejects editing conditional or repeated declarations through a flat form.
  * new_document {} returns a minimal source using runtime defaults.

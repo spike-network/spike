@@ -17,6 +17,18 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    MitmSchema {},
+    MitmEntries {
+        source: String,
+    },
+    UpdateMitmValues {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+    },
+    UpdateMitmEntryValues {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileEntryValueChange>,
+    },
     ModuleSourceInfo {
         source: String,
     },
@@ -259,6 +271,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::MitmSchema {} => Ok(json!({ "fields": spike_core::profile::MITM_EDITOR_KEYS })),
+        Request::MitmEntries { source } => {
+            let entries = spike_core::profile::mitm_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "entries": entries }))
+        }
+        Request::UpdateMitmValues { source, changes } => {
+            let source = spike_core::profile::update_mitm_profile_values(&source, &changes)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
+        Request::UpdateMitmEntryValues { source, changes } => {
+            let source = spike_core::profile::update_mitm_profile_entry_values(&source, &changes)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
+        }
         Request::ModuleSourceInfo { source } => Ok(serde_json::to_value(
             spike_core::profile::inspect_module_source(&source)?,
         )?),
@@ -592,7 +620,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(
                 matches!(
                     section.as_str(),
-                    "General" | "Proxy" | "Proxy Group" | "Rule" | "Host" | "Script" | "Scripting"
+                    "General"
+                        | "Proxy"
+                        | "Proxy Group"
+                        | "Rule"
+                        | "Host"
+                        | "Script"
+                        | "Scripting"
+                        | "MITM"
                 ),
                 "unknown editable section"
             );
@@ -1334,6 +1369,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mitm_source_requests_preserve_annotations_and_mask_sensitive_schema_fields() {
+        let schema = request(r#"{"command":"mitm_schema"}"#).unwrap();
+        let fields = schema["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), spike_core::profile::MITM_EDITOR_KEYS.len());
+        for key in ["ca-p12", "ca-passphrase"] {
+            assert_eq!(
+                fields.iter().find(|field| field["key"] == key).unwrap()["sensitive"],
+                true
+            );
+        }
+        let source = "[MITM]\r\nh2 = false #!MACOS-ONLY\r\nhostname = *.example.test // keep\r\n";
+        let entries =
+            request(&json!({"command":"mitm_entries", "source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"][0]["requirement"], "#!MACOS-ONLY");
+        let input = json!({"command":"update_mitm_entry_values", "source":source,
+            "changes":[{"line":2,"expected_raw_line":"h2 = false #!MACOS-ONLY\r\n","value":"true"}]});
+        assert_eq!(
+            request(&input.to_string()).unwrap()["source"],
+            source.replace("false", "true")
+        );
+        let input = json!({"command":"update_mitm_values", "source":source,
+            "changes":[{"key":"hostname","expected_value":"*.example.test","value":"api.example.test"}]});
+        assert_eq!(
+            request(&input.to_string()).unwrap()["source"],
+            source.replace("*.example.test", "api.example.test")
+        );
+        let input = json!({"command":"update_mitm_values", "source":source,
+            "changes":[{"key":"h2","expected_value":"false","value":"true"}]});
+        assert!(request(&input.to_string()).is_err());
     }
 
     #[test]

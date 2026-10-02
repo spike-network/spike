@@ -11,6 +11,7 @@ mod group_editor;
 mod group_schema;
 mod host_editor;
 mod managed;
+mod mitm_editor;
 mod module;
 mod parse;
 mod policy_file_rename;
@@ -48,8 +49,10 @@ pub use general::{
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
 pub use general_editor::{
-    GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, general_profile_entries,
+    GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
+    ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
     update_general_profile_entry_values, update_general_profile_values,
+    update_mitm_profile_entry_values, update_mitm_profile_values,
 };
 pub use group_editor::{
     GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
@@ -66,6 +69,7 @@ pub use host_editor::{
     update_host_profile_entry,
 };
 pub use managed::ManagedConfig;
+pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
 #[doc(hidden)]
 pub use module::{
     ModuleInstanceArguments, ModuleResolvedSource, ModuleSourceArguments, ModuleSourceInfo,
