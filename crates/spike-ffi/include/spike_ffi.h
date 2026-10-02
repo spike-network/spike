@@ -109,6 +109,19 @@ char *spike_tun_prepare(const char *config_json);
  * when no CA is declared. Resolves local includes and Keystore references using
  * runtime precedence, without module overlays, downloads or condition evaluation.
  * Invalid references return an error. Private local editor use only; never log it.
+ * keystore_entries {source} returns {entries} including private definitions,
+ * inferred kinds, physical lines and conditions. parse_keystore_definition {body}
+ * returns {parameters:[[key,value]]}; serialize_keystore_definition {definition}
+ * returns {body}. keystore_form_values {definition} returns known parameter values;
+ * update_keystore_fields {definition,changes:{key:string|null}} returns a definition
+ * preserving unknown/duplicate parameters and runtime case precedence; null removes
+ * every spelling of that key. edit_keystore_entry {source,mutation} returns {source}:
+ * update {line,expected_raw_line,definition}; add {name,definition}; duplicate
+ * {line,expected_raw_line,name,definition}; delete {line,expected_raw_line}.
+ * Existing names remain fixed. Saving requires expanded-profile reference validation.
+ * import_keystore_file {path,kind:p12|openssh-private-key|auto,password?} reads a local
+ * regular file up to 1 MiB, validates its identity/key and returns a definition.
+ * All Keystore responses are private local-editor data and must never be logged.
  * rewrite_entries {source,section} returns physical declarations with raw lines,
  * conditions, section boundaries and per-entry engine grammar errors for URL Rewrite,
  * Header Rewrite, Body Rewrite, Map Local and Port Forwarding.

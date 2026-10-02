@@ -2,6 +2,61 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
 #[test]
+fn keystore_import_validates_material_and_bounds_local_files() {
+    let directory = std::env::temp_dir().join(format!(
+        "spike-keystore-import-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("Mock.key");
+    let (encoded, _) = test_ca_pkcs12("mock-secret");
+    std::fs::write(
+        &path,
+        base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .unwrap(),
+    )
+    .unwrap();
+    let imported =
+        import_keystore_file(path.to_str().unwrap(), "auto", Some("mock-secret".into())).unwrap();
+    let values = crate::profile::keystore_form_values(&imported).unwrap();
+    assert_eq!(values["base64"], encoded);
+    assert_eq!(values["type"], "p12");
+    assert!(import_keystore_file(path.to_str().unwrap(), "p12", Some("wrong".into())).is_err());
+    let key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    std::fs::write(
+        &path,
+        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    let imported = import_keystore_file(path.to_str().unwrap(), "auto", None).unwrap();
+    assert_eq!(
+        crate::profile::keystore_form_values(&imported).unwrap()["type"],
+        "openssh-private-key"
+    );
+    assert!(import_keystore_file(path.to_str().unwrap(), "auto", Some(String::new())).is_ok());
+    assert!(import_keystore_file(path.to_str().unwrap(), "p12", None).is_err());
+    std::fs::write(&path, "mock-private-invalid").unwrap();
+    let error = import_keystore_file(path.to_str().unwrap(), "auto", None)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(!error.contains("mock-private-invalid"));
+    assert!(!error.contains(path.to_str().unwrap()));
+    std::fs::write(&path, vec![0; 1024 * 1024 + 1]).unwrap();
+    assert!(import_keystore_file(path.to_str().unwrap(), "p12", None).is_err());
+    assert!(import_keystore_file(directory.to_str().unwrap(), "p12", None).is_err());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn builtin_reject_aliases_preserve_their_variant() {
     let profile = parse_str(
             "[Proxy]\nOff = reject\nSilent = reject-drop\nRetry = reject-no-drop\nPixel = reject-tinygif\n",

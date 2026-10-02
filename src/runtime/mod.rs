@@ -188,6 +188,7 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::ListenPlan;
+pub use policy::import_keystore_file;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
 pub use provider::remote_cache::{display_remote_resource, redact_remote_url};

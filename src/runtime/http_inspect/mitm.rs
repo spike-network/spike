@@ -1,9 +1,9 @@
 //! MITM hostname matching and leaf-certificate minting.
 
-use crate::profile::{Entry, MitmProfileSettings, Profile, parse_proxy_body};
+use crate::profile::{Entry, MitmProfileSettings, Profile};
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::HostListEntry;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use rcgen::{CertificateParams, DistinguishedName, DnType, Issuer, KeyPair, SanType};
@@ -456,52 +456,9 @@ pub fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
 }
 
 fn keystore_source(profile: &Profile, name: &str) -> Result<MitmCaMaterial> {
-    ensure!(
-        !name.is_empty(),
-        "[MITM] ca-keystore-name must not be empty"
-    );
-    for section in profile.sections_named("Keystore") {
-        for entry in &section.entries {
-            let Entry::Named {
-                name: item_name,
-                body,
-                ..
-            } = entry
-            else {
-                continue;
-            };
-            if !item_name.eq_ignore_ascii_case(name) {
-                continue;
-            }
-            let parsed = parse_proxy_body(&format!("direct,{body}"))
-                .map_err(anyhow::Error::msg)
-                .with_context(|| format!("keystore item `{item_name}`"))?;
-            let kind = parsed
-                .params
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("type"))
-                .map(|(_, value)| value.as_str());
-            if kind.is_some_and(|kind| !kind.eq_ignore_ascii_case("p12")) {
-                bail!("[MITM] ca-keystore-name `{item_name}` must reference a p12 item");
-            }
-            let value = |wanted: &str| {
-                parsed
-                    .params
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
-                    .map(|(_, value)| value.clone())
-            };
-            return Ok(MitmCaMaterial {
-                encoded: value("base64")
-                    .filter(|value| !value.trim().is_empty())
-                    .context("CA keystore item is missing base64")?,
-                password: value("password")
-                    .filter(|value| !value.is_empty())
-                    .context("CA keystore item is missing password")?,
-            });
-        }
-    }
-    bail!("[MITM] ca-keystore-name references unknown item `{name}`")
+    let (encoded, password) = crate::profile::resolve_mitm_keystore_material(profile, name)
+        .map_err(anyhow::Error::msg)?;
+    Ok(MitmCaMaterial { encoded, password })
 }
 
 fn issuer_from_material(

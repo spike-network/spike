@@ -1,0 +1,719 @@
+//! Local Keystore declarations. Key material must never be logged.
+
+use super::{Entry, ParseOptions, Profile, parse_proxy_body, parse_str};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeystoreKind {
+    P12,
+    OpensshPrivateKey,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeystoreDefinition {
+    pub parameters: Vec<(String, String)>,
+}
+
+pub struct ResolvedKeystoreDefinition {
+    pub kind: KeystoreKind,
+    pub base64: String,
+    pub password: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct KeystoreProfileEntry {
+    pub line: usize,
+    pub section_line: usize,
+    pub name: String,
+    pub body: String,
+    pub raw_line: String,
+    pub requirement: Option<String>,
+    pub definition: Option<KeystoreDefinition>,
+    pub kind: Option<KeystoreKind>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KeystoreProfileMutation {
+    Update {
+        line: usize,
+        expected_raw_line: String,
+        definition: KeystoreDefinition,
+    },
+    Add {
+        name: String,
+        definition: KeystoreDefinition,
+    },
+    Duplicate {
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        definition: KeystoreDefinition,
+    },
+    Delete {
+        line: usize,
+        expected_raw_line: String,
+    },
+}
+
+pub fn resolve_keystore_definition(body: &str) -> Result<ResolvedKeystoreDefinition, String> {
+    let parsed = parse_proxy_body(&format!("direct,{body}"))
+        .map_err(|_| "invalid Keystore parameter syntax")?;
+    if !parsed.positional.is_empty() {
+        return Err("Keystore contains a value without a parameter name".into());
+    }
+    let parameter = |key: &str| {
+        parsed
+            .params
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
+    };
+    let password = parameter("password");
+    let kind = match parameter("type").as_deref().map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("p12") => KeystoreKind::P12,
+        Some(value) if value.eq_ignore_ascii_case("openssh-private-key") => {
+            KeystoreKind::OpensshPrivateKey
+        }
+        Some(_) => return Err("Keystore has unsupported type".into()),
+        None if password.is_some() => KeystoreKind::P12,
+        None => KeystoreKind::OpensshPrivateKey,
+    };
+    let base64 = parameter("base64")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("Keystore is missing base64")?;
+    Ok(ResolvedKeystoreDefinition {
+        kind,
+        base64,
+        password,
+    })
+}
+
+pub fn parse_keystore_definition(body: &str) -> Result<KeystoreDefinition, String> {
+    resolve_keystore_definition(body)?;
+    let parsed = parse_proxy_body(&format!("direct,{body}"))
+        .map_err(|_| "invalid Keystore parameter syntax")?;
+    Ok(KeystoreDefinition {
+        parameters: parsed.ordered_params,
+    })
+}
+
+pub fn serialize_keystore_definition(definition: &KeystoreDefinition) -> Result<String, String> {
+    let proxy = super::ProxyDefinition {
+        protocol: "direct".into(),
+        server: None,
+        port: None,
+        positional: Vec::new(),
+        parameters: definition.parameters.clone(),
+    };
+    let serialized = super::serialize_proxy_definition(&proxy)
+        .map_err(|_| "Keystore parameters cannot be represented without changing their meaning")?;
+    let body = serialized
+        .strip_prefix("direct, ")
+        .ok_or("Keystore is missing parameters")?;
+    let parsed = parse_keystore_definition(body)?;
+    if parsed != *definition {
+        return Err("Keystore parameters changed during serialization".into());
+    }
+    Ok(body.into())
+}
+
+pub fn keystore_form_values(
+    definition: &KeystoreDefinition,
+) -> Result<BTreeMap<String, String>, String> {
+    let proxy = super::ProxyDefinition {
+        protocol: "direct".into(),
+        server: None,
+        port: None,
+        positional: Vec::new(),
+        parameters: definition.parameters.clone(),
+    };
+    let body = super::serialize_proxy_definition(&proxy).map_err(|_| "invalid Keystore fields")?;
+    let parsed = parse_proxy_body(&body).map_err(|_| "invalid Keystore fields")?;
+    Ok(["type", "base64", "password"]
+        .into_iter()
+        .filter_map(|key| {
+            parsed
+                .params
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| (key.to_string(), value.clone()))
+        })
+        .collect())
+}
+
+pub fn update_keystore_form_values(
+    definition: &KeystoreDefinition,
+    changes: &BTreeMap<String, Option<String>>,
+) -> Result<KeystoreDefinition, String> {
+    let mut result = definition.clone();
+    for (key, value) in changes {
+        if !matches!(key.as_str(), "type" | "base64" | "password") {
+            return Err("unknown Keystore field".into());
+        }
+        if let Some(value) = value {
+            let spelling = result
+                .parameters
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(name, _)| name.clone())
+                .min()
+                .unwrap_or_else(|| key.clone());
+            if let Some((_, current)) = result
+                .parameters
+                .iter_mut()
+                .rev()
+                .find(|(name, _)| *name == spelling)
+            {
+                *current = value.clone();
+            } else {
+                result.parameters.push((spelling, value.clone()));
+            }
+        } else {
+            result
+                .parameters
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(key));
+        }
+    }
+    serialize_keystore_definition(&result)?;
+    Ok(result)
+}
+
+pub fn keystore_profile_entries(source: &str) -> Result<Vec<KeystoreProfileEntry>, String> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "unable to parse Keystore source")?;
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut entries = Vec::new();
+    for section in profile.sections_named("Keystore") {
+        for entry in &section.entries {
+            if let Entry::Named {
+                name,
+                body,
+                line,
+                requirement,
+                ..
+            } = entry
+            {
+                let definition = parse_keystore_definition(body);
+                let kind = resolve_keystore_definition(body).ok().map(|item| item.kind);
+                entries.push(KeystoreProfileEntry {
+                    line: *line,
+                    section_line: section.line,
+                    name: name.clone(),
+                    body: body.clone(),
+                    raw_line: lines
+                        .get(line - 1)
+                        .ok_or("Keystore source line is missing")?
+                        .to_string(),
+                    requirement: requirement.clone(),
+                    kind,
+                    error: definition.as_ref().err().cloned(),
+                    definition: definition.ok(),
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn declaration(name: &str, definition: &KeystoreDefinition) -> Result<String, String> {
+    let body = serialize_keystore_definition(definition)?;
+    let result = format!("{name} = {body}");
+    let entries = keystore_profile_entries(&format!("[Keystore]\n{result}\n"))?;
+    if name.trim().is_empty()
+        || name.contains(['\r', '\n', '\0'])
+        || entries.len() != 1
+        || entries[0].name != name
+        || entries[0].definition.as_ref() != Some(definition)
+        || entries[0].requirement.is_some()
+    {
+        return Err(
+            "Keystore fields cannot introduce comments, conditions or other declarations".into(),
+        );
+    }
+    Ok(result)
+}
+
+pub fn edit_keystore_profile_entry(
+    source: &str,
+    mutation: &KeystoreProfileMutation,
+) -> Result<String, String> {
+    super::validate_profile_source_edit(source, source)?;
+    let entries = keystore_profile_entries(source)?;
+    let selected = |line, raw: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.line == line && entry.raw_line == raw)
+            .ok_or_else(|| "Keystore changed outside the editor; reopen the editor".to_string())
+    };
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let offset = |line| {
+        source
+            .split_inclusive('\n')
+            .take(line - 1)
+            .map(str::len)
+            .sum::<usize>()
+    };
+    let mut result = source.to_string();
+    match mutation {
+        KeystoreProfileMutation::Update {
+            line,
+            expected_raw_line,
+            definition,
+        } => {
+            let entry = selected(*line, expected_raw_line)?;
+            if entry.definition.as_ref() == Some(definition) {
+                return Ok(result);
+            }
+            declaration(&entry.name, definition)?;
+            let body = serialize_keystore_definition(definition)?;
+            let mut replacement = None;
+            for (start, _) in expected_raw_line.match_indices(&entry.body) {
+                let mut candidate = source.to_string();
+                let start = offset(*line) + start;
+                candidate.replace_range(start..start + entry.body.len(), &body);
+                if let Ok(updated) = keystore_profile_entries(&candidate)
+                    && updated.len() == entries.len()
+                    && updated.iter().zip(&entries).all(|(new, old)| {
+                        if old.line == *line {
+                            new.name == old.name
+                                && new.line == old.line
+                                && new.section_line == old.section_line
+                                && new.requirement == old.requirement
+                                && new.definition.as_ref() == Some(definition)
+                        } else {
+                            new == old
+                        }
+                    })
+                {
+                    replacement = Some(candidate);
+                    break;
+                }
+            }
+            result = replacement
+                .ok_or("Keystore edit would change annotations or other declarations")?;
+        }
+        KeystoreProfileMutation::Add { name, definition }
+        | KeystoreProfileMutation::Duplicate {
+            name, definition, ..
+        } => {
+            if entries
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name))
+            {
+                return Err("Keystore name already exists".into());
+            }
+            let body = declaration(name, definition)?;
+            if let KeystoreProfileMutation::Duplicate {
+                line,
+                expected_raw_line,
+                ..
+            } = mutation
+            {
+                let entry = selected(*line, expected_raw_line)?;
+                // Copy annotations as parsed directives, preserving the exact suffix bytes.
+                let code =
+                    super::strip_inline_comment(entry.raw_line.trim_end_matches(['\r', '\n']))
+                        .0
+                        .trim();
+                let (code, _) = super::comment::split_requirement(code);
+                let declaration_start = entry
+                    .raw_line
+                    .find(&code)
+                    .ok_or("Keystore declaration is missing")?;
+                let equals = code
+                    .find('=')
+                    .ok_or("Keystore declaration is missing '='")?;
+                let name_start = declaration_start
+                    + code[..equals]
+                        .find(&entry.name)
+                        .ok_or("Keystore name is missing")?;
+                let body_start = declaration_start
+                    + equals
+                    + 1
+                    + code[equals + 1..]
+                        .find(&entry.body)
+                        .ok_or("Keystore body is missing")?;
+                let mut raw = entry.raw_line.trim_end_matches(['\r', '\n']).to_string();
+                raw.replace_range(
+                    body_start..body_start + entry.body.len(),
+                    &serialize_keystore_definition(definition)?,
+                );
+                raw.replace_range(name_start..name_start + entry.name.len(), name);
+                result.insert_str(offset(*line), &format!("{raw}{newline}"));
+            } else {
+                result = super::editor::insert_profile_declaration(
+                    source,
+                    "Keystore",
+                    &format!("{body}{newline}"),
+                )?;
+            }
+        }
+        KeystoreProfileMutation::Delete {
+            line,
+            expected_raw_line,
+        } => {
+            let entry = selected(*line, expected_raw_line)?;
+            let start = offset(*line);
+            result.replace_range(start..start + entry.raw_line.len(), "");
+        }
+    }
+    if result.len() > super::parse::MAX_PROFILE_DOCUMENT_BYTES {
+        return Err("edited profile exceeds the document size limit".into());
+    }
+    keystore_profile_entries(&result)?;
+    Ok(result)
+}
+
+/// Check references without importing private keys, reading files, or evaluating conditions.
+pub fn keystore_reference_errors(profile: &Profile) -> Vec<String> {
+    let mut items = BTreeMap::<String, (String, KeystoreKind)>::new();
+    let mut errors = Vec::new();
+    for section in profile.sections_named("Keystore") {
+        for entry in &section.entries {
+            if let Entry::Named { name, body, .. } = entry {
+                match resolve_keystore_definition(body) {
+                    Ok(item) => {
+                        let key = name.to_ascii_lowercase();
+                        if let Some((previous, _)) = items.get(&key)
+                            && previous != name
+                        {
+                            errors.push(format!(
+                                "Keystore item name collision: `{name}` conflicts with `{previous}`"
+                            ));
+                        }
+                        items.insert(key, (name.clone(), item.kind));
+                    }
+                    Err(_) => errors.push(format!("invalid Keystore declaration `{name}`")),
+                }
+            }
+        }
+    }
+    let mut reference = |name: &str, kind: KeystoreKind, owner: &str| {
+        if items
+            .get(&name.trim().to_ascii_lowercase())
+            .map(|(_, actual)| *actual)
+            != Some(kind)
+        {
+            errors.push(format!(
+                "{owner} references an undefined or incompatible Keystore item"
+            ));
+        }
+    };
+    for section in profile.sections_named("Proxy") {
+        for entry in &section.entries {
+            if let Entry::Named { name, body, .. } = entry
+                && let Ok(proxy) = parse_proxy_body(body)
+            {
+                let parameter = |key: &str| {
+                    proxy
+                        .params
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                        .map(|(_, value)| value)
+                };
+                if let Some(item) = parameter("client-cert") {
+                    reference(
+                        item,
+                        KeystoreKind::P12,
+                        &format!("proxy `{name}` client-cert"),
+                    );
+                }
+                if proxy.type_name.eq_ignore_ascii_case("ssh")
+                    && let Some(item) = parameter("private-key")
+                {
+                    reference(
+                        item,
+                        KeystoreKind::OpensshPrivateKey,
+                        &format!("proxy `{name}` private-key"),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(item) = super::MitmProfileSettings::from_profile(profile)
+        .and_then(|settings| settings.ca_keystore_name)
+        && resolve_mitm_keystore_material(profile, item.trim()).is_err()
+    {
+        errors.push(
+            "MITM ca-keystore-name references an undefined or incompatible Keystore item".into(),
+        );
+    }
+    errors
+}
+
+/// MITM uses the first matching item and requires a nonempty archive password.
+pub fn resolve_mitm_keystore_material(
+    profile: &Profile,
+    name: &str,
+) -> Result<(String, String), String> {
+    if name.is_empty() {
+        return Err("[MITM] ca-keystore-name must not be empty".into());
+    }
+    for section in profile.sections_named("Keystore") {
+        for entry in &section.entries {
+            if let Entry::Named {
+                name: item_name,
+                body,
+                ..
+            } = entry
+                && item_name.eq_ignore_ascii_case(name)
+            {
+                let parsed = parse_proxy_body(&format!("direct,{body}"))
+                    .map_err(|_| "invalid CA Keystore parameter syntax")?;
+                let value = |wanted: &str| {
+                    parsed
+                        .params
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+                        .map(|(_, value)| value.clone())
+                };
+                if value("type").is_some_and(|kind| !kind.eq_ignore_ascii_case("p12")) {
+                    return Err("[MITM] ca-keystore-name must reference a p12 item".into());
+                }
+                let encoded = value("base64")
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or("CA keystore item is missing base64")?;
+                let password = value("password")
+                    .filter(|value| !value.is_empty())
+                    .ok_or("CA keystore item is missing password")?;
+                return Ok((encoded, password));
+            }
+        }
+    }
+    Err("[MITM] ca-keystore-name references unknown item".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_runtime_inference_and_preserves_ordered_parameters() {
+        for (body, expected) in [
+            ("base64=bW9jaw==", KeystoreKind::OpensshPrivateKey),
+            ("base64=bW9jaw==, password=", KeystoreKind::P12),
+            (
+                "type=P12, base64=first, base64=bW9jaw==, password=mock-secret, future=keep",
+                KeystoreKind::P12,
+            ),
+            (
+                "TYPE=openssh-private-key, BASE64=bW9jaw==, PASSWORD=mock-secret",
+                KeystoreKind::OpensshPrivateKey,
+            ),
+        ] {
+            let definition = parse_keystore_definition(body).unwrap();
+            let serialized = serialize_keystore_definition(&definition).unwrap();
+            assert!(parse_keystore_definition(&serialized).unwrap() == definition);
+            assert!(resolve_keystore_definition(&serialized).unwrap().kind == expected);
+        }
+        let material = resolve_keystore_definition("base64=first, base64=last").unwrap();
+        assert_eq!(material.base64, "last");
+        for body in [
+            "",
+            "password=mock-secret",
+            "type=unsupported,base64=mock-secret",
+            "mock-secret",
+        ] {
+            let error = parse_keystore_definition(body).err().unwrap();
+            assert!(!error.contains("mock-secret"));
+        }
+    }
+
+    #[test]
+    fn form_edits_match_runtime_case_precedence_and_retain_unknown_parameters() {
+        let definition = parse_keystore_definition(
+            "BASE64=winner,base64=other,password=first,password=last,future=keep",
+        )
+        .unwrap();
+        assert_eq!(
+            keystore_form_values(&definition).unwrap()["base64"],
+            "winner"
+        );
+        let updated = update_keystore_form_values(
+            &definition,
+            &BTreeMap::from([("base64".into(), Some("new".into()))]),
+        )
+        .unwrap();
+        assert_eq!(keystore_form_values(&updated).unwrap()["base64"], "new");
+        assert!(
+            updated
+                .parameters
+                .contains(&("base64".into(), "other".into()))
+        );
+        assert!(
+            updated
+                .parameters
+                .contains(&("future".into(), "keep".into()))
+        );
+        let removed =
+            update_keystore_form_values(&updated, &BTreeMap::from([("password".into(), None)]))
+                .unwrap();
+        assert!(
+            !keystore_form_values(&removed)
+                .unwrap()
+                .contains_key("password")
+        );
+        assert!(
+            resolve_keystore_definition(&serialize_keystore_definition(&removed).unwrap())
+                .unwrap()
+                .kind
+                == KeystoreKind::OpensshPrivateKey
+        );
+    }
+
+    #[test]
+    fn mutations_preserve_annotations_and_reject_stale_or_injected_fields() {
+        let source = "# keep\r\n[Keystore]\r\n  Mock = base64=bW9jaw==,password=old #!MACOS-ONLY # note\r\n#!include Extra.dconf\r\n[Rule]\r\nFINAL,DIRECT";
+        let entry = keystore_profile_entries(source).unwrap().remove(0);
+        let definition = parse_keystore_definition("base64=bW9jaw==,password=new").unwrap();
+        let updated = edit_keystore_profile_entry(
+            source,
+            &KeystoreProfileMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                definition: definition.clone(),
+            },
+        )
+        .unwrap();
+        assert!(updated.contains("  Mock = "));
+        assert!(updated.contains("password=new #!MACOS-ONLY # note\r\n"));
+        assert!(
+            keystore_profile_entries(&updated).unwrap()[0]
+                .definition
+                .as_ref()
+                == Some(&definition)
+        );
+        assert!(updated.ends_with("FINAL,DIRECT"));
+        let duplicate = edit_keystore_profile_entry(
+            source,
+            &KeystoreProfileMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                name: "Copy".into(),
+                definition: definition.clone(),
+            },
+        )
+        .unwrap();
+        assert!(duplicate.contains("  Copy = "));
+        assert_eq!(duplicate.matches("#!MACOS-ONLY # note\r\n").count(), 2);
+        assert!(
+            keystore_profile_entries(&duplicate).unwrap()[0]
+                .definition
+                .as_ref()
+                == Some(&definition)
+        );
+        let deleted = edit_keystore_profile_entry(
+            source,
+            &KeystoreProfileMutation::Delete {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(deleted, source.replace(&entry.raw_line, ""));
+        assert!(
+            edit_keystore_profile_entry(
+                source,
+                &KeystoreProfileMutation::Delete {
+                    line: entry.line,
+                    expected_raw_line: "stale".into()
+                }
+            )
+            .is_err()
+        );
+        for name in [
+            "mock",
+            "",
+            "Other # comment",
+            "Other\n[Rule]",
+            "Other #!MACOS-ONLY",
+        ] {
+            assert!(
+                edit_keystore_profile_entry(
+                    source,
+                    &KeystoreProfileMutation::Add {
+                        name: name.into(),
+                        definition: definition.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
+        let mut injected = definition.clone();
+        injected
+            .parameters
+            .push(("password".into(), "mock\n[Rule]".into()));
+        assert!(serialize_keystore_definition(&injected).is_err());
+        let managed = format!("#!MANAGED-CONFIG https://example.test/profile\n{source}");
+        assert!(
+            edit_keystore_profile_entry(
+                &managed,
+                &KeystoreProfileMutation::Add {
+                    name: "New".into(),
+                    definition
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn referenced_material_must_exist_and_match_its_role() {
+        let source = "[Keystore]\nMockCA = type=p12,base64=bW9jaw==,password=mock-secret\nMockKey = type=openssh-private-key,base64=bW9jaw==\n[MITM]\nca-keystore-name = mockca\n[Proxy]\nTLS = https,example.test,443,client-cert=MOCKCA\nSSH = ssh,example.test,22,username=mock-user,private-key=mockkey\n";
+        let errors = |source: &str| {
+            keystore_reference_errors(&parse_str(source, &ParseOptions::default()).unwrap())
+        };
+        assert!(errors(source).is_empty());
+        assert_eq!(
+            errors(&source.replace("client-cert=MOCKCA", "client-cert=MockKey")).len(),
+            1
+        );
+        assert_eq!(
+            errors(&source.replace("password=mock-secret", "password=")).len(),
+            1
+        );
+        let duplicate =
+            format!("{source}[Keystore]\nMockCA = type=openssh-private-key,base64=other\n");
+        assert_eq!(errors(&duplicate).len(), 1);
+        assert_eq!(
+            resolve_mitm_keystore_material(
+                &parse_str(&duplicate, &ParseOptions::default()).unwrap(),
+                "mockca"
+            )
+            .unwrap()
+            .0,
+            "bW9jaw=="
+        );
+        assert_eq!(
+            errors(&source.replace(
+                "MockCA = type=p12,base64=bW9jaw==,password=mock-secret\n",
+                ""
+            ))
+            .len(),
+            2
+        );
+        assert_eq!(
+            errors(&source.replace(
+                "MockCA =",
+                "MockCA = type=p12,base64=bW9jaw==,password=mock-secret\nmockca ="
+            ))
+            .len(),
+            1
+        );
+    }
+}

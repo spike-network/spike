@@ -10,6 +10,7 @@ mod general_editor;
 mod group_editor;
 mod group_schema;
 mod host_editor;
+mod keystore_editor;
 mod managed;
 mod mitm;
 mod mitm_editor;
@@ -69,6 +70,13 @@ pub use host_editor::{
     HostDefinition, HostProfileEntry, add_host_profile_entry, delete_host_profile_entry,
     host_profile_entries, move_host_profile_entry, serialize_host_definition,
     update_host_profile_entry,
+};
+pub use keystore_editor::{
+    KeystoreDefinition, KeystoreKind, KeystoreProfileEntry, KeystoreProfileMutation,
+    ResolvedKeystoreDefinition, edit_keystore_profile_entry, keystore_form_values,
+    keystore_profile_entries, keystore_reference_errors, parse_keystore_definition,
+    resolve_keystore_definition, resolve_mitm_keystore_material, serialize_keystore_definition,
+    update_keystore_form_values,
 };
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;

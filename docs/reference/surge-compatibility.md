@@ -164,6 +164,10 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 `rewrite_form_schema`、`new_rewrite_form`、`parse_rewrite_form` 和 `serialize_rewrite_form` 为这五类规则提供结构化字段、模式选项及语法往返校验。Body Rewrite 替换对和 Map Local 重复参数保留顺序，修改映射字段只更新该参数最后一次声明。jq 模式仅在编译启用对应 feature 时提供。这些接口不执行规则、不读取映射文件、不下载资源，也不替代保存时的完整配置校验。表单及序列化声明可能包含敏感请求头或响应数据，禁止记录日志。
 
+Keystore 本地编辑接口复用运行时的条目解析、参数名大小写优先级和省略类型推断，保留重复参数、未知参数、条件、注释及行尾。条目可新增、更新、复制和删除；已有名称固定，不自动改写引用。`file_errors` 额外检查展开配置中的 TLS `client-cert`、SSH `private-key` 和 MITM `ca-keystore-name` 引用及类型，仍不求值条件或导入私钥。客户端保存需完整展开校验并在失败时回滚。显式文件导入限制为 1 MiB 的本地普通文件，由 Core 读取、识别和校验证书链/私钥及密码，再返回 Base64 定义；不下载材料、不安装信任、不改变运行时数据面能力。所有返回值及声明属于敏感本地编辑数据，禁止日志或公开到控制 API。
+
+现有运行时对同名 Keystore 条目的取值有所区别：TLS/SSH 使用最后条目（不同大小写的名称冲突会失败）；MITM 使用第一个大小写不敏感匹配项，并要求非空归档密码。编辑器引用检查分别复用这些规则，不改变这一运行时行为。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

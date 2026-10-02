@@ -367,33 +367,15 @@ impl KeystoreStore {
                 let Entry::Named { name, body, .. } = entry else {
                     continue;
                 };
-                let synthetic = if body.trim().is_empty() {
-                    "direct".to_string()
-                } else {
-                    format!("direct,{body}")
-                };
-                let parsed = parse_proxy_body(&synthetic)
+                let parsed = crate::profile::resolve_keystore_definition(body)
                     .map_err(|error| anyhow::anyhow!(error))
                     .with_context(|| format!("keystore item `{name}`"))?;
-                if !parsed.positional.is_empty() {
-                    bail!("keystore item `{name}` contains a value without a parameter name");
-                }
-
-                let explicit_kind = param_str(&parsed, "type");
-                let kind = match explicit_kind.as_deref().map(str::trim) {
-                    Some(value) if value.eq_ignore_ascii_case("p12") => KeystoreItemKind::Pkcs12,
-                    Some(value) if value.eq_ignore_ascii_case("openssh-private-key") => {
+                let kind = match parsed.kind {
+                    crate::profile::KeystoreKind::P12 => KeystoreItemKind::Pkcs12,
+                    crate::profile::KeystoreKind::OpensshPrivateKey => {
                         KeystoreItemKind::OpensshPrivateKey
                     }
-                    Some(value) => {
-                        bail!("keystore item `{name}` has unsupported type `{value}`")
-                    }
-                    None if param_str(&parsed, "password").is_some() => KeystoreItemKind::Pkcs12,
-                    None => KeystoreItemKind::OpensshPrivateKey,
                 };
-                let encoded = param_str(&parsed, "base64")
-                    .filter(|value| !value.trim().is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("keystore item `{name}` is missing base64"))?;
                 let folded = name.to_ascii_lowercase();
                 if let Some(existing) = items.get(&folded)
                     && existing.name != *name
@@ -408,8 +390,8 @@ impl KeystoreStore {
                     Arc::new(KeystoreItem {
                         name: name.clone(),
                         kind,
-                        base64: encoded,
-                        password: param_str(&parsed, "password"),
+                        base64: parsed.base64,
+                        password: parsed.password,
                         client_identity: OnceLock::new(),
                         ssh_private_key: OnceLock::new(),
                     }),
@@ -460,6 +442,77 @@ impl KeystoreStore {
             .clone()
             .map_err(|reason| anyhow::anyhow!("private-key `{}`: {reason}", item.name))
     }
+}
+
+/// Local editor import. Validate material before exposing an editable definition.
+pub fn import_keystore_file(
+    path: &str,
+    kind: &str,
+    password: Option<String>,
+) -> Result<crate::profile::KeystoreDefinition> {
+    use std::io::Read;
+    const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
+    let item_kind = match kind {
+        "p12" | "auto" => KeystoreItemKind::Pkcs12,
+        "openssh-private-key" => KeystoreItemKind::OpensshPrivateKey,
+        _ => bail!("unsupported Keystore import type"),
+    };
+    if !std::fs::metadata(path)
+        .map_err(|_| anyhow::anyhow!("unable to inspect Keystore import file"))?
+        .is_file()
+    {
+        bail!("Keystore import requires a regular file");
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| anyhow::anyhow!("unable to open Keystore import file"))?;
+    if !file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("unable to inspect Keystore import file"))?
+        .is_file()
+    {
+        bail!("Keystore import requires a regular file");
+    }
+    let mut data = Vec::new();
+    file.take(MAX_IMPORT_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| anyhow::anyhow!("unable to read Keystore import file"))?;
+    if data.is_empty() || data.len() as u64 > MAX_IMPORT_BYTES {
+        bail!("Keystore import file must be between 1 byte and 1 MiB");
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let mut item = KeystoreItem {
+        name: "import".into(),
+        kind: item_kind,
+        base64: encoded.clone(),
+        password: password.clone(),
+        client_identity: OnceLock::new(),
+        ssh_private_key: OnceLock::new(),
+    };
+    if kind == "auto" && decode_pkcs12_identity(&item).is_err() {
+        item.kind = KeystoreItemKind::OpensshPrivateKey;
+    }
+    match item.kind {
+        KeystoreItemKind::Pkcs12 => {
+            decode_pkcs12_identity(&item)
+                .map_err(|_| anyhow::anyhow!("invalid PKCS#12 identity or passphrase"))?;
+        }
+        KeystoreItemKind::OpensshPrivateKey => {
+            decode_ssh_private_key(&item)
+                .map_err(|_| anyhow::anyhow!("invalid or unsupported OpenSSH private key"))?;
+        }
+    }
+    let resolved_kind = match item.kind {
+        KeystoreItemKind::Pkcs12 => "p12",
+        KeystoreItemKind::OpensshPrivateKey => "openssh-private-key",
+    };
+    let mut parameters = vec![
+        ("type".into(), resolved_kind.into()),
+        ("base64".into(), encoded),
+    ];
+    if let Some(password) = password {
+        parameters.push(("password".into(), password));
+    }
+    Ok(crate::profile::KeystoreDefinition { parameters })
 }
 
 fn decode_ssh_private_key(

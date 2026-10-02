@@ -17,6 +17,31 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ImportKeystoreFile {
+        path: String,
+        kind: String,
+        password: Option<String>,
+    },
+    KeystoreFormValues {
+        definition: spike_core::profile::KeystoreDefinition,
+    },
+    UpdateKeystoreFields {
+        definition: spike_core::profile::KeystoreDefinition,
+        changes: std::collections::BTreeMap<String, Option<String>>,
+    },
+    KeystoreEntries {
+        source: String,
+    },
+    ParseKeystoreDefinition {
+        body: String,
+    },
+    SerializeKeystoreDefinition {
+        definition: spike_core::profile::KeystoreDefinition,
+    },
+    EditKeystoreEntry {
+        source: String,
+        mutation: spike_core::profile::KeystoreProfileMutation,
+    },
     RewriteFormSchema {
         section: String,
     },
@@ -329,15 +354,95 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     let request = serde_json::from_str::<Request>(source)?;
-    ensure!(
-        source.len() <= 1024 * 1024
-            || matches!(
-                &request,
-                Request::PlanScriptSourceEdit { .. } | Request::ValidateScriptSourceSyntax { .. }
-            ),
-        "profile editor request is too large"
-    );
+    // Full-document requests include the source, preconditions and replacement
+    // data. Their parsers still enforce the 8 MiB document limit independently.
+    let limit = match &request {
+        Request::PlanScriptSourceEdit { .. }
+        | Request::ValidateScriptSourceSyntax { .. }
+        | Request::KeystoreEntries { .. }
+        | Request::EditKeystoreEntry { .. }
+        | Request::RewriteSourceConfiguration { .. }
+        | Request::RewriteEntries { .. }
+        | Request::EditRewriteEntry { .. }
+        | Request::MitmSourceConfiguration { .. }
+        | Request::MitmEntries { .. }
+        | Request::UpdateMitmValues { .. }
+        | Request::UpdateMitmEntryValues { .. }
+        | Request::ModuleSourceInfo { .. }
+        | Request::ScriptEntries { .. }
+        | Request::UpdateScriptEntry { .. }
+        | Request::AddScriptEntry { .. }
+        | Request::DeleteScriptEntry { .. }
+        | Request::MoveScriptEntry { .. }
+        | Request::HostEntries { .. }
+        | Request::UpdateHostEntry { .. }
+        | Request::AddHostEntry { .. }
+        | Request::DeleteHostEntry { .. }
+        | Request::MoveHostEntry { .. }
+        | Request::RuleEntries { .. }
+        | Request::UpdateRuleEntry { .. }
+        | Request::AddRuleEntry { .. }
+        | Request::DeleteRuleEntry { .. }
+        | Request::MoveRuleEntry { .. }
+        | Request::GeneralEntries { .. }
+        | Request::UpdateGeneralValues { .. }
+        | Request::UpdateGeneralEntryValues { .. }
+        | Request::ValidateGeneralValues { .. }
+        | Request::LocalDocumentCopy { .. }
+        | Request::ValidateDocumentEdit { .. }
+        | Request::DocumentInfo { .. }
+        | Request::ValidateSectionEdit { .. }
+        | Request::PreviewPolicyRename { .. }
+        | Request::RenamePolicy { .. }
+        | Request::AddGroupEntry { .. }
+        | Request::DuplicateGroupEntry { .. }
+        | Request::DeleteGroupEntry { .. }
+        | Request::GroupEntries { .. }
+        | Request::UpdateGroupEntry { .. }
+        | Request::ProxyEntries { .. }
+        | Request::UpdateProxyEntry { .. }
+        | Request::AddProxyEntry { .. }
+        | Request::DuplicateProxyEntry { .. }
+        | Request::DeleteProxyEntry { .. } => 64 * 1024 * 1024,
+        Request::KeystoreFormValues { .. }
+        | Request::UpdateKeystoreFields { .. }
+        | Request::ParseKeystoreDefinition { .. }
+        | Request::SerializeKeystoreDefinition { .. } => 4 * 1024 * 1024,
+        _ => 1024 * 1024,
+    };
+    ensure!(source.len() <= limit, "profile editor request is too large");
     match request {
+        Request::ImportKeystoreFile {
+            path,
+            kind,
+            password,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::import_keystore_file(&path, &kind, password)?,
+        )?),
+        Request::KeystoreFormValues { definition } => Ok(serde_json::to_value(
+            spike_core::profile::keystore_form_values(&definition)
+                .map_err(|error| anyhow!(error))?,
+        )?),
+        Request::UpdateKeystoreFields {
+            definition,
+            changes,
+        } => Ok(serde_json::to_value(
+            spike_core::profile::update_keystore_form_values(&definition, &changes)
+                .map_err(|error| anyhow!(error))?,
+        )?),
+        Request::KeystoreEntries { source } => Ok(
+            json!({"entries": spike_core::profile::keystore_profile_entries(&source).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::ParseKeystoreDefinition { body } => Ok(serde_json::to_value(
+            spike_core::profile::parse_keystore_definition(&body)
+                .map_err(|error| anyhow!(error))?,
+        )?),
+        Request::SerializeKeystoreDefinition { definition } => Ok(
+            json!({"body": spike_core::profile::serialize_keystore_definition(&definition).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::EditKeystoreEntry { source, mutation } => Ok(
+            json!({"source": spike_core::profile::edit_keystore_profile_entry(&source, &mutation).map_err(|error| anyhow!(error))?}),
+        ),
         Request::RewriteFormSchema { section } => {
             Ok(json!({"fields": spike_core::runtime::rewrite_form_schema(&section)?}))
         }
@@ -822,6 +927,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
                         | "Body Rewrite"
@@ -914,6 +1020,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
                         | "Body Rewrite"
@@ -928,6 +1035,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 // Keep runtime precedence and physical ordering boundaries
                 // visible in the read-only, expanded source view.
                 if (section == "MITM"
+                    || section == "Keystore"
                     || spike_core::profile::REWRITE_EDITOR_SECTIONS.contains(&section.as_str()))
                     && index > 0
                 {
@@ -967,6 +1075,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .filter(|diagnostic| diagnostic.severity == spike_core::profile::Severity::Error)
                 .map(|diagnostic| diagnostic.message.clone())
                 .collect();
+            errors.extend(spike_core::profile::keystore_reference_errors(&profile));
             let scripts = spike_core::runtime::dns_script_names(&profile);
             let mut script_kinds = std::collections::BTreeMap::new();
             let mut unconditional_names = std::collections::BTreeSet::new();
@@ -1669,6 +1778,93 @@ mod tests {
         .unwrap();
         assert_eq!(configuration["settings"]["h2"], false);
         assert_eq!(configuration["hostnames"], json!(["*.example.test"]));
+    }
+
+    #[test]
+    fn large_keystore_material_survives_the_complete_editor_request_cycle() {
+        let encoded = "A".repeat(1400000);
+        let source = format!(
+            "[Keystore]\nMock = type=p12,base64={encoded},password=mock-secret\n[MITM]\nca-keystore-name=Mock\n"
+        );
+        let info =
+            request(&json!({"command":"document_info","source":source}).to_string()).unwrap();
+        assert_eq!(info["syntax_valid"], true);
+        let entries =
+            request(&json!({"command":"keystore_entries","source":source}).to_string()).unwrap();
+        let definition = entries["entries"][0]["definition"].clone();
+        let values =
+            request(&json!({"command":"keystore_form_values","definition":definition}).to_string())
+                .unwrap();
+        assert_eq!(values["base64"].as_str().unwrap().len(), encoded.len());
+        let updated = request(&json!({"command":"update_keystore_fields","definition":definition,"changes":{"password":"mock-new"}}).to_string()).unwrap();
+        let result = request(&json!({"command":"edit_keystore_entry","source":source,"mutation":{"operation":"update","line":2,"expected_raw_line":entries["entries"][0]["raw_line"],"definition":updated}}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","section":"Keystore","original":source,"source":result["source"]}).to_string()).is_ok());
+        let oversized = "#".repeat(8 * 1024 * 1024 + 1);
+        assert!(
+            request(&json!({"command":"document_info","source":oversized}).to_string()).is_err()
+        );
+    }
+
+    #[test]
+    fn keystore_requests_preserve_private_declarations_and_validate_references() {
+        let source = "[Keystore]\nMock = base64=bW9jaw==,password=mock-secret #!MACOS-ONLY # keep\n[MITM]\nca-keystore-name = mock\n";
+        let entries =
+            request(&json!({"command":"keystore_entries","source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"][0]["kind"], "p12");
+        let definition = request(r#"{"command":"parse_keystore_definition","body":"type=p12,base64=bW9jaw==,password=mock-new"}"#).unwrap();
+        let result = request(&json!({"command":"edit_keystore_entry","source":source,"mutation":{"operation":"update","line":2,"expected_raw_line":entries["entries"][0]["raw_line"],"definition":definition}}).to_string()).unwrap();
+        assert!(
+            result["source"]
+                .as_str()
+                .unwrap()
+                .contains("#!MACOS-ONLY # keep")
+        );
+        assert!(request(&json!({"command":"validate_section_edit","section":"Keystore","original":source,"source":result["source"]}).to_string()).is_ok());
+        assert!(request(&json!({"command":"validate_section_edit","section":"Keystore","original":source,"source":"[Keystore]\nMock = base64=bW9jaw==\n[MITM]\nca-keystore-name = other\n"}).to_string()).is_err());
+        let directory =
+            std::env::temp_dir().join(format!("spike-keystore-editor-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Mock.conf");
+        std::fs::write(&path, source).unwrap();
+        assert!(
+            request(&json!({"command":"file_errors","path":path}).to_string()).unwrap()["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(
+            &path,
+            source.replace(
+                "Mock = base64=bW9jaw==,password=mock-secret #!MACOS-ONLY # keep\n",
+                "",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            request(&json!({"command":"file_errors","path":path}).to_string()).unwrap()["errors"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::write(
+            &path,
+            "[Keystore]\nMock = base64=bW9jaw==\n[Keystore]\nOther = base64=bW9jaw==\n",
+        )
+        .unwrap();
+        let view = request(
+            &json!({"command":"file_section_source","path":path,"section":"Keystore"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            view["source"]
+                .as_str()
+                .unwrap()
+                .matches("[Keystore]")
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
