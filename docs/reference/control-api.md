@@ -99,6 +99,17 @@ It is retained across profile reloads, including for completed records. Older
 servers and operand-free rules may omit this field; clients should not resolve
 historical rule identifiers against the current profile.
 
+## DNS records
+
+`GET /spike/dns/cache` retains the legacy `dnsCache` array and additionally
+returns `records` (at most 4096 entries). Records are ordered by `kind` (`local`,
+`system`, `dynamic`), then domain. Each contains `domain`, `value` (addresses or
+an alias), optional `server`, `interface`, `comment`, and `expires` (seconds).
+Local records describe configured Host actions; enabled system hosts come from
+the runtime's shared hosts-file snapshot. Dynamic records retain the server
+that supplied the cached answer, including after optimistic refresh. Unknown
+server/interface metadata is null, rather than inferred from current settings.
+
 ## HTTP capture sessions
 
 `features.http_capture = 1` advertises the process-local HTTP capture pipeline.

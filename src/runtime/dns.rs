@@ -132,6 +132,18 @@ pub(crate) struct DnsCacheDumpEntry {
     pub domain: String,
     pub address: Vec<String>,
     pub expires_in: u64,
+    pub server: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DnsRecordDumpEntry {
+    pub kind: &'static str,
+    pub domain: String,
+    pub value: Vec<String>,
+    pub server: Option<String>,
+    pub interface: Option<String>,
+    pub comment: Option<String>,
+    pub expires: Option<u64>,
 }
 
 pub(crate) struct DnsFlushResult {

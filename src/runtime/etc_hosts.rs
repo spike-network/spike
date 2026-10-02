@@ -313,7 +313,7 @@ where
         .map_err(std::io::Error::other)?
 }
 
-async fn snapshot() -> Arc<HashMap<String, Vec<IpAddr>>> {
+pub(crate) async fn snapshot() -> Arc<HashMap<String, Vec<IpAddr>>> {
     static CACHE: OnceLock<Arc<HostsCacheStore>> = OnceLock::new();
     let path = hosts_path();
     snapshot_with_loader(

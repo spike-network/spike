@@ -4,6 +4,7 @@ pub(super) struct CacheEntry {
     pub(super) ips: Vec<IpAddr>,
     pub(super) expires: Instant,
     pub(super) has_upstream_ttl: bool,
+    pub(super) server: Option<String>,
     pub(super) last_access: AtomicU64,
 }
 
@@ -45,6 +46,7 @@ mod cache_eviction_tests {
             ips: Vec::new(),
             expires: Instant::now() + Duration::from_secs(60),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(access),
         }
     }
@@ -126,6 +128,7 @@ pub mod bench {
                                 ips: Vec::new(),
                                 expires,
                                 has_upstream_ttl: true,
+                                server: None,
                                 last_access: AtomicU64::new(index as u64),
                             },
                         )

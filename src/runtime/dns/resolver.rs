@@ -1096,6 +1096,7 @@ impl DnsResolver {
                 domain: name.clone(),
                 address: entry.ips.iter().map(ToString::to_string).collect(),
                 expires_in: entry.expires.saturating_duration_since(now).as_secs(),
+                server: entry.server.clone(),
             })
             .collect::<Vec<_>>();
         drop(cache);
@@ -1112,6 +1113,107 @@ impl DnsResolver {
             Ok(_) => Ok(started.elapsed().as_millis().max(1) as u64),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    pub(crate) async fn dump_records(&self, limit: usize) -> Vec<DnsRecordDumpEntry> {
+        let mut records = self
+            .cfg
+            .host_mappings
+            .iter()
+            .map(|mapping| {
+                let mut record = DnsRecordDumpEntry {
+                    kind: "local",
+                    domain: mapping.pattern.clone(),
+                    value: Vec::new(),
+                    server: None,
+                    interface: None,
+                    comment: None,
+                    expires: None,
+                };
+                match &mapping.action {
+                    HostMappingAction::Addresses(ips) => {
+                        record.value = ips.iter().map(ToString::to_string).collect()
+                    }
+                    HostMappingAction::Alias(alias) => record.value.push(alias.clone()),
+                    HostMappingAction::Resolvers(resolvers) => {
+                        record.server = Some(
+                            resolvers
+                                .iter()
+                                .map(|resolver| match resolver {
+                                    HostResolverEndpoint::Plain(server) => server.to_string(),
+                                    HostResolverEndpoint::Encrypted(upstream) => {
+                                        upstream.display_target()
+                                    }
+                                    HostResolverEndpoint::System => "system".into(),
+                                    HostResolverEndpoint::ForceSystem => "force-syslib".into(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                    }
+                    HostMappingAction::Script(script) => {
+                        record.comment = Some(format!("script:{script}"))
+                    }
+                    HostMappingAction::Invalid => {
+                        record.comment = Some("invalid host mapping".into())
+                    }
+                }
+                record
+            })
+            .collect::<Vec<_>>();
+        // Preserve legacy programmatic configurations without duplicating profile mappings.
+        for (domain, ips) in &self.cfg.static_hosts {
+            if !records.iter().any(|record| record.domain == *domain) {
+                records.push(DnsRecordDumpEntry {
+                    kind: "local",
+                    domain: domain.clone(),
+                    value: ips.iter().map(ToString::to_string).collect(),
+                    server: None,
+                    interface: None,
+                    comment: None,
+                    expires: None,
+                });
+            }
+        }
+        if self.cfg.read_etc_hosts {
+            records.extend(crate::runtime::etc_hosts::snapshot().await.iter().map(
+                |(domain, ips)| DnsRecordDumpEntry {
+                    kind: "system",
+                    domain: domain.clone(),
+                    value: ips.iter().map(ToString::to_string).collect(),
+                    server: None,
+                    interface: None,
+                    comment: Some("/etc/hosts".into()),
+                    expires: None,
+                },
+            ));
+        }
+        records.extend(
+            self.dump_cache(limit)
+                .await
+                .into_iter()
+                .map(|entry| DnsRecordDumpEntry {
+                    kind: "dynamic",
+                    domain: entry.domain,
+                    value: entry.address,
+                    server: entry.server,
+                    interface: None,
+                    comment: None,
+                    expires: Some(entry.expires_in),
+                }),
+        );
+        records.sort_by(|left, right| {
+            let order = |kind| match kind {
+                "local" => 0,
+                "system" => 1,
+                _ => 2,
+            };
+            order(left.kind)
+                .cmp(&order(right.kind))
+                .then(left.domain.cmp(&right.domain))
+        });
+        records.truncate(limit);
+        records
     }
 
     pub(crate) async fn probe_upstreams(&self) -> Vec<DnsUpstreamProbe> {
@@ -1322,7 +1424,13 @@ impl DnsResolver {
 
         if !ips.is_empty() && !joined {
             let _ = self
-                .store_positive_cache(original_host, ips.clone(), expires_at, resolution_epoch)
+                .store_positive_cache(
+                    original_host,
+                    ips.clone(),
+                    expires_at,
+                    resolution_epoch,
+                    outcome.server.clone(),
+                )
                 .await;
         }
         let server = (!ips.is_empty()).then(|| outcome.server.clone()).flatten();
@@ -1375,7 +1483,7 @@ impl DnsResolver {
                 return;
             }
             if resolver
-                .store_positive_cache(host, ips, outcome.expires_at, epoch)
+                .store_positive_cache(host, ips, outcome.expires_at, epoch, outcome.server.clone())
                 .await
             {
                 resolver
@@ -1516,6 +1624,7 @@ impl DnsResolver {
         ips: Vec<IpAddr>,
         expires_at: Option<Instant>,
         epoch: u64,
+        server: Option<String>,
     ) -> bool {
         let mut cache = self.cache.write().await;
         if self.cache_epoch.load(Ordering::Acquire) != epoch {
@@ -1536,6 +1645,7 @@ impl DnsResolver {
                 ips,
                 expires,
                 has_upstream_ttl: expires_at.is_some(),
+                server,
                 last_access: AtomicU64::new(self.cache_clock.fetch_add(1, Ordering::Relaxed)),
             },
             MAX_DNS_CACHE_ENTRIES,

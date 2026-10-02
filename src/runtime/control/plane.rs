@@ -3672,8 +3672,11 @@ impl ControlPlane {
 
     pub(crate) async fn surge_dns_cache(&self) -> Value {
         const MAX_DNS_CACHE_DUMP: usize = 256;
-        let entries = self.current().dns.dump_cache(MAX_DNS_CACHE_DUMP).await;
+        let snapshot = self.current();
+        let entries = snapshot.dns.dump_cache(MAX_DNS_CACHE_DUMP).await;
+        let records = snapshot.dns.dump_records(4096).await;
         serde_json::json!({
+            "records": records,
             "dnsCache": entries
                 .into_iter()
                 .map(|entry| {

@@ -37,6 +37,7 @@ async fn client_ttl_tracks_remaining_cache_lifetime_and_stale_has_zero_ttl() {
             ips: vec![IpAddr::from([203, 0, 113, 1])],
             expires: Instant::now() + Duration::from_secs(4),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -69,6 +70,7 @@ async fn cached_default_ttl_does_not_cap_explicit_upstream_ttl() {
             ips: vec![IpAddr::from([203, 0, 113, 1])],
             expires,
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -177,6 +179,7 @@ async fn zero_ttl_refresh_removes_an_older_stale_answer() {
             ips: vec![IpAddr::from([203, 0, 113, 2])],
             expires: Instant::now() - Duration::from_secs(1),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );

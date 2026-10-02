@@ -21,6 +21,71 @@ fn empty_response(query: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn dns_record_dump_preserves_host_actions_and_answering_server() {
+    let profile = parse_str(
+        "[General]\nread-etc-hosts = false\n[Host]\nmapped.example.test = 192.0.2.1\nalias.example.test = mapped.example.test\n*.custom.example.test = server:192.0.2.53\n",
+        &ParseOptions { expand_includes: false, ..Default::default() },
+    ).unwrap();
+    let general = GeneralSettings::from_profile(&profile);
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        let (length, peer) = server.recv_from(&mut query).await.unwrap();
+        server
+            .send_to(
+                &a_response_with_ttl(&query[..length], Ipv4Addr::new(203, 0, 113, 1), 60),
+                peer,
+            )
+            .await
+            .unwrap();
+    });
+    let mut config = DnsConfig::from_general(&profile, &general);
+    config.servers = vec![address];
+    config.use_system_resolvers = false;
+    config.ipv6 = false;
+    let resolver = DnsResolver::new(config);
+    resolver
+        .query_diagnostic("dynamic.example.test", 1, false)
+        .await
+        .unwrap();
+    task.await.unwrap();
+    let records = resolver.dump_records(20).await;
+    let mapped = records
+        .iter()
+        .find(|record| record.domain == "mapped.example.test")
+        .unwrap();
+    assert_eq!(mapped.kind, "local");
+    assert_eq!(mapped.value, ["192.0.2.1"]);
+    assert!(mapped.server.is_none());
+    let alias = records
+        .iter()
+        .find(|record| record.domain == "alias.example.test")
+        .unwrap();
+    assert_eq!(alias.value, ["mapped.example.test"]);
+    let custom = records
+        .iter()
+        .find(|record| record.domain == "*.custom.example.test")
+        .unwrap();
+    assert_eq!(custom.server.as_deref(), Some("192.0.2.53:53"));
+    assert!(custom.value.is_empty());
+    let dynamic = records
+        .iter()
+        .find(|record| record.domain == "dynamic.example.test")
+        .unwrap();
+    assert_eq!(dynamic.kind, "dynamic");
+    assert_eq!(dynamic.value, ["203.0.113.1"]);
+    assert_eq!(
+        dynamic.server.as_deref(),
+        Some(address.to_string().as_str())
+    );
+    assert!(dynamic.expires.is_some_and(|ttl| ttl > 0));
+    assert!(dynamic.interface.is_none());
+    assert!(!records.iter().any(|record| record.kind == "system"));
+    assert_eq!(resolver.dump_records(2).await.len(), 2);
+}
+
+#[tokio::test]
 async fn upstream_probe_measures_each_configured_server_without_system_fallback() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = server.local_addr().unwrap();
@@ -2849,6 +2914,7 @@ async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
             ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 21))],
             expires: Instant::now() - Duration::from_secs(1),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -2892,6 +2958,11 @@ async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
     assert_eq!(metrics.refreshing_entries, 0);
     assert_eq!(metrics.refresh_successes_total, 1);
     assert_eq!(metrics.refresh_failures_total, 0);
+    let dumped = resolver.dump_cache(10).await;
+    assert_eq!(
+        dumped[0].server.as_deref(),
+        Some(upstream_address.to_string().as_str())
+    );
 }
 
 #[tokio::test]
@@ -2919,6 +2990,7 @@ async fn failed_dns_refresh_retains_the_stale_answer() {
             ips: vec![stale_address],
             expires: Instant::now() - Duration::from_secs(1),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -3157,6 +3229,7 @@ fn dns_cache_evicts_least_recently_used_entries() {
                 ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 expires: now + Duration::from_secs(seconds),
                 has_upstream_ttl: true,
+                server: None,
                 last_access: AtomicU64::new(access),
             },
             2,
@@ -3172,6 +3245,7 @@ fn dns_cache_evicts_least_recently_used_entries() {
             ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             expires: now + Duration::from_secs(30),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(100),
         },
         2,
@@ -3243,6 +3317,7 @@ async fn diagnostic_reports_remaining_cache_lifetime() {
             ips: vec!["203.0.113.10".parse().unwrap()],
             expires: Instant::now() + Duration::from_secs(42),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -3268,6 +3343,7 @@ async fn flush_clears_dns_cache_and_fake_ip_mappings() {
             ips: vec!["203.0.113.8".parse().unwrap()],
             expires: Instant::now() + DEFAULT_TTL,
             has_upstream_ttl: false,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
@@ -3315,6 +3391,7 @@ async fn network_change_clears_real_cache_but_preserves_fake_ip_leases() {
             ips: vec!["203.0.113.1".parse().unwrap()],
             expires: Instant::now() + Duration::from_secs(60),
             has_upstream_ttl: true,
+            server: None,
             last_access: AtomicU64::new(1),
         },
     );
