@@ -28,14 +28,35 @@ const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// argument defaults are used only for text substitution before the module is
 /// merged.
 pub fn apply_profile_modules_with_installs(
-    mut profile: Profile,
+    profile: Profile,
     profile_path: &Path,
     options: &ParseOptions,
     installed_dir: Option<&Path>,
 ) -> Result<Profile, ParseError> {
+    Ok(load_profile_modules(profile, profile_path, options, installed_dir, false)?.0)
+}
+
+/// Expand local modules for offline import discovery. Remote enable entries
+/// remain in the source documents and are never fetched or read from installs.
+pub fn profile_local_module_import(
+    profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+) -> Result<(Profile, Vec<PathBuf>), ParseError> {
+    load_profile_modules(profile, profile_path, options, None, true)
+}
+
+fn load_profile_modules(
+    mut profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    local_only: bool,
+) -> Result<(Profile, Vec<PathBuf>), ParseError> {
+    let mut sources = Vec::new();
     let references = module_references(&profile)?;
     if references.is_empty() {
-        return Ok(profile);
+        return Ok((profile, sources));
     }
     if references.len() > MAX_MODULES_PER_PROFILE {
         return Err(ParseError::Message(format!(
@@ -59,6 +80,9 @@ pub fn apply_profile_modules_with_installs(
         .retain(|section| !section.name.eq_ignore_ascii_case(MODULE_SECTION));
 
     for reference in references {
+        if local_only && looks_like_url(&reference.path) {
+            continue;
+        }
         let module_path =
             resolve_module_path(&base_dir, &base_canonical, installed_dir, &reference)?;
         let text =
@@ -102,10 +126,14 @@ pub fn apply_profile_modules_with_installs(
         )
         .map_err(|error| module_parse_error(&module_path, error))?;
         validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
+        if local_only {
+            sources.push(module_path);
+            sources.extend(module.expanded_includes.iter().cloned());
+        }
         merge_module_with_offsets(&mut profile, module, &mut prepend_offsets)?;
     }
 
-    Ok(profile)
+    Ok((profile, sources))
 }
 
 #[derive(Debug, Clone)]

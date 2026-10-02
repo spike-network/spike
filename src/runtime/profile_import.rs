@@ -39,16 +39,14 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     let mut snapshots = BTreeMap::new();
     let options = ParseOptions::default();
     let first = profile::parse_file(&path, &options)?;
-    ensure!(
-        first
-            .sections_named("Module")
-            .all(|section| section.entries.is_empty()),
-        "importing profiles with enabled modules is not supported yet"
-    );
+    let (module_profile, module_sources) =
+        profile::profile_local_module_import(first.clone(), &path, &options)?;
     let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
+    paths.extend(module_sources);
     paths.insert(path.clone());
     let mut sets = Vec::new();
     collect_resources(&first, base, &mut paths, &mut sets)?;
+    collect_resources(&module_profile, base, &mut paths, &mut sets)?;
     let mut total = 0usize;
     let mut inspected_sets = BTreeSet::new();
     while let Some(set) = sets.pop() {
@@ -91,9 +89,19 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     }
     // Detect source and include-graph changes before handing a snapshot to UI.
     let second = profile::parse_file(&path, &options)?;
+    let (second_module_profile, second_module_sources) =
+        profile::profile_local_module_import(second.clone(), &path, &options)?;
     ensure!(
         serde_json::to_value(&first)? == serde_json::to_value(&second)?,
         "profile sources changed during import planning"
+    );
+    ensure!(
+        serde_json::to_value(&module_profile)? == serde_json::to_value(&second_module_profile)?
+            && second_module_sources
+                .iter()
+                .all(|file| portable_path(base, file)
+                    .is_ok_and(|relative| snapshots.contains_key(&relative))),
+        "module sources changed during import planning"
     );
     for (relative, expected) in &snapshots {
         ensure!(
@@ -318,6 +326,53 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn import_collects_parameterized_local_modules_and_retains_remote_enable_entries() {
+        let fixture = Fixture::new();
+        let source = b"[Module]\r\nLocal = /modules/Feature.sgmodule, asset=chosen.js\r\nRemote = https://config.example.test/remote.sgmodule\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        let root = fixture.write("Example.conf", source);
+        let module = b"#!arguments=fragment=parts/Rules.dconf&asset=default.js\r\n[Rule]\r\n#!include %fragment%\r\n[Script]\r\nCheck = type=generic,script-path=%asset%\r\n";
+        fixture.write("modules/Feature.sgmodule", module);
+        fixture.write("modules/parts/Rules.dconf", b"[Rule]\nRULE-SET,local.list,REJECT #!MACOS-ONLY\n[Script]\nUnused = type=generic,script-path=missing.js\n");
+        fixture.write("modules/parts/local.list", b"DOMAIN,example.test\n");
+        fixture.write("chosen.js", b"$done(true);\n");
+        let plan = plan_profile_import(&root).unwrap();
+        let files: BTreeMap<_, _> = plan
+            .files
+            .into_iter()
+            .map(|file| {
+                (
+                    file.relative_path,
+                    base64::engine::general_purpose::STANDARD
+                        .decode(file.data_base64)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[Path::new("Example.conf")], source);
+        assert_eq!(files[Path::new("modules/Feature.sgmodule")], module);
+        assert!(files.contains_key(Path::new("modules/parts/local.list")));
+        assert!(files.contains_key(Path::new("chosen.js")));
+        assert!(!files.contains_key(Path::new("default.js")));
+    }
+
+    #[test]
+    fn import_rejects_module_argument_dependencies_that_are_missing_or_escape() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "Feature.sgmodule",
+            b"#!arguments=asset=missing.js\n[Script]\nCheck = type=generic,script-path=%asset%\n",
+        );
+        for argument in ["missing.js", "../outside.js", "/absolute.js"] {
+            let source = format!(
+                "[Module]\nLocal = Feature.sgmodule,asset={argument}\n[Rule]\nFINAL,DIRECT\n"
+            );
+            let root = fixture.write("Example.conf", source.as_bytes());
+            assert!(plan_profile_import(&root).is_err());
         }
     }
 
