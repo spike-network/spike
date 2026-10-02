@@ -45,8 +45,8 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     paths.extend(module_sources);
     paths.insert(path.clone());
     let mut sets = Vec::new();
-    collect_resources(&first, base, &mut paths, &mut sets)?;
-    collect_resources(&module_profile, base, &mut paths, &mut sets)?;
+    collect_resources(&first, base, &mut paths, &mut sets, true)?;
+    collect_resources(&module_profile, base, &mut paths, &mut sets, true)?;
     let mut total = 0usize;
     let mut inspected_sets = BTreeSet::new();
     while let Some(set) = sets.pop() {
@@ -75,8 +75,8 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
                     Some(&set),
                     &reference,
                     true,
-                    &mut paths,
-                    &mut sets,
+                    (&mut paths, &mut sets),
+                    true,
                 )?;
             }
         }
@@ -126,6 +126,7 @@ fn collect_resources(
     base: &Path,
     paths: &mut BTreeSet<PathBuf>,
     sets: &mut Vec<PathBuf>,
+    relocating: bool,
 ) -> Result<()> {
     for section in &profile.sections {
         for entry in &section.entries {
@@ -143,8 +144,8 @@ fn collect_resources(
                             file.as_deref(),
                             &reference,
                             rule.rtype.eq_ignore_ascii_case("RULE-SET"),
-                            paths,
-                            sets,
+                            (paths, sets),
+                            relocating,
                         )?;
                     }
                 }
@@ -156,8 +157,8 @@ fn collect_resources(
                             file.as_deref(),
                             reference,
                             kind == "RULE-SET",
-                            paths,
-                            sets,
+                            (paths, sets),
+                            relocating,
                         )?;
                     }
                 }
@@ -167,19 +168,13 @@ fn collect_resources(
                         .parameters
                     {
                         if key.eq_ignore_ascii_case("policy-path") {
-                            add_root_resource(base, &value, paths)?;
+                            add_root_resource(base, &value, paths, relocating)?;
                         }
                     }
                 }
-                ("Script", Entry::Named { body, .. }) => {
-                    // Reuse the ordered parameter lexer shared with declarations.
-                    for (key, value) in profile::parse_proxy_body(&format!("direct,{body}"))
-                        .map_err(|error| anyhow!(error))?
-                        .ordered_params
-                    {
-                        if key.eq_ignore_ascii_case("script-path") {
-                            add_root_resource(base, &value, paths)?;
-                        }
+                ("Script" | "Scripting", Entry::Named { body, .. }) => {
+                    if let Some(source) = super::inspect_script_declaration(body)?.source {
+                        add_root_resource(base, &source, paths, relocating)?;
                     }
                 }
                 _ => {}
@@ -188,7 +183,7 @@ fn collect_resources(
     }
     for path in super::http_inspect::map_local::MapLocalRules::local_files(profile, base)? {
         ensure!(
-            !path.is_absolute() || path.starts_with(base),
+            !relocating || !path.is_absolute() || path.starts_with(base),
             "Map Local resource is outside the profile directory"
         );
         paths.insert(path);
@@ -202,9 +197,10 @@ fn add_set(
     parent: Option<&Path>,
     reference: &str,
     nested: bool,
-    paths: &mut BTreeSet<PathBuf>,
-    sets: &mut Vec<PathBuf>,
+    output: (&mut BTreeSet<PathBuf>, &mut Vec<PathBuf>),
+    relocating: bool,
 ) -> Result<()> {
+    let (paths, sets) = output;
     if super::provider::remote_cache::looks_like_url(reference)
         || profile::BUILTIN_RULESETS
             .iter()
@@ -217,7 +213,7 @@ fn add_set(
         return Ok(());
     }
     ensure!(
-        !Path::new(reference).is_absolute(),
+        !relocating || !Path::new(reference).is_absolute(),
         "absolute ruleset paths cannot be relocated during import"
     );
     let from_parent = parent.and_then(Path::parent).map(|dir| dir.join(reference));
@@ -231,16 +227,105 @@ fn add_set(
     Ok(())
 }
 
-fn add_root_resource(base: &Path, reference: &str, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn add_root_resource(
+    base: &Path,
+    reference: &str,
+    paths: &mut BTreeSet<PathBuf>,
+    relocating: bool,
+) -> Result<()> {
     if super::provider::remote_cache::looks_like_url(reference) {
         return Ok(());
     }
     ensure!(
-        !Path::new(reference).is_absolute(),
+        !relocating || !Path::new(reference).is_absolute(),
         "absolute resource paths cannot be relocated during import"
     );
     paths.insert(base.join(reference));
     Ok(())
+}
+
+pub(super) struct LocalProfileDependencies {
+    pub paths: BTreeSet<PathBuf>,
+    pub documents: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// Discover local dependencies without relocation restrictions or remote reads.
+/// Binary assets are referenced by path; only configuration and nested rulesets
+/// need content snapshots because changing them can change the dependency graph.
+pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencies> {
+    let base = path.parent().context("profile has no parent directory")?;
+    let options = ParseOptions::default();
+    let first = profile::parse_file(path, &options)?;
+    let (merged, modules) = profile::profile_local_module_import(first.clone(), path, &options)?;
+    let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
+    paths.extend(modules.iter().cloned());
+    paths.insert(path.to_path_buf());
+    let mut documents = BTreeMap::new();
+    let mut total = 0;
+    for document in &paths {
+        insert_snapshot(
+            &mut documents,
+            document.clone(),
+            read_file(document)?,
+            &mut total,
+        )?;
+    }
+    let mut sets = Vec::new();
+    collect_resources(&first, base, &mut paths, &mut sets, false)?;
+    collect_resources(&merged, base, &mut paths, &mut sets, false)?;
+    let mut inspected = BTreeSet::new();
+    while let Some(set) = sets.pop() {
+        if !inspected.insert(set.clone()) {
+            continue;
+        }
+        ensure!(
+            inspected.len() <= MAX_FILES,
+            "profile dependencies exceed the file limit"
+        );
+        let bytes = read_file(&set)?;
+        let text = std::str::from_utf8(&bytes).context("ruleset is not UTF-8")?;
+        for line in text.lines() {
+            let line = profile::strip_inline_comment(line.trim()).0;
+            if line.is_empty() || profile::is_full_line_comment(line) {
+                continue;
+            }
+            if let Ok(rule) = profile::parse_rule_line(line)
+                && rule.rtype.eq_ignore_ascii_case("RULE-SET")
+                && let Some(reference) = rule.value
+            {
+                add_set(
+                    &first,
+                    base,
+                    Some(&set),
+                    &reference,
+                    true,
+                    (&mut paths, &mut sets),
+                    false,
+                )?;
+            }
+        }
+        insert_snapshot(&mut documents, set, bytes, &mut total)?;
+    }
+    ensure!(
+        paths.len() <= MAX_FILES,
+        "profile dependencies exceed the file limit"
+    );
+    let second = profile::parse_file(path, &options)?;
+    let (second_merged, second_modules) =
+        profile::profile_local_module_import(second.clone(), path, &options)?;
+    ensure!(
+        serde_json::to_value(&first)? == serde_json::to_value(&second)?
+            && serde_json::to_value(&merged)? == serde_json::to_value(&second_merged)?
+            && modules == second_modules,
+        "profile dependencies changed during discovery"
+    );
+    for (document, bytes) in &documents {
+        ensure!(
+            read_file(document)? == *bytes,
+            "profile dependencies changed during discovery"
+        );
+    }
+    Ok(LocalProfileDependencies { paths, documents })
 }
 
 fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
@@ -263,7 +348,7 @@ fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
     ensure!(
         std::fs::metadata(path)?.is_file(),
         "import dependency is not a regular file"
@@ -358,6 +443,22 @@ mod tests {
         assert!(files.contains_key(Path::new("modules/parts/local.list")));
         assert!(files.contains_key(Path::new("chosen.js")));
         assert!(!files.contains_key(Path::new("default.js")));
+    }
+
+    #[test]
+    fn import_collects_legacy_script_paths_using_the_runtime_declaration_parser() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "Example.conf",
+            b"[Scripting]\nCheck = http-request ^https://example.test script-path=legacy.js\n",
+        );
+        fixture.write("legacy.js", b"$done({});\n");
+        let plan = plan_profile_import(&root).unwrap();
+        assert!(
+            plan.files
+                .iter()
+                .any(|file| file.relative_path == Path::new("legacy.js"))
+        );
     }
 
     #[test]

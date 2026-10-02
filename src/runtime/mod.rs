@@ -29,6 +29,7 @@ mod network_change;
 mod outbound;
 mod policy;
 mod process;
+pub mod profile_file_management;
 pub mod profile_import;
 mod provider;
 mod reject;

@@ -109,6 +109,10 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * plan_profile_trash {directory,path,protected_paths} returns a local reference
+ * and content/identity snapshot. validate_profile_trash_plan {plan,protected_paths}
+ * rechecks the inventory, source snapshots and active/startup bindings, rejects
+ * referenced files, and returns {valid:true}. Neither command moves any file.
  * mtproto_schema {} returns {fields:[{key,kind,sensitive}]}; mtproto_entries
  * {source} returns physical declarations. update_mtproto_source {source,changes,
  * declarations,fragment?} retains source formatting and validates listener fields;

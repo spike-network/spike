@@ -301,6 +301,15 @@ enum Request {
     PlanProfileImport {
         path: std::path::PathBuf,
     },
+    PlanProfileTrash {
+        directory: std::path::PathBuf,
+        path: std::path::PathBuf,
+        protected_paths: Vec<std::path::PathBuf>,
+    },
+    ValidateProfileTrashPlan {
+        plan: spike_core::runtime::profile_file_management::ProfileTrashPlan,
+        protected_paths: Vec<std::path::PathBuf>,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -1168,6 +1177,27 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(serde_json::to_value(result)?)
         }
+        Request::PlanProfileTrash {
+            directory,
+            path,
+            protected_paths,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::profile_file_management::plan_profile_trash(
+                &directory,
+                &path,
+                &protected_paths,
+            )?,
+        )?),
+        Request::ValidateProfileTrashPlan {
+            plan,
+            protected_paths,
+        } => {
+            spike_core::runtime::profile_file_management::validate_profile_trash_plan(
+                &plan,
+                &protected_paths,
+            )?;
+            Ok(json!({"valid": true}))
+        }
         Request::PlanProfileImport { path } => Ok(serde_json::to_value(
             spike_core::runtime::profile_import::plan_profile_import(&path)?,
         )?),
@@ -1552,6 +1582,32 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_trash_requests_are_read_only_and_never_return_source_contents() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-trash-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Example.conf");
+        std::fs::write(&path, "[MITM]\nca-passphrase = mock-secret\n").unwrap();
+        let plan = request(&json!({"command":"plan_profile_trash","directory":directory,"path":path,"protected_paths":[]}).to_string()).unwrap();
+        assert!(!plan.to_string().contains("mock-secret"));
+        let result = request(
+            &json!({"command":"validate_profile_trash_plan","plan":plan,"protected_paths":[]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(result["valid"], true);
+        assert!(path.exists());
+        assert!(request(&json!({"command":"validate_profile_trash_plan","plan":plan,"protected_paths":[path]}).to_string()).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn mtproto_form_requests_keep_physical_sources_and_validate_values() {
