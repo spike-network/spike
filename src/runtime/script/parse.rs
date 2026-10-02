@@ -410,7 +410,11 @@ struct ParsedScriptOptions {
 }
 
 fn parse_script_options(raw: &str) -> Result<ParsedScriptOptions> {
-    let params = parse_parameters(raw)?;
+    let params = match parse_parameters(raw) {
+        Ok(params) => params,
+        Err(_) if is_inline_javascript(raw) => BTreeMap::new(),
+        Err(error) => return Err(error),
+    };
     let kind = ScriptKind::parse(params.get("type").map(String::as_str).unwrap_or(""))?;
     let timeout = parse_timeout(params.get("timeout").map(String::as_str))?;
     let argument = params.get("argument").cloned();
@@ -592,6 +596,45 @@ mod editor_tests {
         let profile = crate::profile::parse_str("[Script]\nFirst = type=cron,cronexp=\"* * * * *\",script-path=missing.js\nFIRST = type=dns,script-path=missing.js\nResolver = type=dns,script-path=missing.js\nresolver = type=dns,script-path=other.js\n",&crate::profile::ParseOptions::default()).unwrap();
         assert_eq!(dns_script_names(&profile), ["Resolver"]);
     }
+
+    #[tokio::test]
+    async fn inline_javascript_and_malformed_parameter_declarations_remain_distinct() {
+        for body in [
+            "$done({});",
+            "const value = 1; $done({value});",
+            "function run() { $done({}); } run();",
+        ] {
+            let inspection = inspect_script_declaration(body).unwrap();
+            assert_eq!(inspection.kind, "generic");
+            assert_eq!(inspection.definition.raw_body.as_deref(), Some(body));
+            let source = format!("[Script]\nExample = {body}\n");
+            let profile =
+                crate::profile::parse_str(&source, &crate::profile::ParseOptions::default())
+                    .unwrap();
+            let scripts = load_scripts(
+                &profile,
+                Path::new("."),
+                &RemoteCacheOptions {
+                    cache_writes: false,
+                    ..Default::default()
+                },
+                &RemoteFetchPolicy::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(scripts.len(), 1);
+            assert!(
+                matches!(&scripts[0].body, ScriptBody::JavaScript { source, .. } if source == body)
+            );
+        }
+        for body in [
+            "type=generic,argument='$done({});',broken",
+            "script-path=missing.js,argument='$done({});',broken",
+            "http-request ^https://example.test script-path=missing.js,argument='$done({});',broken",
+        ] {
+            assert!(inspect_script_declaration(body).is_err());
+        }
+    }
 }
 
 pub(super) fn editor_body_modes(raw: &str) -> Result<(bool, bool)> {
@@ -631,6 +674,19 @@ fn looks_like_javascript(raw: &str) -> bool {
         || lower.contains("const ")
         || lower.contains("let ")
         || lower.contains("=>")
+}
+
+fn is_inline_javascript(raw: &str) -> bool {
+    // A malformed parameter/legacy declaration must not turn into executable
+    // JavaScript just because an argument happens to contain `$done`.
+    let parameter_head = raw.split_once('=').is_some_and(|(key, _)| {
+        let key = key.trim();
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    });
+    looks_like_javascript(raw) && !parameter_head && split_legacy(raw).0.is_none()
 }
 
 fn parse_parameters(raw: &str) -> Result<BTreeMap<String, String>> {

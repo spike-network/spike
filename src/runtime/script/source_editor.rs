@@ -21,6 +21,7 @@ pub struct ScriptSourceDocument {
     pub content: String,
     pub sha256: String,
     pub read_only: bool,
+    pub kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -31,6 +32,7 @@ pub struct ScriptSourceEditPlan {
 struct ScriptSourceContext {
     snapshots: BTreeMap<PathBuf, String>,
     source: ScriptSourceDocument,
+    inline_definition: Option<crate::profile::ScriptSourceDefinition>,
 }
 
 fn read_text(path: &Path) -> Result<String> {
@@ -127,28 +129,37 @@ fn load_context(
             if file.canonicalize()? != selected_path {
                 continue;
             }
-            if let Entry::Named { body, .. } = entry {
-                declaration = Some(body.as_str());
+            if let Entry::Named { name, body, .. } = entry {
+                declaration = Some((name.as_str(), body.as_str()));
             }
         }
     }
-    let inspection = inspect_script_declaration(
-        declaration.ok_or_else(|| anyhow::anyhow!("script declaration moved or was removed"))?,
-    )?;
-    let path = inspection
-        .source
-        .ok_or_else(|| anyhow::anyhow!("inline scripts are edited through their declaration"))?;
-    ensure!(
-        !looks_like_url(&path),
-        "remote script sources cannot be edited as local files"
-    );
-    let base = profile_path.parent().unwrap_or_else(|| Path::new("."));
-    let path = resolve_local(base, &path).canonicalize()?;
-    ensure!(
-        !snapshots.contains_key(&path),
-        "a profile document cannot be edited as script source"
-    );
-    let content = read_text(&path)?;
+    let (name, body) =
+        declaration.ok_or_else(|| anyhow::anyhow!("script declaration moved or was removed"))?;
+    let inspection = inspect_script_declaration(body)?;
+    let (path, content, inline_definition) = if let Some(path) = inspection.source {
+        ensure!(
+            !looks_like_url(&path),
+            "remote script sources cannot be edited as local files"
+        );
+        let base = profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let path = resolve_local(base, &path).canonicalize()?;
+        ensure!(
+            !snapshots.contains_key(&path),
+            "a profile document cannot be edited as script source"
+        );
+        let content = read_text(&path)?;
+        (path, content, None)
+    } else {
+        (
+            selected_path,
+            body.to_string(),
+            Some(crate::profile::ScriptSourceDefinition {
+                name: name.into(),
+                body: body.into(),
+            }),
+        )
+    };
     // Included managed sources also protect edits through an intermediate source.
     let read_only = snapshots.values().try_fold(false, |managed, source| {
         Ok::<_, anyhow::Error>(managed || is_managed(source)?)
@@ -162,11 +173,17 @@ fn load_context(
     Ok(ScriptSourceContext {
         snapshots,
         source: ScriptSourceDocument {
+            kind: if inline_definition.is_some() {
+                "inline"
+            } else {
+                "local"
+            },
             path,
             sha256: fingerprint(&content),
             content,
             read_only,
         },
+        inline_definition,
     })
 }
 
@@ -206,20 +223,53 @@ pub fn plan_script_source_edit(
         "script source exceeds the 8 MiB size limit"
     );
     validate_script_source_syntax(source)?;
+    let inline_edit = if let Some(mut definition) = context.inline_definition {
+        ensure!(
+            !source.contains(['\r', '\n']),
+            "inline script source must be single-line text; use a local script file for multiline code"
+        );
+        let original = inspect_script_declaration(&definition.body)?;
+        let updated = inspect_script_declaration(source)?;
+        ensure!(
+            updated.source.is_none() && updated.kind == original.kind,
+            "source edits cannot change the script type or replace code with a file reference"
+        );
+        definition.body = source.into();
+        let original = context
+            .snapshots
+            .get(&context.source.path)
+            .ok_or_else(|| anyhow::anyhow!("inline script source is missing"))?;
+        Some(
+            crate::profile::update_script_profile_entry(original, line, raw_line, &definition)
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "inline script edit would change annotations or other declarations"
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let mut documents: Vec<_> = context
         .snapshots
         .into_iter()
         .map(|(path, original)| PolicyFileEdit {
+            source: if path == context.source.path {
+                inline_edit.clone().unwrap_or_else(|| original.clone())
+            } else {
+                original.clone()
+            },
             path,
-            source: original.clone(),
             original,
         })
         .collect();
-    documents.push(PolicyFileEdit {
-        path: context.source.path,
-        original: context.source.content,
-        source: source.into(),
-    });
+    if inline_edit.is_none() {
+        documents.push(PolicyFileEdit {
+            path: context.source.path,
+            original: context.source.content,
+            source: source.into(),
+        });
+    }
     Ok(ScriptSourceEditPlan { documents })
 }
 
@@ -427,16 +477,12 @@ mod tests {
     }
 
     #[test]
-    fn remote_inline_non_utf8_and_oversized_sources_fail_visibly() {
+    fn remote_non_utf8_and_oversized_sources_fail_visibly() {
         let fixture = Fixture::new();
-        for body in [
-            "type=generic,script-path=https://scripts.example.test/example.js",
-            "true",
-        ] {
-            let raw = format!("Example = {body}\n");
-            let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
-            assert!(read_script_source(&root, &root, 2, &raw).is_err());
-        }
+        let remote_raw =
+            "Example = type=generic,script-path=https://scripts.example.test/example.js\n";
+        let remote_root = fixture.write("Example.conf", &format!("[Script]\n{remote_raw}"));
+        assert!(read_script_source(&remote_root, &remote_root, 2, remote_raw).is_err());
         let raw = "Example = type=generic,script-path=example.js\n";
         let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
         let script = fixture.write("example.js", "");
@@ -444,6 +490,138 @@ mod tests {
         assert!(read_script_source(&root, &root, 2, raw).is_err());
         std::fs::write(&script, vec![b' '; MAX_SOURCE_BYTES + 1]).unwrap();
         assert!(read_script_source(&root, &root, 2, raw).is_err());
+    }
+
+    #[test]
+    fn inline_source_plans_preserve_detached_declarations_and_annotations() {
+        let fixture = Fixture::new();
+        let raw = "  Example = true #!MACOS-ONLY # keep\r\n";
+        let root_source = "[Script]\r\n#!include Scripts.dconf\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        let root = fixture.write("Example.conf", root_source);
+        let original = format!("[Script]\r\n{raw}Other = false\r\n");
+        let selected = fixture.write("Scripts.dconf", &original);
+        let document = read_script_source(&root, &selected, 2, raw).unwrap();
+        assert_eq!(document.kind, "inline");
+        assert_eq!(document.content, "true");
+        assert_eq!(document.path, selected.canonicalize().unwrap());
+        let plan = plan_script_source_edit(
+            &root,
+            &selected,
+            2,
+            raw,
+            &document.path,
+            &document.sha256,
+            "false",
+        )
+        .unwrap();
+        assert_eq!(plan.documents.len(), 2);
+        assert_eq!(std::fs::read_to_string(&selected).unwrap(), original);
+        for edit in &plan.documents {
+            assert_eq!(
+                edit.source,
+                if edit.path == document.path {
+                    original.replacen("Example = true", "Example = false", 1)
+                } else {
+                    root_source.into()
+                }
+            );
+        }
+        for value in [
+            "false\n[Rule]\nFINAL,REJECT",
+            "type=rule,script-path=other.js",
+            "false # changed",
+            "true //!REQUIREMENT changed",
+        ] {
+            assert!(
+                plan_script_source_edit(
+                    &root,
+                    &selected,
+                    2,
+                    raw,
+                    &document.path,
+                    &document.sha256,
+                    value
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            plan_script_source_edit(&root, &selected, 2, raw, &document.path, "stale", "false")
+                .is_err()
+        );
+        let noop = plan_script_source_edit(
+            &root,
+            &selected,
+            2,
+            raw,
+            &document.path,
+            &document.sha256,
+            "true",
+        )
+        .unwrap();
+        assert!(
+            noop.documents
+                .iter()
+                .all(|edit| edit.original == edit.source)
+        );
+        fixture.write(
+            "Example.conf",
+            &format!("#!MANAGED-CONFIG https://config.example.test/profile\r\n{root_source}"),
+        );
+        assert!(
+            read_script_source(&root, &selected, 2, raw)
+                .unwrap()
+                .read_only
+        );
+        assert!(
+            plan_script_source_edit(
+                &root,
+                &selected,
+                2,
+                raw,
+                &document.path,
+                &document.sha256,
+                "false"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "scripting")]
+    fn inline_javascript_is_compiled_without_execution_or_changing_its_type() {
+        let fixture = Fixture::new();
+        let raw = "Example = $done({});\n";
+        let root = fixture.write("Example.conf", &format!("[Scripting]\n{raw}"));
+        let document = read_script_source(&root, &root, 2, raw).unwrap();
+        let plan = plan_script_source_edit(
+            &root,
+            &root,
+            2,
+            raw,
+            &document.path,
+            &document.sha256,
+            "while (true) {} $done({});",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.documents[0].source,
+            "[Scripting]\nExample = while (true) {} $done({});\n"
+        );
+        for value in ["const invalid = ; $done({});", "true"] {
+            assert!(
+                plan_script_source_edit(
+                    &root,
+                    &root,
+                    2,
+                    raw,
+                    &document.path,
+                    &document.sha256,
+                    value
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

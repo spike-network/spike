@@ -189,7 +189,10 @@ char *spike_tun_prepare(const char *config_json);
  * script_editor_environment {mock_type,declaration?} returns {mock_json}, a mock environment
  * template for one of the seven script types. No scripts are executed.
  * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
- * returns {path,content,sha256,read_only}. plan_script_source_edit adds
+ * returns {path,content,sha256,read_only,kind:local|inline}. For inline code, path is
+ * the declaration's source document and the edit preserves its name/annotations.
+ * Inline code must remain single-line and retain its script type.
+ * plan_script_source_edit adds
  * {expected_script_path,expected_sha256,content} and returns {documents:[{path,original,source}]}.
  * The declaration must belong to the profile's local include graph; relative
  * script paths use the main profile directory. Managed context is read-only.

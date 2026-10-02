@@ -1496,6 +1496,7 @@ mod tests {
         let document = request(&json!({"command":"read_script_source","path":path,"source_path":path,"line":2,"expected_raw_line":raw}).to_string()).unwrap();
         assert_eq!(document["content"], "$done({});");
         assert_eq!(document["read_only"], false);
+        assert_eq!(document["kind"], "local");
         let plan = request(&json!({"command":"plan_script_source_edit","path":path,"source_path":path,"line":2,"expected_raw_line":raw,"expected_script_path":document["path"],"expected_sha256":document["sha256"],"content":"while (true) {}"}).to_string()).unwrap();
         assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
         assert_eq!(std::fs::read_to_string(script).unwrap(), "$done({});");
@@ -1505,6 +1506,21 @@ mod tests {
                     .to_string()
             )
             .is_err()
+        );
+        let inline_raw = "Example = true #!MACOS-ONLY # keep\n";
+        std::fs::write(&path, format!("[Script]\n{inline_raw}")).unwrap();
+        let inline = request(&json!({"command":"read_script_source","path":path,"source_path":path,"line":2,"expected_raw_line":inline_raw}).to_string()).unwrap();
+        assert_eq!(inline["kind"], "inline");
+        assert_eq!(inline["content"], "true");
+        let inline_plan = request(&json!({"command":"plan_script_source_edit","path":path,"source_path":path,"line":2,"expected_raw_line":inline_raw,"expected_script_path":inline["path"],"expected_sha256":inline["sha256"],"content":"false"}).to_string()).unwrap();
+        assert_eq!(inline_plan["documents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            inline_plan["documents"][0]["source"],
+            "[Script]\nExample = false #!MACOS-ONLY # keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!("[Script]\n{inline_raw}")
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

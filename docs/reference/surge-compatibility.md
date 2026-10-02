@@ -130,7 +130,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | `[Host]` | 🟡 部分生效 | IP mapping 支持声明顺序首条命中、`*`/`?` whole-host wildcard、多 A/AAAA 与有界 alias 递归；alias 循环、超深或非法目标 fail closed。`server:` 支持可选端口的 IP、`tcp://`/DoH/DoH3/DoT/DoQ、多 endpoint 竞速及 `system`/`syslib`/`force-syslib`；显式 exact/wildcard 保留声明顺序，父域 server fallback 取最长后缀。`DOMAIN-SET:`/`RULE-SET:` 支持 inline、本地和远程资源，可绑定静态 IP 或 `server:` action；只消费 domain child rule，与 rule provider 在同一 snapshot 内原子刷新。启用 scripting 时，`script:name` 在冷查询、flush 后查询及过期刷新中调用同名 dns 脚本；同名并发查询共享一次执行，受 DNS admission 和脚本超时/并发上限约束；地址与指定 server 结果按同一缓存规则处理。空结果回退到普通解析；脚本错误或指定 server 无可用答案也保留当前 fallback 行为，诊断步骤显示失败 |
 | `[Device]` | 🟡 部分生效 | Spike Linux gateway 扩展，使用 `name = MAC-ADDRESS` 建立一对一静态资产映射；名称与 MAC 重复会在 check/启动阶段拒绝。Control API 的持久 override 优先于 Profile，reload/restart 后恢复；未知 MAC 不产生设备名 |
 | `[Ruleset Name]` | ✅ 生效 | 可由 `RULE-SET` / `DOMAIN-SET` 引用并展开，含嵌套深度与循环检查 |
-| `[Script]` | 🟡 部分生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；`requires-body` 会缓冲请求/响应体并允许脚本改写（chunked / Expect: 100-continue / 压缩体跳过，超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*`。FFI 配置编辑器可读取绑定本地声明的源码并生成带 SHA-256 冲突检查与配置源快照的编辑计划（8 MiB 上限）；仅编译校验语法，不执行脚本或写文件；包含托管源的配置上下文只读，远程/内联源码不支持此文件编辑接口 |
+| `[Script]` | 🟡 部分生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；`requires-body` 会缓冲请求/响应体并允许脚本改写（chunked / Expect: 100-continue / 压缩体跳过，超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*`。FFI 配置编辑器可读取绑定本地声明的源码并生成带 SHA-256 冲突检查与配置源快照的编辑计划（8 MiB 上限）；仅编译校验语法，不执行脚本或写文件；包含托管源的配置上下文只读，远程源码尚不支持此文件编辑接口 |
 | `[URL Rewrite]` | ✅ 生效 | 支持 `header` / `302` / `307` / `reject`；按完整 URL、Host 头重建 URL 和连接主机名匹配；`header` 模式只应用首条命中；非法 `http`/`https`/`ws` 替换会被丢弃 |
 | `[Header Rewrite]` | ✅ 生效 | 支持 `http-request`/`http-response` 的 add/del/replace/replace-regex；改写 `Content-Length`/`Transfer-Encoding` 会显式失败 |
 | `[Body Rewrite]` | 🟡 部分生效 | UTF-8 regex 与 jq 改写请求/响应 body，1 MiB 上限；不改写 chunked、`Expect: 100-continue` 或带 `Content-Encoding` 的体。非法 JSON 或空 jq 输出保留原文 |
@@ -151,6 +151,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
 
 FFI 的 `script_editor_environment` 提供七种脚本类型的模拟 JSON 环境。运行时 `script_editor_evaluate` 用现有执行引擎运行未保存草稿，设置 `$trigger=editor`，可传 request/response/domain/event/cronexp/intent/input、argument、超时、声明与名称；声明只用于保留 body-mode flags，不读取脚本文件。源码与模拟 JSON 各限 256 KiB，超时 0.1–30 秒，结果限 1 MiB；控制台输出按本次运行收集，不写全局日志，限 128 条/64 KiB/单条 4 KiB，超限显式标记。不会保存源码，但脚本仍可使用正常 host API 及其副作用。此接口不增加脚本引擎种类或解除条件求值冻结。
+
+源码编辑接口的 `kind` 区分 `local` 文件和 Spike 扩展的 `inline` 源码。内联编辑保留声明名称、条件、注释、顺序及换行，只更新当前物理行的代码；保存的代码必须仍是单行且保留原脚本类型，不能借源码编辑切换成文件引用。内联常量使用 rule 类型，普通内联 JavaScript 使用 generic 类型；错误的参数声明不会因为 argument 中出现 JavaScript 标记而回退成可执行代码。计划不写文件，客户端仍须完整展开校验和事务重载，失败回滚。源码可能包含敏感数据，仅供本地编辑器使用，不公开到 Control API 或日志。
 
 MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_mitm_values` 和 `update_mitm_entry_values` 提供。编辑保留物理行、注释、条件声明和换行；平面字段拒绝覆盖重复或带条件的键，逐声明编辑使用原始行前置条件。Schema 标记 `ca-p12` 和 `ca-passphrase` 为敏感字段，读取结果不得记录到日志。编辑接口只检查语法与布尔值形状，不展开 include、不求值条件、不验证证书有效性；保存与激活仍须走完整配置校验和 runtime 事务。此接口不增加 MITM 数据面的兼容能力。
 
