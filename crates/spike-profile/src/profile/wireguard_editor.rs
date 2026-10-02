@@ -58,13 +58,14 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
 ];
 
 pub(super) fn check_wireguard_editor_target(source: &str, name: &str) -> Result<(), String> {
-    check_named_editor_target(source, "WireGuard", name)
+    check_named_editor_target(source, "WireGuard", name, false)
 }
 
 pub(super) fn check_named_editor_target(
     source: &str,
     section: &str,
     name: &str,
+    allow_includes: bool,
 ) -> Result<(), String> {
     let options = ParseOptions {
         expand_includes: false,
@@ -92,12 +93,14 @@ pub(super) fn check_named_editor_target(
             "{section} section has repeated headers; edit the configuration text"
         ));
     }
-    if sections.iter().any(|section| {
-        section
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Include { .. }))
-    }) {
+    if !allow_includes
+        && sections.iter().any(|section| {
+            section
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Include { .. }))
+        })
+    {
         return Err(format!(
             "{section} section has detached content; edit its source file"
         ));

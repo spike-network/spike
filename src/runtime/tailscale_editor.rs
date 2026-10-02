@@ -58,6 +58,14 @@ fn validate_fields(profile: &profile::Profile, name: &str) -> Result<()> {
 
 fn validate_complete(profile: &profile::Profile, name: &str) -> Result<()> {
     ensure!(
+        !profile
+            .sections_named("Tailscale")
+            .filter(|section| section.arg.as_deref() == Some(name))
+            .flat_map(|section| &section.entries)
+            .any(|entry| matches!(entry, Entry::Include { .. })),
+        "Tailscale configuration contains unresolved sources; validate the expanded file"
+    );
+    ensure!(
         profile
             .sections_named("Tailscale")
             .filter(|section| section.arg.as_deref() == Some(name))
@@ -271,10 +279,21 @@ mod tests {
         let result = (|| -> Result<()> {
             let root = path.join("Example.conf");
             let child = path.join("Tailnet.dconf");
-            std::fs::write(
-                &root,
-                "[Tailscale test]\nauth-key = mock-secret\n#!include Tailnet.dconf\n",
+            let root_source =
+                "[Tailscale test]\nauth-key = mock-secret\n#!include Tailnet.dconf // keep\n";
+            assert!(update_tailscale_editor_source(root_source, "test", &[], &[], false).is_err());
+            let root_updated = update_tailscale_editor_source(
+                root_source,
+                "test",
+                &[change("auth-key", "mock-secret", Some("mock-updated"))],
+                &[],
+                true,
             )?;
+            assert_eq!(
+                root_updated,
+                root_source.replace("mock-secret", "mock-updated")
+            );
+            std::fs::write(&root, root_updated)?;
             let fragment = "[Tailscale test]\nmtu = 1280\ninteractive-login = false\n";
             assert!(update_tailscale_editor_source(fragment, "test", &[], &[], false).is_err());
             let updated = update_tailscale_editor_source(

@@ -206,7 +206,7 @@ pub fn tailscale_profile_entries(
     source: &str,
     name: &str,
 ) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name, true)?;
     key_value_entries(source, EditableSection::Tailscale(name))
 }
 
@@ -215,7 +215,7 @@ pub fn update_tailscale_profile_values(
     name: &str,
     changes: &[ProfileValueChange],
 ) -> Result<String, String> {
-    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name, true)?;
     update_values(source, changes, EditableSection::Tailscale(name))
 }
 
@@ -224,7 +224,7 @@ pub fn update_tailscale_profile_entry_values(
     name: &str,
     changes: &[ProfileEntryValueChange],
 ) -> Result<String, String> {
-    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name)?;
+    super::wireguard_editor::check_named_editor_target(source, "Tailscale", name, true)?;
     update_entry_values(source, changes, EditableSection::Tailscale(name))
 }
 
