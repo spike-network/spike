@@ -198,6 +198,29 @@ Do not remove or replace a live companion lock.
 
 ## Module update tasks
 
+`GET /spike/modules` includes installed-module `display_name`, `description`,
+`system`, `requirement`, `argument_defaults` and instance `arguments` alongside
+the existing name, source, URL and enabled state. `profile_declared` identifies
+an explicit active-profile enable entry, whose fields remain authoritative.
+Metadata inspection does not
+load script resources or evaluate requirement/platform conditions.
+
+Both `POST /spike/modules` and asynchronous task `changes` accept
+`{"name":"Example","arguments":{"host":"ads.example.test"}}`. This replaces
+the complete instance override map; `{}` restores module defaults. Optional
+`enabled` applies in the same transaction. Installation with `name` and `url`
+also accepts `arguments`; reinstalling without that field retains overrides.
+Overrides persist in the local module catalog and survive process restart.
+
+Loading uses module defaults, then catalog overrides for the installed source,
+then explicit `[Module]` declaration arguments. A profile-local file that shadows
+an installed name does not inherit that installed instance's arguments. Values
+are passed directly to substitution, not encoded into comma-separated declaration
+text. Overrides allow at most 64 alphanumeric/underscore keys and 64 KiB total
+key/value data; `APPEND` and `INSERT` are reserved and NUL values are rejected.
+Candidate validation and reload failures preserve the previous catalog and active
+runtime. Local profile declarations remain authoritative for their explicit fields.
+
 The `module_update_tasks: 1` feature adds asynchronous module mutations without
 changing the existing synchronous `/spike/modules` contract. All routes require
 the same Control API authentication as other mutations and task queries.

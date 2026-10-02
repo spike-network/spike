@@ -3965,10 +3965,14 @@ impl ControlPlane {
         crate::profile::profile_module_names(&profile).map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    pub(super) fn list_modules(&self) -> Result<Value> {
+    pub fn list_modules(&self) -> Result<Value> {
         let catalog = self.module_catalog()?;
         let installed = catalog.list()?;
         let profile_names = self.listed_profile_modules().unwrap_or_default();
+        let profile_declared = profile_names
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
         let mut available = profile_names.clone();
         for module in &installed {
             if !available.iter().any(|name| name == &module.name) {
@@ -3985,15 +3989,23 @@ impl ControlPlane {
         enabled.sort();
         let modules = installed
             .into_iter()
-            .map(|module| {
-                serde_json::json!({
+            .map(|module| -> Result<Value> {
+                let info = catalog.source_info_for(&module)?;
+                Ok(serde_json::json!({
                     "name": module.name,
                     "url": module.url,
                     "enabled": module.enabled,
                     "source": "installed",
-                })
+                    "profile_declared": profile_declared.contains(&module.name),
+                    "display_name": info.name,
+                    "description": info.description,
+                    "system": info.system,
+                    "requirement": info.requirement,
+                    "argument_defaults": info.arguments,
+                    "arguments": module.arguments,
+                }))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         Ok(serde_json::json!({
             "ok": true,
             "enabled": enabled,
@@ -4034,14 +4046,50 @@ impl ControlPlane {
             let Some(name) = body.get("name").and_then(Value::as_str) else {
                 return Ok(control_error_value("name is required to install a module"));
             };
-            let text = self.fetch_module_text(url).await?;
             let name = name.to_owned();
             let url = url.to_owned();
             let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let arguments = body
+                .get("arguments")
+                .map(|value| {
+                    serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                        value.clone(),
+                    )
+                })
+                .transpose()
+                .context("module arguments must be a string map")?;
+            if let Some(arguments) = &arguments {
+                crate::profile::validate_module_argument_overrides(arguments)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            }
+            let text = self.fetch_module_text(&url).await?;
             return self
                 .commit_module_update(expected_profile, move |catalog| {
                     catalog.install(&name, &url, text.as_bytes())?;
+                    if let Some(arguments) = arguments {
+                        catalog.set_arguments(&name, arguments)?;
+                    }
                     catalog.set_enabled(&name, enabled)?;
+                    Ok(())
+                })
+                .await;
+        }
+        if let Some(arguments) = body.get("arguments") {
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .context("name is required to set module arguments")?
+                .to_owned();
+            let arguments = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                arguments.clone(),
+            )
+            .context("module arguments must be a string map")?;
+            return self
+                .commit_module_update(expected_profile, move |catalog| {
+                    catalog.set_arguments(&name, arguments)?;
+                    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+                        catalog.set_enabled(&name, enabled)?;
+                    }
                     Ok(())
                 })
                 .await;

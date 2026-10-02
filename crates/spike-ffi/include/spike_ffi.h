@@ -41,8 +41,10 @@ char *spike_tun_prepare(const char *config_json);
 /* Offline codec: document_info {source} returns {managed, sections, syntax_valid,
  * syntax_error_line}. Managed metadata is recognized even in malformed documents;
  * parse failures return no sections and expose only an error line, not source text.
- * Each section
- * includes its name, include paths, and local declaration count without resolving includes.
+ * Each section includes its name, include paths, and local declaration count
+ * without resolving includes.
+ * module_source_info {source} returns module metadata and decoded argument defaults
+ * without expanding includes or evaluating requirement/platform directives.
  * plan_profile_import {path} returns {main_file, files:[{relative_path, data_base64}]}
  * with bounded local dependencies and unchanged source bytes; does not write files.
  * file_errors {path} returns {errors} after expanding local includes; remote sources
@@ -124,6 +126,11 @@ char *spike_profile_editor_request(const char *request_json);
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
+/* Module runtime commands: modules, module_update_tasks,
+ * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.
+ * Changes use the Control API module contract. Core owns execution and rollback.
+ * Accepted tasks outlive client requests; IDs and namespaces must be reconciled
+ * after reconnect rather than silently replayed. */
 char *spike_runtime_next_event(SpikeRuntime *runtime, uint64_t timeout_ms);
 
 void spike_runtime_shutdown(SpikeRuntime *runtime);

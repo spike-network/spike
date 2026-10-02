@@ -17,6 +17,9 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ModuleSourceInfo {
+        source: String,
+    },
     ScriptEntries {
         source: String,
         section: Option<String>,
@@ -256,6 +259,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::ModuleSourceInfo { source } => Ok(serde_json::to_value(
+            spike_core::profile::inspect_module_source(&source)?,
+        )?),
         Request::ScriptEntries { source, section } => {
             ensure!(
                 section
@@ -987,6 +993,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_metadata_inspection_is_offline_and_preserves_requirements() {
+        let value = request(&json!({"command":"module_source_info","source":"#!name=Example\n#!arguments=host=example.test\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n[Script]\n#!include missing.dconf\n"}).to_string()).unwrap();
+        assert_eq!(value["name"], "Example");
+        assert_eq!(value["arguments"]["host"], "example.test");
+        assert_eq!(value["requirement"], "CORE_VERSION>=99999");
+    }
 
     #[test]
     fn script_edits_preserve_noop_legacy_bytes_and_validate_fields() {

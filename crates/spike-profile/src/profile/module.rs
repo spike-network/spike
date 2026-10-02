@@ -11,6 +11,7 @@ use crate::profile::ast::{Entry, Meta, Profile, Section};
 use crate::profile::parse::{ParseError, ParseOptions, parse_str, read_bounded_text};
 use crate::profile::rule_schema::parse_rule_line;
 use crate::profile::{classify_section, normalize_section_name, split_rule_csv};
+use serde::Serialize;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
@@ -20,6 +21,73 @@ const MODULE_SECTION: &str = "Module";
 const MAX_MODULES_PER_PROFILE: usize = 64;
 const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+pub type ModuleInstanceArguments = BTreeMap<String, BTreeMap<String, String>>;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModuleSourceInfo {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub system: Option<String>,
+    pub requirement: Option<String>,
+    pub arguments: BTreeMap<String, String>,
+}
+
+/// Inspect metadata without expanding includes, loading resources, or evaluating requirements.
+pub fn inspect_module_source(source: &str) -> Result<ModuleSourceInfo, ParseError> {
+    if source.len() > MAX_MODULE_BYTES {
+        return Err(ParseError::Message(
+            "module exceeds the 1 MiB size limit".into(),
+        ));
+    }
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )?;
+    let value = |key: &str| {
+        profile
+            .meta
+            .iter()
+            .rev()
+            .find(|item| item.key.eq_ignore_ascii_case(key))
+            .map(|item| item.value.clone())
+    };
+    Ok(ModuleSourceInfo {
+        name: value("name"),
+        description: value("desc"),
+        system: value("system"),
+        requirement: value("requirement"),
+        arguments: module_default_arguments(&profile.meta)?,
+    })
+}
+
+pub fn validate_module_argument_overrides(
+    arguments: &BTreeMap<String, String>,
+) -> Result<(), ParseError> {
+    if arguments.len() > 64
+        || arguments
+            .iter()
+            .map(|(key, value)| key.len().saturating_add(value.len()))
+            .sum::<usize>()
+            > 64 * 1024
+    {
+        return Err(ParseError::Message(
+            "module argument overrides exceed the size limit".into(),
+        ));
+    }
+    for (key, value) in arguments {
+        validate_argument_key(key, None, 0)?;
+        if value.contains('\0') {
+            return Err(ParseError::Message(
+                "module argument values cannot contain NUL".into(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Apply local `.sgmodule` files declared in the profile's `[Module]` section.
 ///
@@ -33,7 +101,31 @@ pub fn apply_profile_modules_with_installs(
     options: &ParseOptions,
     installed_dir: Option<&Path>,
 ) -> Result<Profile, ParseError> {
-    Ok(load_profile_modules(profile, profile_path, options, installed_dir, false)?.0)
+    apply_profile_modules_with_arguments(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn apply_profile_modules_with_arguments(
+    profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    instance_arguments: &ModuleInstanceArguments,
+) -> Result<Profile, ParseError> {
+    Ok(load_profile_modules(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+        false,
+        instance_arguments,
+    )?
+    .0)
 }
 
 /// Expand local modules for offline import discovery. Remote enable entries
@@ -43,7 +135,7 @@ pub fn profile_local_module_import(
     profile_path: &Path,
     options: &ParseOptions,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
-    load_profile_modules(profile, profile_path, options, None, true)
+    load_profile_modules(profile, profile_path, options, None, true, &BTreeMap::new())
 }
 
 fn load_profile_modules(
@@ -52,6 +144,7 @@ fn load_profile_modules(
     options: &ParseOptions,
     installed_dir: Option<&Path>,
     local_only: bool,
+    instance_arguments: &ModuleInstanceArguments,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
     let mut sources = Vec::new();
     let references = module_references(&profile)?;
@@ -113,6 +206,12 @@ fn load_profile_modules(
         )
         .map_err(|error| module_parse_error(&module_path, error))?;
         let mut arguments = module_default_arguments(&discovery.meta)?;
+        if installed_module_path(installed_dir, &reference.name).as_ref() == Some(&module_path)
+            && let Some(overrides) = instance_arguments.get(&reference.name)
+        {
+            validate_module_argument_overrides(overrides)?;
+            arguments.extend(overrides.clone());
+        }
         arguments.extend(reference.arguments.clone());
         let expanded = substitute_module_arguments(&text, &arguments)?;
         let module = parse_str(
@@ -793,6 +892,37 @@ fn display_resource_url(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_info_preserves_conditions_and_decodes_parameter_defaults_without_expansion() {
+        let info = inspect_module_source("#!name=Example\n#!desc=Mock module\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=ads.example.test&value=one%2Ctwo%3Dthree&empty=\n[Script]\n#!include missing.dconf\n").unwrap();
+        assert_eq!(info.name.as_deref(), Some("Example"));
+        assert_eq!(info.system.as_deref(), Some("ios"));
+        assert_eq!(info.requirement.as_deref(), Some("CORE_VERSION>=99999"));
+        assert_eq!(info.arguments["value"], "one,two=three");
+        assert_eq!(info.arguments["empty"], "");
+        let conditional = "#!requirement = CORE_VERSION>=99999\n#!REQUIREMENT CORE_VERSION>=1\n[Script]\n#!REQUIREMENT CORE_VERSION>=99999 Example = true\n";
+        let parsed = parse_str(conditional, &ParseOptions::default()).unwrap();
+        assert_eq!(parsed.meta.len(), 1);
+        assert_eq!(
+            inspect_module_source(conditional)
+                .unwrap()
+                .requirement
+                .as_deref(),
+            Some("CORE_VERSION>=99999")
+        );
+        assert!(
+            matches!(&parsed.first_section("Script").unwrap().entries[0], Entry::Named{requirement:Some(condition),..} if condition == "#!REQUIREMENT CORE_VERSION>=99999")
+        );
+        for arguments in [
+            BTreeMap::from([("APPEND".into(), "value".into())]),
+            BTreeMap::from([("bad-key".into(), "value".into())]),
+            BTreeMap::from([("value".into(), "\0".into())]),
+            BTreeMap::from([("value".into(), "x".repeat(64 * 1024))]),
+        ] {
+            assert!(validate_module_argument_overrides(&arguments).is_err());
+        }
+    }
     use crate::profile::{Entry, ParseOptions, parse_file};
     use std::time::{SystemTime, UNIX_EPOCH};
 

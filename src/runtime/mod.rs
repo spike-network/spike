@@ -191,3 +191,7 @@ pub use script::{
     ScriptEditorDefinition, ScriptEditorInspection, inspect_script_declaration,
     serialize_script_editor_definition,
 };
+pub use spike_control_types::{
+    ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
+    ControlModuleUpdateTasks,
+};

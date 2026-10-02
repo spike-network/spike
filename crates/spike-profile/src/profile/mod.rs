@@ -67,7 +67,9 @@ pub use host_editor::{
 pub use managed::ManagedConfig;
 #[doc(hidden)]
 pub use module::{
-    apply_profile_modules_with_installs, profile_local_module_import, profile_module_names,
+    ModuleInstanceArguments, ModuleSourceInfo, apply_profile_modules_with_arguments,
+    apply_profile_modules_with_installs, inspect_module_source, profile_local_module_import,
+    profile_module_names, validate_module_argument_overrides,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]

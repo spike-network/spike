@@ -115,8 +115,22 @@ impl ModuleUpdates {
 }
 
 impl ControlPlane {
-    pub(super) fn module_update_tasks(&self) -> ControlModuleUpdateTasks {
+    pub fn module_update_tasks(&self) -> ControlModuleUpdateTasks {
         self.module_updates.list(self.events.namespace())
+    }
+
+    pub fn start_embedded_module_update(
+        self: &Arc<Self>,
+        request: ControlModuleUpdateRequest,
+    ) -> anyhow::Result<ControlModuleUpdateTask> {
+        self.start_module_update(request).map_err(|error| {
+            anyhow::anyhow!(match error {
+                StartError::Invalid => "invalid module operation ID or changes",
+                StartError::Namespace => "module task namespace changed; request not accepted",
+                StartError::Identity => "module operation ID already belongs to different changes",
+                StartError::Busy => "module update busy; request not accepted",
+            })
+        })
     }
 
     pub(super) fn start_module_update(

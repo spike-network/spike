@@ -652,6 +652,16 @@ pub fn profile_source_metadata(source: &str) -> Result<Vec<Meta>, String> {
 fn parse_meta_directive(trimmed: &str, line: usize, file: &Path) -> Option<Meta> {
     // #!name=...  #!desc=...  #!system=...  #!arguments=...  #!requirement=...
     let body = trimmed.trim_start_matches("#!");
+    // Module metadata uses REQUIREMENT=; line conditions use REQUIREMENT EXPR.
+    if body
+        .get(.."REQUIREMENT".len())
+        .is_some_and(|key| key.eq_ignore_ascii_case("REQUIREMENT"))
+        && let Some(rest) = body.get("REQUIREMENT".len()..)
+        && rest.starts_with(char::is_whitespace)
+        && !rest.trim_start().starts_with('=')
+    {
+        return None;
+    }
     if let Some(rest) = body
         .strip_prefix("MANAGED-CONFIG")
         .or_else(|| body.strip_prefix("managed-config"))
@@ -665,8 +675,8 @@ fn parse_meta_directive(trimmed: &str, line: usize, file: &Path) -> Option<Meta>
     }
     let (key, value) = body.split_once('=')?;
     let key = key.trim();
-    // Don't treat #!include / #!REQUIREMENT as meta
-    if key.eq_ignore_ascii_case("include") || key.eq_ignore_ascii_case("REQUIREMENT") {
+    // Include directives are source links rather than module metadata.
+    if key.eq_ignore_ascii_case("include") {
         return None;
     }
     if key.eq_ignore_ascii_case("MACOS-ONLY")

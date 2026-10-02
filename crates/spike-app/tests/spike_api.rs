@@ -693,6 +693,106 @@ fn module_update_tasks_survive_client_disconnect_and_reject_conflicts() {
 }
 
 #[test]
+fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
+    let mut runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    let source = HeldModule::new(
+        "#!name=Example Module\n#!desc=Mock module parameters\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=default.example.test&policy=REJECT\n[Rule]\nDOMAIN,%host%,%policy%\n",
+    );
+    let post = |id: &str, changes: Value| {
+        let response = post_json(
+            &client,
+            format!("{}/spike/module-updates", runtime.base_url),
+            serde_json::json!({"id":id,"task_namespace":namespace,"changes":changes}),
+        )
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+        response_json(response)
+    };
+    post(
+        "install-arguments",
+        serde_json::json!({"name":"Example","url":source.url(),"arguments":{"host":"initial.example.test"}}),
+    );
+    source.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    source.release.send(()).unwrap();
+    assert_eq!(
+        wait_module_task(&client, &runtime, "install-arguments")["status"],
+        "succeeded"
+    );
+    let initial = read_native(&client, &runtime, "modules")["modules"][0].clone();
+    assert_eq!(initial["display_name"], "Example Module");
+    assert_eq!(initial["description"], "Mock module parameters");
+    assert_eq!(initial["system"], "ios");
+    assert_eq!(initial["requirement"], "CORE_VERSION>=99999");
+    assert_eq!(initial["argument_defaults"]["host"], "default.example.test");
+    assert_eq!(initial["arguments"]["host"], "initial.example.test");
+    post(
+        "change-arguments",
+        serde_json::json!({"name":"Example","arguments":{"host":"updated.example.test"}}),
+    );
+    assert_eq!(
+        wait_module_task(&client, &runtime, "change-arguments")["status"],
+        "succeeded"
+    );
+    let updated = read_native(&client, &runtime, "modules")["modules"][0].clone();
+    assert_eq!(updated["arguments"]["host"], "updated.example.test");
+    post(
+        "invalid-arguments",
+        serde_json::json!({"name":"Example","arguments":{"host":"broken.example.test","policy":"MissingPolicy"}}),
+    );
+    let task = wait_module_task(&client, &runtime, "invalid-arguments");
+    assert_eq!(task["status"], "failed");
+    assert!(!task.to_string().contains("MissingPolicy"));
+    assert_eq!(
+        read_native(&client, &runtime, "modules")["modules"][0],
+        updated
+    );
+    let rules = || {
+        response_json(
+            client
+                .get(format!("{}/v1/rules", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap(),
+        )
+        .to_string()
+    };
+    assert!(rules().contains("updated.example.test"));
+    assert!(!rules().contains("broken.example.test"));
+    runtime.restart();
+    assert_eq!(
+        read_native(&client, &runtime, "modules")["modules"][0]["arguments"]["host"],
+        "updated.example.test"
+    );
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    let response = post_json(&client,format!("{}/spike/module-updates",runtime.base_url),serde_json::json!({"id":"reset-arguments","task_namespace":namespace,"changes":{"name":"Example","arguments":{}}})).bearer_auth(CONTROL_PASSWORD).send().unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        wait_module_task(&client, &runtime, "reset-arguments")["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        read_native(&client, &runtime, "modules")["modules"][0]["arguments"],
+        serde_json::json!({})
+    );
+    let rules = response_json(
+        client
+            .get(format!("{}/v1/rules", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    )
+    .to_string();
+    assert!(rules.contains("default.example.test"));
+}
+
+#[test]
 fn module_update_tasks_do_not_apply_to_a_replaced_profile() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

@@ -135,6 +135,14 @@ enum RuntimeRequest {
     Groups,
     Profiles,
     Providers,
+    Modules,
+    ModuleUpdateTasks,
+    StartModuleUpdate {
+        request: spike_core::runtime::ControlModuleUpdateRequest,
+    },
+    ModuleUpdate {
+        id: String,
+    },
     Connections {
         #[serde(default)]
         recent_after: Option<String>,
@@ -408,6 +416,24 @@ impl SpikeRuntime {
                 })),
                 RuntimeRequest::Providers => serde_json::to_value(plane.list_providers())
                     .context("serialize external resources"),
+                RuntimeRequest::Modules => plane.list_modules(),
+                RuntimeRequest::ModuleUpdateTasks => {
+                    serde_json::to_value(plane.module_update_tasks())
+                        .context("serialize module tasks")
+                }
+                RuntimeRequest::StartModuleUpdate { request } => {
+                    serde_json::to_value(plane.start_embedded_module_update(request)?)
+                        .context("serialize module update")
+                }
+                RuntimeRequest::ModuleUpdate { id } => serde_json::to_value(
+                    plane
+                        .module_update_tasks()
+                        .tasks
+                        .into_iter()
+                        .find(|task| task.id == id)
+                        .context("module update task not found")?,
+                )
+                .context("serialize module update"),
                 RuntimeRequest::Connections { recent_after } => {
                     serde_json::to_value(plane.connections_after(recent_after.as_deref()).await)
                         .context("serialize runtime connections")
@@ -1081,6 +1107,56 @@ mod tests {
         let runtime = SpikeRuntime::start(config).unwrap();
         runtime.wait_ready(Some(Duration::from_secs(10))).unwrap();
         (runtime, root, port)
+    }
+
+    #[test]
+    fn embedded_module_tasks_share_catalog_metadata_arguments_and_reload() {
+        let (runtime, root, _) = start_test_runtime();
+        let modules = root.join("state/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::write(modules.join("Example.sgmodule"),"#!name=Example Module\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n").unwrap();
+        std::fs::write(modules.join("index.json"),r#"{"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false}]}"#).unwrap();
+        let inventory = runtime.request(RuntimeRequest::Modules).unwrap();
+        assert_eq!(inventory["modules"][0]["display_name"], "Example Module");
+        assert_eq!(
+            inventory["modules"][0]["argument_defaults"]["host"],
+            "default.example.test"
+        );
+        let tasks = runtime.request(RuntimeRequest::ModuleUpdateTasks).unwrap();
+        let request = serde_json::from_value(json!({"id":"configure-module","task_namespace":tasks["task_namespace"],"changes":{"name":"Example","enabled":true,"arguments":{"host":"updated.example.test"}}})).unwrap();
+        runtime
+            .request(RuntimeRequest::StartModuleUpdate { request })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let task = runtime
+                .request(RuntimeRequest::ModuleUpdate {
+                    id: "configure-module".into(),
+                })
+                .unwrap();
+            if task["status"] != "running" {
+                assert_eq!(task["status"], "succeeded");
+                break;
+            }
+            assert!(Instant::now() < deadline, "module task did not settle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let modules = runtime.request(RuntimeRequest::Modules).unwrap();
+        assert_eq!(
+            modules["modules"][0]["arguments"]["host"],
+            "updated.example.test"
+        );
+        assert_eq!(modules["enabled"], json!(["Example"]));
+        assert!(
+            runtime
+                .request(RuntimeRequest::ModuleUpdate {
+                    id: "missing-task".into()
+                })
+                .is_err()
+        );
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

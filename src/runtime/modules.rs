@@ -17,6 +17,8 @@ pub struct InstalledModule {
     pub file: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arguments: BTreeMap<String, String>,
 }
 
 fn default_enabled() -> bool {
@@ -114,14 +116,8 @@ impl ModuleCatalog {
                 || url.starts_with("http://[::1]"),
             "module URL must be HTTPS or loopback HTTP"
         );
-        crate::profile::parse_str(
-            std::str::from_utf8(body)?,
-            &crate::profile::ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .with_context(|| format!("parse module `{name}`"))?;
+        crate::profile::inspect_module_source(std::str::from_utf8(body)?)
+            .with_context(|| format!("parse module `{name}`"))?;
         let file = format!("{name}.sgmodule");
         let dest = self.root.join(&file);
         atomic_write(&dest, body).with_context(|| format!("install module {file}"))?;
@@ -132,12 +128,19 @@ impl ModuleCatalog {
             .find(|module| module.name == name)
             .map(|module| module.enabled)
             .unwrap_or(true);
+        let arguments = index
+            .modules
+            .iter()
+            .find(|module| module.name == name)
+            .map(|module| module.arguments.clone())
+            .unwrap_or_default();
         index.modules.retain(|module| module.name != name);
         let installed = InstalledModule {
             name,
             url: crate::runtime::provider::remote_cache::display_remote_resource(url),
             file,
             enabled,
+            arguments,
         };
         index.modules.push(installed.clone());
         index
@@ -173,6 +176,49 @@ impl ModuleCatalog {
         let updated = installed.clone();
         self.store_index(&index)?;
         Ok(updated)
+    }
+
+    pub fn set_arguments(
+        &self,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<InstalledModule> {
+        let name = sanitize_module_name(name)?;
+        crate::profile::validate_module_argument_overrides(&arguments)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let mut index = self.load_index()?;
+        let installed = index
+            .modules
+            .iter_mut()
+            .find(|module| module.name == name)
+            .with_context(|| format!("installed module `{name}` was not found"))?;
+        installed.arguments = arguments;
+        let updated = installed.clone();
+        self.store_index(&index)?;
+        Ok(updated)
+    }
+
+    pub(crate) fn source_info_for(
+        &self,
+        installed: &InstalledModule,
+    ) -> Result<crate::profile::ModuleSourceInfo> {
+        let file = std::fs::File::open(self.root.join(&installed.file))?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(file, MAX_MODULE_BYTES as u64 + 1),
+            &mut text,
+        )?;
+        crate::profile::inspect_module_source(&text).map_err(|error| anyhow::anyhow!(error))
+    }
+
+    pub(crate) fn instance_arguments(&self) -> Result<crate::profile::ModuleInstanceArguments> {
+        let mut arguments = BTreeMap::new();
+        for module in self.list()? {
+            crate::profile::validate_module_argument_overrides(&module.arguments)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            arguments.insert(module.name, module.arguments);
+        }
+        Ok(arguments)
     }
 
     pub fn merge_enabled_into_profile(&self, profile: &mut Profile) -> Result<()> {
@@ -426,6 +472,62 @@ fn sanitize_module_name(name: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn argument_overrides_persist_across_updates_and_rollback_with_catalog_state() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-module-arguments-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let catalog = ModuleCatalog::open(&directory).unwrap();
+        let source =
+            b"#!name=Example\n#!arguments=host=ads.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n";
+        catalog
+            .install(
+                "Example",
+                "https://modules.example.test/example.sgmodule",
+                source,
+            )
+            .unwrap();
+        let overrides = BTreeMap::from([("host".into(), "updated.example.test".into())]);
+        catalog.set_arguments("Example", overrides.clone()).unwrap();
+        let reopened = ModuleCatalog::open(&directory).unwrap();
+        assert_eq!(reopened.list().unwrap()[0].arguments, overrides);
+        assert_eq!(
+            reopened
+                .source_info_for(&reopened.list().unwrap()[0])
+                .unwrap()
+                .arguments["host"],
+            "ads.example.test"
+        );
+        reopened
+            .install(
+                "Example",
+                "https://modules.example.test/replacement.sgmodule",
+                source,
+            )
+            .unwrap();
+        assert_eq!(reopened.list().unwrap()[0].arguments, overrides);
+        let previous = reopened.list().unwrap();
+        let stage = reopened.stage().unwrap();
+        stage
+            .catalog()
+            .set_arguments("Example", BTreeMap::new())
+            .unwrap();
+        assert_eq!(reopened.list().unwrap(), previous);
+        let commit = stage.commit().unwrap();
+        assert!(reopened.list().unwrap()[0].arguments.is_empty());
+        commit.rollback().unwrap();
+        assert_eq!(reopened.list().unwrap(), previous);
+        assert!(
+            reopened
+                .set_arguments("Example", BTreeMap::from([("APPEND".into(), "bad".into())]))
+                .is_err()
+        );
+        assert_eq!(reopened.list().unwrap(), previous);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn installs_toggles_and_uninstalls_a_module() {

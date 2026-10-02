@@ -126,3 +126,84 @@ fn runtime_loader_applies_enabled_installed_modules() {
         vec!["DOMAIN,ads.example.test,REJECT", "FINAL,DIRECT"]
     );
 }
+
+#[test]
+fn runtime_module_arguments_layer_defaults_instances_and_explicit_declarations() {
+    let dir = temp_dir("arguments");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let profile_path = dir.join("profile.conf");
+    let installed = dir.join("state/modules");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(installed.join("Example.sgmodule"), "#!arguments=host=default.example.test&label=default\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n[Host]\n%host% = 192.0.2.1\n[Script]\nExample = type=generic,script-path=missing.js,argument=\"%label%\"\n").unwrap();
+    let set_arguments = |arguments: serde_json::Value| {
+        fs::write(installed.join("index.json"),serde_json::json!({"modules":[{"name":"Example","file":"Example.sgmodule","url":"https://modules.example.test/example.sgmodule","enabled":true,"arguments":arguments}]}).to_string()).unwrap()
+    };
+    set_arguments(serde_json::json!({"host":"instance.example.test","label":"one,two=three"}));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = || {
+        runtime
+            .block_on(load_profile_with_modules(
+                &profile_path,
+                &ParseOptions::default(),
+                &cache,
+                Some(&installed),
+            ))
+            .unwrap()
+    };
+    fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let profile = load();
+    assert!(
+        profile
+            .first_section("Host")
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,Entry::Named{name,..} if name=="instance.example.test"))
+    );
+    assert!(profile.first_section("Script").unwrap().entries.iter().any(
+        |entry| matches!(entry,Entry::Named{body,..} if body.contains("argument=\"one,two=three\""))
+    ));
+    fs::write(&profile_path,"[Module]\nExample = https://modules.example.test/example.sgmodule, host=profile.example.test\n[Rule]\nFINAL,DIRECT\n").unwrap();
+    let profile = load();
+    assert!(
+        profile
+            .first_section("Host")
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,Entry::Named{name,..} if name=="profile.example.test"))
+    );
+    fs::write(
+        dir.join("Example.sgmodule"),
+        "[Host]\nlocal.example.test = 192.0.2.2\n",
+    )
+    .unwrap();
+    fs::write(
+        &profile_path,
+        "[Module]\nExample = Example.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let profile = load();
+    assert!(
+        profile
+            .first_section("Host")
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,Entry::Named{name,..} if name=="local.example.test"))
+    );
+    fs::remove_file(dir.join("Example.sgmodule")).unwrap();
+    fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    set_arguments(serde_json::json!({}));
+    let profile = load();
+    assert!(
+        profile
+            .first_section("Host")
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry,Entry::Named{name,..} if name=="default.example.test"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
