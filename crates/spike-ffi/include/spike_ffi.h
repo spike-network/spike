@@ -49,6 +49,9 @@ char *spike_tun_prepare(const char *config_json);
  * are not downloaded and ruleset resources are not checked.
  * file_policy_names {path} returns {policies} from the main profile and expanded
  * local includes. Remote resources are not downloaded.
+ * file_section_source {path, section} returns {source}, a synthesized read-only
+ * General/Proxy/Proxy Group section in local include order with annotations retained.
+ * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
  * Each document contains {path, original, source}; unchanged documents are included

@@ -46,6 +46,10 @@ enum Request {
     FilePolicyNames {
         path: std::path::PathBuf,
     },
+    FileSectionSource {
+        path: std::path::PathBuf,
+        section: String,
+    },
     PlanProfileImport {
         path: std::path::PathBuf,
     },
@@ -295,6 +299,34 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
         }
+        Request::FileSectionSource { path, section } => {
+            ensure!(
+                matches!(section.as_str(), "General" | "Proxy" | "Proxy Group"),
+                "unsupported section for structured viewing"
+            );
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            let mut source = format!("[{section}]\n");
+            for entry in profile
+                .sections_named(&section)
+                .flat_map(|block| &block.entries)
+            {
+                match entry {
+                    spike_core::profile::Entry::KeyValue { raw, .. }
+                    | spike_core::profile::Entry::Named { raw, .. }
+                    | spike_core::profile::Entry::List { raw, .. } => {
+                        source.push_str(raw);
+                        source.push('\n');
+                    }
+                    spike_core::profile::Entry::Include { .. } => {
+                        return Err(anyhow!(
+                            "this section has unresolved or missing include content"
+                        ));
+                    }
+                    spike_core::profile::Entry::Comment { .. } => {}
+                }
+            }
+            Ok(json!({ "source": source }))
+        }
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let result = spike_core::profile::validate(
@@ -522,6 +554,69 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_section_view_preserves_include_order_and_requirements() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-section-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        std::fs::write(
+            &path,
+            "[Proxy]\nLocal = direct\n#!include A.dconf, B.dconf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join("A.dconf"), "[Proxy]\nFirst = direct //!REQUIREMENT VERSION >= 5\n[Host]\nlocal.example.test = 192.0.2.1\n").unwrap();
+        std::fs::write(
+            directory.join("B.dconf"),
+            "[Proxy]\n#!include C.dconf\nLast = reject\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join("C.dconf"), "[Proxy]\nNested = direct\n").unwrap();
+        let query = || {
+            request(
+                &json!({"command": "file_section_source", "path": path, "section": "Proxy"})
+                    .to_string(),
+            )
+        };
+        let result = query().unwrap();
+        let source = result["source"].as_str().unwrap();
+        let entries = proxy_profile_entries(source).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Local", "First", "Nested", "Last"]
+        );
+        assert_eq!(
+            entries[1].requirement.as_deref(),
+            Some("#!REQUIREMENT VERSION >= 5")
+        );
+        assert!(!source.contains("[Host]"));
+        std::fs::write(directory.join("C.dconf"), "[General]\nipv6 = false\n").unwrap();
+        assert!(query().is_err());
+        std::fs::write(
+            directory.join("C.dconf"),
+            "[Proxy]\n#!include https://config.example.test/profile\n",
+        )
+        .unwrap();
+        assert!(query().is_err());
+        assert!(request(&json!({"command": "file_section_source", "path": path, "section": "Proxy]\n[Host"}).to_string()).is_err());
+    }
 
     #[test]
     fn section_validation_preserves_unused_sections_and_file_metadata() {
