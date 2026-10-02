@@ -100,6 +100,9 @@ char *spike_tun_prepare(const char *config_json);
  * mitm_schema {} returns {fields:[{key,kind,sensitive}]}; mitm_entries {source}
  * returns physical declarations including conditions and raw lines. These contain
  * CA secrets and must not be logged or displayed unmasked.
+ * mitm_source_configuration {source} returns {settings,hostnames,disabled_hostnames}
+ * using runtime declaration precedence/defaults without expanding sources or
+ * evaluating conditions; settings is null without MITM. Contains private CA data.
  * update_mitm_values {source,changes:[{key,expected_value,value}]} and
  * update_mitm_entry_values {source,changes:[{line,expected_raw_line,value}]}
  * use the same source-preserving contract as General. Flat edits reject repeated

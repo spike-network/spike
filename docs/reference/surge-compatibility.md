@@ -152,6 +152,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 
 MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_mitm_values` 和 `update_mitm_entry_values` 提供。编辑保留物理行、注释、条件声明和换行；平面字段拒绝覆盖重复或带条件的键，逐声明编辑使用原始行前置条件。Schema 标记 `ca-p12` 和 `ca-passphrase` 为敏感字段，读取结果不得记录到日志。编辑接口只检查语法与布尔值形状，不展开 include、不求值条件、不验证证书有效性；保存与激活仍须走完整配置校验和 runtime 事务。此接口不增加 MITM 数据面的兼容能力。
 
+`mitm_source_configuration` 返回源码的 MITM 字段、主机列表和禁用列表，与 runtime 共用第一段 MITM、段内最后一条同名键的优先级及默认值。它不展开来源或叠加模块，不代表活动 snapshot 的有效状态，也不求值条件；调用方先解析本地 detached 来源，重复或带条件的键仍须逐声明编辑。返回包含私有 CA 数据，禁止用于日志或未遮蔽展示。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

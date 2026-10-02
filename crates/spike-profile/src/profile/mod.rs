@@ -11,6 +11,7 @@ mod group_editor;
 mod group_schema;
 mod host_editor;
 mod managed;
+mod mitm;
 mod mitm_editor;
 mod module;
 mod parse;
@@ -69,6 +70,7 @@ pub use host_editor::{
     update_host_profile_entry,
 };
 pub use managed::ManagedConfig;
+pub use mitm::MitmProfileSettings;
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
 #[doc(hidden)]
 pub use module::{

@@ -17,6 +17,9 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    MitmSourceConfiguration {
+        source: String,
+    },
     MitmSchema {},
     MitmEntries {
         source: String,
@@ -271,6 +274,30 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::MitmSourceConfiguration { source } => {
+            let profile = parse_str(
+                &source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )?;
+            let settings = spike_core::profile::MitmProfileSettings::from_profile(&profile);
+            let hosts = |value: Option<&str>| -> Vec<String> {
+                value
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            Ok(json!({
+                "settings": settings.as_ref(),
+                "hostnames": hosts(settings.as_ref().and_then(|value| value.hostname.as_deref())),
+                "disabled_hostnames": hosts(settings.as_ref().and_then(|value| value.hostname_disabled.as_deref())),
+            }))
+        }
         Request::MitmSchema {} => Ok(json!({ "fields": spike_core::profile::MITM_EDITOR_KEYS })),
         Request::MitmEntries { source } => {
             let entries = spike_core::profile::mitm_profile_entries(&source)
@@ -1369,6 +1396,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mitm_source_configuration_shares_runtime_defaults_and_value_precedence() {
+        let result = request(&json!({"command":"mitm_source_configuration", "source":
+            "[MITM]\nh2 = on\nH2 = false #!MACOS-ONLY\nhostname = *.example.test, api.example.test // keep\nhostname-disabled = api.example.test\nca-passphrase = mock-secret\n"}).to_string()).unwrap();
+        assert_eq!(result["settings"]["h2"], false);
+        assert_eq!(result["settings"]["enabled"], true);
+        assert_eq!(result["settings"]["auto_quic_block"], true);
+        assert_eq!(result["settings"]["ca_passphrase"], "mock-secret");
+        assert_eq!(
+            result["hostnames"],
+            json!(["*.example.test", "api.example.test"])
+        );
+        assert_eq!(result["disabled_hostnames"], json!(["api.example.test"]));
+        let result = request(
+            &json!({"command":"mitm_source_configuration", "source":"[Rule]\nFINAL,DIRECT"})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(result["settings"].is_null());
     }
 
     #[test]

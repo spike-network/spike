@@ -1,6 +1,6 @@
 //! MITM hostname matching and leaf-certificate minting.
 
-use crate::profile::{Entry, Profile, parse_proxy_body};
+use crate::profile::{Entry, MitmProfileSettings, Profile, parse_proxy_body};
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::HostListEntry;
 use anyhow::{Context, Result, bail, ensure};
@@ -284,37 +284,31 @@ pub(crate) struct MitmCaMaterial {
 
 impl MitmRuntime {
     pub(crate) fn from_profile(profile: &Profile) -> Result<Option<Arc<Self>>> {
-        let Some(section) = profile.first_section("MITM") else {
+        let Some(settings) = MitmProfileSettings::from_profile(profile) else {
             return Ok(None);
         };
-        let mut hostname = None;
-        let mut hostname_disabled = None;
+        // Preserve validation of every client filter, including declarations
+        // superseded by a later one and filters in a disabled section.
         let mut client_source = None;
-        let mut enabled = true;
-        let mut skip_server_cert_verify = false;
-        let mut h2 = false;
-        let mut auto_quic_block = true;
-        for entry in &section.entries {
-            let Entry::KeyValue { key, value, .. } = entry else {
-                continue;
-            };
-            match key.to_ascii_lowercase().as_str() {
-                "enabled" => enabled = parse_bool(value).unwrap_or(true),
-                "hostname" => hostname = Some(MitmHostList::parse(value)),
-                "hostname-disabled" => hostname_disabled = Some(MitmHostList::parse(value)),
-                "client-source-address" => client_source = Some(ClientSourceList::parse(value)?),
-                "skip-server-cert-verify" => {
-                    skip_server_cert_verify = parse_bool(value).unwrap_or(false);
-                }
-                "h2" => h2 = parse_bool(value).unwrap_or(false),
-                "auto-quic-block" => auto_quic_block = parse_bool(value).unwrap_or(true),
-                _ => {}
+        for entry in profile
+            .first_section("MITM")
+            .into_iter()
+            .flat_map(|section| &section.entries)
+        {
+            if let Entry::KeyValue { key, value, .. } = entry
+                && key.eq_ignore_ascii_case("client-source-address")
+            {
+                client_source = Some(ClientSourceList::parse(value)?);
             }
         }
-        if !enabled {
+        if !settings.enabled {
             return Ok(None);
         }
-        let hostname = hostname.unwrap_or_default();
+        let hostname = settings
+            .hostname
+            .as_deref()
+            .map(MitmHostList::parse)
+            .unwrap_or_default();
         if hostname.is_empty() {
             return Ok(None);
         }
@@ -323,11 +317,15 @@ impl MitmRuntime {
         let (issuer, ca_certificate) = issuer_from_material(&material)?;
         Ok(Some(Arc::new(Self {
             hostname,
-            hostname_disabled: hostname_disabled.unwrap_or_default(),
+            hostname_disabled: settings
+                .hostname_disabled
+                .as_deref()
+                .map(MitmHostList::parse)
+                .unwrap_or_default(),
             client_source: client_source.unwrap_or_default(),
-            skip_server_cert_verify,
-            h2,
-            auto_quic_block,
+            skip_server_cert_verify: settings.skip_server_cert_verify,
+            h2: settings.h2,
+            auto_quic_block: settings.auto_quic_block,
             issuer,
             ca_certificate,
             leaves: Mutex::new(HashMap::new()),
@@ -432,30 +430,17 @@ impl MitmRuntime {
 }
 
 pub(crate) fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
-    let mitm = profile
-        .first_section("MITM")
-        .context("a [MITM] section is required")?;
-    let mut inline = None;
-    let mut passphrase = None;
-    let mut keystore_name = None;
-    for entry in &mitm.entries {
-        let Entry::KeyValue { key, value, .. } = entry else {
-            continue;
-        };
-        match key.to_ascii_lowercase().as_str() {
-            "ca-p12" => inline = Some(value.clone()),
-            "ca-passphrase" => passphrase = Some(value.clone()),
-            "ca-keystore-name" => keystore_name = Some(value.clone()),
-            _ => {}
-        }
-    }
-    if let Some(name) = keystore_name {
+    let settings =
+        MitmProfileSettings::from_profile(profile).context("a [MITM] section is required")?;
+    if let Some(name) = settings.ca_keystore_name {
         return keystore_source(profile, name.trim());
     }
-    let encoded = inline
+    let encoded = settings
+        .ca_p12
         .filter(|value| !value.trim().is_empty())
         .context("[MITM] requires ca-p12 or ca-keystore-name")?;
-    let password = passphrase
+    let password = settings
+        .ca_passphrase
         .filter(|value| !value.is_empty())
         .context("[MITM] ca-passphrase must not be empty")?;
     Ok(MitmCaMaterial { encoded, password })
@@ -539,14 +524,6 @@ fn issuer_from_material(
     let issuer =
         Issuer::from_ca_cert_der(&ca_der, ca_key).context("[MITM] CA certificate is invalid")?;
     Ok((issuer, ca_der))
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "on" | "yes" => Some(true),
-        "false" | "0" | "off" | "no" => Some(false),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -658,6 +635,15 @@ mod tests {
         assert!(!enabled.should_block_quic(loopback, "blocked.example.test", 8443));
         let disabled = sample_runtime("blocked.example.test", false);
         assert!(!disabled.should_block_quic(loopback, "blocked.example.test", 443));
+    }
+
+    #[test]
+    fn superseded_client_filter_errors_still_reject_disabled_sections() {
+        let profile = crate::profile::parse_str(
+            "[MITM]\nenabled = false\nclient-source-address = invalid\nclient-source-address = 192.0.2.1\n",
+            &crate::profile::ParseOptions::default(),
+        ).unwrap();
+        assert!(MitmRuntime::from_profile(&profile).is_err());
     }
 
     #[test]
