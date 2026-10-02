@@ -19,6 +19,7 @@ enum Request {
     GeneralSchema {},
     ValidateGeneralValues {
         values: std::collections::BTreeMap<String, String>,
+        source: Option<String>,
     },
     NewDocument {},
     LocalDocumentCopy {
@@ -138,7 +139,32 @@ pub(super) fn request(source: &str) -> Result<Value> {
             }).collect();
             Ok(json!({ "fields": fields }))
         }
-        Request::ValidateGeneralValues { values } => {
+        Request::ValidateGeneralValues { values, source } => {
+            if let Some(source) = source {
+                let profile = parse_str(
+                    &source,
+                    &ParseOptions {
+                        expand_includes: false,
+                        ..Default::default()
+                    },
+                )?;
+                for key in values.keys() {
+                    let entries: Vec<_> = profile.sections.iter().filter(|section| section.name == "General")
+                        .flat_map(|section| &section.entries).filter(|entry| matches!(entry,
+                            spike_core::profile::Entry::KeyValue { key: existing, .. } if existing.eq_ignore_ascii_case(key))).collect();
+                    ensure!(
+                        entries.len() <= 1
+                            && !entries.iter().any(|entry| matches!(
+                                entry,
+                                spike_core::profile::Entry::KeyValue {
+                                    requirement: Some(_),
+                                    ..
+                                }
+                            )),
+                        "General key `{key}` has conditional or repeated declarations; edit these declarations in the text editor"
+                    );
+                }
+            }
             for (key, value) in values {
                 let spec = lookup_general_key(&key)
                     .ok_or_else(|| anyhow!("unknown General key `{key}`"))?;
@@ -343,6 +369,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_form_validation_preserves_conditional_and_repeated_declarations() {
+        for source in [
+            "[General]\nipv6 = false #!MACOS-ONLY\n",
+            "[General]\n#!REQUIREMENT CORE_VERSION>=22 ipv6 = false\n",
+            "[General]\nipv6 = false\nIPV6 = true\n",
+        ] {
+            assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"ipv6":"true"} }).to_string()).is_err());
+            assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"loglevel":"info"} }).to_string()).is_ok());
+        }
+    }
 
     #[test]
     fn general_schema_matches_core_types_and_declared_capabilities() {

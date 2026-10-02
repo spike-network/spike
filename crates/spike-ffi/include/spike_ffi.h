@@ -40,7 +40,8 @@ char *spike_tun_prepare(const char *config_json);
 
 /* Offline codec: document_info {source} returns {managed} without exposing URLs.
  * general_schema {} returns typed fields and declared capability status/reason.
- * validate_general_values {values} checks changed known values; empty removes overrides.
+ * validate_general_values {values,source?} checks changed known values; empty removes overrides.
+ * With source, rejects editing conditional or repeated declarations through a flat form.
  * new_document {} returns a minimal source using runtime defaults.
  * local_document_copy {source} removes only top-level managed directives.
  * validate_document_edit {original,source} rejects newly introduced local errors.
