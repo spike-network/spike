@@ -35,6 +35,7 @@ pub fn profile_section_source_catalog(
             | "Script"
             | "Scripting"
             | "MITM"
+            | "MTProto"
             | "Keystore"
             | "URL Rewrite"
             | "Header Rewrite"

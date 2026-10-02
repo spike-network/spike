@@ -39,6 +39,7 @@ pub type GeneralEntryValueChange = ProfileEntryValueChange;
 enum EditableSection<'a> {
     General,
     Mitm,
+    Mtproto,
     WireGuard(&'a str),
 }
 
@@ -47,6 +48,7 @@ impl<'a> EditableSection<'a> {
         match self {
             Self::General => "General",
             Self::Mitm => "MITM",
+            Self::Mtproto => "MTProto",
             Self::WireGuard(_) => "WireGuard",
         }
     }
@@ -79,6 +81,7 @@ impl<'a> EditableSection<'a> {
             }
             Self::Mitm => super::mitm_editor::check_mitm_editor_value(key, value)?,
             Self::WireGuard(_) => self.check_key(key)?,
+            Self::Mtproto => self.check_key(key)?,
         }
         Ok(())
     }
@@ -92,6 +95,9 @@ impl<'a> EditableSection<'a> {
             Self::WireGuard(_) => super::wireguard_editor::WIREGUARD_EDITOR_KEYS
                 .iter()
                 .any(|spec| spec.key.eq_ignore_ascii_case(key)),
+            Self::Mtproto => ["interface", "port", "secret", "ipv6", "dc-config-url"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
         };
         if known {
             Ok(())
@@ -162,6 +168,24 @@ pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>,
 
 pub fn mitm_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
     key_value_entries(source, EditableSection::Mitm)
+}
+
+pub fn mtproto_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::Mtproto)
+}
+
+pub fn update_mtproto_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::Mtproto)
+}
+
+pub fn update_mtproto_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::Mtproto)
 }
 
 pub fn wireguard_profile_entries(

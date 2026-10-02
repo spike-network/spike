@@ -23,6 +23,7 @@ mod limits;
 mod listen;
 pub(crate) mod live_listeners;
 pub(crate) mod modules;
+mod mtproto_editor;
 mod network;
 mod network_change;
 mod outbound;
@@ -188,6 +189,9 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::ListenPlan;
+pub use mtproto_editor::{
+    MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
+};
 pub use outbound::wireguard::editor::{
     WireGuardPeerEditorDefinition, parse_wireguard_editor_peers, serialize_wireguard_editor_peers,
     update_wireguard_editor_fragment, update_wireguard_editor_source,

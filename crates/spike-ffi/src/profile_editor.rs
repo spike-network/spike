@@ -17,6 +17,20 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    MtprotoSchema {},
+    MtprotoEntries {
+        source: String,
+    },
+    UpdateMtprotoSource {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+        #[serde(default)]
+        fragment: bool,
+    },
+    ValidateMtprotoFile {
+        path: String,
+    },
     WireguardSchema {},
     WireguardEntries {
         source: String,
@@ -401,6 +415,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::PlanScriptSourceEdit { .. }
         | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
+        | Request::MtprotoEntries { .. }
+        | Request::UpdateMtprotoSource { .. }
+        | Request::ValidateMtprotoFile { .. }
         | Request::UpdateWireguardSource { .. }
         | Request::ValidateWireguardFile { .. }
         | Request::ValidateScriptSourceSyntax { .. }
@@ -617,6 +634,27 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 None
             };
             Ok(json!({"material": material}))
+        }
+        Request::MtprotoSchema {} => Ok(json!({
+            "fields": spike_core::runtime::MTPROTO_EDITOR_FIELDS
+        })),
+        Request::MtprotoEntries { source } => Ok(json!({
+            "entries": spike_core::profile::mtproto_profile_entries(&source)
+                .map_err(|_| anyhow!("Invalid MTProto source declarations"))?
+        })),
+        Request::UpdateMtprotoSource {
+            source,
+            changes,
+            declarations,
+            fragment,
+        } => Ok(json!({
+            "source": spike_core::runtime::update_mtproto_editor_source(
+                &source, &changes, &declarations, fragment
+            )?
+        })),
+        Request::ValidateMtprotoFile { path } => {
+            spike_core::runtime::validate_mtproto_editor_file(std::path::Path::new(&path))?;
+            Ok(json!({"valid": true}))
         }
         Request::WireguardSchema {} => Ok(json!({
             "fields": spike_core::profile::WIREGUARD_EDITOR_KEYS,
@@ -1016,6 +1054,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "MTProto"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1156,6 +1195,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Script"
                         | "Scripting"
                         | "MITM"
+                        | "MTProto"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1512,6 +1552,37 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtproto_form_requests_keep_physical_sources_and_validate_values() {
+        let schema = request(r#"{"command":"mtproto_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 5);
+        assert!(
+            schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["key"] == "secret" && field["sensitive"] == true)
+        );
+        let source = format!(
+            "[MTProto]\ninterface = 127.0.0.1\nport = 1083 // listener\nsecret = {}\n",
+            "01".repeat(16)
+        );
+        let entries =
+            request(&json!({"command":"mtproto_entries","source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 3);
+        let update = json!({"command":"update_mtproto_source","source":source,"changes":[{"key":"port","expected_value":"1083","value":"2083"}],"declarations":[]});
+        let updated = request(&update.to_string()).unwrap()["source"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(updated, source.replace("1083", "2083"));
+        request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"MTProto"}).to_string()).unwrap();
+        assert!(request(&json!({"command":"update_mtproto_source","source":"[MTProto]\nport = 1083\n","changes":[],"declarations":[]}).to_string()).is_err());
+        request(&json!({"command":"update_mtproto_source","source":"[MTProto]\nport = 1083\n","changes":[],"declarations":[],"fragment":true}).to_string()).unwrap();
+        let error = request(&json!({"command":"update_mtproto_source","source":source,"changes":[{"key":"secret","expected_value":"01".repeat(16),"value":"invalid-mock-secret"}],"declarations":[]}).to_string()).unwrap_err().to_string();
+        assert!(!error.contains("invalid-mock-secret"));
+    }
 
     #[test]
     fn section_source_catalog_returns_physical_bindings_and_guarded_documents() {

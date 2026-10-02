@@ -109,6 +109,11 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * mtproto_schema {} returns {fields:[{key,kind,sensitive}]}; mtproto_entries
+ * {source} returns physical declarations. update_mtproto_source {source,changes,
+ * declarations,fragment?} retains source formatting and validates listener fields;
+ * fragment defaults to false (complete validation). validate_mtproto_file {path}
+ * validates the expanded local configuration without opening listeners.
  * wireguard_schema {} returns {fields,peer_fields}; wireguard_entries {source,name}
  * returns declarations from exactly one named section, retaining raw lines and
  * annotations. parse_wireguard_peers {value} returns peers with effective fields

@@ -57,8 +57,9 @@ pub use general::{
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
     ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
-    update_general_profile_entry_values, update_general_profile_values,
+    mtproto_profile_entries, update_general_profile_entry_values, update_general_profile_values,
     update_mitm_profile_entry_values, update_mitm_profile_values,
+    update_mtproto_profile_entry_values, update_mtproto_profile_values,
     update_wireguard_profile_entry_values, update_wireguard_profile_values,
     wireguard_profile_entries,
 };
