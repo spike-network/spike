@@ -3,15 +3,29 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ProxyDefinition, ProxyLayout, parse_proxy_definition,
-    proxy_parameter_choices, serialize_proxy_definition,
+    proxy_parameter_choices, proxy_profile_entries, serialize_proxy_definition,
+    update_proxy_profile_entry,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     ProxySchema {},
-    ParseProxy { body: String },
-    SerializeProxy { definition: ProxyDefinition },
+    ParseProxy {
+        body: String,
+    },
+    SerializeProxy {
+        definition: ProxyDefinition,
+    },
+    ProxyEntries {
+        source: String,
+    },
+    UpdateProxyEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        definition: ProxyDefinition,
+    },
 }
 
 pub(super) fn request(source: &str) -> Result<Value> {
@@ -47,6 +61,20 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::SerializeProxy { definition } => {
             let body = serialize_proxy_definition(&definition).map_err(|error| anyhow!(error))?;
             Ok(json!({ "body": body }))
+        }
+        Request::ProxyEntries { source } => {
+            let entries = proxy_profile_entries(&source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "entries": entries }))
+        }
+        Request::UpdateProxyEntry {
+            source,
+            line,
+            expected_raw_line,
+            definition,
+        } => {
+            let source = update_proxy_profile_entry(&source, line, &expected_raw_line, &definition)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
         }
     }
 }
@@ -88,5 +116,23 @@ mod tests {
         assert!(request(r#"{"command":"proxy_schema","unknown":true}"#).is_err());
         assert!(request(r#"{"command":"run"}"#).is_err());
         assert!(request(&" ".repeat(1024 * 1024 + 1)).is_err());
+    }
+
+    #[test]
+    fn source_requests_preserve_annotation_and_enforce_the_raw_line_precondition() {
+        let source = "[Proxy]\nExample = http, proxy.example.test, 8080 # note\n";
+        let rows =
+            request(&json!({ "command": "proxy_entries", "source": source }).to_string()).unwrap();
+        let entry = &rows["entries"][0];
+        let mut definition = entry["definition"].clone();
+        definition["port"] = json!(8888);
+        let mut update = json!({
+            "command": "update_proxy_entry", "source": source,
+            "line": entry["line"], "expected_raw_line": entry["raw_line"], "definition": definition,
+        });
+        let changed = request(&update.to_string()).unwrap();
+        assert_eq!(changed["source"], source.replace("8080", "8888"));
+        update["expected_raw_line"] = json!("changed");
+        assert!(request(&update.to_string()).is_err());
     }
 }

@@ -29,7 +29,10 @@ pub use device::{
     validate_device_name,
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
-pub use editor::{ProxyDefinition, parse_proxy_definition, serialize_proxy_definition};
+pub use editor::{
+    ProxyDefinition, ProxyProfileEntry, parse_proxy_definition, proxy_profile_entries,
+    serialize_proxy_definition, update_proxy_profile_entry,
+};
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
     is_known_general_key, lookup_general_key, validate_general_keys,

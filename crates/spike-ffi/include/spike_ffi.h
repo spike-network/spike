@@ -38,7 +38,8 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
-/* Offline codec: proxy_schema, parse_proxy {body}, serialize_proxy {definition}.
+/* Offline codec: proxy_schema, parse_proxy {body}, serialize_proxy {definition},
+ * proxy_entries {source}, update_proxy_entry {source,line,expected_raw_line,definition}.
  * No runtime, file access or network traffic. Returns {ok,result,error}.
  * Release the returned string with spike_string_free.
  */
