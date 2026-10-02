@@ -465,7 +465,7 @@ impl ConnectionActivity {
             return;
         }
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let _ = self.pending_upload_bytes.fetch_update(
+        let _ = self.pending_upload_bytes.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |current| Some(current.saturating_add(bytes)),

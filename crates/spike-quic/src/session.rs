@@ -105,7 +105,7 @@ impl PoolTelemetry {
     pub fn session_closed(&self) {
         let _ = self
             .sessions
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_sub(1))
             });
     }
@@ -117,7 +117,7 @@ impl PoolTelemetry {
     pub fn active_closed(&self) {
         let _ = self
             .active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_sub(1))
             });
     }
