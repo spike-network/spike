@@ -2,19 +2,24 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
-    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GROUP_TYPES, GroupDefinition, PROXY_TYPES,
-    ParseOptions, ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GENERAL_KEYS, GROUP_TYPES, GeneralPlatform,
+    GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions, ProxyDefinition, ProxyLayout,
+    add_group_profile_entry, add_proxy_profile_entry, check_general_value,
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
-    duplicate_proxy_profile_entry, group_profile_entries, local_profile_copy, new_profile_source,
-    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
-    proxy_profile_entries, rename_policy_profile_entries, serialize_group_definition,
-    serialize_proxy_definition, update_group_profile_entry, update_proxy_profile_entry,
-    validate_profile_source_edit,
+    duplicate_proxy_profile_entry, group_profile_entries, local_profile_copy, lookup_general_key,
+    new_profile_source, parse_group_definition, parse_proxy_definition, parse_str,
+    proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
+    serialize_group_definition, serialize_proxy_definition, update_group_profile_entry,
+    update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    GeneralSchema {},
+    ValidateGeneralValues {
+        values: std::collections::BTreeMap<String, String>,
+    },
     NewDocument {},
     LocalDocumentCopy {
         source: String,
@@ -114,6 +119,37 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::GeneralSchema {} => {
+            use spike_core::runtime::{CapabilityCategory, capability_inventory};
+            let inventory = capability_inventory();
+            let fields: Vec<_> = GENERAL_KEYS.iter().map(|spec| {
+                let (kind, choices) = match spec.kind {
+                    GeneralValueKind::Bool => ("bool", vec!["true", "false"]),
+                    GeneralValueKind::Integer => ("integer", vec![]),
+                    GeneralValueKind::String => ("string", vec![]),
+                    GeneralValueKind::Enum(choices) => ("enum", choices.to_vec()),
+                };
+                let platform = match spec.platform {
+                    GeneralPlatform::All => "all", GeneralPlatform::Ios => "ios", GeneralPlatform::Mac => "mac",
+                };
+                let capability = inventory.iter().find(|item| item.category == CapabilityCategory::GeneralKey && item.name == spec.name);
+                json!({ "key": spec.name, "kind": kind, "choices": choices, "platform": platform,
+                    "status": capability.map(|item| item.status), "reason": capability.map(|item| item.reason) })
+            }).collect();
+            Ok(json!({ "fields": fields }))
+        }
+        Request::ValidateGeneralValues { values } => {
+            for (key, value) in values {
+                let spec = lookup_general_key(&key)
+                    .ok_or_else(|| anyhow!("unknown General key `{key}`"))?;
+                if !value.is_empty()
+                    && let Some(error) = check_general_value(spec, &value)
+                {
+                    return Err(anyhow!(error));
+                }
+            }
+            Ok(json!({ "valid": true }))
+        }
         Request::NewDocument {} => Ok(json!({ "source": new_profile_source() })),
         Request::LocalDocumentCopy { source } => {
             let source = local_profile_copy(&source).map_err(|error| anyhow!(error))?;
@@ -307,6 +343,49 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_schema_matches_core_types_and_declared_capabilities() {
+        let result = request(r#"{"command":"general_schema"}"#).unwrap();
+        let fields = result["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), GENERAL_KEYS.len());
+        for spec in GENERAL_KEYS {
+            let field = fields
+                .iter()
+                .find(|field| field["key"] == spec.name)
+                .unwrap();
+            assert!(field["status"].is_string());
+            assert!(field["reason"].is_string());
+        }
+        assert_eq!(
+            fields
+                .iter()
+                .find(|field| field["key"] == "loglevel")
+                .unwrap()["choices"],
+            json!(["verbose", "info", "notify", "warning"])
+        );
+        assert_eq!(
+            fields
+                .iter()
+                .find(|field| field["key"] == "debug-cpu-usage")
+                .unwrap()["status"],
+            "parse-only"
+        );
+        for values in [
+            json!({"ipv6":"invalid"}),
+            json!({"test-timeout":"five"}),
+            json!({"loglevel":"invalid"}),
+            json!({"unknown":"true"}),
+        ] {
+            assert!(
+                request(
+                    &json!({ "command": "validate_general_values", "values": values }).to_string()
+                )
+                .is_err()
+            );
+        }
+        assert!(request(&json!({ "command": "validate_general_values", "values": { "ipv6":"false", "loglevel":"notify", "test-timeout":"5", "dns-server":"" } }).to_string()).is_ok());
+    }
 
     #[test]
     fn document_creation_and_local_copy_preserve_unrelated_source() {
