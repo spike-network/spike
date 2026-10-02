@@ -28,6 +28,7 @@ mod rule_editor;
 mod rule_schema;
 mod ruleset;
 mod script_editor;
+mod source_catalog;
 mod testing;
 mod validate;
 mod wireguard_editor;
@@ -135,6 +136,9 @@ pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,
     serialize_script_source_definition, update_script_profile_entry,
+};
+pub use source_catalog::{
+    ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_section_source_catalog,
 };
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,

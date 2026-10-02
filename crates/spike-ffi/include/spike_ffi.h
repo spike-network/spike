@@ -58,6 +58,13 @@ char *spike_tun_prepare(const char *config_json);
  * Map Local/Port Forwarding in local include order. MITM and rewrite/mapping views
  * keep separate section blocks to retain declaration and ordering boundaries.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
+ * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
+ * Each source has {path,display_path,read_only,local_declarations}; documents contain
+ * guarded original/source snapshots. Reads only physical local files in the profile
+ * folder, preserving include ancestry and logical symlink parent resolution.
+ * Managed sources protect their descendants; independent local siblings remain editable.
+ * Remote includes are reported without downloading. The host must revalidate source
+ * membership, preserve section boundaries, and guard all snapshots before saving.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
  * Each document contains {path, original, source}; unchanged documents are included

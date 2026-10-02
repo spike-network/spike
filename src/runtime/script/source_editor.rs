@@ -2,7 +2,7 @@
 //! host's atomic write/reload transaction; no script is executed or file written.
 
 use super::inspect_script_declaration;
-use crate::profile::{Entry, ParseOptions, PolicyFileEdit, Profile, parse_file, parse_str};
+use crate::profile::{Entry, ParseOptions, PolicyFileEdit, Profile, parse_file};
 use crate::runtime::provider::remote_cache::{looks_like_url, resolve_local};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -131,20 +131,6 @@ fn context_paths(profile_path: &Path, profile: &Profile) -> Result<Vec<PathBuf>>
     Ok(paths)
 }
 
-fn is_managed(source: &str) -> Result<bool> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )?;
-    Ok(profile
-        .meta
-        .iter()
-        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG")))
-}
-
 fn load_declaration_context(
     profile_path: &Path,
     selected_path: &Path,
@@ -192,11 +178,11 @@ fn load_declaration_context(
                 continue;
             }
             if let Entry::Named { name, body, .. } = entry {
-                declaration = Some((name.as_str(), body.as_str()));
+                declaration = Some((name.as_str(), body.as_str(), section.name.as_str()));
             }
         }
     }
-    let (name, body) =
+    let (name, body, section) =
         declaration.ok_or_else(|| anyhow::anyhow!("script declaration moved or was removed"))?;
     let inspection = inspect_script_declaration(body)?;
     let interval = inspection
@@ -207,10 +193,21 @@ fn load_declaration_context(
         .unwrap_or(Duration::from_secs(
             super::SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
         ));
-    // Included managed sources also protect edits through an intermediate source.
-    let read_only = snapshots.values().try_fold(false, |managed, source| {
-        Ok::<_, anyhow::Error>(managed || is_managed(source)?)
-    })?;
+    let catalog = crate::profile::profile_section_source_catalog(profile_path, section, None)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    ensure!(
+        catalog
+            .documents
+            .iter()
+            .all(|document| snapshots.get(&document.path) == Some(&document.original)),
+        "profile sources changed; reopen the editor"
+    );
+    let read_only = catalog
+        .sources
+        .iter()
+        .find(|source| source.path == selected_path)
+        .ok_or_else(|| anyhow::anyhow!("script declaration source is missing"))?
+        .read_only;
     for (path, content) in &snapshots {
         ensure!(
             &read_text(path)? == content,
@@ -709,6 +706,40 @@ mod tests {
         assert!(read_script_source(&root, &root, 2, alias).is_err());
         let unrelated = fixture.write("Unrelated.conf", &format!("[Script]\n{raw}"));
         assert!(read_script_source(&root, &unrelated, 2, &raw).is_err());
+    }
+
+    #[test]
+    fn managed_sibling_does_not_protect_an_independent_script_source() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "Example.conf",
+            "[Script]\n#!include Protected.dconf, Editable.dconf\n",
+        );
+        fixture.write(
+            "Protected.dconf",
+            "#!MANAGED-CONFIG https://config.example.test/profile\n[Script]\nProtected = true\n",
+        );
+        let raw = "Editable = true\n";
+        let selected = fixture.write("Editable.dconf", &format!("[Script]\n{raw}"));
+        let document = read_script_source(&root, &selected, 2, raw).unwrap();
+        assert!(!document.read_only);
+        let plan = plan_script_source_edit(
+            &root,
+            &selected,
+            2,
+            raw,
+            &document.path,
+            &document.sha256,
+            "false",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.documents
+                .iter()
+                .filter(|document| document.original != document.source)
+                .count(),
+            1
+        );
     }
 
     #[test]

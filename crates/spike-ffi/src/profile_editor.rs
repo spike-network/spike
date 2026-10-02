@@ -273,6 +273,11 @@ enum Request {
         section: String,
         arg: Option<String>,
     },
+    FileSectionSources {
+        path: std::path::PathBuf,
+        section: String,
+        arg: Option<String>,
+    },
     PlanProfileImport {
         path: std::path::PathBuf,
     },
@@ -1116,6 +1121,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({"names": spike_core::runtime::dns_script_names(&profile)}))
         }
+        Request::FileSectionSources { path, section, arg } => Ok(serde_json::to_value(
+            spike_core::profile::profile_section_source_catalog(&path, &section, arg.as_deref())
+                .map_err(|error| anyhow!(error))?,
+        )?),
         Request::FileSectionSource { path, section, arg } => {
             ensure!(
                 matches!(
@@ -1484,6 +1493,37 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_source_catalog_returns_physical_bindings_and_guarded_documents() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-source-catalog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Example.conf");
+        let selected = directory.join("Scripts.dconf");
+        std::fs::write(&path, "[Script]\n#!include Scripts.dconf\n").unwrap();
+        std::fs::write(&selected, "[Script]\nExample = true\n").unwrap();
+        let result = request(
+            &json!({"command":"file_section_sources","path":path,"section":"Script"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(result["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            result["sources"][1]["path"],
+            selected.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(result["sources"][1]["read_only"], false);
+        assert_eq!(result["sources"][1]["local_declarations"], 1);
+        assert_eq!(result["has_remote_sources"], false);
+        assert_eq!(result["documents"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn script_source_commands_bind_files_and_never_publish_the_plan() {
