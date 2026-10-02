@@ -38,7 +38,12 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
-/* Offline codec: document_info {source} returns {managed} without exposing URLs.
+/* Offline codec: document_info {source} returns {managed, sections}; each section
+ * includes its name, include paths, and local declaration count without resolving includes.
+ * file_errors {path} returns {errors} after expanding local includes; remote sources
+ * are not downloaded and ruleset resources are not checked.
+ * validate_section_edit {original, source, section} preserves unrelated sections
+ * and file metadata while applying offline source validation.
  * general_entries {source} returns local key/value declarations and annotations.
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.

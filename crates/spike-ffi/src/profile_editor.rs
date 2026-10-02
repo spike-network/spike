@@ -40,6 +40,14 @@ enum Request {
     DocumentInfo {
         source: String,
     },
+    FileErrors {
+        path: std::path::PathBuf,
+    },
+    ValidateSectionEdit {
+        original: String,
+        source: String,
+        section: String,
+    },
     PreviewPolicyRename {
         source: String,
         line: usize,
@@ -202,6 +210,71 @@ pub(super) fn request(source: &str) -> Result<Value> {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
         }
+        Request::ValidateSectionEdit {
+            original,
+            source,
+            section,
+        } => {
+            ensure!(
+                matches!(section.as_str(), "General" | "Proxy" | "Proxy Group"),
+                "unknown editable section"
+            );
+            let outside_section = |source: &str| -> Result<Value> {
+                let profile = parse_str(
+                    source,
+                    &ParseOptions {
+                        expand_includes: false,
+                        ..Default::default()
+                    },
+                )?;
+                let lines: Vec<_> = source.split_inclusive('\n').collect();
+                let mut result = String::new();
+                let first = profile
+                    .sections
+                    .first()
+                    .map_or(lines.len(), |section| section.line - 1);
+                result.extend(lines[..first].iter().copied());
+                for (index, block) in profile.sections.iter().enumerate() {
+                    if block.name == section {
+                        continue;
+                    }
+                    let end = profile
+                        .sections
+                        .get(index + 1)
+                        .map_or(lines.len(), |next| next.line - 1);
+                    result.extend(lines[block.line - 1..end].iter().copied());
+                }
+                let metadata: Vec<_> = profile
+                    .meta
+                    .iter()
+                    .map(|meta| (&meta.key, &meta.value))
+                    .collect();
+                Ok(json!({ "outside": result, "metadata": metadata }))
+            };
+            ensure!(
+                outside_section(&original)? == outside_section(&source)?,
+                "section edit would change other sections or profile metadata"
+            );
+            validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "valid": true }))
+        }
+        Request::FileErrors { path } => {
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            let result = spike_core::profile::validate(
+                &profile,
+                &spike_core::profile::ValidateOptions {
+                    check_rulesets: false,
+                    ..Default::default()
+                },
+            );
+            let errors: Vec<_> = result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == spike_core::profile::Severity::Error)
+                .map(|diagnostic| &diagnostic.message)
+                .collect();
+            Ok(json!({ "errors": errors }))
+        }
         Request::DocumentInfo { source } => {
             let profile = parse_str(
                 &source,
@@ -214,7 +287,20 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .meta
                 .iter()
                 .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
-            Ok(json!({ "managed": managed }))
+            let sections: Vec<_> = profile.sections.iter().map(|section| {
+                let includes: Vec<_> = section.entries.iter().filter_map(|entry| {
+                    if let spike_core::profile::Entry::Include { paths, .. } = entry {
+                        Some(paths.iter().map(String::as_str))
+                    } else { None }
+                }).flatten().collect();
+                let local_declarations = section.entries.iter().filter(|entry| matches!(entry,
+                    spike_core::profile::Entry::KeyValue { .. }
+                    | spike_core::profile::Entry::Named { .. }
+                    | spike_core::profile::Entry::List { .. }
+                )).count();
+                json!({ "name": section.name, "includes": includes, "local_declarations": local_declarations })
+            }).collect();
+            Ok(json!({ "managed": managed, "sections": sections }))
         }
         Request::PreviewPolicyRename {
             source,
@@ -388,6 +474,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn section_validation_preserves_unused_sections_and_file_metadata() {
+        let original =
+            "# keep\r\n[Proxy]\r\nExample = direct\r\n[Host]\r\nlocal.example.test = 192.0.2.1\r\n";
+        let request_edit = |source: String| {
+            request(&json!({ "command": "validate_section_edit", "original": original, "source": source, "section": "Proxy" }).to_string())
+        };
+        assert!(request_edit(original.replace("Example = direct", "Example = reject")).is_ok());
+        assert!(request_edit(original.replace("192.0.2.1", "192.0.2.2")).is_err());
+        assert!(request_edit(original.replace("# keep", "# changed")).is_err());
+    }
+
+    #[test]
+    fn file_errors_validate_references_in_local_detached_sections() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let nodes = directory.join("Nodes.dconf");
+        std::fs::write(
+            &path,
+            "[Proxy]\n#!include Nodes.dconf\n[Rule]\nFINAL,Example\n",
+        )
+        .unwrap();
+        std::fs::write(&nodes, "[Proxy]\nExample = direct\n").unwrap();
+        let input = json!({ "command": "file_errors", "path": path }).to_string();
+        assert_eq!(request(&input).unwrap()["errors"], json!([]));
+        std::fs::write(&nodes, "[Proxy]\nOther = direct\n").unwrap();
+        assert!(
+            !request(&input).unwrap()["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn general_source_requests_preserve_comments_and_guard_changed_values() {
         let source = "[General]\r\nDNS-Server = system # keep\r\n[Rule]\r\nFINAL,DIRECT";
         let entries =
@@ -516,11 +651,19 @@ mod tests {
             let result =
                 request(&json!({ "command": "document_info", "source": source }).to_string())
                     .unwrap();
-            assert_eq!(result, json!({ "managed": true }));
+            assert_eq!(result["managed"], true);
             assert!(!result.to_string().contains("config.example.test"));
         }
         let result = request(&json!({ "command": "document_info", "source": "# note: #!MANAGED-CONFIG\n[Rule]\nFINAL,DIRECT\n" }).to_string()).unwrap();
-        assert_eq!(result, json!({ "managed": false }));
+        assert_eq!(result["managed"], false);
+        let result = request(&json!({ "command": "document_info", "source": "[Proxy]\n#!include Nodes.dconf, Other.dconf\nLocal = direct\n[General]\n# note\nipv6 = false\n" }).to_string()).unwrap();
+        assert_eq!(
+            result["sections"][0]["includes"],
+            json!(["Nodes.dconf", "Other.dconf"])
+        );
+        assert_eq!(result["sections"][0]["local_declarations"], 1);
+        assert_eq!(result["sections"][1]["includes"], json!([]));
+        assert_eq!(result["sections"][1]["local_declarations"], 1);
     }
 
     #[test]
