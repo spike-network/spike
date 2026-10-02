@@ -129,6 +129,22 @@ pub fn update_proxy_profile_entry(
 }
 
 pub(super) fn validate_new_policy_name(source: &str, name: &str) -> Result<(), String> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    validate_policy_name(&profile, name, None)
+}
+
+pub(super) fn validate_policy_name(
+    profile: &super::Profile,
+    name: &str,
+    except: Option<&str>,
+) -> Result<(), String> {
     if name.is_empty() || name.trim() != name || name.contains(['\r', '\n', '\0', '=']) {
         return Err("policy name must be nonempty single-line text without '='".into());
     }
@@ -138,17 +154,10 @@ pub(super) fn validate_new_policy_name(source: &str, name: &str) -> Result<(), S
     {
         return Err("policy name conflicts with a built-in policy".into());
     }
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
     if profile.sections.iter().filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
         .flat_map(|section| &section.entries)
-        .any(|entry| matches!(entry, Entry::Named { name: existing, .. } if existing.eq_ignore_ascii_case(name))) {
+        .any(|entry| matches!(entry, Entry::Named { name: existing, .. } if existing.eq_ignore_ascii_case(name)
+            && !except.is_some_and(|old| existing.eq_ignore_ascii_case(old)))) {
         return Err("policy name conflicts with an existing policy".into());
     }
     Ok(())
@@ -303,14 +312,14 @@ pub fn duplicate_proxy_profile_entry(
     Err("proxy source cannot be duplicated without changing its annotations".into())
 }
 
-pub(super) fn renamed_declaration_candidates(
-    raw_line: &str,
-    old_name: &str,
-    body: &str,
-    requirement: Option<&str>,
-    name: &str,
-) -> Vec<String> {
-    let renamed = raw_line.match_indices(old_name).map(|(start, _)| {
+pub(super) fn renamed_declaration_candidates<'a>(
+    raw_line: &'a str,
+    old_name: &'a str,
+    body: &'a str,
+    requirement: Option<&'a str>,
+    name: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let renamed = raw_line.match_indices(old_name).map(move |(start, _)| {
         let mut copy = raw_line.to_string();
         copy.replace_range(start..start + old_name.len(), name);
         copy
@@ -319,14 +328,14 @@ pub(super) fn renamed_declaration_candidates(
     // equivalent trailing form for the copy when retaining that form is ambiguous.
     let trailing = raw_line
         .match_indices(body)
-        .filter(|_| {
+        .filter(move |_| {
             raw_line
                 .trim_start()
                 .to_ascii_lowercase()
                 .starts_with("#!requirement")
                 && requirement.is_some()
         })
-        .map(|(start, _)| {
+        .map(move |(start, _)| {
             let indent_length = raw_line.len() - raw_line.trim_start().len();
             format!(
                 "{}{name} = {} {}{}",
@@ -336,7 +345,7 @@ pub(super) fn renamed_declaration_candidates(
                 &raw_line[start + body.len()..]
             )
         });
-    renamed.chain(trailing).collect()
+    renamed.chain(trailing)
 }
 
 /// Remove only the selected declaration, rejecting newly invalid local references.

@@ -13,6 +13,7 @@ mod module;
 mod parse;
 #[doc(hidden)]
 pub mod policy_priority;
+mod policy_rename;
 mod port_forwarding;
 mod proxy_schema;
 mod rule_schema;
@@ -56,6 +57,7 @@ pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
 pub use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
 };
+pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
 pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,

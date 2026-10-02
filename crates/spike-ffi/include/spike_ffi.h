@@ -48,6 +48,9 @@ char *spike_tun_prepare(const char *config_json);
  * add_group_entry {source,name,definition},
  * duplicate_group_entry {source,line,expected_raw_line,name,definition},
  * delete_group_entry {source,line,expected_raw_line}.
+ * preview_policy_rename {source,line,expected_raw_line,name}; rename_policy with
+ * the same fields and optional allow_external_references. External references
+ * require explicit acknowledgement. Rename results include source and counts.
  * No runtime, file access or network traffic. Returns {ok,result,error}.
  * Release the returned string with spike_string_free.
  */

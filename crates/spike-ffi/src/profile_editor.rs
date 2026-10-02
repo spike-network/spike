@@ -7,13 +7,27 @@ use spike_core::profile::{
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
     duplicate_proxy_profile_entry, group_profile_entries, parse_group_definition,
     parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
-    serialize_group_definition, serialize_proxy_definition, update_group_profile_entry,
-    update_proxy_profile_entry,
+    rename_policy_profile_entries, serialize_group_definition, serialize_proxy_definition,
+    update_group_profile_entry, update_proxy_profile_entry,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PreviewPolicyRename {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+    },
+    RenamePolicy {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        #[serde(default)]
+        allow_external_references: bool,
+    },
     AddGroupEntry {
         source: String,
         name: String,
@@ -88,6 +102,31 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::PreviewPolicyRename {
+            source,
+            line,
+            expected_raw_line,
+            name,
+        } => {
+            let result = rename_policy_profile_entries(&source, line, &expected_raw_line, &name)
+                .map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(result)?)
+        }
+        Request::RenamePolicy {
+            source,
+            line,
+            expected_raw_line,
+            name,
+            allow_external_references,
+        } => {
+            let result = rename_policy_profile_entries(&source, line, &expected_raw_line, &name)
+                .map_err(|error| anyhow!(error))?;
+            ensure!(
+                !result.external_references || allow_external_references || result.source == source,
+                "renaming requires acknowledgement that external documents and scripts are not updated"
+            );
+            Ok(serde_json::to_value(result)?)
+        }
         Request::AddGroupEntry {
             source,
             name,
@@ -233,6 +272,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_rename_preview_and_external_acknowledgement_are_separate() {
+        let source = "[Proxy]\nOld = direct\n[Rule]\n#!include missing.example.test\nFINAL,Old\n";
+        let mut input = json!({ "command": "preview_policy_rename", "source": source, "line": 2,
+            "expected_raw_line": "Old = direct\n", "name": "New" });
+        let preview = request(&input.to_string()).unwrap();
+        assert_eq!(preview["external_references"], true);
+        assert_eq!(preview["declarations_changed"], 1);
+        input["command"] = json!("rename_policy");
+        assert!(request(&input.to_string()).is_err());
+        input["allow_external_references"] = json!(true);
+        assert_eq!(request(&input.to_string()).unwrap(), preview);
+        input["expected_raw_line"] = json!("changed");
+        assert!(request(&input.to_string()).is_err());
+    }
 
     #[test]
     fn group_mutation_requests_add_duplicate_delete_and_reject_references() {
