@@ -398,6 +398,21 @@ pub fn delete_proxy_profile_entry(
     Ok(result)
 }
 
+/// Validate a complete local source edit without resolving external documents.
+pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let original = parse_str(original, &options).map_err(|error| error.to_string())?;
+    let candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
+    validate_local_edit(&original, &candidate)?;
+    if super::parse_port_forwarding(&original).is_ok() {
+        super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_local_edit(
     original: &super::Profile,
     candidate: &super::Profile,

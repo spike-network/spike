@@ -34,7 +34,7 @@ pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use editor::{
     ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
     duplicate_proxy_profile_entry, parse_proxy_definition, proxy_profile_entries,
-    serialize_proxy_definition, update_proxy_profile_entry,
+    serialize_proxy_definition, update_proxy_profile_entry, validate_profile_source_edit,
 };
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,

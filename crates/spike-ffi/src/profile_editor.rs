@@ -8,12 +8,16 @@ use spike_core::profile::{
     duplicate_proxy_profile_entry, group_profile_entries, parse_group_definition,
     parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
     rename_policy_profile_entries, serialize_group_definition, serialize_proxy_definition,
-    update_group_profile_entry, update_proxy_profile_entry,
+    update_group_profile_entry, update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ValidateDocumentEdit {
+        original: String,
+        source: String,
+    },
     DocumentInfo {
         source: String,
     },
@@ -105,6 +109,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::ValidateDocumentEdit { original, source } => {
+            validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "valid": true }))
+        }
         Request::DocumentInfo { source } => {
             let profile = parse_str(
                 &source,
@@ -289,6 +297,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_edit_validation_rejects_new_errors_and_preserves_existing_external_references() {
+        let original = "[Proxy Group]\nGroup = select,DIRECT\n[Rule]\nFINAL,Group\n";
+        for source in [
+            original.replace("FINAL,Group", "FINAL,Missing"),
+            original.replace("select,DIRECT", "select,Missing"),
+            "[Proxy]\nBroken = http, proxy.example.test\n".into(),
+        ] {
+            assert!(request(&json!({ "command": "validate_document_edit", "original": original, "source": source }).to_string()).is_err());
+        }
+        let external = "[Proxy]\n#!include missing.example.test\n[Rule]\nFINAL,External\n";
+        let result = request(&json!({ "command": "validate_document_edit", "original": external, "source": format!("{external}# keep\n") }).to_string()).unwrap();
+        assert_eq!(result, json!({ "valid": true }));
+        let source = original.replace("select,DIRECT", "select,DIRECT,REJECT");
+        assert!(request(&json!({ "command": "validate_document_edit", "original": original, "source": source }).to_string()).is_ok());
+    }
 
     #[test]
     fn document_info_identifies_managed_metadata_without_loading_resources() {
