@@ -277,9 +277,16 @@ fn cidr_contains(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
     }
 }
 
-pub(crate) struct MitmCaMaterial {
+#[derive(serde::Serialize)]
+pub struct MitmCaMaterial {
     pub encoded: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for MitmCaMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MitmCaMaterial").finish_non_exhaustive()
+    }
 }
 
 impl MitmRuntime {
@@ -429,7 +436,9 @@ impl MitmRuntime {
     }
 }
 
-pub(crate) fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
+/// Resolve private CA material using the same precedence as the data plane.
+/// The result must never be logged or exposed through public control responses.
+pub fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
     let settings =
         MitmProfileSettings::from_profile(profile).context("a [MITM] section is required")?;
     if let Some(name) = settings.ca_keystore_name {

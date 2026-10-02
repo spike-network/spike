@@ -158,6 +158,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 `file_section_source` 支持多个本地来源的只读 MITM 展示，保留 include 顺序、条件声明和各段 MITM 的边界。该合成源码只能用于查看，不能写回配置文件。
 
+`file_mitm_ca_material` 是本地编辑器专用的 FFI 读取接口，展开本地 include 后复用 runtime 的 CA 解析，支持内联证书及 Keystore 引用，引用错误不会回退到内联材料。无证书声明时返回空材料；不下载远程来源、不叠加模块、不求值条件。结果包含私钥归档和密码，禁止记录日志或公开到控制 API。macOS 客户端可用其检查证书、导出公钥证书及按用户操作安装信任，不改写 Keystore 引用。
+
 ## `[Proxy]` 值级兼容边界
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：

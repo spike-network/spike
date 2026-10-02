@@ -104,6 +104,10 @@ char *spike_tun_prepare(const char *config_json);
  * mitm_source_configuration {source} returns {settings,hostnames,disabled_hostnames}
  * using runtime declaration precedence/defaults without expanding sources or
  * evaluating conditions; settings is null without MITM. Contains private CA data.
+ * file_mitm_ca_material {path} returns {material:{encoded,password}} or null material
+ * when no CA is declared. Resolves local includes and Keystore references using
+ * runtime precedence, without module overlays, downloads or condition evaluation.
+ * Invalid references return an error. Private local editor use only; never log it.
  * update_mitm_values {source,changes:[{key,expected_value,value}]} and
  * update_mitm_entry_values {source,changes:[{line,expected_raw_line,value}]}
  * use the same source-preserving contract as General. Flat edits reject repeated

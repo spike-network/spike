@@ -42,6 +42,9 @@ enum Request {
     MitmSourceConfiguration {
         source: String,
     },
+    FileMitmCaMaterial {
+        path: std::path::PathBuf,
+    },
     MitmSchema {},
     MitmEntries {
         source: String,
@@ -365,6 +368,31 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "hostnames": hosts(settings.as_ref().and_then(|value| value.hostname.as_deref())),
                 "disabled_hostnames": hosts(settings.as_ref().and_then(|value| value.hostname_disabled.as_deref())),
             }))
+        }
+        Request::FileMitmCaMaterial { path } => {
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            ensure!(
+                ["MITM", "Keystore"]
+                    .iter()
+                    .all(|name| profile.sections_named(name).all(|section| section
+                        .entries
+                        .iter()
+                        .all(|entry| !matches!(
+                            entry,
+                            spike_core::profile::Entry::Include { .. }
+                        )))),
+                "CA source has unresolved or missing include content"
+            );
+            let configured = spike_core::profile::MitmProfileSettings::from_profile(&profile)
+                .is_some_and(|settings| {
+                    settings.ca_keystore_name.is_some() || settings.ca_p12.is_some()
+                });
+            let material = if configured {
+                Some(spike_core::runtime::load_mitm_ca_material(&profile)?)
+            } else {
+                None
+            };
+            Ok(json!({"material": material}))
         }
         Request::MitmSchema {} => Ok(json!({ "fields": spike_core::profile::MITM_EDITOR_KEYS })),
         Request::MitmEntries { source } => {
@@ -1557,6 +1585,73 @@ mod tests {
         .unwrap();
         assert_eq!(configuration["settings"]["h2"], false);
         assert_eq!(configuration["hostnames"], json!(["*.example.test"]));
+    }
+
+    #[test]
+    fn file_mitm_ca_material_resolves_local_keystore_without_inline_fallback() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ca-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        std::fs::write(
+            &path,
+            "[MITM]\n#!include CA.dconf\n[Keystore]\n#!include Keys.dconf\n",
+        )
+        .unwrap();
+        std::fs::write(directory.join("CA.dconf"), "[MITM]\nca-keystore-name = mock-ca\nca-p12 = inline-mock\nca-passphrase = inline-password\n").unwrap();
+        let keys = directory.join("Keys.dconf");
+        std::fs::write(
+            &keys,
+            "[Keystore]\nMOCK-CA = type=p12,base64=bW9jaw==,password=mock-secret\n",
+        )
+        .unwrap();
+        let input = json!({"command":"file_mitm_ca_material", "path":path}).to_string();
+        let result = request(&input).unwrap();
+        assert_eq!(
+            result["material"],
+            json!({"encoded":"bW9jaw==", "password":"mock-secret"})
+        );
+        std::fs::write(
+            &keys,
+            "[Keystore]\nMOCK-CA = type=openssh-private-key,base64=bW9jaw==\n",
+        )
+        .unwrap();
+        assert!(request(&input).is_err());
+        std::fs::write(
+            &keys,
+            "[Keystore]\nother = type=p12,base64=bW9jaw==,password=mock-secret\n",
+        )
+        .unwrap();
+        assert!(request(&input).is_err());
+        std::fs::write(&path, "[MITM]\nca-p12 = bW9jay1pbmxpbmU=\nca-passphrase = mock-inline\n[MITM]\nca-keystore-name = missing\n").unwrap();
+        assert_eq!(
+            request(&input).unwrap()["material"]["password"],
+            "mock-inline"
+        );
+        std::fs::write(&path, "[MITM]\nhostname = *.example.test\n").unwrap();
+        assert!(request(&input).unwrap()["material"].is_null());
+        std::fs::write(&path, "[MITM]\nca-p12 = bW9jay1pbmxpbmU=\nca-passphrase = mock-inline\n#!include https://example.test/ca.conf\n").unwrap();
+        assert!(request(&input).is_err());
+        let material = spike_core::runtime::MitmCaMaterial {
+            encoded: "mock-encoded".into(),
+            password: "mock-secret".into(),
+        };
+        let debug = format!("{material:?}");
+        assert!(!debug.contains("mock-encoded"));
+        assert!(!debug.contains("mock-secret"));
     }
 
     #[test]
