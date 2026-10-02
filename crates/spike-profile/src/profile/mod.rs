@@ -141,6 +141,7 @@ pub use script_editor::{
 };
 pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_section_source_catalog,
+    profile_section_view_source,
 };
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,

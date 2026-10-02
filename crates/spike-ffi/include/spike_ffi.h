@@ -58,6 +58,13 @@ char *spike_tun_prepare(const char *config_json);
  * Map Local/Port Forwarding in local include order. MITM and rewrite/mapping views
  * keep separate section blocks to retain declaration and ordering boundaries.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
+ * Runtime read_profile_section_view {profile_path,expected_revision?,section,arg?}
+ * returns {profile_path,revision,section,arg,source,policies,dns_script_names,remote_sources} from
+ * the immutable loaded snapshot, without disk, cache, network or script access.
+ * remote_sources contains {id,host,index,read_only,source}; ids identify origins
+ * without exposing URL credentials or query strings. These are read-only section
+ * projections, not original writable documents. Raw source is private editor data:
+ * never log it or expose this command through the public Control API.
  * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
  * Each source has {path,display_path,read_only,local_declarations}; documents contain
  * guarded original/source snapshots. Reads only physical local files in the profile

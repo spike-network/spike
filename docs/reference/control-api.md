@@ -76,6 +76,26 @@ in DER format. The endpoint never exposes a PKCS#12 archive, password or private
 key and does not load CA material from a disabled configuration. Clients must
 discard cached state on disconnect and reconcile revision/profile when reloading.
 
+## Private embedded section views
+
+The embedded FFI command `read_profile_section_view` accepts `profile_path`,
+optional `expected_revision`, `section`, and optional `arg` for named WireGuard
+sections. It reads one immutable loaded snapshot. A different active profile or
+revision is rejected; the command does not reread files, access caches, fetch
+includes, or execute scripts. The response carries the loaded revision, merged
+section projection, policy and DNS-script names, and read-only projections of
+remote origins contributing declarations to that section. Opaque origin IDs
+and numbered host labels distinguish remote sources without URL credentials or
+query strings in menu labels. Conditions are preserved and remain unevaluated.
+
+These projections are editor input, not writable source documents or a linked
+override layer. Comments discarded during runtime parsing, unused sections,
+and empty remote origins are not reconstructed. Raw declarations may contain
+private configuration material; this command is private FFI only, has no HTTP
+endpoint, and its results must not be logged or exposed via the public API.
+Local file edits still require physical source membership and fresh guarded
+snapshots. The complete encoded view is limited to 60 MiB and 128 remote origins.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent

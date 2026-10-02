@@ -283,6 +283,12 @@ enum RuntimeRequest {
     ReadRemoteScriptSource {
         request: spike_core::runtime::ScriptSourceReadRequest,
     },
+    ReadProfileSectionView {
+        profile_path: PathBuf,
+        expected_revision: Option<u64>,
+        section: String,
+        arg: Option<String>,
+    },
     EncryptionBenchmark {
         #[serde(default = "default_benchmark_data_size_mib")]
         data_size_mib: u16,
@@ -675,6 +681,21 @@ impl SpikeRuntime {
                 RuntimeRequest::ReadRemoteScriptSource { request } => {
                     serde_json::to_value(plane.read_remote_script_source(request).await?)
                         .context("serialize remote script source")
+                }
+                RuntimeRequest::ReadProfileSectionView {
+                    profile_path,
+                    expected_revision,
+                    section,
+                    arg,
+                } => {
+                    plane
+                        .read_profile_section_view(
+                            &profile_path,
+                            expected_revision,
+                            &section,
+                            arg.as_deref(),
+                        )
+                        .await
                 }
                 RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
                     plane.encryption_benchmark(data_size_mib).await
@@ -1428,6 +1449,57 @@ mod tests {
         let after = runtime.request(RuntimeRequest::MitmState).unwrap();
         assert_eq!(after["configured"], false);
         assert!(after["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loaded_section_requests_are_bound_to_snapshot_path_and_revision() {
+        let (runtime, root, _) = start_test_runtime_with_mitm("");
+        let status = runtime.request(RuntimeRequest::Status).unwrap();
+        let path = PathBuf::from(status["profile"].as_str().unwrap());
+        let revision = status["revision"].as_u64().unwrap();
+        let request = |profile_path: PathBuf, expected_revision: u64| {
+            RuntimeRequest::ReadProfileSectionView {
+                profile_path,
+                expected_revision: Some(expected_revision),
+                section: "Rule".into(),
+                arg: None,
+            }
+        };
+        let original = runtime.request(request(path.clone(), revision)).unwrap();
+        assert_eq!(original["source"], "[Rule]\nFINAL,PROXY\n");
+        std::fs::write(&path, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert_eq!(
+            runtime.request(request(path.clone(), revision)).unwrap(),
+            original
+        );
+        assert!(
+            runtime
+                .request(request(root.join("Other.conf"), revision))
+                .is_err()
+        );
+        assert!(
+            runtime
+                .request(request(path.clone(), revision + 1))
+                .is_err()
+        );
+        runtime
+            .request(RuntimeRequest::Reload {
+                expected_profile: Some(path.clone()),
+            })
+            .unwrap();
+        assert!(runtime.request(request(path.clone(), revision)).is_err());
+        let current = runtime
+            .request(
+                serde_json::from_value(json!({"command":"read_profile_section_view",
+            "profile_path":path,"section":"Rule"}))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(current["source"], "[Rule]\nFINAL,REJECT\n");
+        assert!(current["revision"].as_u64().unwrap() > revision);
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

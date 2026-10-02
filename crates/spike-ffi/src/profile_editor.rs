@@ -1248,77 +1248,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .map_err(|error| anyhow!(error))?,
         )?),
         Request::FileSectionSource { path, section, arg } => {
-            ensure!(
-                matches!(
-                    section.as_str(),
-                    "General"
-                        | "Proxy"
-                        | "Proxy Group"
-                        | "Rule"
-                        | "Host"
-                        | "Script"
-                        | "Scripting"
-                        | "MITM"
-                        | "MTProto"
-                        | "Keystore"
-                        | "URL Rewrite"
-                        | "Header Rewrite"
-                        | "Body Rewrite"
-                        | "Map Local"
-                        | "Port Forwarding"
-                        | "WireGuard"
-                ),
-                "unsupported section for structured viewing"
-            );
-            ensure!(
-                section == "WireGuard" || arg.is_none(),
-                "Only WireGuard views accept a section name"
-            );
-            if section == "WireGuard" {
-                spike_core::profile::wireguard_profile_entries(
-                    "",
-                    arg.as_deref()
-                        .ok_or_else(|| anyhow!("WireGuard views require a section name"))?,
-                )
-                .map_err(|error| anyhow!(error))?;
-            }
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            let header = arg
-                .as_ref()
-                .map_or_else(|| section.clone(), |arg| format!("{section} {arg}"));
-            let mut source = format!("[{header}]\n");
-            for (index, block) in profile
-                .sections_named(&section)
-                .filter(|block| block.arg == arg)
-                .enumerate()
-            {
-                // Keep runtime precedence and physical ordering boundaries
-                // visible in the read-only, expanded source view.
-                if (section == "MITM"
-                    || section == "Keystore"
-                    || section == "WireGuard"
-                    || spike_core::profile::REWRITE_EDITOR_SECTIONS.contains(&section.as_str()))
-                    && index > 0
-                {
-                    source.push_str(&format!("[{header}]\n"));
-                }
-                for entry in &block.entries {
-                    match entry {
-                        spike_core::profile::Entry::KeyValue { raw, .. }
-                        | spike_core::profile::Entry::Named { raw, .. }
-                        | spike_core::profile::Entry::List { raw, .. } => {
-                            source.push_str(raw);
-                            source.push('\n');
-                        }
-                        spike_core::profile::Entry::Include { .. } => {
-                            return Err(anyhow!(
-                                "this section has unresolved or missing include content"
-                            ));
-                        }
-                        spike_core::profile::Entry::Comment { .. } => {}
-                    }
-                }
-            }
+            let source = spike_core::profile::profile_section_view_source(
+                &profile,
+                &section,
+                arg.as_deref(),
+                None,
+            )
+            .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
         Request::FileErrors { path } => {

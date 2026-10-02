@@ -25,36 +25,7 @@ pub fn profile_section_source_catalog(
     section: &str,
     arg: Option<&str>,
 ) -> Result<ProfileSectionSourceCatalog, String> {
-    if !matches!(
-        section,
-        "General"
-            | "Proxy"
-            | "Proxy Group"
-            | "Rule"
-            | "Host"
-            | "Script"
-            | "Scripting"
-            | "MITM"
-            | "MTProto"
-            | "Keystore"
-            | "URL Rewrite"
-            | "Header Rewrite"
-            | "Body Rewrite"
-            | "Map Local"
-            | "Port Forwarding"
-            | "WireGuard"
-    ) {
-        return Err("unsupported section for structured viewing".into());
-    }
-    if section != "WireGuard" && arg.is_some() {
-        return Err("only WireGuard sources accept a section name".into());
-    }
-    if section == "WireGuard" {
-        super::wireguard_profile_entries(
-            "",
-            arg.ok_or("WireGuard sources require a section name")?,
-        )?;
-    }
+    validate_section(section, arg)?;
     let logical_root = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -106,6 +77,93 @@ pub fn profile_section_source_catalog(
             })
             .collect(),
     })
+}
+
+fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
+    if !matches!(
+        section,
+        "General"
+            | "Proxy"
+            | "Proxy Group"
+            | "Rule"
+            | "Host"
+            | "Script"
+            | "Scripting"
+            | "MITM"
+            | "MTProto"
+            | "Keystore"
+            | "URL Rewrite"
+            | "Header Rewrite"
+            | "Body Rewrite"
+            | "Map Local"
+            | "Port Forwarding"
+            | "WireGuard"
+    ) {
+        return Err("unsupported section for structured viewing".into());
+    }
+    if section != "WireGuard" && arg.is_some() {
+        return Err("only WireGuard sources accept a section name".into());
+    }
+    if section == "WireGuard" {
+        super::wireguard_profile_entries(
+            "",
+            arg.ok_or("WireGuard sources require a section name")?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Read-only projection of an already parsed section. This does not open files,
+/// fetch includes, or evaluate requirement directives.
+pub fn profile_section_view_source(
+    profile: &super::Profile,
+    section: &str,
+    arg: Option<&str>,
+    origin: Option<&Path>,
+) -> Result<String, String> {
+    validate_section(section, arg)?;
+    let header = arg.map_or_else(|| section.to_string(), |arg| format!("{section} {arg}"));
+    let mut source = format!("[{header}]\n");
+    let mut blocks = 0;
+    for block in profile
+        .sections_named(section)
+        .filter(|block| block.arg.as_deref() == arg)
+    {
+        let entries: Vec<_> = block
+            .entries
+            .iter()
+            .filter(|entry| {
+                origin.is_none_or(|path| entry.file().map(PathBuf::as_path) == Some(path))
+            })
+            .collect();
+        if origin.is_some() && entries.is_empty() {
+            continue;
+        }
+        // Repeated blocks are meaningful to these section editors. Keep the
+        // boundaries used by the existing expanded file view.
+        if blocks > 0
+            && (matches!(section, "MITM" | "Keystore" | "WireGuard")
+                || super::REWRITE_EDITOR_SECTIONS.contains(&section))
+        {
+            source.push_str(&format!("[{header}]\n"));
+        }
+        blocks += 1;
+        for entry in entries {
+            match entry {
+                Entry::KeyValue { raw, .. }
+                | Entry::Named { raw, .. }
+                | Entry::List { raw, .. } => {
+                    source.push_str(raw);
+                    source.push('\n');
+                }
+                Entry::Include { .. } => {
+                    return Err("this section has unresolved or missing include content".into());
+                }
+                Entry::Comment { .. } => {}
+            }
+        }
+    }
+    Ok(source)
 }
 
 struct Visitor<'a> {

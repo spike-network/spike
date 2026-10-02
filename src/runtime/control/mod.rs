@@ -12,6 +12,7 @@ mod module_source;
 mod module_tasks;
 mod performance;
 mod platform;
+mod profile_section_view;
 pub(crate) mod readiness;
 mod reload;
 mod scheduler;
