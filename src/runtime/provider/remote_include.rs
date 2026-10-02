@@ -1,8 +1,9 @@
 //! Async loading for remote `#!include` documents.
 
 use crate::profile::{
-    Entry, ParseOptions, Profile, RemoteIncludeDocument, apply_profile_modules_with_arguments,
-    parse_file, parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
+    Entry, ParseOptions, Profile, RemoteIncludeDocument,
+    apply_profile_modules_with_source_arguments, parse_file, parse_file_with_remote_includes,
+    parse_str, resolve_remote_include_url,
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
@@ -287,15 +288,25 @@ fn apply_loaded_modules(
     installed_dir: Option<&Path>,
 ) -> Result<Profile> {
     let mut instance_arguments = Default::default();
+    let mut source_arguments = Default::default();
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
         instance_arguments = catalog.instance_arguments()?;
+        source_arguments = catalog.local_arguments()?;
         catalog
             .merge_enabled_into_profile(&mut profile)
             .with_context(|| format!("apply installed modules for {}", path.display()))?;
+        catalog.merge_enabled_local_into_profile(&mut profile, path)?;
     }
-    apply_profile_modules_with_arguments(profile, path, options, installed_dir, &instance_arguments)
-        .with_context(|| format!("apply modules for {}", path.display()))
+    apply_profile_modules_with_source_arguments(
+        profile,
+        path,
+        options,
+        installed_dir,
+        &instance_arguments,
+        &source_arguments,
+    )
+    .with_context(|| format!("apply modules for {}", path.display()))
 }
 
 fn include_references(profile: &Profile) -> Vec<IncludeReference> {

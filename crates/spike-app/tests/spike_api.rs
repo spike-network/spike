@@ -865,6 +865,123 @@ fn module_update_tasks_do_not_apply_to_a_replaced_profile() {
 }
 
 #[test]
+fn local_module_instances_are_transactional_and_persist_without_profile_edits() {
+    let mut runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let profile = runtime.dir.join("profile.conf");
+    let original = std::fs::read(&profile).unwrap();
+    let module = runtime.dir.join("Local.sgmodule");
+    std::fs::write(&module, "#!name=Local Module\n#!arguments=host=default.example.test&policy=REJECT\n[Rule]\nDOMAIN,%host%,%policy%\n").unwrap();
+    let inventory = read_native(&client, &runtime, "modules");
+    let entry = inventory["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["file"] == "Local.sgmodule")
+        .unwrap();
+    assert_eq!(entry["source"], "local");
+    assert_eq!(entry["effective_enabled"], false);
+    let submit = |runtime: &RunningSpike, id: &str, changes: Value| {
+        let namespace = read_native(&client, runtime, "module-updates")["task_namespace"].clone();
+        let response = post_json(
+            &client,
+            format!("{}/spike/module-updates", runtime.base_url),
+            serde_json::json!({"id":id,"task_namespace":namespace,"changes":changes}),
+        )
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+        wait_module_task(&client, runtime, id)
+    };
+    assert_eq!(
+        submit(
+            &runtime,
+            "enable-local",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","enabled":true,"arguments":{"host":"updated.example.test"}})
+        )["status"],
+        "succeeded"
+    );
+    let updated = read_native(&client, &runtime, "modules");
+    let entry = updated["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["file"] == "Local.sgmodule")
+        .unwrap()
+        .clone();
+    assert_eq!(entry["enabled"], true);
+    assert_eq!(entry["arguments"]["host"], "updated.example.test");
+    assert_eq!(
+        submit(
+            &runtime,
+            "reject-stale-local-profile",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","profile_path":runtime.dir.join("other.conf"),"enabled":false})
+        )["status"],
+        "failed"
+    );
+    assert_eq!(
+        submit(
+            &runtime,
+            "reject-local-arguments",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","arguments":{"policy":"UnknownPolicy"}})
+        )["status"],
+        "failed"
+    );
+    let retained = read_native(&client, &runtime, "modules");
+    assert_eq!(
+        retained["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["file"] == "Local.sgmodule")
+            .unwrap(),
+        &entry
+    );
+    assert_eq!(std::fs::read(&profile).unwrap(), original);
+    runtime.restart();
+    let retained = read_native(&client, &runtime, "modules");
+    assert_eq!(
+        retained["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["file"] == "Local.sgmodule")
+            .unwrap(),
+        &entry
+    );
+    assert_eq!(
+        submit(
+            &runtime,
+            "reset-local",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","arguments":{}})
+        )["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        submit(
+            &runtime,
+            "traverse-local",
+            serde_json::json!({"source":"local","file":"../Local.sgmodule","enabled":true})
+        )["status"],
+        "failed"
+    );
+    std::fs::remove_file(module).unwrap();
+    assert_eq!(
+        submit(
+            &runtime,
+            "disable-missing-local",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","enabled":false})
+        )["status"],
+        "succeeded"
+    );
+    assert_eq!(std::fs::read(profile).unwrap(), original);
+}
+
+#[test]
 fn network_diagnostic_routes_return_structured_results() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

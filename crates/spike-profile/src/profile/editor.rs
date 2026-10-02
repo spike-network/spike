@@ -556,11 +556,13 @@ pub fn serialize_proxy_definition(definition: &ProxyDefinition) -> Result<String
     Ok(body)
 }
 
-pub(super) fn encode_token(value: &str) -> Result<String, String> {
+pub fn encode_token(value: &str) -> Result<String, String> {
     if value.contains(['\r', '\n', '\0']) {
         return Err("proxy fields must be single-line text without NUL bytes".into());
     }
-    if value.is_empty() || value.trim() != value || value.contains([',', '=', '"', '\\', '#', ';'])
+    if value.is_empty()
+        || value.trim() != value
+        || value.contains([',', '=', '"', '\'', '\\', '#', ';'])
     {
         Ok(format!(
             "\"{}\"",

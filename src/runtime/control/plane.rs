@@ -3969,6 +3969,29 @@ impl ControlPlane {
         let catalog = self.module_catalog()?;
         let installed = catalog.list()?;
         let profile_names = self.listed_profile_modules().unwrap_or_default();
+        let profile_path = self.active_profile_path();
+        let declarations = crate::profile::parse_file(
+            &profile_path,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .and_then(|profile| {
+            crate::profile::resolve_profile_module_sources(
+                &profile,
+                &profile_path,
+                &Default::default(),
+                Some(catalog.root()),
+            )
+        });
+        let declarations_inspected = declarations.is_ok();
+        let declarations = declarations.unwrap_or_default();
+        let local = crate::runtime::modules::local_module_inventory(
+            &profile_path,
+            &catalog,
+            &declarations,
+        )?;
         let profile_declared = profile_names
             .iter()
             .cloned()
@@ -3987,16 +4010,22 @@ impl ControlPlane {
             }
         }
         enabled.sort();
-        let modules = installed
+        let mut modules = installed
             .into_iter()
             .map(|module| -> Result<Value> {
                 let info = catalog.source_info_for(&module)?;
+                let declared_installed = declarations.iter().any(|source| {
+                    source.name == module.name && source.path == catalog.root().join(&module.file)
+                });
+                let shadowed = profile_declared.contains(&module.name) && !declared_installed;
                 Ok(serde_json::json!({
                     "name": module.name,
                     "url": module.url,
                     "enabled": module.enabled,
                     "source": "installed",
-                    "profile_declared": profile_declared.contains(&module.name),
+                    "profile_declared": declared_installed,
+                    "shadowed": shadowed,
+                    "effective_enabled": !shadowed && (module.enabled || declared_installed),
                     "display_name": info.name,
                     "description": info.description,
                     "system": info.system,
@@ -4006,11 +4035,27 @@ impl ControlPlane {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        for module in &local {
+            if let Some(name) = module["name"].as_str() {
+                if !available.iter().any(|value| value == name) {
+                    available.push(name.to_owned());
+                }
+                if module["effective_enabled"] == true && !enabled.iter().any(|value| value == name)
+                {
+                    enabled.push(name.to_owned());
+                }
+            }
+        }
+        available.sort();
+        enabled.sort();
+        modules.extend(local);
         Ok(serde_json::json!({
             "ok": true,
             "enabled": enabled,
             "available": available,
             "modules": modules,
+            "declarations_inspected": declarations_inspected,
+            "profile_path": profile_path,
         }))
     }
 
@@ -4019,6 +4064,68 @@ impl ControlPlane {
         body: &Value,
         expected_profile: Option<&Path>,
     ) -> Result<Value> {
+        if body.get("source").and_then(Value::as_str) == Some("local") {
+            let profile_path = body
+                .get("profile_path")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .context("local module profile_path must be text")
+                })
+                .transpose()?
+                .map(PathBuf::from);
+            let file = body
+                .get("file")
+                .and_then(Value::as_str)
+                .context("file is required for a local module")?
+                .to_owned();
+            let enabled = body
+                .get("enabled")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .context("local module enabled must be a boolean")
+                })
+                .transpose()?;
+            let arguments = body
+                .get("arguments")
+                .map(|value| {
+                    serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                        value.clone(),
+                    )
+                })
+                .transpose()
+                .context("local module arguments must be a string map")?;
+            ensure!(
+                enabled.is_some() || arguments.is_some(),
+                "local module update requires enabled or arguments"
+            );
+            return self
+                .commit_module_update(expected_profile, move |catalog| {
+                    if let Some(profile_path) = profile_path {
+                        ensure!(
+                            self.active_profile_path() == profile_path,
+                            "active profile changed before local module update"
+                        );
+                    }
+                    let path = crate::runtime::modules::resolve_local_module_file(
+                        &self.active_profile_path(),
+                        &file,
+                    )?;
+                    ensure!(
+                        !path.starts_with(
+                            self.directories.state_dir.join("modules").canonicalize()?
+                        ),
+                        "installed module sources cannot be configured as local modules"
+                    );
+                    if enabled != Some(false) || arguments.is_some() {
+                        let text = crate::runtime::modules::read_module_text(&path, 1024 * 1024)?;
+                        crate::profile::inspect_module_source(&text)?;
+                    }
+                    catalog.set_local_instance(&path, enabled, arguments)
+                })
+                .await;
+        }
         if let Some(name) = body.get("uninstall").and_then(Value::as_str) {
             let name = name.to_owned();
             return self

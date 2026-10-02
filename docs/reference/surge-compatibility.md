@@ -62,9 +62,9 @@ spike effective -f profile.conf --select PROXY=HK
 
 | 配置面 | 当前状态 | 差异归因 | 处置 |
 |--------|----------|----------|------|
-| Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数默认值与实例覆盖。`#!arguments` 默认值参与参数替换，已安装实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
+| Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数默认值与实例覆盖。`#!arguments` 默认值参与参数替换，已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
 | `#!REQUIREMENT` / `//!REQUIREMENT` / platform-only 标记 | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
-| Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中已安装且启用的远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任与 UI 实例状态不在当前范围 |
+| Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
 | `#!MANAGED-CONFIG` | 🟡 部分生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。`#!FORBIDDEN-AUTO-UPGRADE` 仍只保留 |
 | `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
 | `[Body Rewrite]` | 🟡 部分生效 | 当前范围 | UTF-8 regex 与 jq 请求/响应改写在 HTTP 引擎路径生效，上限 1 MiB，跳过 chunked / Expect: 100-continue / 压缩体；非法 JSON 或空 jq 输出保留原文 |
@@ -113,7 +113,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |
 | `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | 🟠 仅解析 | **设计冻结**：标记随 entry 保留；Linux 运行时目前不会据此跳过该 entry |
 | 本地 Module 叠加 | 🟡 部分生效 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，按声明顺序叠加后移除 `[Module]` 控制 section；远程 URL 必须先经 Control API 安装到 state 目录。普通 module rule 只接受内置 policy；带 `#!spike-managed-client-policy=true` 的受控本地 module 可引用完整 Profile 中的 policy，未知引用在最终 validation 阶段失败 |
-| `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 行前插；参数依次来自 module `#!arguments` 默认值、已安装目录中的实例覆盖、`[Module]` 行的显式 `key=value` 覆盖 |
+| `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 行前插；参数依次来自 module `#!arguments` 默认值、对应来源的实例覆盖、`[Module]` 行的显式 `key=value` 覆盖。本地实例按文件路径独立持久化，启停与参数修改通过 Control API 事务完成，不改写 Profile |
 | `#!MANAGED-CONFIG` / Managed Profile | 🟡 部分生效 | HTTPS 或 loopback HTTP URL；默认 86400 秒间隔；`strict=true` 时失败不使用过期缓存；缺少托管行则降为本地 Profile |
 | `#!FORBIDDEN-AUTO-UPGRADE` | ❌ 不支持 | **产品形态不适用**：Spike 不执行客户端 Profile 自动升级 |
 

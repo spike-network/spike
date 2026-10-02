@@ -205,6 +205,39 @@ an explicit active-profile enable entry, whose fields remain authoritative.
 Metadata inspection does not
 load script resources or evaluate requirement/platform conditions.
 
+The same inventory includes `source: "local"` entries discovered beside the
+active profile and local sources referenced by its Module declarations. `file`
+is relative to that profile directory; `source_path` identifies the canonical
+source independently of its display name. The inventory's `profile_path`
+identifies the active profile used to resolve those relative files. Both source kinds provide
+`effective_enabled`; installed entries also provide `shadowed` when an explicit
+declaration selects a different source with the same name. `source_error` marks
+local files whose bounded metadata inspection failed. Missing or malformed
+sources remain visible; inventory inspection never follows a symlink outside the
+profile tree. `declarations_inspected: false` indicates that the active profile's
+declarations could not be resolved, so a UI must not present its module state as
+authoritative.
+
+`{"source":"local","file":"Feature.sgmodule","enabled":true}` enables a
+local module independently of the profile text. Optional `arguments` replaces
+its complete override map in the same transaction; an arguments-only update is
+also supported. Clients should include the inventory's `profile_path` in local
+mutations; a mismatched active profile is rejected before changing state.
+Local instances are stored by canonical file path, outside the
+profile, and share no overrides with same-name files in other directories.
+Defaults, source instance overrides, then explicit declaration arguments take
+precedence. Disabling a vanished local file is supported. A vanished enabled
+source fails loading rather than silently removing its patch. Catalog-enabled
+installed modules always select their installed file; explicit profile entries
+retain their existing local-source selection semantics. Conflicting enabled
+local names are rejected, without changing the old catalog or runtime.
+
+Local discovery allows at most 1024 directory entries and 256 module sources;
+instance state allows at most 256 local files and the complete catalog is limited
+to 2 MiB. Each inspected module retains the 1 MiB source limit. Nested files are
+included when declared by the profile or already configured as local instances;
+discovery does not recursively walk arbitrary subdirectories.
+
 Both `POST /spike/modules` and asynchronous task `changes` accept
 `{"name":"Example","enabled":false}` to toggle one installed module without
 altering its parameters. This named form also supports module names that overlap

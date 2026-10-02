@@ -36,6 +36,7 @@ pub use device::{
     validate_device_name,
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
+pub use editor::encode_token as encode_profile_csv_token;
 pub use editor::{
     ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
     duplicate_proxy_profile_entry, local_profile_copy, new_profile_source, parse_proxy_definition,
@@ -67,9 +68,11 @@ pub use host_editor::{
 pub use managed::ManagedConfig;
 #[doc(hidden)]
 pub use module::{
-    ModuleInstanceArguments, ModuleSourceInfo, apply_profile_modules_with_arguments,
-    apply_profile_modules_with_installs, inspect_module_source, profile_local_module_import,
-    profile_module_names, validate_module_argument_overrides,
+    ModuleInstanceArguments, ModuleResolvedSource, ModuleSourceArguments, ModuleSourceInfo,
+    apply_profile_modules_with_arguments, apply_profile_modules_with_installs,
+    apply_profile_modules_with_source_arguments, inspect_module_source,
+    profile_local_module_import, profile_module_names, resolve_profile_module_sources,
+    validate_module_argument_overrides,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]

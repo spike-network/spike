@@ -1,5 +1,8 @@
 //! Installed `.sgmodule` catalog stored outside the Profile directory.
 
+mod local;
+pub(crate) use local::{local_module_inventory, resolve_local_module_file};
+
 use crate::profile::{Entry, Profile, Section, classify_section};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -9,6 +12,16 @@ use std::path::{Path, PathBuf};
 
 const INDEX_NAME: &str = "index.json";
 const MAX_MODULE_BYTES: usize = 1024 * 1024;
+const MAX_LOCAL_INSTANCES: usize = 256;
+const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalModuleInstance {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arguments: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstalledModule {
@@ -28,6 +41,8 @@ fn default_enabled() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ModuleIndex {
     modules: Vec<InstalledModule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local_instances: BTreeMap<PathBuf, LocalModuleInstance>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +115,125 @@ impl ModuleCatalog {
 
     pub fn list(&self) -> Result<Vec<InstalledModule>> {
         Ok(self.load_index()?.modules)
+    }
+
+    pub(crate) fn local_instances(&self) -> Result<BTreeMap<PathBuf, LocalModuleInstance>> {
+        Ok(self.load_index()?.local_instances)
+    }
+
+    pub(crate) fn set_local_instance(
+        &self,
+        path: &Path,
+        enabled: Option<bool>,
+        arguments: Option<BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(arguments) = &arguments {
+            crate::profile::validate_module_argument_overrides(arguments)
+                .map_err(|error| anyhow::anyhow!(error))?;
+        }
+        let mut index = self.load_index()?;
+        let instance = index.local_instances.entry(path.clone()).or_default();
+        if let Some(enabled) = enabled {
+            instance.enabled = enabled;
+        }
+        if let Some(arguments) = arguments {
+            instance.arguments = arguments;
+        }
+        if !instance.enabled && instance.arguments.is_empty() {
+            index.local_instances.remove(&path);
+        }
+        ensure!(
+            index.local_instances.len() <= MAX_LOCAL_INSTANCES,
+            "local module instance limit exceeded"
+        );
+        self.store_index(&index)
+    }
+
+    pub(crate) fn merge_enabled_local_into_profile(
+        &self,
+        profile: &mut Profile,
+        profile_path: &Path,
+    ) -> Result<()> {
+        let root = profile_path
+            .parent()
+            .context("profile directory is unavailable")?
+            .canonicalize()?;
+        let declared = crate::profile::resolve_profile_module_sources(
+            profile,
+            profile_path,
+            &Default::default(),
+            Some(&self.root),
+        )?;
+        let paths = declared
+            .iter()
+            .filter_map(|source| source.path.canonicalize().ok())
+            .collect::<BTreeSet<_>>();
+        let mut names = declared
+            .into_iter()
+            .map(|source| source.name)
+            .collect::<BTreeSet<_>>();
+        let mut entries = Vec::new();
+        for (path, instance) in self.local_instances()? {
+            if !instance.enabled || !path.starts_with(&root) || paths.contains(&path) {
+                continue;
+            }
+            // A vanished enabled source must fail loading rather than silently removing its patch.
+            ensure!(path.is_file(), "enabled local module source is missing");
+            ensure!(
+                path.canonicalize()?.starts_with(&root),
+                "enabled local module source escapes its directory"
+            );
+            let relative = path.strip_prefix(&root)?;
+            let name = path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .context("local module name is invalid")?
+                .to_owned();
+            ensure!(
+                names.insert(name.clone()),
+                "local module name conflicts with another enabled module"
+            );
+            let body = crate::profile::encode_profile_csv_token(&relative.to_string_lossy())
+                .map_err(anyhow::Error::msg)?;
+            entries.push(Entry::Named {
+                raw: format!("{name} = {body}"),
+                name,
+                body,
+                requirement: None,
+                line: 0,
+                file: None,
+            });
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(section) = profile
+            .sections
+            .iter_mut()
+            .find(|section| section.name.eq_ignore_ascii_case("Module"))
+        {
+            section.entries.extend(entries);
+        } else {
+            profile.sections.push(Section {
+                raw_name: "Module".into(),
+                name: "Module".into(),
+                arg: None,
+                kind: classify_section("Module"),
+                entries,
+                line: 0,
+                file: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn local_arguments(&self) -> Result<crate::profile::ModuleSourceArguments> {
+        Ok(self
+            .local_instances()?
+            .into_iter()
+            .map(|(path, instance)| (path, instance.arguments))
+            .collect())
     }
 
     pub fn install(&self, name: &str, url: &str, body: &[u8]) -> Result<InstalledModule> {
@@ -236,17 +370,22 @@ impl ModuleCatalog {
         if extras.is_empty() {
             return Ok(());
         }
-        let entries = extras.into_iter().map(|module| {
-            let body = module.file.clone();
-            Entry::Named {
-                name: module.name.clone(),
-                body: body.clone(),
-                requirement: None,
-                line: 0,
-                file: None,
-                raw: format!("{} = {body}", module.name),
-            }
-        });
+        let entries = extras
+            .into_iter()
+            .map(|module| -> Result<Entry> {
+                // Catalog enables refer to the installed source, even when a local file has the same name.
+                let body = crate::profile::encode_profile_csv_token(&module.url)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(Entry::Named {
+                    name: module.name.clone(),
+                    body: body.clone(),
+                    requirement: None,
+                    line: 0,
+                    file: None,
+                    raw: format!("{} = {body}", module.name),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         if let Some(section) = profile
             .sections
             .iter_mut()
@@ -260,7 +399,7 @@ impl ModuleCatalog {
             name: "Module".into(),
             arg: None,
             kind: classify_section("Module"),
-            entries: entries.collect(),
+            entries,
             line: 0,
             file: None,
         });
@@ -272,16 +411,56 @@ impl ModuleCatalog {
         if !path.exists() {
             return Ok(ModuleIndex::default());
         }
-        let text =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        let text = read_module_text(&path, MAX_INDEX_BYTES)?;
+        let index: ModuleIndex =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        ensure!(
+            index.local_instances.len() <= MAX_LOCAL_INSTANCES,
+            "local module instance limit exceeded"
+        );
+        for (path, instance) in &index.local_instances {
+            ensure!(
+                path.is_absolute()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "sgmodule")
+                    && !path
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                    && path.to_str().is_some_and(
+                        |value| value.len() <= 4096 && !value.contains(['\r', '\n', '\0'])
+                    ),
+                "local module instance path is invalid"
+            );
+            crate::profile::validate_module_argument_overrides(&instance.arguments)
+                .map_err(|error| anyhow::anyhow!(error))?;
+        }
+        Ok(index)
     }
 
     fn store_index(&self, index: &ModuleIndex) -> Result<()> {
         let path = self.root.join(INDEX_NAME);
         let text = serde_json::to_string_pretty(index)?;
+        ensure!(
+            text.len() <= MAX_INDEX_BYTES,
+            "module catalog exceeds the size limit"
+        );
         atomic_write(&path, text.as_bytes()).with_context(|| format!("write {}", path.display()))
     }
+}
+
+pub(crate) fn read_module_text(path: &Path, max_bytes: usize) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, max_bytes as u64 + 1),
+        &mut text,
+    )?;
+    ensure!(
+        text.len() <= max_bytes,
+        "module source exceeds the size limit"
+    );
+    Ok(text)
 }
 
 impl ModuleCatalogStage {

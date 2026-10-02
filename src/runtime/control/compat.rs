@@ -998,7 +998,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "module" => classified(
             CapabilityStatus::Partial,
-            "local and catalog-enabled .sgmodule overlays are applied before validation; installed modules support transactional install, removal, toggles, and persistent parameter overrides through the Control API; requirement and platform metadata are retained without evaluation",
+            "local and catalog-enabled .sgmodule overlays are applied before validation; the Control API supports installed module management and source-scoped local enable states and persistent parameter overrides; requirement and platform metadata are retained without evaluation",
         ),
         "mtproto" => classified(
             CapabilityStatus::Active,

@@ -111,6 +111,11 @@ fn runtime_loader_applies_enabled_installed_modules() {
     let profile_path = dir.join("profile.conf");
     let installed = state.join("modules");
     fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::write(
+        dir.join("Ads.sgmodule"),
+        "[Rule]\nDOMAIN,local.example.test,REJECT\n",
+    )
+    .unwrap();
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let profile = runtime
@@ -125,6 +130,58 @@ fn runtime_loader_applies_enabled_installed_modules() {
         rule_values(&profile),
         vec!["DOMAIN,ads.example.test,REJECT", "FINAL,DIRECT"]
     );
+}
+
+#[test]
+fn local_instance_arguments_preserve_explicit_precedence_and_source_identity() {
+    let dir = temp_dir("local-instances");
+    let profile_path = dir.join("profile.conf");
+    let module = dir.join("Feature,One.sgmodule");
+    let installed = dir.join("state/modules");
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(
+        &module,
+        "#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n",
+    )
+    .unwrap();
+    let key = module
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    fs::write(installed.join("index.json"), serde_json::json!({"modules":[],"local_instances":{key:{"enabled":true,"arguments":{"host":"instance.example.test"}}}}).to_string()).unwrap();
+    fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = || {
+        runtime.block_on(load_profile_with_modules(
+            &profile_path,
+            &ParseOptions::default(),
+            &dir.join("cache"),
+            Some(&installed),
+        ))
+    };
+    assert_eq!(
+        rule_values(&load().unwrap()),
+        vec!["DOMAIN,instance.example.test,REJECT", "FINAL,DIRECT"]
+    );
+    fs::write(&profile_path, "[Module]\nAlias = \"Feature,One.sgmodule\",host=explicit.example.test\n[Rule]\nFINAL,DIRECT\n").unwrap();
+    assert_eq!(
+        rule_values(&load().unwrap()),
+        vec!["DOMAIN,explicit.example.test,REJECT", "FINAL,DIRECT"]
+    );
+    fs::write(
+        &profile_path,
+        "[Module]\nAlias = \"Feature,One.sgmodule\"\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rule_values(&load().unwrap()),
+        vec!["DOMAIN,instance.example.test,REJECT", "FINAL,DIRECT"]
+    );
+    fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::remove_file(module).unwrap();
+    assert!(load().is_err());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

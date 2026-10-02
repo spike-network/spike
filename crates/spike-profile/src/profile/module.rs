@@ -9,7 +9,7 @@
 
 use crate::profile::ast::{Entry, Meta, Profile, Section};
 use crate::profile::parse::{ParseError, ParseOptions, parse_str, read_bounded_text};
-use crate::profile::rule_schema::parse_rule_line;
+use crate::profile::rule_schema::{parse_rule_line, unquote_token};
 use crate::profile::{classify_section, normalize_section_name, split_rule_csv};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,6 +23,13 @@ const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 pub type ModuleInstanceArguments = BTreeMap<String, BTreeMap<String, String>>;
+pub type ModuleSourceArguments = BTreeMap<PathBuf, BTreeMap<String, String>>;
+
+#[derive(Debug, Clone)]
+pub struct ModuleResolvedSource {
+    pub name: String,
+    pub path: PathBuf,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModuleSourceInfo {
@@ -117,6 +124,24 @@ pub fn apply_profile_modules_with_arguments(
     installed_dir: Option<&Path>,
     instance_arguments: &ModuleInstanceArguments,
 ) -> Result<Profile, ParseError> {
+    apply_profile_modules_with_source_arguments(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+        instance_arguments,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn apply_profile_modules_with_source_arguments(
+    profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    instance_arguments: &ModuleInstanceArguments,
+    source_arguments: &ModuleSourceArguments,
+) -> Result<Profile, ParseError> {
     Ok(load_profile_modules(
         profile,
         profile_path,
@@ -124,6 +149,7 @@ pub fn apply_profile_modules_with_arguments(
         installed_dir,
         false,
         instance_arguments,
+        source_arguments,
     )?
     .0)
 }
@@ -135,7 +161,15 @@ pub fn profile_local_module_import(
     profile_path: &Path,
     options: &ParseOptions,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
-    load_profile_modules(profile, profile_path, options, None, true, &BTreeMap::new())
+    load_profile_modules(
+        profile,
+        profile_path,
+        options,
+        None,
+        true,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 fn load_profile_modules(
@@ -145,6 +179,7 @@ fn load_profile_modules(
     installed_dir: Option<&Path>,
     local_only: bool,
     instance_arguments: &ModuleInstanceArguments,
+    source_arguments: &ModuleSourceArguments,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
     let mut sources = Vec::new();
     let references = module_references(&profile)?;
@@ -208,6 +243,14 @@ fn load_profile_modules(
         let mut arguments = module_default_arguments(&discovery.meta)?;
         if installed_module_path(installed_dir, &reference.name).as_ref() == Some(&module_path)
             && let Some(overrides) = instance_arguments.get(&reference.name)
+        {
+            validate_module_argument_overrides(overrides)?;
+            arguments.extend(overrides.clone());
+        }
+        if let Some(overrides) = module_path
+            .canonicalize()
+            .ok()
+            .and_then(|path| source_arguments.get(&path))
         {
             validate_module_argument_overrides(overrides)?;
             arguments.extend(overrides.clone());
@@ -294,7 +337,7 @@ fn module_references(profile: &Profile) -> Result<Vec<ModuleReference>, ParseErr
                     }
                     references.push(ModuleReference {
                         name: name.clone(),
-                        path: path.to_string(),
+                        path: unquote_token(path),
                         arguments,
                         line: *line,
                         file: file.clone(),
@@ -396,6 +439,34 @@ pub fn profile_module_names(profile: &Profile) -> Result<Vec<String>, ParseError
         .into_iter()
         .map(|reference| reference.name)
         .collect())
+}
+
+pub fn resolve_profile_module_sources(
+    profile: &Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+) -> Result<Vec<ModuleResolvedSource>, ParseError> {
+    let references = module_references(profile)?;
+    if references.len() > MAX_MODULES_PER_PROFILE {
+        return Err(ParseError::Message("module source limit exceeded".into()));
+    }
+    let base = options
+        .base_dir
+        .clone()
+        .or_else(|| profile_path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let canonical = base.canonicalize().unwrap_or_else(|_| base.clone());
+    references
+        .into_iter()
+        .map(|reference| {
+            let path = resolve_module_path(&base, &canonical, installed_dir, &reference)?;
+            Ok(ModuleResolvedSource {
+                name: reference.name,
+                path,
+            })
+        })
+        .collect()
 }
 
 fn installed_module_path(installed_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
