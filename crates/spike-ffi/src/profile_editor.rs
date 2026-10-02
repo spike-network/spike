@@ -307,17 +307,28 @@ pub(super) fn request(source: &str) -> Result<Value> {
             Ok(json!({ "errors": errors }))
         }
         Request::DocumentInfo { source } => {
-            let profile = parse_str(
+            let managed = spike_core::profile::profile_source_metadata(&source)
+                .map_err(|error| anyhow!(error))?
+                .iter()
+                .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
+            let profile = match parse_str(
                 &source,
                 &ParseOptions {
                     expand_includes: false,
                     ..Default::default()
                 },
-            )?;
-            let managed = profile
-                .meta
-                .iter()
-                .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
+            ) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    let line = match error {
+                        spike_core::profile::ParseError::At { line, .. } => Some(line),
+                        _ => None,
+                    };
+                    return Ok(
+                        json!({ "managed": managed, "sections": [], "syntax_valid": false, "syntax_error_line": line }),
+                    );
+                }
+            };
             let sections: Vec<_> = profile.sections.iter().map(|section| {
                 let includes: Vec<_> = section.entries.iter().filter_map(|entry| {
                     if let spike_core::profile::Entry::Include { paths, .. } = entry {
@@ -331,7 +342,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 )).count();
                 json!({ "name": section.name, "includes": includes, "local_declarations": local_declarations })
             }).collect();
-            Ok(json!({ "managed": managed, "sections": sections }))
+            Ok(
+                json!({ "managed": managed, "sections": sections, "syntax_valid": true, "syntax_error_line": null }),
+            )
         }
         Request::PreviewPolicyRename {
             source,
@@ -711,6 +724,27 @@ mod tests {
         assert_eq!(result["sections"][0]["local_declarations"], 1);
         assert_eq!(result["sections"][1]["includes"], json!([]));
         assert_eq!(result["sections"][1]["local_declarations"], 1);
+    }
+
+    #[test]
+    fn malformed_document_metadata_and_repair_do_not_expose_source() {
+        let original = "[Rule\r\n#!MANAGED-CONFIG https://config.example.test/profile\r\n";
+        let result =
+            request(&json!({ "command": "document_info", "source": original }).to_string())
+                .unwrap();
+        assert_eq!(
+            result,
+            json!({ "managed": true, "sections": [], "syntax_valid": false, "syntax_error_line": 1 })
+        );
+        assert!(!result.to_string().contains("config.example.test"));
+        let repaired = "[Rule]\r\nFINAL,DIRECT\r\n";
+        assert!(request(&json!({ "command": "validate_document_edit", "original": original, "source": repaired }).to_string()).is_err());
+        let original = "[Rule\r\nFINAL,DIRECT\r\n";
+        assert_eq!(request(&json!({ "command": "validate_document_edit", "original": original, "source": repaired }).to_string()).unwrap(), json!({ "valid": true }));
+        let info = request(&json!({ "command": "document_info", "source": repaired }).to_string())
+            .unwrap();
+        assert_eq!(info["syntax_valid"], true);
+        assert!(info["syntax_error_line"].is_null());
     }
 
     #[test]

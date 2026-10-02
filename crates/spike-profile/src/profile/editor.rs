@@ -405,16 +405,7 @@ pub fn new_profile_source() -> &'static str {
 
 /// Make an editable local copy, retaining detached sources and annotations.
 pub fn local_profile_copy(source: &str) -> Result<String, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let managed_lines: std::collections::BTreeSet<_> = profile
-        .meta
+    let managed_lines: std::collections::BTreeSet<_> = super::profile_source_metadata(source)?
         .iter()
         .filter(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
         .map(|meta| meta.line)
@@ -429,12 +420,22 @@ pub fn local_profile_copy(source: &str) -> Result<String, String> {
 
 /// Validate a complete local source edit without resolving external documents.
 pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
+    if super::profile_source_metadata(original)?
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+    {
+        return Err("managed profiles are read-only; create a local copy first".into());
+    }
     let options = ParseOptions {
         expand_includes: false,
         ..Default::default()
     };
-    let original = parse_str(original, &options).map_err(|error| error.to_string())?;
     let candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
+    // A malformed original has no reliable semantic baseline; a repair must
+    // pass validation against an empty document rather than retain old errors.
+    let original = parse_str(original, &options)
+        .or_else(|_| parse_str("", &options))
+        .map_err(|error| error.to_string())?;
     validate_local_edit(&original, &candidate)?;
     if super::parse_port_forwarding(&original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
@@ -536,6 +537,42 @@ fn encode_token(value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::profile::{Entry, ParseOptions, parse_str};
+
+    #[test]
+    fn malformed_source_repair_requires_valid_candidate_and_bounded_original() {
+        let original = "[Rule\r\nFINAL,DIRECT\r\n";
+        assert!(parse_str(original, &ParseOptions::default()).is_err());
+        validate_profile_source_edit(original, "[Rule]\r\nFINAL,DIRECT\r\n").unwrap();
+        for candidate in [
+            original,
+            "[Rule]\nFINAL,Missing\n",
+            "[Port Forwarding]\nbad\n",
+        ] {
+            assert!(validate_profile_source_edit(original, candidate).is_err());
+        }
+        let oversized = "x".repeat(8 * 1024 * 1024 + 1);
+        assert!(validate_profile_source_edit(&oversized, "[Rule]\nFINAL,DIRECT\n").is_err());
+    }
+
+    #[test]
+    fn malformed_managed_source_remains_read_only_and_copy_preserves_bytes() {
+        let directive = "#!MANAGED-CONFIG https://config.example.test/profile\r\n";
+        let source = format!(
+            "[Rule\r\n{directive}# #!MANAGED-CONFIG keep\r\n[Proxy]\r\n#!include missing.dconf\r\n"
+        );
+        assert!(validate_profile_source_edit(&source, "[Rule]\nFINAL,DIRECT\n").is_err());
+        let copy = local_profile_copy(&source).unwrap();
+        assert_eq!(copy, source.replace(directive, ""));
+        let meta = crate::profile::profile_source_metadata(&source).unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].line, 2);
+        assert!(
+            crate::profile::profile_source_metadata(&copy)
+                .unwrap()
+                .is_empty()
+        );
+        validate_profile_source_edit(&copy, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    }
 
     #[test]
     fn insertion_preserves_existing_bytes_and_rejects_name_collisions() {

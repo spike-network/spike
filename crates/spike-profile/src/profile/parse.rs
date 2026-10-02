@@ -629,6 +629,26 @@ fn parse_include_directive(code: &str) -> Option<Vec<String>> {
     Some(paths)
 }
 
+/// Read metadata without parsing sections or resolving includes, even if other
+/// lines have syntax errors. Uses the same directive lexer as the full parser.
+pub fn profile_source_metadata(source: &str) -> Result<Vec<Meta>, String> {
+    if source.len() > MAX_PROFILE_DOCUMENT_BYTES {
+        return Err(format!(
+            "profile document exceeds {MAX_PROFILE_DOCUMENT_BYTES} bytes"
+        ));
+    }
+    Ok(source
+        .lines()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let code = super::strip_inline_comment(raw.trim()).0.trim();
+            code.starts_with("#!")
+                .then(|| parse_meta_directive(code, index + 1, Path::new("<string>")))
+                .flatten()
+        })
+        .collect())
+}
+
 fn parse_meta_directive(trimmed: &str, line: usize, file: &Path) -> Option<Meta> {
     // #!name=...  #!desc=...  #!system=...  #!arguments=...  #!requirement=...
     let body = trimmed.trim_start_matches("#!");

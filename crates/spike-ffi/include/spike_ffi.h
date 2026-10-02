@@ -38,7 +38,10 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
-/* Offline codec: document_info {source} returns {managed, sections}; each section
+/* Offline codec: document_info {source} returns {managed, sections, syntax_valid,
+ * syntax_error_line}. Managed metadata is recognized even in malformed documents;
+ * parse failures return no sections and expose only an error line, not source text.
+ * Each section
  * includes its name, include paths, and local declaration count without resolving includes.
  * file_errors {path} returns {errors} after expanding local includes; remote sources
  * are not downloaded and ruleset resources are not checked.

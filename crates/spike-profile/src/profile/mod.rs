@@ -58,7 +58,7 @@ pub use group_schema::{
 pub use managed::ManagedConfig;
 #[doc(hidden)]
 pub use module::{apply_profile_modules_with_installs, profile_module_names};
-pub use parse::{ParseError, ParseOptions, parse_file, parse_str};
+pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]
 pub use parse::{
     RemoteIncludeDocument, parse_file_with_remote_includes, resolve_remote_include_url,
