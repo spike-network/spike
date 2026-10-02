@@ -50,15 +50,25 @@ char *spike_tun_prepare(const char *config_json);
  * file_policy_names {path} returns {policies} from the main profile and expanded
  * local includes. Remote resources are not downloaded.
  * file_section_source {path, section} returns {source}, a synthesized read-only
- * General/Proxy/Proxy Group section in local include order with annotations retained.
+ * General/Proxy/Proxy Group/Rule section in local include order with annotations retained.
  * This is a viewing projection, not a writable document. Unresolved includes fail.
  * plan_file_policy_rename {path, source_path, line, expected_raw_line, name}
  * returns {documents, external_references, declarations_changed, references_changed}.
  * Each document contains {path, original, source}; unchanged documents are included
  * for conflict detection. This command validates a plan and does not write files.
  * validate_section_edit {original, source, section} preserves unrelated sections
- * and file metadata while applying offline source validation.
+ * and file metadata while applying offline source validation. For Rule edits,
+ * validates syntax without resolving policy references; callers must also use
+ * file_errors on the complete expanded profile and roll back new errors.
  * general_entries {source} returns local key/value declarations and annotations.
+ * rule_entries {source} returns physical rules with conditions, definitions and errors.
+ * rule_schema {} returns {types,flags}; rule_modifiers {body} parses quoted modifier CSV.
+ * serialize_rule {definition} returns {body} with rule syntax/value validation.
+ * update_rule_entry {source,line,expected_raw_line,definition}, delete_rule_entry
+ * {source,line,expected_raw_line}, move_rule_entry {source,line,expected_raw_line,direction}
+ * and add_rule_entry {source,definition,before_line?,expected_raw_line?} return {source}.
+ * Moves stay within one section; inserts default to before FINAL. Complete-profile
+ * policy references must be checked by the caller before writing these source edits.
  * update_general_entry_values {source,changes:[{line,expected_raw_line,value}]}
  * updates individual General declarations, retaining conditions, comments and order.
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical

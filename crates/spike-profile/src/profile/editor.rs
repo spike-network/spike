@@ -420,6 +420,33 @@ pub fn local_profile_copy(source: &str) -> Result<String, String> {
 
 /// Validate a complete local source edit without resolving external documents.
 pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
+    validate_source_edit(original, source, true)
+}
+
+/// Validate local rule syntax; callers must validate the expanded file's policy graph.
+pub fn validate_rule_source_edit(original: &str, source: &str) -> Result<(), String> {
+    validate_source_edit(original, source, false)?;
+    // Apply the editor's serialization checks to changed bodies without
+    // evaluating their conditions or rejecting unchanged legacy declarations.
+    let previous = super::rule_profile_entries(original)?;
+    for entry in super::rule_profile_entries(source)? {
+        if !previous.iter().any(|old| old.body == entry.body) {
+            let definition = entry.definition.ok_or_else(|| {
+                entry
+                    .error
+                    .unwrap_or_else(|| "invalid rule declaration".into())
+            })?;
+            super::serialize_rule_definition(&definition)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_source_edit(
+    original: &str,
+    source: &str,
+    check_rule_policies: bool,
+) -> Result<(), String> {
     if super::profile_source_metadata(original)?
         .iter()
         .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
@@ -436,7 +463,7 @@ pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), 
     let original = parse_str(original, &options)
         .or_else(|_| parse_str("", &options))
         .map_err(|error| error.to_string())?;
-    validate_local_edit(&original, &candidate)?;
+    validate_local_edit_with_policies(&original, &candidate, check_rule_policies)?;
     if super::parse_port_forwarding(&original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
     }
@@ -447,8 +474,19 @@ pub(super) fn validate_local_edit(
     original: &super::Profile,
     candidate: &super::Profile,
 ) -> Result<(), String> {
+    validate_local_edit_with_policies(original, candidate, true)
+}
+
+fn validate_local_edit_with_policies(
+    original: &super::Profile,
+    candidate: &super::Profile,
+    check_rule_policies: bool,
+) -> Result<(), String> {
     let validation = super::ValidateOptions {
         check_rulesets: false,
+        check_rule_policies,
+        strict_rule_types: !check_rule_policies,
+        strict_rule_schema: !check_rule_policies,
         ..Default::default()
     };
     let previous = super::validate(original, &validation);
@@ -518,7 +556,7 @@ pub fn serialize_proxy_definition(definition: &ProxyDefinition) -> Result<String
     Ok(body)
 }
 
-fn encode_token(value: &str) -> Result<String, String> {
+pub(super) fn encode_token(value: &str) -> Result<String, String> {
     if value.contains(['\r', '\n', '\0']) {
         return Err("proxy fields must be single-line text without NUL bytes".into());
     }

@@ -17,6 +17,39 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RuleEntries {
+        source: String,
+    },
+    RuleSchema {},
+    RuleModifiers {
+        body: String,
+    },
+    SerializeRule {
+        definition: spike_core::profile::RuleDefinition,
+    },
+    UpdateRuleEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        definition: spike_core::profile::RuleDefinition,
+    },
+    AddRuleEntry {
+        source: String,
+        definition: spike_core::profile::RuleDefinition,
+        before_line: Option<usize>,
+        expected_raw_line: Option<String>,
+    },
+    DeleteRuleEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+    },
+    MoveRuleEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        direction: i32,
+    },
     GeneralEntries {
         source: String,
     },
@@ -157,6 +190,58 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::RuleEntries { source } => Ok(
+            json!({ "entries": spike_core::profile::rule_profile_entries(&source).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::RuleSchema {} => {
+            let types: Vec<_> = spike_core::profile::RULE_TYPES.iter().map(|schema| json!({ "name": schema.name,
+                "requires_value": !matches!(schema.arity, spike_core::profile::RuleArity::Final | spike_core::profile::RuleArity::PolicyOnly),
+                "logical": matches!(schema.arity, spike_core::profile::RuleArity::Logical), "modifiers": schema.modifiers })).collect();
+            Ok(json!({ "types": types, "flags": spike_core::profile::FLAG_MODIFIERS }))
+        }
+        Request::RuleModifiers { body } => Ok(
+            json!({ "modifiers": spike_core::profile::parse_rule_modifiers(&body).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::SerializeRule { definition } => Ok(
+            json!({ "body": spike_core::profile::serialize_rule_definition(&definition).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::UpdateRuleEntry {
+            source,
+            line,
+            expected_raw_line,
+            definition,
+        } => Ok(
+            json!({ "source": spike_core::profile::update_rule_profile_entry(&source, line, &expected_raw_line, &definition).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::AddRuleEntry {
+            source,
+            definition,
+            before_line,
+            expected_raw_line,
+        } => {
+            ensure!(
+                before_line.is_some() == expected_raw_line.is_some(),
+                "rule insertion requires both anchor line and raw line"
+            );
+            Ok(
+                json!({ "source": spike_core::profile::add_rule_profile_entry(&source, &definition, before_line.zip(expected_raw_line.as_deref())).map_err(|error| anyhow!(error))? }),
+            )
+        }
+        Request::DeleteRuleEntry {
+            source,
+            line,
+            expected_raw_line,
+        } => Ok(
+            json!({ "source": spike_core::profile::delete_rule_profile_entry(&source, line, &expected_raw_line).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::MoveRuleEntry {
+            source,
+            line,
+            expected_raw_line,
+            direction,
+        } => Ok(
+            json!({ "source": spike_core::profile::move_rule_profile_entry(&source, line, &expected_raw_line, direction).map_err(|error| anyhow!(error))? }),
+        ),
         Request::GeneralEntries { source } => {
             let entries = general_profile_entries(&source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "entries": entries }))
@@ -242,7 +327,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             section,
         } => {
             ensure!(
-                matches!(section.as_str(), "General" | "Proxy" | "Proxy Group"),
+                matches!(
+                    section.as_str(),
+                    "General" | "Proxy" | "Proxy Group" | "Rule"
+                ),
                 "unknown editable section"
             );
             let outside_section = |source: &str| -> Result<Value> {
@@ -281,7 +369,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 outside_section(&original)? == outside_section(&source)?,
                 "section edit would change other sections or profile metadata"
             );
-            validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            if section == "Rule" {
+                spike_core::profile::validate_rule_source_edit(&original, &source)
+                    .map_err(|error| anyhow!(error))?;
+            } else {
+                validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            }
             Ok(json!({ "valid": true }))
         }
         Request::PlanFilePolicyRename {
@@ -310,7 +403,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
         }
         Request::FileSectionSource { path, section } => {
             ensure!(
-                matches!(section.as_str(), "General" | "Proxy" | "Proxy Group"),
+                matches!(
+                    section.as_str(),
+                    "General" | "Proxy" | "Proxy Group" | "Rule"
+                ),
                 "unsupported section for structured viewing"
             );
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
@@ -563,6 +659,34 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_requests_preserve_conditions_and_scope_validation() {
+        let original = "[Proxy]\n#!include Nodes.dconf\n[Rule]\nDOMAIN,example.test,DIRECT //!REQUIREMENT VERSION >= 5\nFINAL,DIRECT\n[Host]\nlocal.example.test = 192.0.2.1\n";
+        let entries =
+            request(&json!({"command":"rule_entries", "source":original}).to_string()).unwrap();
+        let entry = &entries["entries"][0];
+        let definition = json!({"rule_type":"DOMAIN", "value":"example.test", "policy":"Included", "modifiers":["no-resolve"]});
+        let updated = request(&json!({"command":"update_rule_entry", "source":original, "line":entry["line"], "expected_raw_line":entry["raw_line"], "definition":definition}).to_string()).unwrap();
+        let source = updated["source"].as_str().unwrap();
+        assert!(source.contains("Included,no-resolve //!REQUIREMENT VERSION >= 5"));
+        let validate = |source: &str| {
+            request(&json!({"command":"validate_section_edit", "section":"Rule", "original":original, "source":source}).to_string())
+        };
+        assert!(validate(source).is_ok());
+        assert!(validate(&source.replace("192.0.2.1", "192.0.2.2")).is_err());
+        assert!(validate(&source.replace("DOMAIN,example.test", "DEST-PORT,invalid")).is_err());
+        assert!(request(&json!({"command":"update_rule_entry", "source":source, "line":entry["line"], "expected_raw_line":entry["raw_line"], "definition":definition}).to_string()).is_err());
+        let managed = format!("#!MANAGED-CONFIG https://config.example.test/profile\n{original}");
+        assert!(request(&json!({"command":"validate_section_edit", "section":"Rule", "original":managed, "source":source}).to_string()).is_err());
+        assert!(
+            request(&json!({"command":"rule_schema"}).to_string()).unwrap()["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["name"] == "FINAL")
+        );
+    }
 
     #[test]
     fn file_section_view_preserves_include_order_and_requirements() {

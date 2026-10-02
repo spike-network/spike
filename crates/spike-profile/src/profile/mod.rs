@@ -18,6 +18,7 @@ pub mod policy_priority;
 mod policy_rename;
 mod port_forwarding;
 mod proxy_schema;
+mod rule_editor;
 mod rule_schema;
 mod ruleset;
 mod testing;
@@ -37,7 +38,7 @@ pub use editor::{
     ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
     duplicate_proxy_profile_entry, local_profile_copy, new_profile_source, parse_proxy_definition,
     proxy_profile_entries, serialize_proxy_definition, update_proxy_profile_entry,
-    validate_profile_source_edit,
+    validate_profile_source_edit, validate_rule_source_edit,
 };
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
@@ -72,6 +73,11 @@ pub use port_forwarding::{PortForwardingConfig, parse_port_forwarding};
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, proxy_parameter_choices, validate_proxies,
+};
+pub use rule_editor::{
+    RuleDefinition, RuleProfileEntry, add_rule_profile_entry, delete_rule_profile_entry,
+    move_rule_profile_entry, parse_rule_definition, parse_rule_modifiers, rule_profile_entries,
+    serialize_rule_definition, update_rule_profile_entry,
 };
 #[doc(hidden)]
 pub use rule_schema::validate_expanded_pre_matching_rule;
