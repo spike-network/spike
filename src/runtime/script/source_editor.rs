@@ -5,11 +5,12 @@ use super::inspect_script_declaration;
 use crate::profile::{Entry, ParseOptions, PolicyFileEdit, Profile, parse_file, parse_str};
 use crate::runtime::provider::remote_cache::{looks_like_url, resolve_local};
 use anyhow::{Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONTEXT_FILES: usize = 128;
@@ -27,6 +28,33 @@ pub struct ScriptSourceDocument {
 #[derive(Serialize)]
 pub struct ScriptSourceEditPlan {
     pub documents: Vec<PolicyFileEdit>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptSourceReadRequest {
+    pub path: PathBuf,
+    pub source_path: PathBuf,
+    pub line: usize,
+    pub expected_raw_line: String,
+}
+
+impl std::fmt::Debug for ScriptSourceReadRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ScriptSourceReadRequest")
+            .finish_non_exhaustive()
+    }
+}
+
+struct ScriptDeclarationContext {
+    snapshots: BTreeMap<PathBuf, String>,
+    selected_path: PathBuf,
+    name: String,
+    body: String,
+    source: Option<String>,
+    interval: Duration,
+    read_only: bool,
 }
 
 struct ScriptSourceContext {
@@ -83,12 +111,12 @@ fn is_managed(source: &str) -> Result<bool> {
         .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG")))
 }
 
-fn load_context(
+fn load_declaration_context(
     profile_path: &Path,
     selected_path: &Path,
     line: usize,
     raw_line: &str,
-) -> Result<ScriptSourceContext> {
+) -> Result<ScriptDeclarationContext> {
     ensure!(line > 0, "script declaration line must be positive");
     let discovery = parse_file(profile_path, &ParseOptions::default())?;
     let paths = context_paths(profile_path, &discovery)?;
@@ -137,29 +165,14 @@ fn load_context(
     let (name, body) =
         declaration.ok_or_else(|| anyhow::anyhow!("script declaration moved or was removed"))?;
     let inspection = inspect_script_declaration(body)?;
-    let (path, content, inline_definition) = if let Some(path) = inspection.source {
-        ensure!(
-            !looks_like_url(&path),
-            "remote script sources cannot be edited as local files"
-        );
-        let base = profile_path.parent().unwrap_or_else(|| Path::new("."));
-        let path = resolve_local(base, &path).canonicalize()?;
-        ensure!(
-            !snapshots.contains_key(&path),
-            "a profile document cannot be edited as script source"
-        );
-        let content = read_text(&path)?;
-        (path, content, None)
-    } else {
-        (
-            selected_path,
-            body.to_string(),
-            Some(crate::profile::ScriptSourceDefinition {
-                name: name.into(),
-                body: body.into(),
-            }),
-        )
-    };
+    let interval = inspection
+        .fields
+        .get("script-update-interval")
+        .map(|value| super::parse::parse_update_interval(value))
+        .transpose()?
+        .unwrap_or(Duration::from_secs(
+            super::SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
+        ));
     // Included managed sources also protect edits through an intermediate source.
     let read_only = snapshots.values().try_fold(false, |managed, source| {
         Ok::<_, anyhow::Error>(managed || is_managed(source)?)
@@ -170,8 +183,55 @@ fn load_context(
             "profile sources changed; reopen the editor"
         );
     }
-    Ok(ScriptSourceContext {
+    Ok(ScriptDeclarationContext {
         snapshots,
+        selected_path,
+        name: name.into(),
+        body: body.into(),
+        source: inspection.source,
+        interval,
+        read_only,
+    })
+}
+
+fn load_context(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    raw_line: &str,
+) -> Result<ScriptSourceContext> {
+    let context = load_declaration_context(profile_path, selected_path, line, raw_line)?;
+    let (path, content, inline_definition) = if let Some(path) = context.source {
+        ensure!(
+            !looks_like_url(&path),
+            "remote script sources cannot be edited as local files"
+        );
+        let base = profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let path = resolve_local(base, &path).canonicalize()?;
+        ensure!(
+            !context.snapshots.contains_key(&path),
+            "a profile document cannot be edited as script source"
+        );
+        let content = read_text(&path)?;
+        (path, content, None)
+    } else {
+        (
+            context.selected_path,
+            context.body.clone(),
+            Some(crate::profile::ScriptSourceDefinition {
+                name: context.name,
+                body: context.body,
+            }),
+        )
+    };
+    for (path, content) in &context.snapshots {
+        ensure!(
+            &read_text(path)? == content,
+            "profile sources changed; reopen the editor"
+        );
+    }
+    Ok(ScriptSourceContext {
+        snapshots: context.snapshots,
         source: ScriptSourceDocument {
             kind: if inline_definition.is_some() {
                 "inline"
@@ -181,9 +241,68 @@ fn load_context(
             path,
             sha256: fingerprint(&content),
             content,
-            read_only,
+            read_only: context.read_only,
         },
         inline_definition,
+    })
+}
+
+pub(crate) async fn read_remote_script_source(
+    request: ScriptSourceReadRequest,
+    opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+    policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+) -> Result<ScriptSourceDocument> {
+    let original_request = request.clone();
+    let context = tokio::task::spawn_blocking(move || {
+        load_declaration_context(
+            &original_request.path,
+            &original_request.source_path,
+            original_request.line,
+            &original_request.expected_raw_line,
+        )
+    })
+    .await??;
+    let source = context
+        .source
+        .as_deref()
+        .filter(|source| looks_like_url(source))
+        .ok_or_else(|| anyhow::anyhow!("selected script source is not remote"))?;
+    let options = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        cache_writes: false,
+        redact_resource_urls: true,
+        max_bytes: opts.max_bytes.min(MAX_SOURCE_BYTES),
+        ..opts.clone()
+    };
+    let (content, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+        source,
+        request.path.parent().unwrap_or_else(|| Path::new(".")),
+        "scripts",
+        "script",
+        context.interval,
+        &options,
+        policy,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("unable to load remote script source"))?;
+    let current = tokio::task::spawn_blocking(move || {
+        load_declaration_context(
+            &request.path,
+            &request.source_path,
+            request.line,
+            &request.expected_raw_line,
+        )
+    })
+    .await??;
+    ensure!(
+        context.snapshots == current.snapshots,
+        "profile sources changed while loading the script; reopen the editor"
+    );
+    Ok(ScriptSourceDocument {
+        path: PathBuf::from(source),
+        sha256: fingerprint(&content),
+        content,
+        read_only: true,
+        kind: "remote",
     })
 }
 
@@ -490,6 +609,199 @@ mod tests {
         assert!(read_script_source(&root, &root, 2, raw).is_err());
         std::fs::write(&script, vec![b' '; MAX_SOURCE_BYTES + 1]).unwrap();
         assert!(read_script_source(&root, &root, 2, raw).is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_source_uses_bound_cache_without_writing_or_executing_code() {
+        use crate::runtime::provider::remote_cache::{
+            RemoteCacheOptions, RemoteFetchPolicy, cache_file,
+        };
+        let fixture = Fixture::new();
+        let uri = "https://scripts.example.test/example.js?token=mock-secret";
+        let raw = format!("Example = type=generic,script-path={uri}\n");
+        let root = fixture.write("Example.conf", "#!MANAGED-CONFIG https://config.example.test/profile\n[Script]\n#!include Scripts.dconf\n");
+        let selected = fixture.write("Scripts.dconf", &format!("[Script]\n{raw}"));
+        let cache = fixture.0.join("cache");
+        let path = cache_file(&cache, "scripts", uri);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = "throw new Error('mock-secret');";
+        std::fs::write(&path, content).unwrap();
+        let request = ScriptSourceReadRequest {
+            path: root.clone(),
+            source_path: selected.clone(),
+            line: 2,
+            expected_raw_line: raw.clone(),
+        };
+        assert!(!format!("{request:?}").contains("mock-secret"));
+        let options = RemoteCacheOptions {
+            cache_dir: cache,
+            cache_only: true,
+            cache_writes: true,
+            ..Default::default()
+        };
+        use tracing::instrument::WithSubscriber;
+        #[derive(Clone)]
+        struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || LogWriter(output.clone()))
+            .finish();
+        let document =
+            read_remote_script_source(request.clone(), &options, &RemoteFetchPolicy::default())
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("remote cache-only hit"));
+        assert!(!logs.contains("mock-secret"));
+        assert!(!logs.contains("/example.js"));
+        assert_eq!(document.kind, "remote");
+        assert!(document.read_only);
+        assert_eq!(document.path, PathBuf::from(uri));
+        assert_eq!(document.content, content);
+        assert!(
+            read_remote_script_source(
+                request.clone(),
+                &RemoteCacheOptions {
+                    max_bytes: 1,
+                    ..options.clone()
+                },
+                &RemoteFetchPolicy::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        assert_eq!(
+            std::fs::read_to_string(&selected).unwrap(),
+            format!("[Script]\n{raw}")
+        );
+        let stale = ScriptSourceReadRequest {
+            expected_raw_line: "changed\n".into(),
+            ..request.clone()
+        };
+        assert!(
+            read_remote_script_source(stale, &options, &RemoteFetchPolicy::default())
+                .await
+                .is_err()
+        );
+        let local_raw = "Example = true\n";
+        fixture.write("Scripts.dconf", &format!("[Script]\n{local_raw}"));
+        let local = ScriptSourceReadRequest {
+            expected_raw_line: local_raw.into(),
+            ..request
+        };
+        assert!(
+            read_remote_script_source(local, &options, &RemoteFetchPolicy::default())
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not remote")
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_source_downloads_without_cache_writes_and_rechecks_all_profile_sources() {
+        use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for changed in [false, true] {
+            let fixture = Fixture::new();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let uri = format!(
+                "http://127.0.0.1:{}/example.js",
+                listener.local_addr().unwrap().port()
+            );
+            let raw = format!("Example = type=generic,script-path={uri}\n");
+            let root = fixture.write("Example.conf", "[Script]\n#!include Scripts.dconf\n");
+            let selected = fixture.write("Scripts.dconf", &format!("[Script]\n{raw}"));
+            let modified_root = root.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 4096];
+                assert!(socket.read(&mut buffer).await.unwrap() > 0);
+                if changed {
+                    std::fs::write(
+                        modified_root,
+                        "[Script]\n#!include Scripts.dconf\n# external change\n",
+                    )
+                    .unwrap();
+                }
+                let content = "$done({});";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}", content.len()).as_bytes()).await.unwrap();
+            });
+            let options = RemoteCacheOptions {
+                cache_dir: fixture.0.join("cache"),
+                cache_writes: true,
+                timeout: Duration::from_secs(2),
+                allow_stale_on_error: false,
+                ..Default::default()
+            };
+            let request = ScriptSourceReadRequest {
+                path: root,
+                source_path: selected,
+                line: 2,
+                expected_raw_line: raw,
+            };
+            let result =
+                read_remote_script_source(request, &options, &RemoteFetchPolicy::default()).await;
+            if changed {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("profile sources changed")
+                );
+            } else {
+                assert_eq!(result.unwrap().content, "$done({});");
+            }
+            assert!(!options.cache_dir.exists());
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_source_errors_do_not_echo_sensitive_urls() {
+        use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
+        let fixture = Fixture::new();
+        let raw = "Example = type=generic,script-path=https://mock-user:mock-secret@scripts.example.test/example.js?token=mock-secret\n";
+        let root = fixture.write("Example.conf", &format!("[Script]\n{raw}"));
+        let request = ScriptSourceReadRequest {
+            path: root.clone(),
+            source_path: root,
+            line: 2,
+            expected_raw_line: raw.into(),
+        };
+        let error = read_remote_script_source(
+            request,
+            &RemoteCacheOptions {
+                cache_dir: fixture.0.join("cache"),
+                cache_only: true,
+                ..Default::default()
+            },
+            &RemoteFetchPolicy::default(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(error, "unable to load remote script source");
     }
 
     #[test]

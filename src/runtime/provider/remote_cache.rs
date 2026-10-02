@@ -32,6 +32,7 @@ struct RemoteFetchFlightKey {
     user_agent: String,
     max_bytes: usize,
     cache_writes: bool,
+    redact_resource_urls: bool,
     require_cache_writes: bool,
     policy_engine: Option<usize>,
 }
@@ -157,6 +158,8 @@ pub struct RemoteCacheOptions {
     pub timeout: Duration,
     pub user_agent: String,
     pub max_bytes: usize,
+    /// Hide source path/query parameters in diagnostics for private editor reads.
+    pub redact_resource_urls: bool,
 }
 
 impl Default for RemoteCacheOptions {
@@ -171,6 +174,7 @@ impl Default for RemoteCacheOptions {
             timeout: Duration::from_secs(30),
             user_agent: format!("spike/{}", env!("CARGO_PKG_VERSION")),
             max_bytes: DEFAULT_MAX_BYTES,
+            redact_resource_urls: false,
         }
     }
 }
@@ -321,7 +325,11 @@ async fn fetch_url_cached(
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(Vec<u8>, PathBuf)> {
     let parsed_url = validate_remote_url(url)?;
-    let safe_url = display_remote_resource(url);
+    let safe_url = if opts.redact_resource_urls {
+        redact_remote_url(url)
+    } else {
+        display_remote_resource(url)
+    };
     let resolved_dir = if fetch_policy.pinned_cache {
         opts.cache_dir.clone()
     } else {
@@ -385,6 +393,7 @@ async fn fetch_url_cached(
         user_agent: opts.user_agent.clone(),
         max_bytes: opts.max_bytes,
         cache_writes: cache_writable,
+        redact_resource_urls: opts.redact_resource_urls,
         require_cache_writes: fetch_policy.require_cache_writes,
         policy_engine: fetch_policy
             .routing
@@ -409,7 +418,9 @@ async fn fetch_url_cached(
                     }
                     SharedRemoteFetch::Success(Arc::new(bytes))
                 }
-                Err(error) => SharedRemoteFetch::Failure(Arc::from(format!("{error:#}"))),
+                Err(error) => SharedRemoteFetch::Failure(Arc::from(if opts.redact_resource_urls {
+                    "remote resource fetch failed".to_string()
+                } else { format!("{error:#}") })),
             }
         })
         .await;
@@ -589,7 +600,11 @@ async fn fetch_remote_bytes_inner(
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<Vec<u8>> {
     for redirect_count in 0..=MAX_REDIRECTS {
-        let safe_url = display_remote_resource(url.as_str());
+        let safe_url = if opts.redact_resource_urls {
+            redact_remote_url(url.as_str())
+        } else {
+            display_remote_resource(url.as_str())
+        };
         let response = fetch_once(&url, &safe_url, resource_kind, opts, fetch_policy).await?;
         if is_follow_redirect(response.status) {
             if redirect_count == MAX_REDIRECTS {
@@ -2237,6 +2252,7 @@ mod tests {
             user_agent: "spike-test".into(),
             max_bytes: 1024,
             cache_writes: true,
+            redact_resource_urls: false,
             require_cache_writes: false,
             policy_engine: None,
         };

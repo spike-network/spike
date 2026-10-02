@@ -34,6 +34,7 @@ pub struct ScriptEditorInspection {
     pub kind: &'static str,
     pub fields: BTreeMap<String, String>,
     pub source: Option<String>,
+    pub source_kind: &'static str,
 }
 
 /// Inspect declarations without reading script files or evaluating JavaScript.
@@ -50,6 +51,7 @@ pub fn inspect_script_declaration(raw: &str) -> Result<ScriptEditorInspection> {
             kind: "rule",
             fields: BTreeMap::new(),
             source: None,
+            source_kind: "inline",
         });
     }
     let options = parse_script_options(raw)?;
@@ -91,6 +93,11 @@ pub fn inspect_script_declaration(raw: &str) -> Result<ScriptEditorInspection> {
         definition,
         kind: options.kind.as_str(),
         fields,
+        source_kind: match source.as_deref() {
+            Some(path) if looks_like_url(path) => "remote",
+            Some(_) => "local",
+            None => "inline",
+        },
         source,
     })
 }
@@ -807,7 +814,7 @@ fn parse_timeout(value: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs_f64(seconds.min(24.0 * 3600.0)))
 }
 
-fn parse_update_interval(value: &str) -> Result<Duration> {
+pub(super) fn parse_update_interval(value: &str) -> Result<Duration> {
     let seconds: i64 = value
         .parse()
         .with_context(|| format!("invalid script-update-interval `{value}`"))?;

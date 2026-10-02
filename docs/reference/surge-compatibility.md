@@ -154,6 +154,8 @@ FFI 的 `script_editor_environment` 提供七种脚本类型的模拟 JSON 环�
 
 源码编辑接口的 `kind` 区分 `local` 文件和 Spike 扩展的 `inline` 源码。内联编辑保留声明名称、条件、注释、顺序及换行，只更新当前物理行的代码；保存的代码必须仍是单行且保留原脚本类型，不能借源码编辑切换成文件引用。内联常量使用 rule 类型，普通内联 JavaScript 使用 generic 类型；错误的参数声明不会因为 argument 中出现 JavaScript 标记而回退成可执行代码。计划不写文件，客户端仍须完整展开校验和事务重载，失败回滚。源码可能包含敏感数据，仅供本地编辑器使用，不公开到 Control API 或日志。
 
+运行时 FFI 的 `read_remote_script_source` 可查看绑定本地声明的远程脚本，返回 `kind=remote`、只读源码及 SHA-256；需要活动 Core，沿用活动路由和脚本缓存，优先使用已有缓存，缺失时有界下载（8 MiB、默认 30 秒），不创建或更新缓存、不执行代码。查看前后验证本地 include 图及完整源快照，声明或其他来源变化会拒绝结果。`script_entries` 的 `inspection.source_kind` 由 Core 区分 local/inline/remote。该命令仅供本地编辑器，不公开到 Control API；诊断对资源 URL 脱敏，返回源码与原始 URL 不能记录日志。远程源码直接保存和本地副本转换尚未提供。
+
 MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_mitm_values` 和 `update_mitm_entry_values` 提供。编辑保留物理行、注释、条件声明和换行；平面字段拒绝覆盖重复或带条件的键，逐声明编辑使用原始行前置条件。Schema 标记 `ca-p12` 和 `ca-passphrase` 为敏感字段，读取结果不得记录到日志。编辑接口只检查语法与布尔值形状，不展开 include、不求值条件、不验证证书有效性；保存与激活仍须走完整配置校验和 runtime 事务。此接口不增加 MITM 数据面的兼容能力。
 
 `mitm_source_configuration` 返回源码的 MITM 字段、主机列表和禁用列表，与 runtime 共用第一段 MITM、段内最后一条同名键的优先级及默认值。它不展开来源或叠加模块，不代表活动 snapshot 的有效状态，也不求值条件；调用方先解析本地 detached 来源，重复或带条件的键仍须逐声明编辑。返回包含私有 CA 数据，禁止用于日志或未遮蔽展示。

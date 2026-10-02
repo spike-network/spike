@@ -1131,6 +1131,30 @@ impl ControlPlane {
         self.current().scripts.evaluate_editor(request).await
     }
 
+    /// Local FFI editor only: source text must not be exposed through Control API.
+    pub async fn read_remote_script_source(
+        &self,
+        request: crate::runtime::ScriptSourceReadRequest,
+    ) -> Result<crate::runtime::ScriptSourceDocument> {
+        let snap = self.current();
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        crate::runtime::script::read_remote_script_source(
+            request,
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                cache_dir: self.directories.cache_dir.clone(),
+                cache_writes: false,
+                prefer_stale_cache: true,
+                ..Default::default()
+            },
+            &policy,
+        )
+        .await
+    }
+
     pub(crate) async fn evaluate_cron_script_by_name(&self, body: &Value) -> Result<Value> {
         let Some(name) = body
             .get("script_name")

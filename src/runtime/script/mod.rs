@@ -34,9 +34,10 @@ pub use parse::{
     serialize_script_editor_definition,
 };
 pub(crate) use parse::{ScriptDefinition, ScriptKind, load_scripts};
+pub(crate) use source_editor::read_remote_script_source;
 pub use source_editor::{
-    ScriptSourceDocument, ScriptSourceEditPlan, plan_script_source_edit, read_script_source,
-    validate_script_source_syntax,
+    ScriptSourceDocument, ScriptSourceEditPlan, ScriptSourceReadRequest, plan_script_source_edit,
+    read_script_source, validate_script_source_syntax,
 };
 pub(crate) use store::ScriptStore;
 

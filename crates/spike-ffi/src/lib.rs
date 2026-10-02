@@ -277,6 +277,9 @@ enum RuntimeRequest {
     ScriptEditorEvaluate {
         request: spike_core::runtime::ScriptEditorEvaluationRequest,
     },
+    ReadRemoteScriptSource {
+        request: spike_core::runtime::ScriptSourceReadRequest,
+    },
     EncryptionBenchmark {
         #[serde(default = "default_benchmark_data_size_mib")]
         data_size_mib: u16,
@@ -655,6 +658,10 @@ impl SpikeRuntime {
                 RuntimeRequest::ScriptEditorEvaluate { request } => {
                     serde_json::to_value(plane.evaluate_script_editor(request).await?)
                         .context("serialize script editor evaluation")
+                }
+                RuntimeRequest::ReadRemoteScriptSource { request } => {
+                    serde_json::to_value(plane.read_remote_script_source(request).await?)
+                        .context("serialize remote script source")
                 }
                 RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
                     plane.encryption_benchmark(data_size_mib).await
@@ -1714,6 +1721,21 @@ mod tests {
                 enabled: Some(true),
                 error: None,
             }
+        ));
+    }
+
+    #[test]
+    fn remote_script_source_command_accepts_swift_shape_without_debugging_source() {
+        let request = serde_json::from_value::<RuntimeRequest>(json!({
+            "command":"read_remote_script_source", "request": {
+                "path":"Example.conf", "source_path":"Scripts.dconf", "line":2,
+                "expected_raw_line":"Example = type=generic,script-path=https://scripts.example.test/example.js?token=mock-secret\n"
+            }
+        })).unwrap();
+        assert!(!format!("{request:?}").contains("mock-secret"));
+        assert!(matches!(
+            request,
+            RuntimeRequest::ReadRemoteScriptSource { .. }
         ));
     }
 

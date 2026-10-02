@@ -211,6 +211,12 @@ char *spike_profile_editor_request(const char *request_json);
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
+/* read_remote_script_source {request:{path,source_path,line,expected_raw_line}}
+ * is a local runtime editor command returning {path,content,sha256,read_only:true,
+ * kind:"remote"}. Uses active Core routing and the scripts cache, with bounded
+ * fetches and profile snapshot checks before/after loading; never writes cache
+ * or profile files. Source text must not be logged or exposed through Control API.
+ */
 /* script_editor_evaluate {request:{script_text,mock_type,mock_json,timeout,
  * argument?,declaration?,name?}} runs a draft with trigger=editor using the active
  * runtime's dependencies. Source <=256 KiB, mock JSON <=256 KiB; timeout 0.1..30s.
