@@ -150,6 +150,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | `[Port Forwarding]` | ✅ 生效 | 每行 `<listen-address:port> <target-host:port> [policy=<name>]` 创建独立 raw TCP listener；显式 policy 固定出站，否则使用普通规则。双栈目标、全局连接上限、TCP idle、连接日志/kill 与优雅排空生效；listener 无应用层认证，非 loopback 暴露会告警；配置 reload 后标记需重启 |
 | 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
 
+FFI 的 `script_editor_environment` 提供七种脚本类型的模拟 JSON 环境。运行时 `script_editor_evaluate` 用现有执行引擎运行未保存草稿，设置 `$trigger=editor`，可传 request/response/domain/event/cronexp/intent/input、argument、超时、声明与名称；声明只用于保留 body-mode flags，不读取脚本文件。源码与模拟 JSON 各限 256 KiB，超时 0.1–30 秒，结果限 1 MiB；控制台输出按本次运行收集，不写全局日志，限 128 条/64 KiB/单条 4 KiB，超限显式标记。不会保存源码，但脚本仍可使用正常 host API 及其副作用。此接口不增加脚本引擎种类或解除条件求值冻结。
+
 MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_mitm_values` 和 `update_mitm_entry_values` 提供。编辑保留物理行、注释、条件声明和换行；平面字段拒绝覆盖重复或带条件的键，逐声明编辑使用原始行前置条件。Schema 标记 `ca-p12` 和 `ca-passphrase` 为敏感字段，读取结果不得记录到日志。编辑接口只检查语法与布尔值形状，不展开 include、不求值条件、不验证证书有效性；保存与激活仍须走完整配置校验和 runtime 事务。此接口不增加 MITM 数据面的兼容能力。
 
 `mitm_source_configuration` 返回源码的 MITM 字段、主机列表和禁用列表，与 runtime 共用第一段 MITM、段内最后一条同名键的优先级及默认值。它不展开来源或叠加模块，不代表活动 snapshot 的有效状态，也不求值条件；调用方先解析本地 detached 来源，重复或带条件的键仍须逐声明编辑。返回包含私有 CA 数据，禁止用于日志或未遮蔽展示。

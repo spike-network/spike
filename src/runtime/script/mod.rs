@@ -1,5 +1,6 @@
 //! Bounded JavaScript scripting compatible with the public Surge script surface.
 
+mod editor;
 #[cfg(feature = "scripting")]
 mod engine;
 #[cfg(not(feature = "scripting"))]
@@ -23,6 +24,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tracing::{debug, warn};
 
+pub use editor::{
+    ScriptEditorEvaluationRequest, ScriptEditorEvaluationResult, script_editor_mock_environment,
+};
 pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_id};
 pub use parse::{
     SCRIPT_DEFAULT_MAX_BODY, SCRIPT_DEFAULT_TIMEOUT_SECS, SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,

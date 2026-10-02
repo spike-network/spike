@@ -594,6 +594,11 @@ mod editor_tests {
     }
 }
 
+pub(super) fn editor_body_modes(raw: &str) -> Result<(bool, bool)> {
+    let options = parse_script_options(raw)?;
+    Ok((options.binary_body_mode, options.full_header_mode))
+}
+
 pub(super) fn constant_body(raw: &str) -> Option<ScriptBody> {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("spike-eval:") {

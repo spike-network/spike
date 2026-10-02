@@ -127,6 +127,8 @@ char *spike_tun_prepare(const char *config_json);
  * preview_policy_rename {source,line,expected_raw_line,name}; rename_policy with
  * the same fields and optional allow_external_references. External references
  * require explicit acknowledgement. Rename results include source and counts.
+ * script_editor_environment {mock_type,declaration?} returns {mock_json}, a mock environment
+ * template for one of the seven script types. No scripts are executed.
  * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
  * returns {path,content,sha256,read_only}. plan_script_source_edit adds
  * {expected_script_path,expected_sha256,content} and returns {documents:[{path,original,source}]}.
@@ -147,6 +149,16 @@ char *spike_profile_editor_request(const char *request_json);
 /* All returned strings are owned by the caller and must be freed below. */
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
+/* script_editor_evaluate {request:{script_text,mock_type,mock_json,timeout,
+ * argument?,declaration?,name?}} runs a draft with trigger=editor using the active
+ * runtime's dependencies. Source <=256 KiB, mock JSON <=256 KiB; timeout 0.1..30s.
+ * mock_json is an object with request/response/domain/event/cronexp/intent/input.
+ * Optional declaration supplies body-mode flags without reading script files.
+ * Returns {ok,result,result_json,error,logs,logs_truncated,duration_ms} inside the
+ * standard envelope. Console output is per invocation, not published globally;
+ * limited to 128 messages/64 KiB total/4 KiB each. Does not save the source.
+ * Executed scripts retain normal host APIs and their side effects.
+ */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path}, module_update_tasks,
  * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.

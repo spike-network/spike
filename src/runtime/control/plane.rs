@@ -1124,6 +1124,13 @@ impl ControlPlane {
         }
     }
 
+    pub async fn evaluate_script_editor(
+        &self,
+        request: crate::runtime::ScriptEditorEvaluationRequest,
+    ) -> Result<crate::runtime::ScriptEditorEvaluationResult> {
+        self.current().scripts.evaluate_editor(request).await
+    }
+
     pub(crate) async fn evaluate_cron_script_by_name(&self, body: &Value) -> Result<Value> {
         let Some(name) = body
             .get("script_name")

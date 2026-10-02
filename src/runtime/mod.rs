@@ -188,8 +188,9 @@ pub use provider::remote_include::{
 pub use router::OutboundMode;
 pub use script::{
     SCRIPT_DEFAULT_MAX_BODY, SCRIPT_DEFAULT_TIMEOUT_SECS, SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
-    ScriptEditorDefinition, ScriptEditorInspection, ScriptSourceDocument, ScriptSourceEditPlan,
-    inspect_script_declaration, plan_script_source_edit, read_script_source,
+    ScriptEditorDefinition, ScriptEditorEvaluationRequest, ScriptEditorEvaluationResult,
+    ScriptEditorInspection, ScriptSourceDocument, ScriptSourceEditPlan, inspect_script_declaration,
+    plan_script_source_edit, read_script_source, script_editor_mock_environment,
     serialize_script_editor_definition, validate_script_source_syntax,
 };
 pub use spike_control_types::{

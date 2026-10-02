@@ -169,6 +169,8 @@ pub(crate) struct ScriptInput {
     pub intent: Option<Value>,
     pub input: Option<Value>,
     pub allow_notification: bool,
+    pub editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    pub deadline: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -335,7 +337,13 @@ impl ScriptRuntime {
         if !self.enabled() {
             bail!("scripting is disabled");
         }
-        let timeout = script.timeout;
+        let timeout = input
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(script.timeout);
+        if timeout.is_zero() {
+            bail!("script timed out");
+        }
         let permit =
             match tokio::time::timeout(timeout, Arc::clone(&self.permits).acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
@@ -344,6 +352,14 @@ impl ScriptRuntime {
             };
         let runtime = self.clone();
         let script = script.clone();
+        // Editor sessions share one deadline across admission and execution.
+        let timeout = input
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(timeout);
+        if timeout.is_zero() {
+            bail!("script timed out");
+        }
         let result = tokio::time::timeout(
             timeout,
             spawn_blocking_with_permit(permit, move || run_session(runtime, script, input)),
@@ -391,7 +407,12 @@ fn run_session(
 ) -> Result<ScriptOutput> {
     let handle = tokio::runtime::Handle::try_current().ok();
     let deps = runtime.deps();
-    let deadline = Instant::now() + script.timeout;
+    let deadline = input
+        .deadline
+        .unwrap_or_else(|| Instant::now() + script.timeout);
+    if Instant::now() >= deadline {
+        bail!("script timed out");
+    }
     let rt = JsRuntime::new().context("create JavaScript runtime")?;
     rt.set_memory_limit(MAX_HEAP);
     rt.set_max_stack_size(MAX_STACK);
@@ -427,6 +448,7 @@ fn run_session(
             geoip,
             rewrite_enabled,
             capture_enabled,
+            input.editor_logs.clone(),
         ) {
             return Err(error.context("bind script host"));
         }
@@ -657,6 +679,7 @@ fn bind_host(
     geoip: Option<Arc<GeoDb>>,
     rewrite_enabled: Arc<AtomicBool>,
     capture_enabled: Arc<AtomicBool>,
+    editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
 ) -> Result<()> {
     let globals = ctx.globals();
     globals
@@ -673,6 +696,16 @@ fn bind_host(
                 let script_name = script_name.clone();
                 let geoip = geoip.clone();
                 move |payload: String| -> String {
+                    if let Some(logs) = &editor_logs
+                        && let Ok(value) = serde_json::from_str::<Value>(&payload)
+                        && value.get("op").and_then(Value::as_str) == Some("log")
+                    {
+                        logs.lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push(value.get("message").and_then(Value::as_str).unwrap_or(""));
+                        // Editor console output stays local to this invocation.
+                        return "null".into();
+                    }
                     dispatch_host_cmd(
                         &payload,
                         &store,

@@ -17,6 +17,10 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ScriptEditorEnvironment {
+        mock_type: String,
+        declaration: Option<String>,
+    },
     ReadScriptSource {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -301,6 +305,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match request {
+        Request::ScriptEditorEnvironment {
+            mock_type,
+            declaration,
+        } => Ok(
+            json!({"mock_json":serde_json::to_string_pretty(&spike_core::runtime::script_editor_mock_environment(&mock_type, declaration.as_deref())?)?}),
+        ),
         Request::ReadScriptSource {
             path,
             source_path,

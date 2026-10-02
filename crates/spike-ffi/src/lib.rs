@@ -269,6 +269,9 @@ enum RuntimeRequest {
         #[serde(default = "default_log_limit")]
         limit: usize,
     },
+    ScriptEditorEvaluate {
+        request: spike_core::runtime::ScriptEditorEvaluationRequest,
+    },
     EncryptionBenchmark {
         #[serde(default = "default_benchmark_data_size_mib")]
         data_size_mib: u16,
@@ -633,6 +636,10 @@ impl SpikeRuntime {
                 RuntimeRequest::ScriptLog { script, limit } => {
                     serde_json::to_value(plane.script_records(script.as_deref(), limit))
                         .context("serialize script records")
+                }
+                RuntimeRequest::ScriptEditorEvaluate { request } => {
+                    serde_json::to_value(plane.evaluate_script_editor(request).await?)
+                        .context("serialize script editor evaluation")
                 }
                 RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
                     plane.encryption_benchmark(data_size_mib).await
@@ -1164,6 +1171,34 @@ mod tests {
                 })
                 .is_err()
         );
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_editor_evaluation_keeps_draft_source_and_console_output_local() {
+        let (runtime, root, _) = start_test_runtime();
+        let command = serde_json::from_value(json!({"command":"script_editor_evaluate", "request":{
+            "script_text":"console.log('mock-output'); $done({trigger:$trigger, domain:$domain, binary:$script.binaryBodyMode, name:$script.name});",
+            "mock_type":"dns", "mock_json":"{\"domain\":\"example.test\"}", "timeout":1,
+            "argument":"mock-argument", "name":"EditorExample", "declaration":"type=dns,script-path=missing.js,binary-body-mode=YES"
+        }})).unwrap();
+        let output = runtime.request(command).unwrap();
+        assert_eq!(output["ok"], true);
+        assert_eq!(
+            output["result"],
+            json!({"trigger":"editor","domain":"example.test","binary":true,"name":"EditorExample"})
+        );
+        assert_eq!(output["logs"], json!(["mock-output"]));
+        let records = runtime
+            .request(RuntimeRequest::ScriptLog {
+                script: Some("EditorExample".into()),
+                limit: 50,
+            })
+            .unwrap();
+        assert!(!records.to_string().contains("mock-output"));
+        assert!(!root.join("missing.js").exists());
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
