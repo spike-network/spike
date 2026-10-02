@@ -40,7 +40,8 @@ pub use general::{
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
 pub use group_editor::{
-    GroupDefinition, GroupProfileEntry, group_profile_entries, parse_group_definition,
+    GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
+    duplicate_group_profile_entry, group_profile_entries, parse_group_definition,
     serialize_group_definition, update_group_profile_entry,
 };
 pub use group_schema::{

@@ -3,16 +3,34 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
     COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GROUP_TYPES, GroupDefinition, PROXY_TYPES,
-    ParseOptions, ProxyDefinition, ProxyLayout, add_proxy_profile_entry,
-    delete_proxy_profile_entry, duplicate_proxy_profile_entry, group_profile_entries,
-    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
-    proxy_profile_entries, serialize_group_definition, serialize_proxy_definition,
-    update_group_profile_entry, update_proxy_profile_entry,
+    ParseOptions, ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
+    delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
+    duplicate_proxy_profile_entry, group_profile_entries, parse_group_definition,
+    parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
+    serialize_group_definition, serialize_proxy_definition, update_group_profile_entry,
+    update_proxy_profile_entry,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    AddGroupEntry {
+        source: String,
+        name: String,
+        definition: GroupDefinition,
+    },
+    DuplicateGroupEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        definition: GroupDefinition,
+    },
+    DeleteGroupEntry {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+    },
     GroupSchema {},
     ParseGroup {
         body: String,
@@ -70,6 +88,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
         "profile editor request is too large"
     );
     match serde_json::from_str::<Request>(source)? {
+        Request::AddGroupEntry {
+            source,
+            name,
+            definition,
+        } => Ok(json!({
+            "source": add_group_profile_entry(&source, &name, &definition).map_err(|error| anyhow!(error))?,
+        })),
+        Request::DuplicateGroupEntry {
+            source,
+            line,
+            expected_raw_line,
+            name,
+            definition,
+        } => Ok(json!({
+            "source": duplicate_group_profile_entry(&source, line, &expected_raw_line, &name, &definition).map_err(|error| anyhow!(error))?,
+        })),
+        Request::DeleteGroupEntry {
+            source,
+            line,
+            expected_raw_line,
+        } => Ok(json!({
+            "source": delete_group_profile_entry(&source, line, &expected_raw_line).map_err(|error| anyhow!(error))?,
+        })),
         Request::GroupSchema {} => Ok(json!({
             "types": GROUP_TYPES.iter().map(|schema| json!({
                 "name": schema.name,
@@ -192,6 +233,42 @@ pub(super) fn request(source: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_mutation_requests_add_duplicate_delete_and_reject_references() {
+        let definition = request(r#"{"command":"parse_group","body":"select,DIRECT"}"#).unwrap();
+        let added = request(
+            &json!({ "command": "add_group_entry", "source": "",
+            "name": "Example", "definition": definition })
+            .to_string(),
+        )
+        .unwrap();
+        let rows =
+            request(&json!({ "command": "group_entries", "source": added["source"] }).to_string())
+                .unwrap();
+        let row = &rows["entries"][0];
+        let copied = request(
+            &json!({ "command": "duplicate_group_entry", "source": added["source"],
+            "line": row["line"], "expected_raw_line": row["raw_line"], "name": "Copy",
+            "definition": row["definition"] })
+            .to_string(),
+        )
+        .unwrap();
+        let rows =
+            request(&json!({ "command": "group_entries", "source": copied["source"] }).to_string())
+                .unwrap();
+        let copy = &rows["entries"][1];
+        let delete = json!({ "command": "delete_group_entry", "source": copied["source"],
+            "line": copy["line"], "expected_raw_line": copy["raw_line"] });
+        let deleted = request(&delete.to_string()).unwrap();
+        assert_eq!(deleted["source"], added["source"]);
+        let mut referenced = delete;
+        referenced["source"] = json!(format!(
+            "{}[Rule]\nFINAL,Copy\n",
+            copied["source"].as_str().unwrap()
+        ));
+        assert!(request(&referenced.to_string()).is_err());
+    }
 
     #[test]
     fn group_requests_expose_schema_and_preserve_source_annotations() {

@@ -128,15 +128,15 @@ pub fn update_proxy_profile_entry(
     Err("proxy source cannot be edited without changing its annotations".into())
 }
 
-fn validate_new_proxy_name(source: &str, name: &str) -> Result<(), String> {
+pub(super) fn validate_new_policy_name(source: &str, name: &str) -> Result<(), String> {
     if name.is_empty() || name.trim() != name || name.contains(['\r', '\n', '\0', '=']) {
-        return Err("proxy name must be nonempty single-line text without '='".into());
+        return Err("policy name must be nonempty single-line text without '='".into());
     }
     if BUILTIN_POLICIES
         .iter()
         .any(|builtin| builtin.eq_ignore_ascii_case(name))
     {
-        return Err("proxy name conflicts with a built-in policy".into());
+        return Err("policy name conflicts with a built-in policy".into());
     }
     let profile = parse_str(
         source,
@@ -149,7 +149,7 @@ fn validate_new_proxy_name(source: &str, name: &str) -> Result<(), String> {
     if profile.sections.iter().filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
         .flat_map(|section| &section.entries)
         .any(|entry| matches!(entry, Entry::Named { name: existing, .. } if existing.eq_ignore_ascii_case(name))) {
-        return Err("proxy name conflicts with an existing policy".into());
+        return Err("policy name conflicts with an existing policy".into());
     }
     Ok(())
 }
@@ -160,7 +160,7 @@ pub fn add_proxy_profile_entry(
     name: &str,
     definition: &ProxyDefinition,
 ) -> Result<String, String> {
-    validate_new_proxy_name(source, name)?;
+    validate_new_policy_name(source, name)?;
     let body = serialize_proxy_definition(definition)?;
     let newline = if source.contains("\r\n") {
         "\r\n"
@@ -178,6 +178,28 @@ pub fn add_proxy_profile_entry(
             "proxy name or fields cannot be represented without changing their meaning".into(),
         );
     }
+    let result = insert_profile_declaration(source, "Proxy", &declaration)?;
+    // Reparse the whole candidate before exposing it to the file transaction.
+    let added = proxy_profile_entries(&result)?;
+    if !added
+        .iter()
+        .any(|entry| entry.name == name && entry.definition.as_ref() == Some(definition))
+    {
+        return Err("proxy insertion did not produce the expected declaration".into());
+    }
+    Ok(result)
+}
+
+pub(super) fn insert_profile_declaration(
+    source: &str,
+    section_name: &str,
+    declaration: &str,
+) -> Result<String, String> {
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let profile = parse_str(
         source,
         &ParseOptions {
@@ -190,7 +212,7 @@ pub fn add_proxy_profile_entry(
     if let Some(index) = profile
         .sections
         .iter()
-        .position(|section| section.name == "Proxy")
+        .position(|section| section.name == section_name)
     {
         let offset = profile
             .sections
@@ -215,15 +237,7 @@ pub fn add_proxy_profile_entry(
             }
             result.push_str(newline);
         }
-        result.push_str(&format!("[Proxy]{newline}{declaration}"));
-    }
-    // Reparse the whole candidate before exposing it to the file transaction.
-    let added = proxy_profile_entries(&result)?;
-    if !added
-        .iter()
-        .any(|entry| entry.name == name && entry.definition.as_ref() == Some(definition))
-    {
-        return Err("proxy insertion did not produce the expected declaration".into());
+        result.push_str(&format!("[{section_name}]{newline}{declaration}"));
     }
     Ok(result)
 }
@@ -236,7 +250,7 @@ pub fn duplicate_proxy_profile_entry(
     name: &str,
     definition: &ProxyDefinition,
 ) -> Result<String, String> {
-    validate_new_proxy_name(source, name)?;
+    validate_new_policy_name(source, name)?;
     let selected = proxy_profile_entries(source)?
         .into_iter()
         .find(|entry| entry.line == line)
@@ -250,38 +264,13 @@ pub fn duplicate_proxy_profile_entry(
         "\n"
     };
     let header = format!("[Proxy]{newline}");
-    let renamed = selected
-        .raw_line
-        .match_indices(&selected.name)
-        .map(|(start, _)| {
-            let mut copy = selected.raw_line.clone();
-            copy.replace_range(start..start + selected.name.len(), name);
-            copy
-        });
-    // A leading requirement has no delimiter before a multiword name. Use the
-    // equivalent trailing form for the copy when retaining that form is ambiguous.
-    let trailing = selected
-        .raw_line
-        .match_indices(&selected.body)
-        .filter(|_| {
-            selected
-                .raw_line
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("#!requirement")
-                && selected.requirement.is_some()
-        })
-        .map(|(start, _)| {
-            let indent_length = selected.raw_line.len() - selected.raw_line.trim_start().len();
-            format!(
-                "{}{name} = {} {}{}",
-                &selected.raw_line[..indent_length],
-                selected.body,
-                selected.requirement.as_deref().unwrap_or_default(),
-                &selected.raw_line[start + selected.body.len()..]
-            )
-        });
-    for mut copy in renamed.chain(trailing) {
+    for mut copy in renamed_declaration_candidates(
+        &selected.raw_line,
+        &selected.name,
+        &selected.body,
+        selected.requirement.as_deref(),
+        name,
+    ) {
         if !copy.ends_with('\n') {
             copy.push_str(newline);
         }
@@ -312,6 +301,42 @@ pub fn duplicate_proxy_profile_entry(
         return Ok(result);
     }
     Err("proxy source cannot be duplicated without changing its annotations".into())
+}
+
+pub(super) fn renamed_declaration_candidates(
+    raw_line: &str,
+    old_name: &str,
+    body: &str,
+    requirement: Option<&str>,
+    name: &str,
+) -> Vec<String> {
+    let renamed = raw_line.match_indices(old_name).map(|(start, _)| {
+        let mut copy = raw_line.to_string();
+        copy.replace_range(start..start + old_name.len(), name);
+        copy
+    });
+    // A leading requirement has no delimiter before a multiword name. Use the
+    // equivalent trailing form for the copy when retaining that form is ambiguous.
+    let trailing = raw_line
+        .match_indices(body)
+        .filter(|_| {
+            raw_line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("#!requirement")
+                && requirement.is_some()
+        })
+        .map(|(start, _)| {
+            let indent_length = raw_line.len() - raw_line.trim_start().len();
+            format!(
+                "{}{name} = {} {}{}",
+                &raw_line[..indent_length],
+                body,
+                requirement.unwrap_or_default(),
+                &raw_line[start + body.len()..]
+            )
+        });
+    renamed.chain(trailing).collect()
 }
 
 /// Remove only the selected declaration, rejecting newly invalid local references.

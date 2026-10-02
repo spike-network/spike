@@ -122,6 +122,19 @@ pub fn update_group_profile_entry(
     expected_raw_line: &str,
     definition: &GroupDefinition,
 ) -> Result<String, String> {
+    let result = replace_group_profile_entry(source, line, expected_raw_line, definition)?;
+    if result != source {
+        validate_group_edit(source, &result)?;
+    }
+    Ok(result)
+}
+
+fn replace_group_profile_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+    definition: &GroupDefinition,
+) -> Result<String, String> {
     let entries = group_profile_entries(source)?;
     let selected = entries
         .iter()
@@ -157,22 +170,248 @@ pub fn update_group_profile_entry(
                 }
             })
         {
-            let options = ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            };
-            let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-            let profile = parse_str(&candidate, &options).map_err(|error| error.to_string())?;
-            super::editor::validate_local_edit(&original, &profile)?;
             return Ok(candidate);
         }
     }
     Err("group source cannot be edited without changing its annotations".into())
 }
 
+fn validate_group_edit(source: &str, candidate: &str) -> Result<(), String> {
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
+    let profile = parse_str(candidate, &options).map_err(|error| error.to_string())?;
+    super::editor::validate_local_edit(&original, &profile)
+}
+
+pub fn add_group_profile_entry(
+    source: &str,
+    name: &str,
+    definition: &GroupDefinition,
+) -> Result<String, String> {
+    super::editor::validate_new_policy_name(source, name)?;
+    let body = serialize_group_definition(definition)?;
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let declaration = format!("{name} = {body}{newline}");
+    let rows = group_profile_entries(&format!("[Proxy Group]{newline}{declaration}"))?;
+    if rows.len() != 1
+        || rows[0].name != name
+        || rows[0].requirement.is_some()
+        || rows[0].definition.as_ref() != Some(definition)
+    {
+        return Err(
+            "group name or fields cannot be represented without changing their meaning".into(),
+        );
+    }
+    let result = super::editor::insert_profile_declaration(source, "Proxy Group", &declaration)?;
+    let rows = group_profile_entries(&result)?;
+    if !rows
+        .iter()
+        .any(|row| row.name == name && row.definition.as_ref() == Some(definition))
+    {
+        return Err("group insertion did not produce the expected declaration".into());
+    }
+    validate_group_edit(source, &result)?;
+    Ok(result)
+}
+
+pub fn duplicate_group_profile_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+    definition: &GroupDefinition,
+) -> Result<String, String> {
+    super::editor::validate_new_policy_name(source, name)?;
+    let selected = checked_group_entry(source, line, expected_raw_line)?;
+    let newline = if selected.raw_line.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let header = format!("[Proxy Group]{newline}");
+    for mut copy in super::editor::renamed_declaration_candidates(
+        &selected.raw_line,
+        &selected.name,
+        &selected.body,
+        selected.requirement.as_deref(),
+        name,
+    ) {
+        if !copy.ends_with('\n') {
+            copy.push_str(newline);
+        }
+        let document = format!("{header}{copy}");
+        let Ok(rows) = group_profile_entries(&document) else {
+            continue;
+        };
+        if rows.len() != 1
+            || rows[0].name != name
+            || rows[0].body != selected.body
+            || rows[0].requirement != selected.requirement
+        {
+            continue;
+        }
+        let updated = replace_group_profile_entry(&document, 2, &rows[0].raw_line, definition)?;
+        let declaration = updated
+            .strip_prefix(&header)
+            .ok_or("duplicate header changed")?;
+        let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+        let prefix = if source[..offset].ends_with('\n') {
+            ""
+        } else {
+            newline
+        };
+        let mut result = source.to_string();
+        result.insert_str(offset, &format!("{prefix}{declaration}"));
+        group_profile_entries(&result)?;
+        validate_group_edit(source, &result)?;
+        return Ok(result);
+    }
+    Err("group source cannot be duplicated without changing its annotations".into())
+}
+
+fn checked_group_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+) -> Result<GroupProfileEntry, String> {
+    let selected = group_profile_entries(source)?
+        .into_iter()
+        .find(|row| row.line == line)
+        .ok_or("group declaration moved or was removed; reopen the editor")?;
+    if selected.raw_line != expected_raw_line {
+        return Err("group declaration changed outside the editor; reopen the editor".into());
+    }
+    Ok(selected)
+}
+
+pub fn delete_group_profile_entry(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+) -> Result<String, String> {
+    let selected = checked_group_entry(source, line, expected_raw_line)?;
+    let offset: usize = source
+        .split_inclusive('\n')
+        .take(line - 1)
+        .map(str::len)
+        .sum();
+    let mut result = source.to_string();
+    result.replace_range(offset..offset + selected.raw_line.len(), "");
+    validate_group_edit(source, &result)?;
+    let profile = parse_str(
+        &result,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if !profile
+        .all_policy_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&selected.name))
+    {
+        for entry in super::proxy_profile_entries(&result)? {
+            if let Some(definition) = entry.definition
+                && definition.parameters.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("underlying-proxy")
+                        && value.eq_ignore_ascii_case(&selected.name)
+                })
+            {
+                return Err("cannot delete group: a proxy uses it as underlying-proxy".into());
+            }
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_mutations_preserve_lines_annotations_and_name_namespace() {
+        let source = "[Proxy Group]\r\n#!REQUIREMENT CORE_VERSION>=22 Example = select, DIRECT # keep\r\n[Rule]\r\nFINAL,Example\r\n";
+        let row = group_profile_entries(source).unwrap().remove(0);
+        let definition = row.definition.clone().unwrap();
+        let copied = duplicate_group_profile_entry(
+            source,
+            row.line,
+            &row.raw_line,
+            "Example Copy",
+            &definition,
+        )
+        .unwrap();
+        let copies = group_profile_entries(&copied).unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].raw_line, row.raw_line);
+        assert_eq!(copies[1].name, "Example Copy");
+        assert_eq!(copies[1].requirement, row.requirement);
+        assert!(copies[1].raw_line.ends_with(" # keep\r\n"));
+        let deleted =
+            delete_group_profile_entry(&copied, copies[1].line, &copies[1].raw_line).unwrap();
+        assert_eq!(deleted, source);
+        let added = add_group_profile_entry(source, "New", &definition).unwrap();
+        assert!(added.starts_with(source.split("[Rule]").next().unwrap()));
+        assert!(added.contains("New = select, DIRECT\r\n[Rule]"));
+        assert!(add_group_profile_entry(source, "example", &definition).is_err());
+        assert!(add_group_profile_entry("[Proxy]\nLeaf = direct\n", "leaf", &definition).is_err());
+        assert!(add_group_profile_entry(source, "DIRECT", &definition).is_err());
+        assert!(
+            duplicate_group_profile_entry(source, row.line, "changed", "Copy", &definition)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn group_creation_handles_missing_section_eof_and_rejects_invalid_members() {
+        let definition = parse_group_definition("select, DIRECT").unwrap();
+        assert_eq!(
+            add_group_profile_entry("", "New", &definition).unwrap(),
+            "[Proxy Group]\nNew = select, DIRECT\n"
+        );
+        let source = "[Proxy Group]\nOld = select,DIRECT";
+        let added = add_group_profile_entry(source, "New", &definition).unwrap();
+        assert_eq!(added, format!("{source}\nNew = select, DIRECT\n"));
+        let invalid = parse_group_definition("select, Missing").unwrap();
+        assert!(add_group_profile_entry("", "New", &invalid).is_err());
+        let row = group_profile_entries(source).unwrap().remove(0);
+        assert!(
+            duplicate_group_profile_entry(source, row.line, &row.raw_line, "Copy", &invalid)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn group_deletion_rejects_dependencies_and_targets_one_physical_declaration() {
+        for dependency in [
+            "[Rule]\nFINAL,Example\n",
+            "[Proxy Group]\nOther = select, Example\n",
+            "[Proxy Group]\nOther = select, include-other-group=Example\n",
+            "[Proxy Group]\nOther = subnet, default=Example\n",
+            "[Proxy]\nLeaf = http, proxy.example.test, 8080, underlying-proxy=Example\n",
+        ] {
+            let source = format!("[Proxy Group]\nExample = select,DIRECT\n{dependency}");
+            assert!(
+                delete_group_profile_entry(&source, 2, "Example = select,DIRECT\n").is_err(),
+                "accepted {dependency}"
+            );
+        }
+        let source = "[Proxy Group]\nExample = select,DIRECT\nExample = fallback,DIRECT #!MACOS-ONLY\n[Rule]\nFINAL,Example\n";
+        let row = group_profile_entries(source).unwrap().remove(1);
+        assert_eq!(
+            delete_group_profile_entry(source, row.line, &row.raw_line).unwrap(),
+            source.replace(&row.raw_line, "")
+        );
+        assert!(delete_group_profile_entry(source, row.line, "changed").is_err());
+    }
 
     #[test]
     fn codec_preserves_order_repeated_parameters_and_quoted_members() {
