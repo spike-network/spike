@@ -1,0 +1,414 @@
+//! Offline import snapshots. Path semantics stay in Core; native clients only
+//! install the returned files without overwriting existing content.
+
+use crate::profile::{self, Entry, ParseOptions, Profile};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine as _;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILES: usize = 128;
+
+#[derive(Serialize)]
+pub struct ProfileImportFile {
+    pub relative_path: PathBuf,
+    pub data_base64: String,
+}
+
+#[derive(Serialize)]
+pub struct ProfileImportPlan {
+    pub main_file: PathBuf,
+    pub files: Vec<ProfileImportFile>,
+}
+
+pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
+    let path = path
+        .canonicalize()
+        .context("profile source is unreadable")?;
+    let base = path.parent().context("profile has no parent directory")?;
+    let main_file = path.file_name().context("profile has no file name")?;
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("conf")),
+        "import requires a .conf profile"
+    );
+    let mut snapshots = BTreeMap::new();
+    let options = ParseOptions::default();
+    let first = profile::parse_file(&path, &options)?;
+    ensure!(
+        first
+            .sections_named("Module")
+            .all(|section| section.entries.is_empty()),
+        "importing profiles with enabled modules is not supported yet"
+    );
+    let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
+    paths.insert(path.clone());
+    let mut sets = Vec::new();
+    collect_resources(&first, base, &mut paths, &mut sets)?;
+    let mut total = 0usize;
+    let mut inspected_sets = BTreeSet::new();
+    while let Some(set) = sets.pop() {
+        if !inspected_sets.insert(set.clone()) {
+            continue;
+        }
+        ensure!(
+            inspected_sets.len() <= MAX_FILES,
+            "profile import exceeds the file limit"
+        );
+        let relative = portable_path(base, &set)?;
+        let bytes = read_file(&set)?;
+        let text = std::str::from_utf8(&bytes).context("ruleset is not UTF-8")?;
+        for line in text.lines() {
+            let line = profile::strip_inline_comment(line.trim()).0;
+            if line.is_empty() || profile::is_full_line_comment(line) {
+                continue;
+            }
+            if let Ok(rule) = profile::parse_rule_line(line)
+                && rule.rtype.eq_ignore_ascii_case("RULE-SET")
+                && let Some(reference) = rule.value
+            {
+                add_set(
+                    &first,
+                    base,
+                    Some(&set),
+                    &reference,
+                    true,
+                    &mut paths,
+                    &mut sets,
+                )?;
+            }
+        }
+        insert_snapshot(&mut snapshots, relative, bytes, &mut total)?;
+    }
+    for file in paths {
+        let relative = portable_path(base, &file)?;
+        let bytes = read_file(&file)?;
+        insert_snapshot(&mut snapshots, relative, bytes, &mut total)?;
+    }
+    // Detect source and include-graph changes before handing a snapshot to UI.
+    let second = profile::parse_file(&path, &options)?;
+    ensure!(
+        serde_json::to_value(&first)? == serde_json::to_value(&second)?,
+        "profile sources changed during import planning"
+    );
+    for (relative, expected) in &snapshots {
+        ensure!(
+            read_file(&base.join(relative))? == *expected,
+            "profile sources changed during import planning"
+        );
+    }
+    Ok(ProfileImportPlan {
+        main_file: PathBuf::from(main_file),
+        files: snapshots
+            .into_iter()
+            .map(|(relative_path, bytes)| ProfileImportFile {
+                relative_path,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+            .collect(),
+    })
+}
+
+fn collect_resources(
+    profile: &Profile,
+    base: &Path,
+    paths: &mut BTreeSet<PathBuf>,
+    sets: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for section in &profile.sections {
+        for entry in &section.entries {
+            match (section.name.as_str(), entry) {
+                ("Rule" | "Ruleset", Entry::List { value, file, .. }) => {
+                    let rule = profile::parse_rule_line(value).map_err(|error| anyhow!(error))?;
+                    if matches!(
+                        rule.rtype.to_ascii_uppercase().as_str(),
+                        "RULE-SET" | "DOMAIN-SET"
+                    ) && let Some(reference) = rule.value
+                    {
+                        add_set(
+                            profile,
+                            base,
+                            file.as_deref(),
+                            &reference,
+                            rule.rtype.eq_ignore_ascii_case("RULE-SET"),
+                            paths,
+                            sets,
+                        )?;
+                    }
+                }
+                ("Host", Entry::Named { name, file, .. }) => {
+                    if let Some((kind, reference)) = profile::host_set_reference(name) {
+                        add_set(
+                            profile,
+                            base,
+                            file.as_deref(),
+                            reference,
+                            kind == "RULE-SET",
+                            paths,
+                            sets,
+                        )?;
+                    }
+                }
+                ("Proxy Group", Entry::Named { body, .. }) => {
+                    for (key, value) in profile::parse_group_definition(body)
+                        .map_err(|error| anyhow!(error))?
+                        .parameters
+                    {
+                        if key.eq_ignore_ascii_case("policy-path") {
+                            add_root_resource(base, &value, paths)?;
+                        }
+                    }
+                }
+                ("Script", Entry::Named { body, .. }) => {
+                    // Reuse the ordered parameter lexer shared with declarations.
+                    for (key, value) in profile::parse_proxy_body(&format!("direct,{body}"))
+                        .map_err(|error| anyhow!(error))?
+                        .ordered_params
+                    {
+                        if key.eq_ignore_ascii_case("script-path") {
+                            add_root_resource(base, &value, paths)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for path in super::http_inspect::map_local::MapLocalRules::local_files(profile, base)? {
+        ensure!(
+            !path.is_absolute() || path.starts_with(base),
+            "Map Local resource is outside the profile directory"
+        );
+        paths.insert(path);
+    }
+    Ok(())
+}
+
+fn add_set(
+    profile: &Profile,
+    base: &Path,
+    parent: Option<&Path>,
+    reference: &str,
+    nested: bool,
+    paths: &mut BTreeSet<PathBuf>,
+    sets: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if super::provider::remote_cache::looks_like_url(reference)
+        || profile::BUILTIN_RULESETS
+            .iter()
+            .any(|builtin| builtin.eq_ignore_ascii_case(reference))
+        || profile
+            .sections
+            .iter()
+            .any(|section| section.name == "Ruleset" && section.arg.as_deref() == Some(reference))
+    {
+        return Ok(());
+    }
+    ensure!(
+        !Path::new(reference).is_absolute(),
+        "absolute ruleset paths cannot be relocated during import"
+    );
+    let from_parent = parent.and_then(Path::parent).map(|dir| dir.join(reference));
+    let path = from_parent
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| base.join(reference));
+    paths.insert(path.clone());
+    if nested {
+        sets.push(path);
+    }
+    Ok(())
+}
+
+fn add_root_resource(base: &Path, reference: &str, paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+    if super::provider::remote_cache::looks_like_url(reference) {
+        return Ok(());
+    }
+    ensure!(
+        !Path::new(reference).is_absolute(),
+        "absolute resource paths cannot be relocated during import"
+    );
+    paths.insert(base.join(reference));
+    Ok(())
+}
+
+fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
+    let relative = path
+        .strip_prefix(base)
+        .context("import resource is outside the profile directory")?;
+    let mut normalized = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if normalized.pop() => {}
+            _ => bail!("import resource escapes the profile directory"),
+        }
+    }
+    ensure!(
+        path.canonicalize()?.starts_with(base),
+        "import resource symlink escapes the profile directory"
+    );
+    Ok(normalized)
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "import dependency is not a regular file"
+    );
+    let file = std::fs::File::open(path).context("import dependency is unreadable")?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "import dependency is not a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FILE_BYTES,
+        "import dependency exceeds the 8 MiB limit"
+    );
+    Ok(bytes)
+}
+
+fn insert_snapshot(
+    snapshots: &mut BTreeMap<PathBuf, Vec<u8>>,
+    relative: PathBuf,
+    bytes: Vec<u8>,
+    total: &mut usize,
+) -> Result<()> {
+    if let Some(previous) = snapshots.get(&relative) {
+        ensure!(
+            previous == &bytes,
+            "import source changed while reading dependencies"
+        );
+        return Ok(());
+    }
+    *total += bytes.len();
+    ensure!(
+        *total <= MAX_TOTAL_BYTES && snapshots.len() < MAX_FILES,
+        "profile import exceeds the total size or file limit"
+    );
+    snapshots.insert(relative, bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("spike-import-{}", rand::random::<u64>()));
+            std::fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn import_preserves_used_local_sources_and_binary_resources_without_fetching_urls() {
+        let fixture = Fixture::new();
+        let source = b"#!MANAGED-CONFIG https://config.example.test/profile\r\n[Proxy]\r\n#!include parts/Nodes.dconf\r\n[Proxy Group]\r\nGroup = select,Leaf,policy-path=nodes.list\r\n[Rule]\r\nRULE-SET,parts/rules.list,DIRECT\r\nRULE-SET,SYSTEM,DIRECT\r\nDOMAIN-SET,https://config.example.test/domains,DIRECT\r\nFINAL,Group\r\n[Script]\r\nCheck = type=generic,script-path=check.js\r\n[Map Local]\r\n^https://mock.example.test/ data=body.bin\r\n";
+        let root = fixture.write("Example.conf", source);
+        fixture.write("parts/Nodes.dconf", b"[Proxy]\nLeaf = direct #!MACOS-ONLY\n[Script]\nUnused = type=generic,script-path=missing.js\n");
+        fixture.write(
+            "parts/rules.list",
+            b"RULE-SET,nested.list\nDOMAIN,example.test\n",
+        );
+        fixture.write("parts/nested.list", b"DOMAIN-SUFFIX,example.test\n");
+        fixture.write("nodes.list", b"Other = direct\n");
+        fixture.write("check.js", b"$done(true);\n");
+        fixture.write("body.bin", &[0, 255, 1]);
+        let plan = plan_profile_import(&root).unwrap();
+        assert_eq!(plan.main_file, Path::new("Example.conf"));
+        let files: BTreeMap<_, _> = plan
+            .files
+            .into_iter()
+            .map(|file| {
+                (
+                    file.relative_path,
+                    base64::engine::general_purpose::STANDARD
+                        .decode(file.data_base64)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(files.len(), 7);
+        assert_eq!(files[Path::new("Example.conf")], source);
+        assert_eq!(files[Path::new("body.bin")], [0, 255, 1]);
+        assert!(files.contains_key(Path::new("parts/nested.list")));
+    }
+
+    #[test]
+    fn import_rejects_missing_escaping_and_unportable_dependencies_before_writes() {
+        let fixture = Fixture::new();
+        for source in [
+            "[Proxy]\n#!include missing.dconf\n",
+            "[Script]\nCheck = type=generic,script-path=missing.js\n",
+            "[Script]\nCheck = type=generic,script-path=../outside.js\n",
+            "[Rule]\nRULE-SET,/absolute.list,DIRECT\n",
+            "[Map Local]\n^https://mock.example.test/ data=/absolute.bin\n",
+            "[Module]\nExample = missing.sgmodule\n",
+        ] {
+            let root = fixture.write("Example.conf", source.as_bytes());
+            assert!(plan_profile_import(&root).is_err(), "accepted {source}");
+            assert_eq!(std::fs::read_to_string(root).unwrap(), source);
+        }
+        fixture.write("large.bin", &vec![0; MAX_FILE_BYTES as usize + 1]);
+        let root = fixture.write(
+            "Example.conf",
+            b"[Map Local]\n^https://mock.example.test/ data=large.bin\n",
+        );
+        assert!(plan_profile_import(&root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_keeps_logical_symlink_paths_but_rejects_outside_targets() {
+        let fixture = Fixture::new();
+        fixture.write("physical/Nodes.dconf", b"[Proxy]\n#!include Leaf.dconf\n");
+        fixture.write("Leaf.dconf", b"[Proxy]\nLeaf = direct\n");
+        std::os::unix::fs::symlink(
+            fixture.0.join("physical/Nodes.dconf"),
+            fixture.0.join("Alias.dconf"),
+        )
+        .unwrap();
+        let root = fixture.write("Example.conf", b"[Proxy]\n#!include Alias.dconf\n");
+        let plan = plan_profile_import(&root).unwrap();
+        assert!(
+            plan.files
+                .iter()
+                .any(|file| file.relative_path == Path::new("Alias.dconf"))
+        );
+        assert!(
+            plan.files
+                .iter()
+                .any(|file| file.relative_path == Path::new("Leaf.dconf"))
+        );
+        let outside = Fixture::new();
+        outside.write("outside.js", b"$done(true);\n");
+        std::os::unix::fs::symlink(outside.0.join("outside.js"), fixture.0.join("link.js"))
+            .unwrap();
+        let root = fixture.write(
+            "Example.conf",
+            b"[Script]\nCheck = type=generic,script-path=link.js\n",
+        );
+        assert!(plan_profile_import(&root).is_err());
+    }
+}

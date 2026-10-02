@@ -43,6 +43,8 @@ char *spike_tun_prepare(const char *config_json);
  * parse failures return no sections and expose only an error line, not source text.
  * Each section
  * includes its name, include paths, and local declaration count without resolving includes.
+ * plan_profile_import {path} returns {main_file, files:[{relative_path, data_base64}]}
+ * with bounded local dependencies and unchanged source bytes; does not write files.
  * file_errors {path} returns {errors} after expanding local includes; remote sources
  * are not downloaded and ruleset resources are not checked.
  * file_policy_names {path} returns {policies} from the main profile and expanded

@@ -46,6 +46,9 @@ enum Request {
     FilePolicyNames {
         path: std::path::PathBuf,
     },
+    PlanProfileImport {
+        path: std::path::PathBuf,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -285,6 +288,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(serde_json::to_value(result)?)
         }
+        Request::PlanProfileImport { path } => Ok(serde_json::to_value(
+            spike_core::runtime::profile_import::plan_profile_import(&path)?,
+        )?),
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))

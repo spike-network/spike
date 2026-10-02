@@ -62,6 +62,47 @@ impl MappedResponse {
 }
 
 impl MapLocalRules {
+    pub(crate) fn local_files(profile: &Profile, base_dir: &Path) -> Result<Vec<PathBuf>> {
+        for section in profile.sections_named("Map Local") {
+            for entry in &section.entries {
+                if let Entry::List { value, .. } = entry {
+                    let tokens = tokenize_map_local(value);
+                    let params: Vec<_> = tokens
+                        .iter()
+                        .skip(1)
+                        .filter_map(|token| token.split_once('='))
+                        .collect();
+                    let data_type = params
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("data-type"))
+                        .map(|(_, value)| *value)
+                        .unwrap_or("file");
+                    if data_type == "file"
+                        && let Some((_, value)) = params
+                            .iter()
+                            .rev()
+                            .find(|(key, _)| key.eq_ignore_ascii_case("data"))
+                        && Path::new(unquote(value)).is_absolute()
+                    {
+                        bail!("absolute Map Local paths cannot be relocated during import");
+                    }
+                }
+            }
+        }
+        Ok(Self::from_profile(profile, base_dir)?
+            .rules
+            .into_iter()
+            .filter_map(|rule| {
+                if let MapLocalData::File(path) = rule.data {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
     pub(crate) fn from_profile(profile: &Profile, base_dir: &Path) -> Result<Self> {
         let mut rules = Vec::new();
         for section in profile.sections_named("Map Local") {
