@@ -69,8 +69,9 @@ pub use managed::ManagedConfig;
 #[doc(hidden)]
 pub use module::{
     ModuleInstanceArguments, ModuleResolvedSource, ModuleSourceArguments, ModuleSourceInfo,
-    apply_profile_modules_with_arguments, apply_profile_modules_with_installs,
-    apply_profile_modules_with_source_arguments, inspect_module_source,
+    ModuleSourceOverrides, apply_profile_modules_with_arguments,
+    apply_profile_modules_with_installs, apply_profile_modules_with_source_arguments,
+    apply_profile_modules_with_sources, inspect_module_source, parse_module_source_with_arguments,
     profile_local_module_import, profile_module_names, resolve_profile_module_sources,
     validate_module_argument_overrides,
 };

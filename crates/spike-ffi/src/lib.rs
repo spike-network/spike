@@ -136,6 +136,10 @@ enum RuntimeRequest {
     Profiles,
     Providers,
     Modules,
+    ModuleSource {
+        file: String,
+        profile_path: String,
+    },
     ModuleUpdateTasks,
     StartModuleUpdate {
         request: spike_core::runtime::ControlModuleUpdateRequest,
@@ -417,6 +421,11 @@ impl SpikeRuntime {
                 RuntimeRequest::Providers => serde_json::to_value(plane.list_providers())
                     .context("serialize external resources"),
                 RuntimeRequest::Modules => plane.list_modules(),
+                RuntimeRequest::ModuleSource { file, profile_path } => {
+                    plane
+                        .read_local_module_source(&json!({"file":file,"profile_path":profile_path}))
+                        .await
+                }
                 RuntimeRequest::ModuleUpdateTasks => {
                     serde_json::to_value(plane.module_update_tasks())
                         .context("serialize module tasks")

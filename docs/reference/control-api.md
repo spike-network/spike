@@ -238,6 +238,27 @@ to 2 MiB. Each inspected module retains the 1 MiB source limit. Nested files are
 included when declared by the profile or already configured as local instances;
 discovery does not recursively walk arbitrary subdirectories.
 
+`POST /spike/modules/source` with `{"file":"Feature.sgmodule","profile_path":"/path/to/profile.conf"}`
+reads a local module's UTF-8 `content`, `sha256` fingerprint, and canonical
+`source_path`. This authenticated read requires the active profile context;
+installed catalog sources and paths outside the profile tree are rejected.
+
+Module update tasks also accept local source changes:
+`{"source":"local","file":"Feature.sgmodule","profile_path":"/path/to/profile.conf","content":"...","expected_sha256":"..."}`.
+Core stages the source, validates the complete runtime candidate using an
+in-memory replacement, checks the original fingerprint again, then atomically
+publishes and reloads. Includes retain the original source directory and module
+argument precedence is unchanged. Reload failure restores the original bytes;
+external changes after publication are retained and reported rather than
+overwritten by rollback. Source changes cannot include enable/argument mutations.
+
+Use `create: true` instead of `expected_sha256` to import a new local source.
+Imports never overwrite an existing file and remain disabled until independently
+enabled. Inactive source validation checks parameter substitution, syntax, local
+includes and allowed module sections; complete runtime semantics are checked
+when enabling it. Both operations retain the 1 MiB UTF-8 source limit, preserve
+existing permissions when editing, and leave the profile text unchanged.
+
 Both `POST /spike/modules` and asynchronous task `changes` accept
 `{"name":"Example","enabled":false}` to toggle one installed module without
 altering its parameters. This named form also supports module names that overlap

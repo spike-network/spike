@@ -24,6 +24,7 @@ const MAX_MODULE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 pub type ModuleInstanceArguments = BTreeMap<String, BTreeMap<String, String>>;
 pub type ModuleSourceArguments = BTreeMap<PathBuf, BTreeMap<String, String>>;
+pub type ModuleSourceOverrides = BTreeMap<PathBuf, String>;
 
 #[derive(Debug, Clone)]
 pub struct ModuleResolvedSource {
@@ -142,6 +143,26 @@ pub fn apply_profile_modules_with_source_arguments(
     instance_arguments: &ModuleInstanceArguments,
     source_arguments: &ModuleSourceArguments,
 ) -> Result<Profile, ParseError> {
+    apply_profile_modules_with_sources(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+        instance_arguments,
+        source_arguments,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn apply_profile_modules_with_sources(
+    profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    instance_arguments: &ModuleInstanceArguments,
+    source_arguments: &ModuleSourceArguments,
+    source_overrides: &ModuleSourceOverrides,
+) -> Result<Profile, ParseError> {
     Ok(load_profile_modules(
         profile,
         profile_path,
@@ -150,6 +171,7 @@ pub fn apply_profile_modules_with_source_arguments(
         false,
         instance_arguments,
         source_arguments,
+        source_overrides,
     )?
     .0)
 }
@@ -169,9 +191,11 @@ pub fn profile_local_module_import(
         true,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_profile_modules(
     mut profile: Profile,
     profile_path: &Path,
@@ -180,6 +204,7 @@ fn load_profile_modules(
     local_only: bool,
     instance_arguments: &ModuleInstanceArguments,
     source_arguments: &ModuleSourceArguments,
+    source_overrides: &ModuleSourceOverrides,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
     let mut sources = Vec::new();
     let references = module_references(&profile)?;
@@ -213,12 +238,23 @@ fn load_profile_modules(
         }
         let module_path =
             resolve_module_path(&base_dir, &base_canonical, installed_dir, &reference)?;
-        let text =
+        let source_key = module_path
+            .canonicalize()
+            .unwrap_or_else(|_| module_path.clone());
+        let text = if let Some(text) = source_overrides.get(&source_key) {
+            if text.len() > MAX_MODULE_BYTES {
+                return Err(ParseError::Message(
+                    "module source exceeds the size limit".into(),
+                ));
+            }
+            text.clone()
+        } else {
             read_bounded_text(&module_path, MAX_MODULE_BYTES).map_err(|error| ParseError::At {
                 file: reference.file_display(),
                 line: reference.line,
                 message: format!("failed to read module {}: {error}", module_path.display()),
-            })?;
+            })?
+        };
         total_bytes = total_bytes
             .checked_add(text.len())
             .ok_or_else(|| ParseError::Message("module total size overflow".to_string()))?;
@@ -230,17 +266,7 @@ fn load_profile_modules(
             });
         }
 
-        let discovery = parse_str(
-            &text,
-            &ParseOptions {
-                expand_includes: false,
-                keep_comments: options.keep_comments,
-                max_include_depth: options.max_include_depth,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| module_parse_error(&module_path, error))?;
-        let mut arguments = module_default_arguments(&discovery.meta)?;
+        let mut arguments = BTreeMap::new();
         if installed_module_path(installed_dir, &reference.name).as_ref() == Some(&module_path)
             && let Some(overrides) = instance_arguments.get(&reference.name)
         {
@@ -256,18 +282,7 @@ fn load_profile_modules(
             arguments.extend(overrides.clone());
         }
         arguments.extend(reference.arguments.clone());
-        let expanded = substitute_module_arguments(&text, &arguments)?;
-        let module = parse_str(
-            &expanded,
-            &ParseOptions {
-                expand_includes: options.expand_includes,
-                base_dir: module_path.parent().map(Path::to_path_buf),
-                keep_comments: options.keep_comments,
-                max_include_depth: options.max_include_depth,
-            },
-        )
-        .map_err(|error| module_parse_error(&module_path, error))?;
-        validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
+        let module = parse_module_source_with_arguments(&text, &module_path, options, &arguments)?;
         if local_only {
             sources.push(module_path);
             sources.extend(module.expanded_includes.iter().cloned());
@@ -276,6 +291,41 @@ fn load_profile_modules(
     }
 
     Ok((profile, sources))
+}
+
+pub fn parse_module_source_with_arguments(
+    text: &str,
+    path: &Path,
+    options: &ParseOptions,
+    overrides: &BTreeMap<String, String>,
+) -> Result<Profile, ParseError> {
+    if text.len() > MAX_MODULE_BYTES {
+        return Err(ParseError::Message(
+            "module source exceeds the size limit".into(),
+        ));
+    }
+    validate_module_argument_overrides(overrides)?;
+    let discovery = parse_str(
+        text,
+        &ParseOptions {
+            expand_includes: false,
+            ..options.clone()
+        },
+    )
+    .map_err(|error| module_parse_error(path, error))?;
+    let mut arguments = module_default_arguments(&discovery.meta)?;
+    arguments.extend(overrides.clone());
+    let expanded = substitute_module_arguments(text, &arguments)?;
+    let module = parse_str(
+        &expanded,
+        &ParseOptions {
+            base_dir: path.parent().map(Path::to_path_buf),
+            ..options.clone()
+        },
+    )
+    .map_err(|error| module_parse_error(path, error))?;
+    validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
+    Ok(module)
 }
 
 #[derive(Debug, Clone)]

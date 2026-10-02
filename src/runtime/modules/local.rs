@@ -44,6 +44,12 @@ pub(crate) fn resolve_local_module_file(profile_path: &Path, file: &str) -> Resu
         resolved.starts_with(&root),
         "local module file escapes the profile directory"
     );
+    ensure!(
+        resolved
+            .extension()
+            .is_some_and(|extension| extension == "sgmodule"),
+        "local module source must resolve to a .sgmodule file"
+    );
     ensure!(!resolved.is_dir(), "local module source is a directory");
     Ok(resolved)
 }
@@ -52,6 +58,7 @@ pub(crate) fn local_module_inventory(
     profile_path: &Path,
     catalog: &ModuleCatalog,
     declared: &[ModuleResolvedSource],
+    candidate: Option<&Path>,
 ) -> Result<Vec<Value>> {
     let root = profile_path
         .parent()
@@ -103,6 +110,17 @@ pub(crate) fn local_module_inventory(
         candidates.len() <= MAX_LOCAL_SOURCES,
         "local module discovery limit exceeded"
     );
+    if let Some(path) = candidate {
+        let file = path
+            .strip_prefix(&root)?
+            .to_str()
+            .context("local module path is not UTF-8")?
+            .to_owned();
+        ensure!(
+            candidates.contains_key(&file) || candidates.len() < MAX_LOCAL_SOURCES,
+            "local module discovery limit exceeded by import"
+        );
+    }
     let declared_paths = declared
         .iter()
         .map(|source| {
@@ -171,7 +189,7 @@ mod tests {
         let (root, catalog, profile) = fixture();
         std::fs::write(root.join("Example.sgmodule"), "#!name=Example Module\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n").unwrap();
         std::fs::write(root.join("Broken.sgmodule"), "[Rule\n").unwrap();
-        let modules = local_module_inventory(&profile, &catalog, &[]).unwrap();
+        let modules = local_module_inventory(&profile, &catalog, &[], None).unwrap();
         assert_eq!(modules.len(), 2);
         assert_eq!(modules[0]["source_error"], true);
         assert_eq!(modules[1]["system"], "ios");
@@ -181,6 +199,36 @@ mod tests {
             modules[1]["argument_defaults"]["host"],
             "default.example.test"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_capacity_counts_declared_nested_sources_before_publication() {
+        let (root, catalog, profile) = fixture();
+        for index in 0..MAX_LOCAL_SOURCES - 1 {
+            std::fs::write(
+                root.join(format!("Module{index}.sgmodule")),
+                "[Rule]\nDOMAIN,example.test,REJECT\n",
+            )
+            .unwrap();
+        }
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join("Declared.sgmodule");
+        std::fs::write(&path, "[Rule]\nDOMAIN,example.test,REJECT\n").unwrap();
+        let declared = [ModuleResolvedSource {
+            name: "Declared".into(),
+            path,
+        }];
+        let imported = root.join("Imported.sgmodule");
+        assert_eq!(
+            local_module_inventory(&profile, &catalog, &declared, None)
+                .unwrap()
+                .len(),
+            MAX_LOCAL_SOURCES
+        );
+        assert!(local_module_inventory(&profile, &catalog, &declared, Some(&imported)).is_err());
+        assert!(!imported.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -214,12 +262,12 @@ mod tests {
             "[Rule]\nDOMAIN,other.example.test,REJECT\n",
         )
         .unwrap();
-        let other = local_module_inventory(&other_profile, &catalog, &[]).unwrap();
+        let other = local_module_inventory(&other_profile, &catalog, &[], None).unwrap();
         assert_eq!(other[0]["arguments"], serde_json::json!({}));
         assert_eq!(other[0]["effective_enabled"], false);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
-            local_module_inventory(&profile, &catalog, &[]).unwrap()[0]["source_error"],
+            local_module_inventory(&profile, &catalog, &[], None).unwrap()[0]["source_error"],
             true
         );
         catalog
@@ -270,6 +318,9 @@ mod tests {
         ] {
             assert!(resolve_local_module_file(&profile, file).is_err());
         }
+        std::os::unix::fs::symlink(&profile, root.join("ProfileAlias.sgmodule")).unwrap();
+        assert!(resolve_local_module_file(&profile, "ProfileAlias.sgmodule").is_err());
+        std::fs::remove_file(root.join("ProfileAlias.sgmodule")).unwrap();
         let outside = std::env::temp_dir().join(format!(
             "spike-external-module-{:016x}.sgmodule",
             rand::random::<u64>()
@@ -277,7 +328,7 @@ mod tests {
         std::fs::write(&outside, "#!name=Outside metadata\n[Rule]\nFINAL,DIRECT\n").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("Linked.sgmodule")).unwrap();
         assert!(resolve_local_module_file(&profile, "Linked.sgmodule").is_err());
-        let modules = local_module_inventory(&profile, &catalog, &[]).unwrap();
+        let modules = local_module_inventory(&profile, &catalog, &[], None).unwrap();
         assert_eq!(modules[0]["source_error"], true);
         assert_eq!(modules[0]["display_name"], Value::Null);
         std::fs::remove_file(outside).unwrap();

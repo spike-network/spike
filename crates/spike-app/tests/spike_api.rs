@@ -915,6 +915,75 @@ fn local_module_instances_are_transactional_and_persist_without_profile_edits() 
         .clone();
     assert_eq!(entry["enabled"], true);
     assert_eq!(entry["arguments"]["host"], "updated.example.test");
+    let response = post_json(
+        &client,
+        format!("{}/spike/modules/source", runtime.base_url),
+        serde_json::json!({"file":"Local.sgmodule","profile_path":profile}),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let source = response_json(response);
+    std::fs::write(
+        runtime.dir.join("extra.dconf"),
+        "[Rule]\nDOMAIN,second.example.test,REJECT\n",
+    )
+    .unwrap();
+    let edited = "#!name=Local Module\n#!arguments=host=default.example.test&policy=REJECT\n[Rule]\nDOMAIN,%host%,%policy%\n#!include extra.dconf\n";
+    assert_eq!(
+        submit(
+            &runtime,
+            "edit-local-source",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","profile_path":profile,"expected_sha256":source["sha256"],"content":edited})
+        )["status"],
+        "succeeded"
+    );
+    assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+    assert_eq!(
+        submit(
+            &runtime,
+            "reject-stale-source",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","profile_path":profile,"expected_sha256":source["sha256"],"content":"[Rule]\nFINAL,REJECT\n"})
+        )["status"],
+        "failed"
+    );
+    let current = response_json(
+        post_json(
+            &client,
+            format!("{}/spike/modules/source", runtime.base_url),
+            serde_json::json!({"file":"Local.sgmodule","profile_path":profile}),
+        )
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap(),
+    );
+    assert_eq!(
+        submit(
+            &runtime,
+            "reject-invalid-source",
+            serde_json::json!({"source":"local","file":"Local.sgmodule","profile_path":profile,"expected_sha256":current["sha256"],"content":"[Proxy]\nMock = direct\n"})
+        )["status"],
+        "failed"
+    );
+    assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+    assert_eq!(
+        submit(
+            &runtime,
+            "import-local-source",
+            serde_json::json!({"source":"local","file":"Imported.sgmodule","profile_path":profile,"create":true,"content":"[Rule]\nDOMAIN,imported.example.test,REJECT\n"})
+        )["status"],
+        "succeeded"
+    );
+    assert!(runtime.dir.join("Imported.sgmodule").is_file());
+    assert_eq!(
+        submit(
+            &runtime,
+            "reject-overwrite-import",
+            serde_json::json!({"source":"local","file":"Imported.sgmodule","profile_path":profile,"create":true,"content":"[Rule]\nFINAL,REJECT\n"})
+        )["status"],
+        "failed"
+    );
     assert_eq!(
         submit(
             &runtime,

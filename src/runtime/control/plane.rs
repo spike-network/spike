@@ -1847,6 +1847,7 @@ impl ControlPlane {
                 remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
                 installed_modules_dir: None,
+                module_source_overrides: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -2576,6 +2577,7 @@ impl ControlPlane {
                 remote_policy: Some(&current),
                 reuse_geoip: None,
                 installed_modules_dir: None,
+                module_source_overrides: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -2876,6 +2878,16 @@ impl ControlPlane {
         profile_path: &Path,
         installed_modules_dir: Option<&Path>,
     ) -> Result<()> {
+        self.validate_profile_module_candidate_locked(profile_path, installed_modules_dir, None)
+            .await
+    }
+
+    pub(super) async fn validate_profile_module_candidate_locked(
+        &self,
+        profile_path: &Path,
+        installed_modules_dir: Option<&Path>,
+        module_source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
+    ) -> Result<()> {
         let current = self.state.load_full();
         let revision = current
             .revision
@@ -2916,6 +2928,7 @@ impl ControlPlane {
                 remote_policy: Some(&current),
                 reuse_geoip: None,
                 installed_modules_dir,
+                module_source_overrides,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -3966,6 +3979,13 @@ impl ControlPlane {
     }
 
     pub fn list_modules(&self) -> Result<Value> {
+        self.list_modules_with_import_candidate(None)
+    }
+
+    pub(super) fn list_modules_with_import_candidate(
+        &self,
+        import_candidate: Option<&Path>,
+    ) -> Result<Value> {
         let catalog = self.module_catalog()?;
         let installed = catalog.list()?;
         let profile_names = self.listed_profile_modules().unwrap_or_default();
@@ -3991,6 +4011,7 @@ impl ControlPlane {
             &profile_path,
             &catalog,
             &declarations,
+            import_candidate,
         )?;
         let profile_declared = profile_names
             .iter()
@@ -4065,6 +4086,11 @@ impl ControlPlane {
         expected_profile: Option<&Path>,
     ) -> Result<Value> {
         if body.get("source").and_then(Value::as_str) == Some("local") {
+            if body.get("content").is_some() {
+                return self
+                    .update_local_module_source(body, expected_profile)
+                    .await;
+            }
             let profile_path = body
                 .get("profile_path")
                 .map(|value| {

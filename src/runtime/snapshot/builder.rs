@@ -64,6 +64,7 @@ pub(crate) async fn load_snapshot(
             remote_policy: None,
             reuse_geoip: None,
             installed_modules_dir: None,
+            module_source_overrides: None,
             runtime_metrics,
         },
     )
@@ -95,6 +96,8 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) remote_policy: Option<&'a RuntimeSnapshot>,
     pub(in crate::runtime) reuse_geoip: Option<&'a Arc<GeoDb>>,
     pub(in crate::runtime) installed_modules_dir: Option<&'a Path>,
+    pub(in crate::runtime) module_source_overrides:
+        Option<&'a crate::profile::ModuleSourceOverrides>,
     pub(in crate::runtime) runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
 
@@ -146,7 +149,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         .installed_modules_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| directories.state_dir.join("modules"));
-    let profile = crate::runtime::provider::remote_include::load_profile_with_cache_mode(
+    let profile = crate::runtime::provider::remote_include::load_profile_with_module_sources(
         profile_path,
         &ParseOptions {
             expand_includes: true,
@@ -157,6 +160,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         options.remote_cache_writes,
         &fetch_policy,
         Some(installed_dir.as_path()),
+        options.module_source_overrides,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;

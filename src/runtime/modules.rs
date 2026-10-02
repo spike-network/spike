@@ -1,7 +1,9 @@
 //! Installed `.sgmodule` catalog stored outside the Profile directory.
 
 mod local;
+mod source;
 pub(crate) use local::{local_module_inventory, resolve_local_module_file};
+pub(crate) use source::{LocalModuleSourceStage, module_source_digest};
 
 use crate::profile::{Entry, Profile, Section, classify_section};
 use anyhow::{Context, Result, bail, ensure};
@@ -450,7 +452,15 @@ impl ModuleCatalog {
 }
 
 pub(crate) fn read_module_text(path: &Path, max_bytes: usize) -> Result<String> {
+    ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "module source must be a regular file"
+    );
     let file = std::fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "module source must be a regular file"
+    );
     let mut text = String::new();
     std::io::Read::read_to_string(
         &mut std::io::Read::take(file, max_bytes as u64 + 1),

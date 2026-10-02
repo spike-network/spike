@@ -330,6 +330,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             get(control_module_updates).post(control_module_update_start),
         )
         .route("/module-updates/{id}", get(control_module_update_task))
+        .route("/modules/source", post(control_module_source))
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
@@ -2193,6 +2194,20 @@ async fn control_modules_update(State(state): State<ControlApiState>, body: Byte
 
 async fn control_module_updates(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.module_update_tasks())
+}
+
+async fn control_module_source(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<Value>(&body) {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid module source request"),
+    };
+    match state.plane.read_local_module_source(&request).await {
+        Ok(value) => control_json(StatusCode::OK, value),
+        Err(_) => control_error(
+            StatusCode::BAD_REQUEST,
+            "module source is unavailable or active profile changed",
+        ),
+    }
 }
 
 async fn control_module_update_start(

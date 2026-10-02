@@ -8,6 +8,7 @@ pub(crate) mod doctor;
 pub(crate) mod effective;
 mod encryption_benchmark;
 pub(crate) mod events;
+mod module_source;
 mod module_tasks;
 mod performance;
 mod platform;

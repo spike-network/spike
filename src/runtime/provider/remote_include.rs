@@ -1,9 +1,8 @@
 //! Async loading for remote `#!include` documents.
 
 use crate::profile::{
-    Entry, ParseOptions, Profile, RemoteIncludeDocument,
-    apply_profile_modules_with_source_arguments, parse_file, parse_file_with_remote_includes,
-    parse_str, resolve_remote_include_url,
+    Entry, ParseOptions, Profile, RemoteIncludeDocument, apply_profile_modules_with_sources,
+    parse_file, parse_file_with_remote_includes, parse_str, resolve_remote_include_url,
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::{Context, Result, bail};
@@ -87,6 +86,30 @@ pub(crate) async fn load_profile_with_cache_mode(
     fetch_policy: &remote_cache::RemoteFetchPolicy,
     installed_dir: Option<&Path>,
 ) -> Result<Profile> {
+    load_profile_with_module_sources(
+        path,
+        options,
+        cache_root,
+        cache_only,
+        cache_writes,
+        fetch_policy,
+        installed_dir,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_profile_with_module_sources(
+    path: &Path,
+    options: &ParseOptions,
+    cache_root: &Path,
+    cache_only: bool,
+    cache_writes: bool,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
+    installed_dir: Option<&Path>,
+    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
+) -> Result<Profile> {
     let module_base = options
         .base_dir
         .as_deref()
@@ -120,7 +143,7 @@ pub(crate) async fn load_profile_with_cache_mode(
         });
     }
     if pending.is_empty() {
-        return apply_loaded_modules(discovered, path, options, installed_dir);
+        return apply_loaded_modules(discovered, path, options, installed_dir, source_overrides);
     }
 
     let cache_read = if fetch_policy.pinned_cache {
@@ -278,7 +301,7 @@ pub(crate) async fn load_profile_with_cache_mode(
     if let Some(lease) = &module_lease {
         lease.validate()?;
     }
-    apply_loaded_modules(expanded, path, options, installed_dir)
+    apply_loaded_modules(expanded, path, options, installed_dir, source_overrides)
 }
 
 fn apply_loaded_modules(
@@ -286,6 +309,7 @@ fn apply_loaded_modules(
     path: &Path,
     options: &ParseOptions,
     installed_dir: Option<&Path>,
+    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
 ) -> Result<Profile> {
     let mut instance_arguments = Default::default();
     let mut source_arguments = Default::default();
@@ -298,13 +322,14 @@ fn apply_loaded_modules(
             .with_context(|| format!("apply installed modules for {}", path.display()))?;
         catalog.merge_enabled_local_into_profile(&mut profile, path)?;
     }
-    apply_profile_modules_with_source_arguments(
+    apply_profile_modules_with_sources(
         profile,
         path,
         options,
         installed_dir,
         &instance_arguments,
         &source_arguments,
+        source_overrides.unwrap_or(&Default::default()),
     )
     .with_context(|| format!("apply modules for {}", path.display()))
 }

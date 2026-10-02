@@ -126,7 +126,7 @@ char *spike_profile_editor_request(const char *request_json);
 char *spike_runtime_wait_ready(SpikeRuntime *runtime);
 char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_ms);
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
-/* Module runtime commands: modules, module_update_tasks,
+/* Module runtime commands: modules, module_source {file,profile_path}, module_update_tasks,
  * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.
  * Changes use the Control API module contract. Core owns execution and rollback.
  * Accepted tasks outlive client requests; IDs and namespaces must be reconciled

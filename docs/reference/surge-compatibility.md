@@ -113,7 +113,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |
 | `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | 🟠 仅解析 | **设计冻结**：标记随 entry 保留；Linux 运行时目前不会据此跳过该 entry |
 | 本地 Module 叠加 | 🟡 部分生效 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，按声明顺序叠加后移除 `[Module]` 控制 section；远程 URL 必须先经 Control API 安装到 state 目录。普通 module rule 只接受内置 policy；带 `#!spike-managed-client-policy=true` 的受控本地 module 可引用完整 Profile 中的 policy，未知引用在最终 validation 阶段失败 |
-| `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 行前插；参数依次来自 module `#!arguments` 默认值、对应来源的实例覆盖、`[Module]` 行的显式 `key=value` 覆盖。本地实例按文件路径独立持久化，启停与参数修改通过 Control API 事务完成，不改写 Profile |
+| `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 行前插；参数依次来自 module `#!arguments` 默认值、对应来源的实例覆盖、`[Module]` 行的显式 `key=value` 覆盖。本地实例按文件路径独立持久化，启停与参数修改通过 Control API 事务完成，不改写 Profile。本地源码导入与编辑支持指纹前置条件、候选校验及重载回滚；导入不覆盖文件且默认不启用 |
 | `#!MANAGED-CONFIG` / Managed Profile | 🟡 部分生效 | HTTPS 或 loopback HTTP URL；默认 86400 秒间隔；`strict=true` 时失败不使用过期缓存；缺少托管行则降为本地 Profile |
 | `#!FORBIDDEN-AUTO-UPGRADE` | ❌ 不支持 | **产品形态不适用**：Spike 不执行客户端 Profile 自动升级 |
 
