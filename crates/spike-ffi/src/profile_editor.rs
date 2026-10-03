@@ -463,6 +463,10 @@ enum Request {
     FileErrors {
         path: std::path::PathBuf,
     },
+    FileEditorNamespaceInfo {
+        path: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+    },
     ValidateCachedDocument {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -2080,6 +2084,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )
             .await
         }),
+        Request::FileEditorNamespaceInfo {
+            path,
+            installed_dir,
+        } => spike_core::runtime::profile_section_preview::file_editor_namespace_info(
+            &path,
+            installed_dir.as_deref(),
+        ),
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             let errors = spike_core::runtime::profile_section_preview::document_errors(&profile);
@@ -4025,6 +4036,19 @@ mod tests {
         );
         input["arg"] = json!("Unexpected");
         assert!(request(&input.to_string()).is_err());
+        let namespace = json!({"command":"file_editor_namespace_info", "path":path});
+        assert_eq!(
+            request(&namespace.to_string()).unwrap()["requires_cached_validation"],
+            false
+        );
+        std::fs::write(
+            &local,
+            "[Testing]\n#!include http://127.0.0.1:9/fields?token=mock-secret\n",
+        )
+        .unwrap();
+        let classified = request(&namespace.to_string()).unwrap();
+        assert_eq!(classified["requires_cached_validation"], true);
+        assert!(!classified.to_string().contains("mock-secret"));
         assert!(!cache.exists());
     }
 

@@ -8,6 +8,45 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Classify the editor namespace without fetching or resolving module bodies.
+/// This is a routing hint; a save must still validate its actual namespace.
+pub fn file_editor_namespace_info(path: &Path, installed_dir: Option<&Path>) -> Result<Value> {
+    let inspect = || -> Result<bool> {
+        let profile = crate::profile::parse_file(path, &ParseOptions::default())?;
+        if profile.sections.iter().any(|section| {
+            (section.name == "Module" && !section.entries.is_empty())
+                || section.entries.iter().any(|entry| match entry {
+                    crate::profile::Entry::Include { paths, .. } => {
+                        paths.iter().any(|path| remote_cache::looks_like_url(path))
+                    }
+                    _ => false,
+                })
+        }) {
+            return Ok(true);
+        }
+        if let Some(dir) = installed_dir {
+            let catalog = super::modules::ModuleCatalog::at(dir);
+            if catalog.list()?.iter().any(|module| module.enabled) {
+                return Ok(true);
+            }
+            let root = path
+                .canonicalize()?
+                .parent()
+                .context("Configuration has no folder")?
+                .to_path_buf();
+            return Ok(catalog
+                .local_instances()?
+                .iter()
+                .any(|(path, instance)| instance.enabled && path.starts_with(&root)));
+        }
+        Ok(false)
+    };
+    let requires_cached_validation = inspect().map_err(|_| {
+        anyhow::anyhow!("Configuration namespace is unavailable; reload the sources")
+    })?;
+    Ok(serde_json::json!({"requires_cached_validation": requires_cached_validation}))
+}
+
 /// Validate a complete editor namespace without constructing a data plane.
 pub fn document_errors(profile: &Profile) -> Vec<String> {
     let report = crate::profile::validate(
@@ -2058,6 +2097,74 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn editor_namespace_classification_finds_nested_remote_and_enabled_modules_without_writes()
+     {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let child = fixture.0.join("Child.conf");
+        let modules = fixture.0.join("modules");
+        fs::write(
+            &root,
+            "[General]\n#!include Child.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(&child, "[General]\nloglevel = info\n").unwrap();
+        assert_eq!(
+            file_editor_namespace_info(&root, Some(&modules)).unwrap()["requires_cached_validation"],
+            false
+        );
+        assert!(!modules.exists());
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fs::write(
+            &child,
+            format!(
+                "[General]\n#!include http://{}/upstream?token=mock-secret\n",
+                server.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let result = file_editor_namespace_info(&root, Some(&modules)).unwrap();
+        assert_eq!(result["requires_cached_validation"], true);
+        assert!(!result.to_string().contains("mock-secret"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+        fs::write(&child, "[General]\nloglevel = info\n").unwrap();
+        fs::write(&root, "[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert_eq!(
+            file_editor_namespace_info(&root, Some(&modules)).unwrap()["requires_cached_validation"],
+            true
+        );
+        fs::write(&root, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let local = fixture.0.join("Local.sgmodule");
+        fs::write(&local, "[General]\nloglevel = info\n").unwrap();
+        catalog
+            .set_local_instance(&local, Some(true), None)
+            .unwrap();
+        assert_eq!(
+            file_editor_namespace_info(&root, Some(&modules)).unwrap()["requires_cached_validation"],
+            true
+        );
+        catalog
+            .set_local_instance(&local, Some(false), None)
+            .unwrap();
+        assert_eq!(
+            file_editor_namespace_info(&root, Some(&modules)).unwrap()["requires_cached_validation"],
+            false
+        );
+        fs::write(modules.join("index.json"), "{\"modules\":[{\"name\":\"Feature\",\"url\":\"https://modules.example.test/feature.sgmodule\",\"file\":\"Feature.sgmodule\",\"enabled\":true}]}\n").unwrap();
+        assert_eq!(
+            file_editor_namespace_info(&root, Some(&modules)).unwrap()["requires_cached_validation"],
+            true
+        );
+        fs::write(modules.join("index.json"), "invalid").unwrap();
+        assert!(file_editor_namespace_info(&root, Some(&modules)).is_err());
     }
 
     #[tokio::test]
