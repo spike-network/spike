@@ -328,7 +328,7 @@ fn unix_now() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalProvider {
     pub(crate) id: String,
-    /// `policy-group` or `ruleset`
+    /// `policy-group`, `ruleset`, or `include`
     pub(crate) type_name: String,
     pub(crate) source: String,
     /// `remote` or `local`
@@ -376,6 +376,7 @@ pub(crate) fn list_external_providers(
     table: &PolicyTable,
     cache_root: &Path,
     base_dir: &Path,
+    includes: &[super::remote_include::RemoteIncludeResource],
 ) -> Vec<ExternalProvider> {
     let policy_cache = cache_root.join("policy-path");
     let mut providers = Vec::new();
@@ -431,6 +432,30 @@ pub(crate) fn list_external_providers(
         });
     }
 
+    let mut seen = std::collections::HashSet::new();
+    for resource in includes {
+        if !seen.insert(&resource.url) {
+            continue;
+        }
+        let last_updated_unix =
+            remote_cache::cache_mtime_unix(cache_root, "include", &resource.url);
+        providers.push(ExternalProvider {
+            id: provider_id("include", "", &resource.url),
+            type_name: "include".into(),
+            source: resource.url.clone(),
+            source_kind: "remote".into(),
+            group: None,
+            status: if last_updated_unix.is_some() {
+                "ready"
+            } else {
+                "missing"
+            }
+            .into(),
+            last_updated_unix,
+            update_interval_seconds: resource.update_interval.as_secs(),
+        });
+    }
+
     providers
 }
 
@@ -480,6 +505,7 @@ mod tests {
             &table,
             &cache_root,
             &base,
+            &[],
         );
         assert_eq!(list.len(), 3);
         assert!(
@@ -614,6 +640,7 @@ mod tests {
             &table,
             &cache_root,
             &std::env::temp_dir(),
+            &[],
         );
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].update_interval_seconds, 0);
@@ -629,12 +656,32 @@ mod tests {
             update_interval: Duration::from_secs(60),
         }];
         let missing = ProviderRefreshPlan::default().with_remote_includes(&resources, &root);
+        let table = PolicyTable::from_profile(
+            &parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let inventory = list_external_providers(&[], &table, &root, &root, &resources);
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].type_name, "include");
+        assert_eq!(inventory[0].status, "missing");
+        assert_eq!(inventory[0].source, resources[0].url);
+        assert_eq!(inventory[0].update_interval_seconds, 60);
         assert!(missing.enabled());
         assert_eq!(missing.next_refresh_after, Some(Duration::ZERO));
         assert_eq!(missing.interval, Some(Duration::from_secs(60)));
         let cache = remote_cache::cache_file(&root, "include", &resources[0].url);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         std::fs::write(cache, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let inventory = list_external_providers(
+            &[],
+            &table,
+            &root,
+            &root,
+            &[resources[0].clone(), resources[0].clone()],
+        );
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].status, "ready");
+        assert_eq!(inventory[0].freshness(), ControlProviderFreshness::Fresh);
         let fresh = ProviderRefreshPlan::default().with_remote_includes(&resources, &root);
         assert!(fresh.next_refresh_after.unwrap() > Duration::from_secs(55));
         let state = ProviderRefreshState::new(fresh).snapshot();

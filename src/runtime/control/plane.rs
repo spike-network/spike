@@ -1974,6 +1974,7 @@ impl ControlPlane {
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
+            &snap.remote_include_resources,
         )
         .into_iter()
         .map(|provider| control_provider_from_external(provider, refreshing))
@@ -2001,6 +2002,7 @@ impl ControlPlane {
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
+            &snap.remote_include_resources,
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2188,6 +2190,7 @@ impl ControlPlane {
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
+            &snap.remote_include_resources,
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2315,10 +2318,10 @@ impl ControlPlane {
         if provider.source_kind != "remote" {
             return;
         }
-        let (cache_dir, namespace) = if provider.type_name == "policy-group" {
-            (self.directories.cache_dir.join("policy-path"), "")
-        } else {
-            (self.directories.cache_dir.clone(), "ruleset")
+        let (cache_dir, namespace) = match provider.type_name.as_str() {
+            "policy-group" => (self.directories.cache_dir.join("policy-path"), ""),
+            "include" => (self.directories.cache_dir.clone(), "include"),
+            _ => (self.directories.cache_dir.clone(), "ruleset"),
         };
         let _ = crate::runtime::provider::remote_cache::touch_cache_mtime(
             &cache_dir,
@@ -2350,10 +2353,10 @@ impl ControlPlane {
         fetch_policy.pinned_cache = true;
         let cache_root = cache_generation.directory();
         let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
-        let (cache_dir, namespace, resource_kind) = if provider.type_name == "policy-group" {
-            (cache_root.join("policy-path"), "", "policy-path")
-        } else {
-            (cache_root.to_path_buf(), "ruleset", "ruleset")
+        let (cache_dir, namespace, resource_kind) = match provider.type_name.as_str() {
+            "policy-group" => (cache_root.join("policy-path"), "", "policy-path"),
+            "include" => (cache_root.to_path_buf(), "include", "include"),
+            _ => (cache_root.to_path_buf(), "ruleset", "ruleset"),
         };
         let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
             cache_dir: cache_dir.clone(),

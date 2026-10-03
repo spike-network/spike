@@ -428,6 +428,12 @@ render these item states on every poll instead of waiting for the aggregate task
 to settle. Item errors are source-specific and bounded; the aggregate task still
 controls whether the staged generation is activated.
 
+Remote profile includes appear once per URL in the provider
+inventory as `type = include`, including linked profiles with no other providers.
+Their IDs support the same individual and batch refresh tasks as policy lists and
+rule sets. Refreshing an include updates only the sections that reference it;
+independent sections in a linked profile remain in the local document.
+
 Both full and single-provider refreshes stage remote resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, provider parse, dependent
 snapshot validation, or listener activation keeps the previous runtime and its
