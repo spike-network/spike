@@ -119,6 +119,10 @@ SPIKE_INTEROP_ALLOW_PULL=1 \
 
 The suite exercises TCP and UDP through both direct TLS and WebSocket transports. Its TLS-over-HTTP-underlying path also covers 16 concurrent TCP tunnels, eight concurrent UDP associations, a live stream across a 30-second CI idle window, and recovery in the same Spike process after the reference server restarts. It also proves that a wrong password cannot reach the private Nginx origin and that certificate verification rejects the fixture's self-signed certificate. The checked-in certificate and private key are intentionally public, synthetic test fixtures and must never be used for deployment.
 
+Trojan WebSocket fixtures also supply pipe-separated custom Host, X-Mock and Cookie headers, with a literal semicolon inside Cookie. The loopback handshake unit test separately asserts exact field order, duplicate field preservation and one overridden Host; reference round-trips alone do not prove those wire details.
+
+VMess supplies the same custom fields and has an independent `vmess_websocket_custom_headers_interoperate` case for AEAD and legacy WebSocket TCP round-trips against the pinned V2Fly reference. Run it with `cargo test --package spike-app --features interop-vmess --test interop_vmess vmess_websocket_custom_headers_interoperate -- --ignored --exact --nocapture`. This focused case does not replace the broader UDP, underlying and recovery suite.
+
 The opt-in soak registry uses the dedicated `trojan_tcp_udp_endurance` case rather than replaying this smoke test. It repeats configurable concurrent TCP and UDP batches across direct TLS, WebSocket, and HTTP-underlying transports, holds a live tunnel across the configured idle window, restarts both reference transports and the underlying proxy, and verifies recovery through the same Spike processes.
 
 Additional dedicated jobs currently cover these implementations:

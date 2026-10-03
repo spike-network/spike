@@ -45,8 +45,10 @@ impl Transport {
             Self::Tcp => "",
             Self::TcpTls => ", sni=vmess.test, skip-cert-verify=true",
             Self::TcpTlsVerify => ", sni=vmess.test",
-            // ws=true forces TLS in spike; v2ray serves the WS inbound over TLS.
-            Self::WebSocket => ", ws=true, ws-path=/ws, sni=vmess.test, skip-cert-verify=true",
+            // The fixture serves WebSocket over TLS, enabled here by sni.
+            Self::WebSocket => {
+                ", ws=true, ws-path=/ws, ws-headers=Host:vmess.test|X-Mock:one|Cookie:a=1;b=2, sni=vmess.test, skip-cert-verify=true"
+            }
         }
     }
 }
@@ -195,6 +197,49 @@ impl Drop for UdpEcho {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker; run only in the dedicated VMess interop job"]
+async fn vmess_websocket_custom_headers_interoperate() {
+    let network = DockerNetwork::start("vmess-ws-headers", false).unwrap();
+    let root = interop::manifest_dir();
+    let origin = DockerService::start(
+        DockerServiceSpec::new(
+            "vmess-ws-origin",
+            interop::reference_image("nginx-smoke").unwrap(),
+        )
+        .network(&network)
+        .network_alias(ORIGIN_HOST)
+        .mount_read_only(
+            root.join("testdata/interop/nginx-dual-stack.conf"),
+            "/etc/nginx/conf.d/default.conf",
+        ),
+    )
+    .unwrap();
+    let reference = start_v2ray_service(&network, "v2ray-ws-headers", &root, None);
+    wait_for_v2ray(&reference);
+    let server_port = reference
+        .host_port(PublishedPort::tcp(VMESS_WS_PORT))
+        .unwrap();
+    for legacy in [false, true] {
+        let spike = if legacy {
+            SpikeProcess::start_legacy(server_port, Transport::WebSocket).await
+        } else {
+            SpikeProcess::start(server_port, Transport::WebSocket).await
+        };
+        assert_tcp_round_trip(
+            spike.http_port,
+            if legacy {
+                "legacy WebSocket headers"
+            } else {
+                "AEAD WebSocket headers"
+            },
+        )
+        .await;
+    }
+    reference.stop().unwrap();
+    origin.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

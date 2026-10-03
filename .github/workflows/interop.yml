@@ -865,6 +865,12 @@ jobs:
           vmess_tcp_websocket_and_udp_interoperate
           -- --ignored --exact --nocapture
 
+      - name: Run VMess WebSocket custom header reference
+        run: >-
+          cargo test --package spike-app --all-features --test interop_vmess
+          vmess_websocket_custom_headers_interoperate
+          -- --ignored --exact --nocapture
+
       - name: Remove leaked interop resources
         if: always()
         shell: bash
