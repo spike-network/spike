@@ -166,7 +166,16 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let schema = lookup_proxy_type(name)?;
     if !matches!(
         schema.name,
-        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls" | "ss" | "snell"
+        "http"
+            | "https"
+            | "vmess"
+            | "socks5"
+            | "socks5-tls"
+            | "trojan"
+            | "anytls"
+            | "ss"
+            | "snell"
+            | "ssh"
     ) {
         return None;
     }
@@ -184,7 +193,9 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     }
     for &key in COMMON_PROXY_PARAMS {
         if key.starts_with("shadow-tls-") {
-            advanced.push(key);
+            if schema.name != "ssh" {
+                advanced.push(key);
+            }
         } else if matches!(
             key,
             "skip-cert-verify"
@@ -195,7 +206,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "alpn"
                 | "client-cert"
         ) {
-            if !matches!(schema.name, "http" | "socks5" | "ss" | "snell")
+            if !matches!(schema.name, "http" | "socks5" | "ss" | "snell" | "ssh")
                 && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
             {
                 fields.push(key);
@@ -1668,6 +1679,34 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(presentation.refresh_parameters, ["version"]);
             assert_eq!(definition, before);
         }
+    }
+
+    #[test]
+    fn editor_ssh_fields_distinguish_keystore_authentication_from_tls() {
+        let (fields, advanced) = proxy_editor_parameters("SSH").unwrap();
+        for key in [
+            "username",
+            "password",
+            "private-key",
+            "idle-timeout",
+            "server-fingerprint",
+            "underlying-proxy",
+            "test-url",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "tls",
+            "sni",
+            "client-cert",
+            "skip-cert-verify",
+            "alpn",
+            "udp-relay",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        assert!(advanced.is_empty());
+        assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
     }
 
     #[test]

@@ -504,6 +504,9 @@ enum Request {
     FileClientCertificateNames {
         path: std::path::PathBuf,
     },
+    FileSshPrivateKeyNames {
+        path: std::path::PathBuf,
+    },
     FileDnsScriptNames {
         path: std::path::PathBuf,
     },
@@ -1959,8 +1962,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
         }
-        Request::FileClientCertificateNames { path } => {
-            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+        Request::FileClientCertificateNames { ref path }
+        | Request::FileSshPrivateKeyNames { ref path } => {
+            let wanted = if matches!(request, Request::FileSshPrivateKeyNames { .. }) {
+                spike_core::profile::KeystoreKind::OpensshPrivateKey
+            } else {
+                spike_core::profile::KeystoreKind::P12
+            };
+            let profile = spike_core::profile::parse_file(path, &ParseOptions::default())?;
             let source =
                 spike_core::profile::profile_section_view_source(&profile, "Keystore", None, None)
                     .map_err(|error| anyhow!(error))?;
@@ -1976,9 +1985,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             }
             let names: Vec<_> = items
                 .into_values()
-                .filter_map(|(name, kind)| {
-                    (kind == Some(spike_core::profile::KeystoreKind::P12)).then_some(name)
-                })
+                .filter_map(|(name, kind)| (kind == Some(wanted)).then_some(name))
                 .collect();
             Ok(json!({ "names": names }))
         }
@@ -3531,12 +3538,20 @@ mod tests {
         assert_eq!(result, json!({"names":["Detached", "Root"]}));
         assert!(!result.to_string().contains("bW9jaw"));
         assert!(!result.to_string().contains("mock-secret"));
+        let ssh_input = json!({"command":"file_ssh_private_key_names", "path":path}).to_string();
+        let ssh_result = request(&ssh_input).unwrap();
+        assert_eq!(ssh_result, json!({"names":["Changed", "SSH"]}));
+        assert!(!ssh_result.to_string().contains("bW9jaw"));
+        assert!(!ssh_result.to_string().contains("mock-secret"));
         std::fs::write(&keys, "[Keystore]\nroot = type=p12,base64=bW9jaw==\n").unwrap();
         assert!(request(&input).is_err());
+        assert!(request(&ssh_input).is_err());
         std::fs::write(&keys, "[Keystore]\n#!include https://example.test/keys\n").unwrap();
         assert!(request(&input).is_err());
+        assert!(request(&ssh_input).is_err());
         std::fs::write(&keys, "[Keystore]\n#!include Missing.dconf\n").unwrap();
         assert!(request(&input).is_err());
+        assert!(request(&ssh_input).is_err());
     }
 
     #[test]
