@@ -110,6 +110,115 @@ pub async fn validate_cached_document(
         "environment_binding": cached.environment_binding}))
 }
 
+/// Guard a native source transaction while allowing only its declared local writes.
+/// The caller still owns file identity checks, publication, and rollback.
+pub async fn validate_cached_document_edit(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    edited_paths: &[PathBuf],
+    expected_guard: Option<&str>,
+    allowed_error_ids: Option<&[String]>,
+) -> Result<Value> {
+    ensure!(
+        expected_guard.is_some() == allowed_error_ids.is_some(),
+        "Cached edit guard and previous errors must be supplied together"
+    );
+    ensure!(
+        edited_paths.len() <= 256,
+        "Cached edit exceeds the source limit"
+    );
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let mut local_documents = BTreeSet::from([cached.root.clone()]);
+    local_documents.extend(cached.loaded.profile.expanded_includes.iter().cloned());
+    for section in &cached.loaded.profile.sections {
+        local_documents.extend(section.file.iter().cloned());
+        local_documents.extend(
+            section
+                .entries
+                .iter()
+                .filter_map(|entry| entry.file().cloned()),
+        );
+    }
+    let local_documents: BTreeSet<_> = local_documents
+        .into_iter()
+        .filter(|origin| !remote_cache::looks_like_url(&origin.to_string_lossy()))
+        .filter_map(|origin| origin.canonicalize().ok())
+        .collect();
+    let protected: Vec<_> = [
+        Some(cache_root),
+        Some(cached.lease.root.as_path()),
+        installed_dir,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|directory| directory.canonicalize().ok())
+    .collect();
+    let mut edited = BTreeSet::new();
+    for path in edited_paths {
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file(),
+            "Cached edits require regular local source files"
+        );
+        let canonical = path.canonicalize()?;
+        ensure!(
+            local_documents.contains(&canonical)
+                && !protected
+                    .iter()
+                    .any(|directory| canonical.starts_with(directory)),
+            "Cached edits cannot exclude unrelated or protected sources"
+        );
+        edited.insert(canonical);
+    }
+    let inputs = input_fingerprints(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+    )
+    .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
+    let guarded_inputs: BTreeMap<_, _> = inputs
+        .into_iter()
+        .map(|(origin, fingerprint)| {
+            let excluded = !remote_cache::looks_like_url(&origin.to_string_lossy())
+                && !origin.to_string_lossy().starts_with("ruleset:")
+                && origin
+                    .canonicalize()
+                    .is_ok_and(|path| edited.contains(&path));
+            (origin, (!excluded).then_some(fingerprint))
+        })
+        .collect();
+    let mut digest = Sha256::new();
+    digest.update(b"cached-document-edit-v1");
+    digest.update(cached.root.as_os_str().as_encoded_bytes());
+    digest.update(cached.environment_binding.as_bytes());
+    digest.update(serde_json::to_vec(&edited)?);
+    digest.update(serde_json::to_vec(&guarded_inputs)?);
+    let guard_binding = hex::encode(digest.finalize());
+    ensure!(
+        expected_guard.is_none_or(|expected| expected == guard_binding),
+        "Cached configuration dependencies changed; reload the sources"
+    );
+    let error_ids: BTreeSet<String> = document_errors(&cached.loaded.profile)
+        .into_iter()
+        .map(|error| {
+            let mut digest = Sha256::new();
+            digest.update(b"cached-document-error-v1");
+            digest.update(error.as_bytes());
+            hex::encode(digest.finalize())
+        })
+        .collect();
+    ensure!(
+        allowed_error_ids.is_none_or(|previous| error_ids.iter().all(|id| previous.contains(id))),
+        "Cached edit introduces invalid declarations or references"
+    );
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(
+        serde_json::json!({"binding": cached.binding, "guard_binding": guard_binding,
+        "error_ids": error_ids}),
+    )
+}
+
 /// Initialize an upstream cache for a newly created, owned managed editing layer.
 /// Cache publication is separate from the caller's native file transaction.
 pub async fn initialize_managed_linked_document(
@@ -1741,6 +1850,204 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_edit_guard_allows_local_writes_and_rejects_changed_dependencies() {
+        let fixture = Fixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/upstream?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Local.conf");
+        let cache = fixture.0.join("cache");
+        let source = format!(
+            "[Proxy]\n#!include {url}\n[General]\n#!include Local.conf\n[Rule]\nFINAL,One\n"
+        );
+        fs::write(&root, &source).unwrap();
+        fs::write(&local, "[General]\nloglevel = info\n").unwrap();
+        let upstream = fixture.cache(&cache, &url, "[Proxy]\nOne = direct\n");
+        let modified = fs::metadata(&upstream).unwrap().modified().unwrap();
+        let edited = [root.clone()];
+        let before = validate_cached_document_edit(&root, &cache, None, &edited, None, None)
+            .await
+            .unwrap();
+        let guard = before["guard_binding"].as_str().unwrap();
+        let errors: Vec<String> = serde_json::from_value(before["error_ids"].clone()).unwrap();
+        let candidate = source.replace("FINAL,One", "FINAL,DIRECT");
+        let replacement = fixture.0.join("Replacement.conf");
+        fs::write(&replacement, &candidate).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+        let after =
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .unwrap();
+        assert_ne!(before["binding"], after["binding"]);
+        assert_eq!(before["guard_binding"], after["guard_binding"]);
+        assert_eq!(
+            fs::metadata(&upstream).unwrap().modified().unwrap(),
+            modified
+        );
+        fs::write(&local, "[General]\nloglevel = debug\n").unwrap();
+        assert!(
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .is_err()
+        );
+        fs::write(&local, "[General]\nloglevel = info\n").unwrap();
+        fs::write(&upstream, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .is_err()
+        );
+        assert!(!after.to_string().contains("mock-secret"));
+        assert!(!cache.join("remote-cache.lock").exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_edit_guard_preserves_old_errors_but_rejects_new_errors_and_graph_changes() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Members.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[Proxy]\n#!include Members.conf\n[Rule]\nFINAL,Missing\n";
+        fs::write(&root, source).unwrap();
+        fs::write(&local, "[Proxy]\nOne = direct\n").unwrap();
+        let edited = [root.clone(), local.clone()];
+        let before = validate_cached_document_edit(&root, &cache, None, &edited, None, None)
+            .await
+            .unwrap();
+        let guard = before["guard_binding"].as_str().unwrap();
+        let errors: Vec<String> = serde_json::from_value(before["error_ids"].clone()).unwrap();
+        assert!(!errors.is_empty());
+        assert!(errors.iter().all(|id| id.len() == 64));
+        assert!(!before.to_string().contains("Missing"));
+        fs::write(&local, "[Proxy]\nOne = reject\n").unwrap();
+        validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+            .await
+            .unwrap();
+        fs::write(&root, source.replace("Missing", "One")).unwrap();
+        let fixed =
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .unwrap();
+        assert_eq!(fixed["error_ids"], serde_json::json!([]));
+        fs::write(&root, source.replace("Missing", "NewMissing")).unwrap();
+        assert!(
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .is_err()
+        );
+        fs::write(&root, "[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n").unwrap();
+        assert!(
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), Some(&errors))
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_cached_document_edit(&root, &cache, None, &edited, Some(guard), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_edit_guard_rejects_unrelated_cache_and_installed_source_exclusions() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        fs::write(&module, "[General]\nloglevel = info\n").unwrap();
+        let url = "https://config.example.test/profile?token=mock-secret";
+        fs::write(&root, format!("[Proxy]\n#!include {url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,One\n")).unwrap();
+        let cached = fixture.cache(&cache, url, "[Proxy]\nOne = direct\n");
+        let unrelated = fixture.0.join("Unrelated.conf");
+        fs::write(&unrelated, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        for excluded in [unrelated, cached, module] {
+            let error = validate_cached_document_edit(
+                &root,
+                &cache,
+                Some(&modules),
+                &[excluded],
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(!error.to_string().contains("mock-secret"));
+        }
+        #[cfg(unix)]
+        {
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            assert!(
+                validate_cached_document_edit(&root, &cache, Some(&modules), &[alias], None, None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!cache.join("remote-cache.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn cached_edit_guard_rejects_cache_generation_and_module_index_changes() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        fs::write(&root, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let edited = [root.clone()];
+        let before =
+            validate_cached_document_edit(&root, &cache, Some(&modules), &edited, None, None)
+                .await
+                .unwrap();
+        let errors: Vec<String> = serde_json::from_value(before["error_ids"].clone()).unwrap();
+        let guard = before["guard_binding"].as_str().unwrap();
+        let generation = crate::runtime::provider::cache_generation::CacheGeneration::begin(&cache)
+            .await
+            .unwrap();
+        generation.prepare_commit().unwrap();
+        generation.commit().unwrap();
+        assert!(
+            validate_cached_document_edit(
+                &root,
+                &cache,
+                Some(&modules),
+                &edited,
+                Some(guard),
+                Some(&errors)
+            )
+            .await
+            .is_err()
+        );
+        let before =
+            validate_cached_document_edit(&root, &cache, Some(&modules), &edited, None, None)
+                .await
+                .unwrap();
+        fs::write(modules.join("index.json"), "{\"modules\":[]}\n").unwrap();
+        assert!(
+            validate_cached_document_edit(
+                &root,
+                &cache,
+                Some(&modules),
+                &edited,
+                before["guard_binding"].as_str(),
+                Some(&errors)
+            )
+            .await
+            .is_err()
         );
     }
 
