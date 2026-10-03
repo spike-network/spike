@@ -855,7 +855,7 @@ fn format_set_body_line(body: &str, policy: &str) -> String {
 }
 
 /// DOMAIN-SET line → rule TYPE,VALUE (without policy).
-fn domain_set_line_to_rule(line: &str) -> String {
+pub(super) fn domain_set_line_to_rule(line: &str) -> String {
     let line = line.trim();
     if let Some(rest) = line.strip_prefix('.') {
         format!("DOMAIN-SUFFIX,{rest}")
@@ -892,6 +892,14 @@ fn find_inline_ruleset(profile: &Profile, name: &str) -> Option<Vec<(usize, Stri
         }
     }
     None
+}
+
+pub fn resolve_ruleset_local_path(
+    base_dir: &Path,
+    parent_file: Option<&Path>,
+    ref_name: &str,
+) -> PathBuf {
+    resolve_path(base_dir, parent_file, ref_name)
 }
 
 fn resolve_path(base_dir: &Path, parent_file: Option<&Path>, ref_name: &str) -> PathBuf {

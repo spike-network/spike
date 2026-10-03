@@ -4,6 +4,7 @@ mod ast;
 mod comment;
 mod device;
 mod diag;
+mod domain_set_editor;
 mod editor;
 mod general;
 mod general_editor;
@@ -46,6 +47,10 @@ pub use device::{
     validate_device_name,
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
+pub use domain_set_editor::{
+    DomainSetEntry, DomainSetMutation, domain_set_entries, edit_domain_set_entry,
+    serialize_domain_set_definition,
+};
 pub use editor::encode_token as encode_profile_csv_token;
 pub use editor::{
     ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
@@ -139,7 +144,7 @@ pub use rule_schema::{
 pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
     RemoteRuleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
-    expand_set_reference, host_set_reference, validate_rulesets,
+    expand_set_reference, host_set_reference, resolve_ruleset_local_path, validate_rulesets,
 };
 pub use ruleset_editor::{
     RulesetDefinition, RulesetProfileEntry, RulesetProfileMutation, edit_ruleset_profile_entry,

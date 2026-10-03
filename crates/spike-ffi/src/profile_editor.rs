@@ -157,6 +157,25 @@ enum Request {
         line: usize,
         expected_raw_line: String,
     },
+    DomainSetEntries {
+        source: String,
+    },
+    DomainSetSchema {},
+    SerializeDomainSet {
+        definition: spike_core::profile::RulesetDefinition,
+    },
+    EditDomainSetEntry {
+        source: String,
+        mutation: spike_core::profile::DomainSetMutation,
+    },
+    ReadDomainSetResource {
+        #[serde(flatten)]
+        request: spike_core::runtime::DomainSetReadRequest,
+    },
+    PlanDomainSetResourceEdit {
+        #[serde(flatten)]
+        request: spike_core::runtime::DomainSetEditRequest,
+    },
     PlanScriptSourceEdit {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -522,7 +541,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
-        Request::PlanScriptSourceEdit { .. }
+        Request::DomainSetEntries { .. }
+        | Request::EditDomainSetEntry { .. }
+        | Request::PlanDomainSetResourceEdit { .. }
+        | Request::PlanScriptSourceEdit { .. }
         | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
         | Request::MtprotoEntries { .. }
@@ -587,6 +609,25 @@ pub(super) fn request(source: &str) -> Result<Value> {
     };
     ensure!(source.len() <= limit, "profile editor request is too large");
     match request {
+        Request::DomainSetSchema {} => {
+            let types: Vec<_> = ["DOMAIN", "DOMAIN-SUFFIX", "IP-CIDR", "IP-CIDR6"].into_iter().map(|name| json!({"name":name,"requires_value":true,"logical":false,"modifiers":[]})).collect();
+            Ok(json!({"types": types, "flags": []}))
+        }
+        Request::SerializeDomainSet { definition } => Ok(
+            json!({"body": spike_core::profile::serialize_domain_set_definition(&definition).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::DomainSetEntries { source } => Ok(
+            json!({"entries": spike_core::profile::domain_set_entries(&source).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::EditDomainSetEntry { source, mutation } => Ok(
+            json!({"source": spike_core::profile::edit_domain_set_entry(&source, mutation).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::ReadDomainSetResource { request } => Ok(serde_json::to_value(
+            spike_core::runtime::read_domain_set_resource(request)?,
+        )?),
+        Request::PlanDomainSetResourceEdit { request } => Ok(serde_json::to_value(
+            spike_core::runtime::plan_domain_set_resource_edit(request)?,
+        )?),
         Request::ImportKeystoreFile {
             path,
             kind,
@@ -2150,6 +2191,35 @@ mod tests {
         assert_eq!(result["sources"][1]["local_declarations"], 1);
         assert_eq!(result["has_remote_sources"], false);
         assert_eq!(result["documents"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn domain_set_commands_bind_local_resources_and_keep_plans_private() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-domain-set-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Example.conf");
+        let resource = directory.join("Domains.list");
+        let raw = "DOMAIN-SET,Domains.list,DIRECT\n";
+        std::fs::write(&path, format!("[Rule]\n{raw}FINAL,DIRECT\n")).unwrap();
+        std::fs::write(&resource, "# comment\n.example.test\n").unwrap();
+        let document = request(&json!({"command":"read_domain_set_resource","path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw}).to_string()).unwrap();
+        assert_eq!(document["entries"][0]["rule_type"], "DOMAIN-SUFFIX");
+        let candidate = request(&json!({"command":"edit_domain_set_entry","source":document["content"],"mutation":{"operation":"update","line":2,"expected_raw_line":".example.test\n","value":".new.example.test"}}).to_string()).unwrap();
+        let plan = request(&json!({"command":"plan_domain_set_resource_edit","declaration":{"path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw},"expected_resource_path":document["path"],"expected_binding":document["binding"],"content":candidate["source"]}).to_string()).unwrap();
+        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&resource).unwrap(),
+            "# comment\n.example.test\n"
+        );
+        assert!(request(&json!({"command":"edit_domain_set_entry","source":"example.test\n","mutation":{"operation":"add","value":"other.example.test","policy":"DIRECT"}}).to_string()).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

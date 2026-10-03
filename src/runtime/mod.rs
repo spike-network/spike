@@ -11,6 +11,7 @@ mod domain_pattern;
 mod embedded_tun;
 mod engine;
 pub use embedded_tun::{EmbeddedTunPlan, prepare_embedded_tun_plan};
+mod domain_set_editor;
 mod etc_hosts;
 mod general;
 mod geoip;
@@ -175,6 +176,10 @@ pub use control::socket::{
 pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
+pub use domain_set_editor::{
+    DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
+    plan_domain_set_resource_edit, read_domain_set_resource,
+};
 pub use engine::{
     LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,
 };
