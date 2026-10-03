@@ -1,4 +1,4 @@
-//! Plan policy renames across the local sections used by one profile.
+//! Plan policy renames across writable sources in a complete profile namespace.
 
 use super::{Entry, ParseOptions, Profile, parse_file, parse_str};
 use serde::Serialize;
@@ -277,6 +277,80 @@ fn plan_file_rename(
             );
         }
     }
+    plan_resolved_rename(
+        &original,
+        snapshots,
+        selected_path,
+        line,
+        expected_raw_line,
+        name,
+        kind,
+    )
+}
+
+/// Plan edits against a caller-bound namespace. Only supplied local documents
+/// are writable; remote and module declarations remain in collision/reference checks.
+/// The caller must bind the resolved profile to these snapshots and recheck its
+/// dependencies before applying the returned plan. This function never writes.
+pub fn plan_resolved_file_entry_rename(
+    original: &Profile,
+    snapshots: BTreeMap<PathBuf, String>,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+    keystore: bool,
+) -> Result<PolicyFileRenamePlan, String> {
+    plan_resolved_rename(
+        original,
+        snapshots,
+        selected_path,
+        line,
+        expected_raw_line,
+        name,
+        if keystore {
+            RenameKind::Keystore
+        } else {
+            RenameKind::Policy
+        },
+    )
+}
+
+fn plan_resolved_rename(
+    original: &Profile,
+    snapshots: BTreeMap<PathBuf, String>,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+    name: &str,
+    kind: RenameKind,
+) -> Result<PolicyFileRenamePlan, String> {
+    if original
+        .meta
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+    {
+        return Err("managed profiles are read-only; create a local copy first".into());
+    }
+    if snapshots.len() > MAX_RENAME_FILES
+        || snapshots
+            .values()
+            .try_fold(0usize, |total, source| total.checked_add(source.len()))
+            .is_none_or(|bytes| bytes > MAX_RENAME_BYTES)
+    {
+        return Err("profile rename sources exceed the size limit".into());
+    }
+    if line == 0 {
+        return Err("declaration moved or was removed; reopen the editor".into());
+    }
+    let mut canonical_snapshots = BTreeMap::new();
+    for (path, source) in snapshots {
+        let path = path.canonicalize().map_err(|error| error.to_string())?;
+        if canonical_snapshots.insert(path, source).is_some() {
+            return Err("profile rename sources contain duplicate file aliases".into());
+        }
+    }
+    let snapshots = canonical_snapshots;
     let selected_path = selected_path
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -295,7 +369,7 @@ fn plan_file_rename(
         for entry in &section.entries {
             let path = entry.file().ok_or("profile entry has no source file")?;
             if let std::collections::btree_map::Entry::Vacant(slot) = origins.entry(path.clone()) {
-                slot.insert(path.canonicalize().map_err(|error| error.to_string())?);
+                slot.insert(path.canonicalize().unwrap_or_else(|_| path.clone()));
             }
         }
     }
@@ -325,9 +399,9 @@ fn plan_file_rename(
     let (selected_section, old) =
         selected.ok_or("declaration moved or was removed; reopen the editor")?;
     match kind {
-        RenameKind::Policy => super::editor::validate_policy_name(&original, name, Some(old))?,
+        RenameKind::Policy => super::editor::validate_policy_name(original, name, Some(old))?,
         RenameKind::Keystore => {
-            super::keystore_editor::validate_keystore_name(&original, name, old)?
+            super::keystore_editor::validate_keystore_name(original, name, old)?
         }
     }
     let local_options = ParseOptions {
@@ -336,7 +410,7 @@ fn plan_file_rename(
     };
     let mut plan = PolicyFileRenamePlan {
         documents: Vec::new(),
-        external_references: super::policy_rename::has_external_references(&original),
+        external_references: super::policy_rename::has_external_references(original),
         declarations_changed: 0,
         references_changed: 0,
     };
@@ -402,9 +476,9 @@ fn plan_file_rename(
             }
         }
     }
-    super::editor::validate_local_edit(&original, &candidate)?;
+    super::editor::validate_local_edit(original, &candidate)?;
     if matches!(kind, RenameKind::Keystore) {
-        let previous = super::keystore_reference_errors(&original);
+        let previous = super::keystore_reference_errors(original);
         if super::keystore_reference_errors(&candidate)
             .iter()
             .any(|error| !previous.contains(error))
@@ -412,7 +486,7 @@ fn plan_file_rename(
             return Err("Keystore rename would introduce invalid references".into());
         }
     }
-    if super::parse_port_forwarding(&original).is_ok() {
+    if super::parse_port_forwarding(original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
     }
     let updated_bytes = plan.documents.iter().try_fold(0usize, |total, document| {
@@ -438,6 +512,160 @@ fn source_paths(root: &Path, profile: &Profile) -> Result<BTreeSet<PathBuf>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_readonly_source(root: &Path, source: &str) -> Profile {
+        let url = "https://profiles.example.test/readonly.conf";
+        super::super::parse_file_with_remote_includes(
+            root,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(
+                url.into(),
+                super::super::RemoteIncludeDocument {
+                    source: PathBuf::from(url),
+                    text: source.into(),
+                },
+            )]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolved_rename_preserves_readonly_namespace_and_local_formatting() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\r\nOld = direct # keep\r\n#!include https://profiles.example.test/readonly.conf\r\n[Proxy Group]\r\nGroup = select,Old,Remote\r\n[Rule]\r\nFINAL,Old\r\n";
+        let root = fixture.write("Example.conf", source);
+        let profile = with_readonly_source(&root, "[Proxy]\nRemote = reject\n");
+        let plan = plan_resolved_file_entry_rename(
+            &profile,
+            BTreeMap::from([(root.clone(), source.into())]),
+            &root,
+            2,
+            "Old = direct # keep\r\n",
+            "New",
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.documents.len(), 1);
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 2);
+        assert!(plan.documents[0].source.contains("New = direct # keep\r\n"));
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("Group = select, New, Remote\r\n")
+        );
+        assert!(plan.documents[0].source.contains("FINAL,\"New\"\r\n"));
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[test]
+    fn resolved_rename_rejects_readonly_collisions_and_dangling_references() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct\n#!include https://profiles.example.test/readonly.conf\n[Proxy Group]\n#!include https://profiles.example.test/readonly.conf\n[Rule]\n#!include https://profiles.example.test/readonly.conf\n";
+        let root = fixture.write("Example.conf", source);
+        for remote in [
+            "[Proxy]\nNew = reject\n",
+            "[Proxy Group]\nRemote = select,Old\n",
+            "[Rule]\nFINAL,Old\n",
+        ] {
+            let profile = with_readonly_source(&root, remote);
+            assert!(
+                plan_resolved_file_entry_rename(
+                    &profile,
+                    BTreeMap::from([(root.clone(), source.into())]),
+                    &root,
+                    2,
+                    "Old = direct\n",
+                    "New",
+                    false,
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn resolved_keystore_rename_checks_readonly_cert_references() {
+        let fixture = Fixture::new();
+        let source = "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass\n#!include https://profiles.example.test/readonly.conf\n[Proxy]\n#!include https://profiles.example.test/readonly.conf\n";
+        let root = fixture.write("Example.conf", source);
+        for remote in [
+            "[Keystore]\nNew = type=p12, base64=bW9jaw==, password=mock-pass\n",
+            "[Proxy]\nRemote = https, tls.example.test, 443, client-cert=Key\n",
+        ] {
+            let profile = with_readonly_source(&root, remote);
+            assert!(
+                plan_resolved_file_entry_rename(
+                    &profile,
+                    BTreeMap::from([(root.clone(), source.into())]),
+                    &root,
+                    2,
+                    "Key = type=p12, base64=bW9jaw==, password=mock-pass\n",
+                    "New",
+                    true,
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[test]
+    fn resolved_rename_rejects_unbound_selection_and_zero_line() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct\n";
+        let root = fixture.write("Example.conf", source);
+        let other = fixture.write("Other.conf", source);
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        for (selection, line, raw) in [
+            (&other, 2, "Old = direct\n"),
+            (&root, 0, "[Proxy]\n"),
+            (&root, 2, "Old = reject\n"),
+        ] {
+            assert!(
+                plan_resolved_file_entry_rename(
+                    &profile,
+                    BTreeMap::from([(root.clone(), source.into())]),
+                    selection,
+                    line,
+                    raw,
+                    "New",
+                    false,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_rename_keeps_local_module_sources_immutable() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct\n";
+        let root = fixture.write("Example.conf", source);
+        let module_source = "[Proxy Group]\nModule Group = select,Old\n";
+        let module = fixture.write("Module.sgmodule", module_source);
+        let mut profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        profile.sections.extend(
+            parse_file(&module, &ParseOptions::default())
+                .unwrap()
+                .sections,
+        );
+        assert!(
+            plan_resolved_file_entry_rename(
+                &profile,
+                BTreeMap::from([(root.clone(), source.into())]),
+                &root,
+                2,
+                "Old = direct\n",
+                "New",
+                false,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
