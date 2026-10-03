@@ -289,8 +289,12 @@ char *spike_tun_prepare(const char *config_json);
  * are verified. Explicit read refresh rebinds unchanged paths/declarations, never
  * edit plans. plan_nested_rule_resource_edit {navigation,expected_resource_path,
  * expected_binding,content} guards profile, ancestors and nested dependencies.
- * Managed ancestors stay read-only; named and remote children require their own
- * bound editor/view and are not resolved as local filenames or downloaded.
+ * Documents may add ruleset_name for named sections. A unique local source is
+ * editable with section-scoped plans; module/merged projections stay read-only.
+ * Named references take priority over files, preserve conditions and can recurse
+ * across names in the same file. Snapshot/cached named documents are read-only.
+ * Managed ancestors stay read-only; remote children require a bound remote view
+ * and are never resolved as local filenames or downloaded by this interface.
  * ruleset_resource_entries {source} inspects plain RULE-SET text without a section.
  * edit_ruleset_resource_entry {source,mutation} uses the same typed add/update/delete/
  * move mutation as edit_ruleset_entry, with inherited policy and no conditions.

@@ -33,6 +33,15 @@ impl ControlPlane {
             &snapshot.profile,
             request,
         )?;
+        if let Some(document) =
+            crate::runtime::domain_set_editor::read_only_named_resource_document(
+                &snapshot.profile,
+                request,
+                &value,
+            )?
+        {
+            return Ok(document);
+        }
         let (kind, content) = if let Some(content) =
             crate::runtime::domain_set_editor::builtin_resource_content(&value)
         {

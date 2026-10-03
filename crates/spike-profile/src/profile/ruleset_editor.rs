@@ -182,6 +182,58 @@ pub fn ruleset_profile_entries(
     Ok(entries)
 }
 
+pub fn validate_ruleset_source_edit(
+    original: &str,
+    source: &str,
+    name: &str,
+) -> Result<(), String> {
+    let previous = ruleset_profile_entries(original, name)?;
+    for entry in ruleset_profile_entries(source, name)? {
+        if !previous.iter().any(|old| old.body == entry.body) {
+            serialize_ruleset_definition(&entry.definition.ok_or("Invalid Ruleset member")?)?;
+        }
+    }
+    let outside = |text: &str| -> Result<(String, Vec<(String, String)>), String> {
+        let profile = checked_profile(text, name)?;
+        let lines: Vec<_> = text.split_inclusive('\n').collect();
+        let mut result = String::new();
+        let first = profile
+            .sections
+            .first()
+            .map_or(lines.len(), |section| section.line - 1);
+        result.extend(lines[..first].iter().copied());
+        for (index, block) in profile.sections.iter().enumerate() {
+            if block.name == "Ruleset" && block.arg.as_deref() == Some(name) {
+                continue;
+            }
+            let end = profile
+                .sections
+                .get(index + 1)
+                .map_or(lines.len(), |next| next.line - 1);
+            result.extend(lines[block.line - 1..end].iter().copied());
+        }
+        Ok((
+            result,
+            profile
+                .meta
+                .iter()
+                .map(|meta| (meta.key.clone(), meta.value.clone()))
+                .collect(),
+        ))
+    };
+    let before = outside(original)?;
+    let after = outside(source)?;
+    let delimiter = before.0 == original
+        && !original.is_empty()
+        && !original.ends_with('\n')
+        && before.1 == after.1
+        && (after.0 == format!("{original}\n") || after.0 == format!("{original}\r\n"));
+    if before != after && !delimiter {
+        return Err("section edit would change other sections or profile metadata".into());
+    }
+    super::validate_profile_source_edit(original, source)
+}
+
 /// Validate the expanded named set without network access or runtime startup.
 pub fn validate_ruleset_file(
     path: &Path,
@@ -456,6 +508,28 @@ pub fn edit_ruleset_profile_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_named_edits_preserve_other_sections_metadata_and_initial_delimiters() {
+        let source = "#!name=Example\r\n[Rule]\r\nFINAL,DIRECT\r\n[Ruleset First]\r\nDOMAIN,example.test #!MACOS-ONLY\r\n[Ruleset Second]\r\nDOMAIN,other.example.test\r\n";
+        let candidate = source.replace("DOMAIN,example.test", "DOMAIN,new.example.test");
+        validate_ruleset_source_edit(source, &candidate, "First").unwrap();
+        for invalid in [
+            candidate.replace("FINAL,DIRECT", "FINAL,REJECT"),
+            candidate.replace("other.example.test", "changed.example.test"),
+            candidate.replace("#!name=Example", "#!name=Changed"),
+            candidate.replace("DOMAIN,new.example.test", "UNKNOWN,new"),
+        ] {
+            assert!(validate_ruleset_source_edit(source, &invalid, "First").is_err());
+        }
+        validate_ruleset_source_edit(
+            "# retained",
+            "# retained\r\n[Ruleset First]\r\nDOMAIN,example.test\r\n",
+            "First",
+        )
+        .unwrap();
+        assert!(validate_ruleset_source_edit(source, &candidate, "first").is_err());
+    }
 
     #[test]
     fn members_inherit_policy_and_validate_with_runtime_grammar() {

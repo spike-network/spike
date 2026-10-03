@@ -281,6 +281,14 @@ pub async fn read_cached_rule_resource(
         load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
     let (kind, value) =
         super::domain_set_editor::rule_resource_view_reference(&cached.loaded.profile, request)?;
+    if let Some(document) = super::domain_set_editor::read_only_named_resource_document(
+        &cached.loaded.profile,
+        request,
+        &value,
+    )? {
+        load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
+        return Ok(document);
+    }
     let (kind, content) = if let Some(content) =
         super::domain_set_editor::builtin_resource_content(&value)
     {

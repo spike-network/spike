@@ -1379,19 +1379,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 let name = arg
                     .as_deref()
                     .ok_or_else(|| anyhow!("Ruleset edits require a section name"))?;
-                let previous = spike_core::profile::ruleset_profile_entries(&original, name)
+                spike_core::profile::validate_ruleset_source_edit(&original, &source, name)
                     .map_err(|error| anyhow!(error))?;
-                for entry in spike_core::profile::ruleset_profile_entries(&source, name)
-                    .map_err(|error| anyhow!(error))?
-                {
-                    if !previous.iter().any(|old| old.body == entry.body) {
-                        let definition = entry
-                            .definition
-                            .ok_or_else(|| anyhow!("Invalid Ruleset member"))?;
-                        spike_core::profile::serialize_ruleset_definition(&definition)
-                            .map_err(|error| anyhow!(error))?;
-                    }
-                }
+                return Ok(json!({ "valid": true }));
             }
             let outside_section = |source: &str| -> Result<Value> {
                 let profile = parse_str(

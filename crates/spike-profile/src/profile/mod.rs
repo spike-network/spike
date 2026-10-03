@@ -151,7 +151,7 @@ pub use ruleset::{
 pub use ruleset_editor::{
     RulesetDefinition, RulesetProfileEntry, RulesetProfileMutation, edit_ruleset_profile_entry,
     parse_ruleset_definition, ruleset_profile_entries, serialize_ruleset_definition,
-    validate_ruleset_file,
+    validate_ruleset_file, validate_ruleset_source_edit,
 };
 pub use ruleset_resource_editor::{edit_ruleset_resource_entry, ruleset_resource_entries};
 pub use script_editor::{
