@@ -267,6 +267,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "wireguard" => "WireGuard".into(),
         "tailscale" => "Tailscale".into(),
         "testing" => "Testing".into(),
+        "dhcp" => "DHCP".into(),
         "ruleset" => "Ruleset".into(),
         _ => name.trim().to_string(),
     }

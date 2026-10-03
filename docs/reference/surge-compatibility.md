@@ -150,6 +150,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | `[Port Forwarding]` | ✅ 生效 | 每行 `<listen-address:port> <target-host:port> [policy=<name>]` 创建独立 raw TCP listener；显式 policy 固定出站，否则使用普通规则。双栈目标、全局连接上限、TCP idle、连接日志/kill 与优雅排空生效；listener 无应用层认证，非 loopback 暴露会告警；配置 reload 后标记需重启 |
 | 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
 
+私有配置编辑接口提供 DHCP 的三个租期秒数字段和两个布尔字段。`dhcp_schema` 返回仅用于源码编辑的字段与能力提示，不从文档示例推测缺省值；`dhcp_entries` / `update_dhcp_source` 保留物理行号、条件、注释、CRLF、未知字段及其他 section。租期必须为正整数秒数，布尔值为 `true` / `false`；只有明确、唯一且不带条件的字段参与最短 / 默认 / 最长租期顺序校验，不求值平台或 Requirement 条件，也不推测重复声明的有效值。`validate_dhcp_file` 展开本地来源复核，缺失 include 或无效字段明确失败；原生来源事务在保存后失败时回滚。DHCP 仍按 unknown section 保留，能力状态仍是仅解析，该编辑入口不创建监听、分配租约或提供 DHCP 服务。
+
 FFI 的 `script_editor_environment` 提供七种脚本类型的模拟 JSON 环境。运行时 `script_editor_evaluate` 用现有执行引擎运行未保存草稿，设置 `$trigger=editor`，可传 request/response/domain/event/cronexp/intent/input、argument、超时、声明与名称；声明只用于保留 body-mode flags，不读取脚本文件。源码与模拟 JSON 各限 256 KiB，超时 0.1–30 秒，结果限 1 MiB；控制台输出按本次运行收集，不写全局日志，限 128 条/64 KiB/单条 4 KiB，超限显式标记。不会保存源码，但脚本仍可使用正常 host API 及其副作用。此接口不增加脚本引擎种类或解除条件求值冻结。
 
 源码编辑接口的 `kind` 区分 `local` 文件和 Spike 扩展的 `inline` 源码。内联编辑保留声明名称、条件、注释、顺序及换行，只更新当前物理行的代码；保存的代码必须仍是单行且保留原脚本类型，不能借源码编辑切换成文件引用。内联常量使用 rule 类型，普通内联 JavaScript 使用 generic 类型；错误的参数声明不会因为 argument 中出现 JavaScript 标记而回退成可执行代码。计划不写文件，客户端仍须完整展开校验和事务重载，失败回滚。源码可能包含敏感数据，仅供本地编辑器使用，不公开到 Control API 或日志。

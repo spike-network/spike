@@ -38,7 +38,12 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
  */
 char *spike_tun_prepare(const char *config_json);
 
-/* Offline codec: document_info {source} returns {managed, sections, syntax_valid,
+/* dhcp_schema returns five source-only fields and a capability notice, without
+ * claiming a DHCP service or undocumented defaults. dhcp_entries {source},
+ * update_dhcp_source {source,changes,declarations}, validate_dhcp_file {path}
+ * preserve physical formatting, conditions and unknown fields; validate known
+ * values and expanded local sources without running a DHCP server.
+ * Offline codec: document_info {source} returns {managed, sections, syntax_valid,
  * syntax_error_line}. Managed metadata is recognized even in malformed documents;
  * parse failures return no sections and expose only an error line, not source text.
  * Each section includes its name, include paths, and local declaration count

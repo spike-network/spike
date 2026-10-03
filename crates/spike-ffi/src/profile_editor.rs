@@ -25,6 +25,18 @@ enum Request {
         expected_binding: Option<String>,
     },
     TestingSchema {},
+    DhcpSchema {},
+    DhcpEntries {
+        source: String,
+    },
+    UpdateDhcpSource {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+    },
+    ValidateDhcpFile {
+        path: String,
+    },
     TestingEntries {
         source: String,
     },
@@ -885,6 +897,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )?;
             Ok(json!({ "valid": true }))
         }
+        Request::DhcpSchema {} => Ok(json!({"fields": spike_core::profile::dhcp_editor_fields(),
+            "notice": "DHCP settings are saved, but Spike does not run a DHCP service."})),
+        Request::DhcpEntries { source } => Ok(
+            json!({"entries": spike_core::profile::dhcp_profile_entries(&source)
+            .map_err(|_| anyhow!("Invalid DHCP source declarations"))?}),
+        ),
+        Request::UpdateDhcpSource {
+            source,
+            changes,
+            declarations,
+        } => Ok(json!({"source":
+            spike_core::profile::update_dhcp_editor_source(&source, &changes, &declarations).map_err(|error| anyhow!(error))?})),
+        Request::ValidateDhcpFile { path } => {
+            spike_core::profile::validate_dhcp_editor_file(std::path::Path::new(&path))
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({"valid":true}))
+        }
         Request::TestingSchema {} => {
             Ok(json!({"fields": spike_core::profile::testing_editor_fields()}))
         }
@@ -1364,6 +1393,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "MITM"
                         | "MTProto"
                         | "Testing"
+                        | "DHCP"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1460,6 +1490,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             } else if section == "Testing" {
                 spike_core::profile::validate_testing_source_edit(&original, &source)
                     .map_err(|_| anyhow!("Invalid Testing section edit"))?;
+            } else if section == "DHCP" {
+                spike_core::profile::update_dhcp_editor_source(&source, &[], &[])
+                    .map_err(|error| anyhow!(error))?;
+                validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             } else {
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             }
@@ -2196,6 +2230,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dhcp_form_requests_keep_source_only_status_and_scoped_edits() {
+        let schema = request(r#"{"command":"dhcp_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 5);
+        assert!(schema["notice"].as_str().unwrap().contains("does not run"));
+        assert!(
+            schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|field| field.get("default_value").is_none())
+        );
+        let source = "[DHCP]\nmax-lease-time = 86400 // retained\nfuture-field = retained\n[Rule]\nFINAL,DIRECT\n";
+        let entries =
+            request(&json!({"command":"dhcp_entries","source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"][0]["key"], "max-lease-time");
+        let updated = request(&json!({"command":"update_dhcp_source","source":source,"changes":[{"key":"max-lease-time","expected_value":"86400","value":"7200"}],"declarations":[]}).to_string()).unwrap();
+        assert_eq!(updated["source"], source.replace("86400", "7200"));
+        request(&json!({"command":"validate_section_edit","section":"DHCP","original":source,"source":updated["source"]}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","section":"DHCP","original":source,"source":source.replace("86400", "0")}).to_string()).is_err());
+        assert!(request(&json!({"command":"validate_section_edit","section":"DHCP","original":source,"source":source.replace("FINAL,DIRECT", "FINAL,REJECT")}).to_string()).is_err());
     }
 
     #[test]

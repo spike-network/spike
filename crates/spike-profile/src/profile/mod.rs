@@ -3,6 +3,7 @@
 mod ast;
 mod comment;
 mod device;
+mod dhcp_editor;
 mod diag;
 mod domain_set_editor;
 mod editor;
@@ -47,6 +48,7 @@ pub use device::{
     DeviceMapping, MAX_DEVICE_NAME_BYTES, MAX_DEVICES, normalize_mac_address, parse_devices,
     validate_device_name,
 };
+pub use dhcp_editor::{dhcp_editor_fields, update_dhcp_editor_source, validate_dhcp_editor_file};
 pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use domain_set_editor::{
     DomainSetEntry, DomainSetMutation, RuleResourceEntry, domain_set_entries,
@@ -63,6 +65,7 @@ pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
+pub use general_editor::dhcp_profile_entries;
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
     ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,

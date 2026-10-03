@@ -41,6 +41,7 @@ enum EditableSection<'a> {
     Mitm,
     Mtproto,
     Testing,
+    Dhcp,
     WireGuard(&'a str),
     Tailscale(&'a str),
 }
@@ -52,6 +53,7 @@ impl<'a> EditableSection<'a> {
             Self::Mitm => "MITM",
             Self::Mtproto => "MTProto",
             Self::Testing => "Testing",
+            Self::Dhcp => "DHCP",
             Self::WireGuard(_) => "WireGuard",
             Self::Tailscale(_) => "Tailscale",
         }
@@ -88,6 +90,7 @@ impl<'a> EditableSection<'a> {
             Self::Mtproto => self.check_key(key)?,
             Self::Tailscale(_) => self.check_key(key)?,
             Self::Testing => self.check_key(key)?,
+            Self::Dhcp => self.check_key(key)?,
         }
         Ok(())
     }
@@ -108,6 +111,9 @@ impl<'a> EditableSection<'a> {
                 .iter()
                 .any(|spec| spec.key.eq_ignore_ascii_case(key)),
             Self::Testing => super::testing_editor::TESTING_EDITOR_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
+            Self::Dhcp => super::dhcp_editor::DHCP_EDITOR_KEYS
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
         };
@@ -196,6 +202,24 @@ pub fn mtproto_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>
 
 pub fn testing_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
     key_value_entries(source, EditableSection::Testing)
+}
+
+pub fn dhcp_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::Dhcp)
+}
+
+pub fn update_dhcp_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::Dhcp)
+}
+
+pub fn update_dhcp_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::Dhcp)
 }
 
 pub fn update_testing_profile_values(
@@ -298,14 +322,26 @@ fn key_value_entries(
         .filter(|section| section.name == target.name() && section.arg.as_deref() == target.arg())
     {
         for entry in &section.entries {
-            if let Entry::KeyValue {
-                key,
-                value,
-                line,
-                requirement,
-                ..
-            } = entry
-            {
+            let fields = match entry {
+                Entry::KeyValue {
+                    key,
+                    value,
+                    line,
+                    requirement,
+                    ..
+                } => Some((key, value, line, requirement)),
+                Entry::Named {
+                    name,
+                    body,
+                    line,
+                    requirement,
+                    ..
+                } if matches!(target, EditableSection::Dhcp) => {
+                    Some((name, body, line, requirement))
+                }
+                _ => None,
+            };
+            if let Some((key, value, line, requirement)) = fields {
                 entries.push(GeneralProfileEntry {
                     key: key.clone(),
                     value: value.clone(),

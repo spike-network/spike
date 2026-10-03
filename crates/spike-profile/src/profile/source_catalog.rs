@@ -121,6 +121,7 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "MITM"
             | "MTProto"
             | "Testing"
+            | "DHCP"
             | "Keystore"
             | "URL Rewrite"
             | "Header Rewrite"
@@ -185,7 +186,7 @@ pub fn profile_section_view_source(
         if blocks > 0
             && (matches!(
                 section,
-                "MITM" | "Keystore" | "WireGuard" | "Tailscale" | "Testing" | "Ruleset"
+                "MITM" | "Keystore" | "WireGuard" | "Tailscale" | "Testing" | "Ruleset" | "DHCP"
             ) || super::REWRITE_EDITOR_SECTIONS.contains(&section))
         {
             source.push_str(&format!("[{header}]\n"));
