@@ -84,7 +84,16 @@ pub fn validate_tailscale_editor_file(path: &std::path::Path, name: &str) -> Res
         .map_err(|_| anyhow!("Invalid Tailscale section name"))?;
     let profile = profile::parse_file(path, &ParseOptions::default())
         .map_err(|_| anyhow!("Invalid Tailscale profile sources"))?;
-    validate_complete(&profile, name)
+    validate_tailscale_editor_profile(&profile, name)
+}
+
+pub(crate) fn validate_tailscale_editor_profile(
+    profile: &profile::Profile,
+    name: &str,
+) -> Result<()> {
+    profile::tailscale_profile_entries("", name)
+        .map_err(|_| anyhow!("Invalid Tailscale section name"))?;
+    validate_complete(profile, name)
 }
 
 pub fn update_tailscale_editor_source(

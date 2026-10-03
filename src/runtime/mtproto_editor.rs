@@ -95,7 +95,11 @@ fn validate_complete(profile: &profile::Profile) -> Result<()> {
 pub fn validate_mtproto_editor_file(path: &std::path::Path) -> Result<()> {
     let profile = profile::parse_file(path, &ParseOptions::default())
         .map_err(|_| anyhow!("Invalid MTProto profile sources"))?;
-    validate_complete(&profile)
+    validate_mtproto_editor_profile(&profile)
+}
+
+pub(crate) fn validate_mtproto_editor_profile(profile: &profile::Profile) -> Result<()> {
+    validate_complete(profile)
 }
 
 pub fn update_mtproto_editor_source(

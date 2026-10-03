@@ -80,7 +80,11 @@ fn validate_entries(source: &str) -> Result<(), String> {
 pub fn validate_dhcp_editor_file(path: &Path) -> Result<(), String> {
     let profile = super::parse_file(path, &ParseOptions::default())
         .map_err(|_| "Invalid DHCP profile sources")?;
-    let source = super::profile_section_view_source(&profile, "DHCP", None, None)?;
+    validate_dhcp_editor_profile(&profile)
+}
+
+pub fn validate_dhcp_editor_profile(profile: &super::Profile) -> Result<(), String> {
+    let source = super::profile_section_view_source(profile, "DHCP", None, None)?;
     validate_entries(&source)
 }
 

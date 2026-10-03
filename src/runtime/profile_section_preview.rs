@@ -219,6 +219,74 @@ pub async fn validate_cached_document_edit(
     )
 }
 
+/// Apply the same section-specific checks as local editor saves to a cached namespace.
+pub async fn validate_cached_section(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    section: &str,
+    arg: Option<&str>,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    let checked = async {
+        let profile = &cached.loaded.profile;
+        if !matches!(section, "WireGuard" | "Tailscale" | "Ruleset") {
+            ensure!(
+                arg.is_none(),
+                "This configuration section cannot have a name"
+            );
+        }
+        match section {
+            "WireGuard" => super::outbound::wireguard::editor::validate_wireguard_editor_profile(
+                profile,
+                arg.context("WireGuard section name is required")?,
+            )?,
+            "Tailscale" => super::tailscale_editor::validate_tailscale_editor_profile(
+                profile,
+                arg.context("Tailscale section name is required")?,
+            )?,
+            "MTProto" => super::mtproto_editor::validate_mtproto_editor_profile(profile)?,
+            "Testing" => crate::profile::validate_testing_editor_profile(profile)
+                .map_err(anyhow::Error::msg)?,
+            "DHCP" => {
+                crate::profile::validate_dhcp_editor_profile(profile).map_err(anyhow::Error::msg)?
+            }
+            "Snell Server" => crate::profile::validate_snell_server_editor_profile(profile)
+                .map_err(anyhow::Error::msg)?,
+            "Ponte" => crate::profile::validate_ponte_editor_profile(profile)
+                .map_err(anyhow::Error::msg)?,
+            "Ruleset" => {
+                let options = resource_expand_options(&cached, installed_dir, &[]).await?;
+                let name = arg.context("Ruleset section name is required")?;
+                let expansion = crate::profile::expand_set_reference(
+                    profile,
+                    "RULE-SET",
+                    name,
+                    0,
+                    Some(&cached.root),
+                    &options,
+                );
+                ensure!(
+                    expansion
+                        .remote_refs
+                        .iter()
+                        .all(|url| options.remote_texts.contains_key(url)),
+                    "Ruleset member cache is unavailable"
+                );
+                crate::profile::validate_ruleset_profile(profile, &cached.root, name, &options)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            _ => anyhow::bail!("Unsupported cached section validation"),
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    checked.map_err(|_| anyhow::anyhow!("Cached section configuration is invalid"))?;
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(serde_json::json!({"valid": true, "binding": cached.binding}))
+}
+
 /// Initialize an upstream cache for a newly created, owned managed editing layer.
 /// Cache publication is separate from the caller's native file transaction.
 pub async fn initialize_managed_linked_document(
@@ -1851,6 +1919,277 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cached_section_validation_shares_complete_field_checks_across_local_and_remote_sources()
+     {
+        let key = "01".repeat(32);
+        let wireguard_local = format!("private-key = {key}\nself-ip = 192.0.2.2\n");
+        let wireguard_remote = format!(
+            "peer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n"
+        );
+        let wireguard_invalid = format!("private-key = {key}\nself-ip = 2001:db8::2\n");
+        let secret = "00".repeat(16);
+        let mtproto_remote = format!("interface = 127.0.0.1\nsecret = {secret}\n");
+        let cases = [
+            (
+                "WireGuard",
+                Some("Tunnel"),
+                wireguard_local.as_str(),
+                wireguard_remote.as_str(),
+                wireguard_invalid.as_str(),
+            ),
+            (
+                "Tailscale",
+                Some("Network"),
+                "hostname = example\n",
+                "auth-key = mock-secret\n",
+                "interactive-login = true\n",
+            ),
+            (
+                "MTProto",
+                None,
+                "port = 1234\n",
+                mtproto_remote.as_str(),
+                "port = 0\n",
+            ),
+            (
+                "Testing",
+                None,
+                "download-concurrency = 4\n",
+                "upload-size-limit = 8MiB\n",
+                "download-concurrency = 4\nupload-size-limit = 9MiB\n",
+            ),
+            (
+                "DHCP",
+                None,
+                "min-lease-time = 600\n",
+                "max-lease-time = 86400\n",
+                "min-lease-time = 172800\n",
+            ),
+            (
+                "Snell Server",
+                None,
+                "version = 6\n",
+                "mode = unshaped\npsk = mock-secret\n",
+                "version = 1\n",
+            ),
+            (
+                "Ponte",
+                None,
+                "client-proxy-name = One\n",
+                "server-proxy-name = DIRECT,One\n",
+                "client-proxy-name = Missing\n",
+            ),
+            (
+                "Ruleset",
+                Some("Members"),
+                "DOMAIN,local.example.test\n",
+                "DOMAIN,remote.example.test\n",
+                "RULE-SET,Missing\n",
+            ),
+        ];
+        for (section, arg, local, upstream, invalid) in cases {
+            let fixture = Fixture::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/section?token=mock-secret",
+                listener.local_addr().unwrap()
+            );
+            let root = fixture.0.join("Example.conf");
+            let cache = fixture.0.join("cache");
+            let header = format!(
+                "[{section}{}]\n",
+                arg.map_or(String::new(), |arg| format!(" {arg}"))
+            );
+            let source = format!(
+                "{header}{local}#!include {url}\n[Proxy]\nOne = direct\n[Rule]\nFINAL,DIRECT\n"
+            );
+            fs::write(&root, &source).unwrap();
+            let cached_path = fixture.cache(&cache, &url, &format!("{header}{upstream}"));
+            let original_cache = fs::read(&cached_path).unwrap();
+            let modified = fs::metadata(&cached_path).unwrap().modified().unwrap();
+            let checked = validate_cached_section(&root, &cache, None, section, arg, None)
+                .await
+                .unwrap_or_else(|error| panic!("{section}: {error}"));
+            assert_eq!(checked["valid"], true);
+            assert!(!checked.to_string().contains("mock-secret"));
+            validate_cached_section(
+                &root,
+                &cache,
+                None,
+                section,
+                arg,
+                checked["binding"].as_str(),
+            )
+            .await
+            .unwrap();
+            fs::write(&root, source.replace(local, invalid)).unwrap();
+            let error = validate_cached_section(&root, &cache, None, section, arg, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Cached section configuration is invalid",
+                "{section}"
+            );
+            assert!(
+                validate_cached_section(
+                    &root,
+                    &cache,
+                    None,
+                    section,
+                    arg,
+                    checked["binding"].as_str()
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(fs::read(&cached_path).unwrap(), original_cache);
+            assert_eq!(
+                fs::metadata(&cached_path).unwrap().modified().unwrap(),
+                modified
+            );
+            assert!(!cache.join("remote-cache.lock").exists());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_section_validation_requires_correct_names_and_bound_remote_members() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let include_url = "https://config.example.test/sets?token=mock-secret";
+        let resource_url = "https://rules.example.test/members?token=mock-secret";
+        fs::write(
+            &root,
+            format!("[Ruleset Members]\n#!include {include_url}\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+        fixture.cache(
+            &cache,
+            include_url,
+            &format!("[Ruleset Members]\nRULE-SET,{resource_url}\n"),
+        );
+        fs::create_dir_all(cache.join("ruleset")).unwrap();
+        let resource = remote_cache::cache_file(&cache, "ruleset", resource_url);
+        fs::write(&resource, "DOMAIN,example.test\n").unwrap();
+        let checked =
+            validate_cached_section(&root, &cache, None, "Ruleset", Some("Members"), None)
+                .await
+                .unwrap();
+        for (section, arg) in [
+            ("Ruleset", None),
+            ("Ruleset", Some("Other")),
+            ("DHCP", Some("Members")),
+            ("Unknown", None),
+        ] {
+            let error = validate_cached_section(&root, &cache, None, section, arg, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Cached section configuration is invalid");
+        }
+        fs::write(&resource, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(
+            validate_cached_section(
+                &root,
+                &cache,
+                None,
+                "Ruleset",
+                Some("Members"),
+                checked["binding"].as_str()
+            )
+            .await
+            .is_err()
+        );
+        let nested_url = "https://rules.example.test/nested?token=mock-secret";
+        fs::write(&resource, format!("RULE-SET,{nested_url}\n")).unwrap();
+        assert!(
+            validate_cached_section(&root, &cache, None, "Ruleset", Some("Members"), None)
+                .await
+                .is_err()
+        );
+        let nested = remote_cache::cache_file(&cache, "ruleset", nested_url);
+        fs::write(&nested, "DOMAIN,nested.example.test\n").unwrap();
+        validate_cached_section(&root, &cache, None, "Ruleset", Some("Members"), None)
+            .await
+            .unwrap();
+        fs::remove_file(&nested).unwrap();
+        fs::remove_file(&resource).unwrap();
+        assert!(
+            validate_cached_section(&root, &cache, None, "Ruleset", Some("Members"), None)
+                .await
+                .is_err()
+        );
+        assert!(!cache.join("remote-cache.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn cached_section_validation_merges_installed_fields_and_rejects_module_changes() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        let key = "01".repeat(32);
+        let peer = format!(
+            "[WireGuard Tunnel]\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n"
+        );
+        fs::write(&module, &peer).unwrap();
+        fs::write(&root, format!("[WireGuard Tunnel]\nprivate-key = {key}\nself-ip = 192.0.2.2\ndns-server = 192.0.2.53\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n")).unwrap();
+        let checked = validate_cached_section(
+            &root,
+            &cache,
+            Some(&modules),
+            "WireGuard",
+            Some("Tunnel"),
+            None,
+        )
+        .await
+        .unwrap();
+        fs::write(&module, peer.replace("192.0.2.0/24", "192.0.2.0/25")).unwrap();
+        assert!(
+            validate_cached_section(
+                &root,
+                &cache,
+                Some(&modules),
+                "WireGuard",
+                Some("Tunnel"),
+                checked["binding"].as_str()
+            )
+            .await
+            .is_err()
+        );
+        validate_cached_section(
+            &root,
+            &cache,
+            Some(&modules),
+            "WireGuard",
+            Some("Tunnel"),
+            None,
+        )
+        .await
+        .unwrap();
+        fs::write(&module, peer.replace("192.0.2.0/24", "2001:db8::/32")).unwrap();
+        let error = validate_cached_section(
+            &root,
+            &cache,
+            Some(&modules),
+            "WireGuard",
+            Some("Tunnel"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Cached section configuration is invalid");
+        assert!(!cache.exists());
     }
 
     #[tokio::test]

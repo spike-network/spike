@@ -106,7 +106,11 @@ fn validate_complete(profile: &Profile) -> Result<(), String> {
 pub fn validate_testing_editor_file(path: &Path) -> Result<(), String> {
     let profile = super::parse_file(path, &ParseOptions::default())
         .map_err(|_| "Invalid Testing profile sources".to_owned())?;
-    validate_complete(&profile)
+    validate_testing_editor_profile(&profile)
+}
+
+pub fn validate_testing_editor_profile(profile: &super::Profile) -> Result<(), String> {
+    validate_complete(profile)
 }
 
 pub fn update_testing_editor_source(

@@ -52,7 +52,10 @@ pub use device::{
     DeviceMapping, MAX_DEVICE_NAME_BYTES, MAX_DEVICES, normalize_mac_address, parse_devices,
     validate_device_name,
 };
-pub use dhcp_editor::{dhcp_editor_fields, update_dhcp_editor_source, validate_dhcp_editor_file};
+pub use dhcp_editor::{
+    dhcp_editor_fields, update_dhcp_editor_source, validate_dhcp_editor_file,
+    validate_dhcp_editor_profile,
+};
 pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use domain_set_editor::{
     DomainSetEntry, DomainSetMutation, RuleResourceEntry, domain_set_entries,
@@ -139,6 +142,7 @@ pub use policy_file_rename::{
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
 pub use ponte_editor::{
     ponte_editor_fields, update_ponte_editor_source, validate_ponte_editor_file,
+    validate_ponte_editor_profile,
 };
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
@@ -182,7 +186,7 @@ pub use script_editor::{
 };
 pub use snell_server_editor::{
     snell_server_editor_fields, update_snell_server_editor_source,
-    validate_snell_server_editor_file,
+    validate_snell_server_editor_file, validate_snell_server_editor_profile,
 };
 pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_named_section_names,
@@ -202,6 +206,7 @@ pub use testing::{
 };
 pub use testing_editor::{
     testing_editor_fields, update_testing_editor_source, validate_testing_editor_file,
+    validate_testing_editor_profile,
 };
 pub use validate::{ValidateOptions, validate};
 pub use wireguard_editor::{WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec};

@@ -59,7 +59,11 @@ fn validate_source(source: &str) -> Result<(), String> {
 pub fn validate_ponte_editor_file(path: &Path) -> Result<(), String> {
     let profile = super::parse_file(path, &ParseOptions::default())
         .map_err(|_| "Invalid Ponte profile sources")?;
-    let source = super::profile_section_view_source(&profile, "Ponte", None, None)?;
+    validate_ponte_editor_profile(&profile)
+}
+
+pub fn validate_ponte_editor_profile(profile: &super::Profile) -> Result<(), String> {
+    let source = super::profile_section_view_source(profile, "Ponte", None, None)?;
     validate_source(&source)?;
     let names = profile.all_policy_names();
     for entry in

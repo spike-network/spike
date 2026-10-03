@@ -86,8 +86,12 @@ fn validate_entries(source: &str, complete: bool) -> Result<(), String> {
 pub fn validate_snell_server_editor_file(path: &Path) -> Result<(), String> {
     let profile = super::parse_file(path, &ParseOptions::default())
         .map_err(|_| "Invalid Snell Server profile sources")?;
+    validate_snell_server_editor_profile(&profile)
+}
+
+pub fn validate_snell_server_editor_profile(profile: &super::Profile) -> Result<(), String> {
     validate_entries(
-        &super::profile_section_view_source(&profile, "Snell Server", None, None)?,
+        &super::profile_section_view_source(profile, "Snell Server", None, None)?,
         true,
     )
 }

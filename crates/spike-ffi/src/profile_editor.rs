@@ -477,6 +477,14 @@ enum Request {
         expected_guard: Option<String>,
         allowed_error_ids: Option<Vec<String>>,
     },
+    ValidateCachedSection {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: String,
+        arg: Option<String>,
+        expected_binding: Option<String>,
+    },
     InitializeManagedLinkedDocument {
         original_path: std::path::PathBuf,
         original_source: String,
@@ -2051,6 +2059,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 &edited_paths,
                 expected_guard.as_deref(),
                 allowed_error_ids.as_deref(),
+            )
+            .await
+        }),
+        Request::ValidateCachedSection {
+            path,
+            cache_dir,
+            installed_dir,
+            section,
+            arg,
+            expected_binding,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::validate_cached_section(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &section,
+                arg.as_deref(),
+                expected_binding.as_deref(),
             )
             .await
         }),
@@ -3955,6 +3981,51 @@ mod tests {
                 .contains("[Proxy]\nOne = direct\n")
         );
         assert!(request(&json!({"command":"linked_document_edit_plan", "source":"[Proxy]\nOne = direct\n", "editable_sections":editable}).to_string()).is_err());
+    }
+
+    #[test]
+    fn cached_section_validation_requests_apply_typed_checks_and_bind_dependencies() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-section-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let local = directory.join("Fields.conf");
+        let cache = directory.join("cache");
+        std::fs::write(
+            &path,
+            "[Testing]\ndownload-concurrency = 4\n#!include Fields.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(&local, "[Testing]\nupload-size-limit = 8MiB\n").unwrap();
+        let mut input = json!({"command":"validate_cached_section", "path":path,
+            "cache_dir":cache,"section":"Testing"});
+        let checked = request(&input.to_string()).unwrap();
+        assert_eq!(checked["valid"], true);
+        input["expected_binding"] = checked["binding"].clone();
+        request(&input.to_string()).unwrap();
+        std::fs::write(&local, "[Testing]\ndownload-concurrency = 3\n").unwrap();
+        assert!(request(&input.to_string()).is_err());
+        input.as_object_mut().unwrap().remove("expected_binding");
+        assert_eq!(
+            request(&input.to_string()).unwrap_err().to_string(),
+            "Cached section configuration is invalid"
+        );
+        input["arg"] = json!("Unexpected");
+        assert!(request(&input.to_string()).is_err());
+        assert!(!cache.exists());
     }
 
     #[test]

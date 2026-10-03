@@ -169,7 +169,14 @@ fn validate_wireguard_editor_source_impl(source: &str, name: &str, complete: boo
 pub fn validate_wireguard_editor_file(path: &std::path::Path, name: &str) -> Result<()> {
     let profile = profile::parse_file(path, &ParseOptions::default())
         .map_err(|_| anyhow!("Invalid WireGuard profile sources"))?;
-    config_from_profile(&profile, name).map_err(|_| anyhow!(
+    validate_wireguard_editor_profile(&profile, name)
+}
+
+pub(crate) fn validate_wireguard_editor_profile(
+    profile: &profile::Profile,
+    name: &str,
+) -> Result<()> {
+    config_from_profile(profile, name).map_err(|_| anyhow!(
         "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
     ))?;
     Ok(())
