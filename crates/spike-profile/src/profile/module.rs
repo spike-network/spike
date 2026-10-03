@@ -35,6 +35,8 @@ pub struct ModuleResolvedSource {
 pub struct ModuleResolvedDeclaration {
     pub source: ModuleResolvedSource,
     pub arguments: BTreeMap<String, String>,
+    pub line: usize,
+    pub file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -351,7 +353,7 @@ pub fn expand_module_source_arguments(
     substitute_module_arguments(text, &arguments)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ModuleReference {
     name: String,
     path: String,
@@ -559,6 +561,8 @@ pub fn resolve_profile_module_sources_with_arguments(
                     path,
                 },
                 arguments: reference.arguments,
+                line: reference.line,
+                file: reference.file,
             })
         })
         .collect()
@@ -601,6 +605,163 @@ fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, P
         }
     }
     Ok(arguments)
+}
+
+/// Update the last physical default for a decoded key without rewriting other
+/// query pairs, metadata, comments, or line endings.
+pub fn update_module_default_argument(
+    source: &str,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<String> {
+    use anyhow::{anyhow, ensure};
+    ensure!(
+        source.len() <= MAX_MODULE_BYTES,
+        "Module source exceeds the size limit"
+    );
+    validate_module_argument_overrides(&BTreeMap::from([(key.to_string(), value.to_string())]))?;
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let parsed = parse_str(source, &options)?;
+    let mut selected = None;
+    for meta in &parsed.meta {
+        if meta.key.eq_ignore_ascii_case("arguments") {
+            let mut offset = 0;
+            for pair in meta.value.split('&') {
+                if !pair.is_empty() && parse_query_pair(pair, None, meta.line)?.0 == key {
+                    let start = pair.find('=').map(|index| index + 1).unwrap_or(pair.len());
+                    selected = Some((
+                        meta,
+                        offset + start,
+                        offset + pair.len(),
+                        pair.contains('='),
+                    ));
+                }
+                offset += pair.len() + 1;
+            }
+        }
+    }
+    let (meta, start, end, has_equals) =
+        selected.ok_or_else(|| anyhow!("Module argument default changed"))?;
+    let mut encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    if !has_equals {
+        encoded.insert(0, '=');
+    }
+    let mut expected = meta.value.clone();
+    expected.replace_range(start..end, &encoded);
+    let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_string).collect();
+    let raw = lines
+        .get(meta.line - 1)
+        .ok_or_else(|| anyhow!("Module argument default moved"))?;
+    for (offset, _) in raw.match_indices(&meta.value) {
+        let mut candidate = raw.clone();
+        candidate.replace_range(offset + start..offset + end, &encoded);
+        let single = parse_str(&candidate, &options)?;
+        if single.meta.len() == 1
+            && single.meta[0].key == meta.key
+            && single.meta[0].value == expected
+        {
+            lines[meta.line - 1] = candidate;
+            let updated = lines.concat();
+            ensure!(
+                updated.len() <= MAX_MODULE_BYTES,
+                "Module source exceeds the size limit"
+            );
+            let mut expected_arguments = module_default_arguments(&parsed.meta)?;
+            expected_arguments.insert(key.to_string(), value.to_string());
+            ensure!(
+                module_default_arguments(&parse_str(&updated, &options)?.meta)?
+                    == expected_arguments,
+                "Module argument default could not be edited safely"
+            );
+            return Ok(updated);
+        }
+    }
+    Err(anyhow!(
+        "Module argument default could not be edited safely"
+    ))
+}
+
+/// Update the last explicit assignment on one bound declaration.
+pub fn update_module_declaration_argument(
+    source: &str,
+    line: usize,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<String> {
+    use anyhow::{anyhow, ensure};
+    ensure!(
+        source.len() <= 8 * 1024 * 1024 && !value.contains(['\r', '\n', '\0']),
+        "Module declaration exceeds the edit limits"
+    );
+    validate_module_argument_overrides(&BTreeMap::from([(key.to_string(), value.to_string())]))?;
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let parsed = parse_str(source, &options)?;
+    let mut expected = module_references(&parsed)?;
+    let reference = expected
+        .iter_mut()
+        .find(|entry| entry.line == line)
+        .ok_or_else(|| anyhow!("Module declaration changed"))?;
+    ensure!(
+        reference.arguments.contains_key(key),
+        "Module argument assignment changed"
+    );
+    reference
+        .arguments
+        .insert(key.to_string(), value.to_string());
+    let body = parsed
+        .sections_named(MODULE_SECTION)
+        .flat_map(|section| &section.entries)
+        .find_map(|entry| match entry {
+            Entry::Named { body, line: at, .. } if *at == line => Some(body),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("Module declaration moved"))?;
+    let fields = split_rule_csv(body).map_err(|_| anyhow!("Cannot inspect module declaration"))?;
+    let field = fields
+        .iter()
+        .skip(1)
+        .rev()
+        .find(|field| {
+            parse_argument_assignment(field, None, line).is_ok_and(|(name, _)| name == key)
+        })
+        .ok_or_else(|| anyhow!("Module argument assignment changed"))?;
+    let field_start = field.as_ptr() as usize - body.as_ptr() as usize;
+    let (_, old) = field
+        .split_once('=')
+        .ok_or_else(|| anyhow!("Module argument assignment changed"))?;
+    let start = field_start + field.len() - old.trim_start().len();
+    let end = start + old.trim().len();
+    let lines: Vec<_> = source.split_inclusive('\n').map(str::to_string).collect();
+    let index = line
+        .checked_sub(1)
+        .ok_or_else(|| anyhow!("Module declaration moved"))?;
+    let raw = lines
+        .get(index)
+        .ok_or_else(|| anyhow!("Module declaration moved"))?;
+    for (offset, _) in raw.match_indices(body) {
+        let mut candidate = raw.clone();
+        candidate.replace_range(offset + start..offset + end, value);
+        let mut updated = lines.clone();
+        updated[index] = candidate;
+        let updated = updated.concat();
+        if updated.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        if let Ok(parsed) = parse_str(&updated, &options)
+            && module_references(&parsed).is_ok_and(|references| references == expected)
+        {
+            return Ok(updated);
+        }
+    }
+    Err(anyhow!(
+        "Module argument assignment could not be edited safely"
+    ))
 }
 
 fn parse_argument_assignment(
@@ -1090,6 +1251,46 @@ mod tests {
         }
     }
     use crate::profile::{Entry, ParseOptions, parse_file};
+
+    #[test]
+    fn argument_source_updates_preserve_duplicate_defaults_and_encoded_pairs() {
+        let source = "#!arguments=path=Shadow.conf\r\n#!arguments=%70ath=Old+Name.conf&other=keep%2Bvalue\r\n[Rule]\r\nRULE-SET,%path%,DIRECT # keep\r\n";
+        let updated = update_module_default_argument(source, "path", "New Name.conf").unwrap();
+        assert_eq!(
+            updated,
+            "#!arguments=path=Shadow.conf\r\n#!arguments=%70ath=New+Name.conf&other=keep%2Bvalue\r\n[Rule]\r\nRULE-SET,%path%,DIRECT # keep\r\n"
+        );
+        assert_eq!(
+            inspect_module_source(&updated).unwrap().arguments["path"],
+            "New Name.conf"
+        );
+        assert_eq!(
+            update_module_default_argument("#!arguments=empty\n", "empty", "new").unwrap(),
+            "#!arguments=empty=new\n"
+        );
+        assert!(update_module_default_argument(source, "missing", "new").is_err());
+    }
+
+    #[test]
+    fn declaration_argument_updates_target_last_assignment_and_keep_other_tokens() {
+        let source = "[Module]\r\nOld.conf = Rules.sgmodule, path=Shadow.conf, path = Old.conf, other=Old.conf # Old.conf\r\nOther = Other.sgmodule, path=Old.conf\r\n";
+        let updated = update_module_declaration_argument(source, 2, "path", "New.conf").unwrap();
+        assert_eq!(
+            updated,
+            "[Module]\r\nOld.conf = Rules.sgmodule, path=Shadow.conf, path = New.conf, other=Old.conf # Old.conf\r\nOther = Other.sgmodule, path=Old.conf\r\n"
+        );
+        for value in [
+            "New.conf,extra=value",
+            "New.conf # hidden",
+            "New.conf\n[Rule]",
+        ] {
+            assert!(
+                update_module_declaration_argument(source, 2, "path", value).is_err(),
+                "{value}"
+            );
+        }
+        assert!(update_module_declaration_argument(source, 1, "path", "New.conf").is_err());
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
