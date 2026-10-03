@@ -724,6 +724,244 @@ struct CachedSources {
     lease: CacheRead,
 }
 
+#[derive(serde::Deserialize)]
+pub struct CachedProfileRenameRequest {
+    pub directory: PathBuf,
+    pub path: PathBuf,
+    pub name: String,
+    pub protected_paths: Vec<PathBuf>,
+    pub expected_bindings: Option<BTreeMap<PathBuf, String>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CachedProfileRenamePlan {
+    pub plan: super::profile_rename::ProfileRenamePlan,
+    pub namespace_bindings: BTreeMap<PathBuf, String>,
+}
+
+/// Plan a file rename against every root's pinned namespace, without writes or fetches.
+pub async fn plan_cached_profile_rename(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedProfileRenameRequest,
+) -> Result<CachedProfileRenamePlan> {
+    let directory = request.directory.canonicalize()?;
+    ensure!(
+        request.protected_paths.len() <= 128,
+        "Too many protected configuration paths"
+    );
+    let mut roots: BTreeSet<_> = super::profile_file_management::roots(&directory)?
+        .into_iter()
+        .collect();
+    for path in &request.protected_paths {
+        roots.insert(path.canonicalize()?);
+    }
+    if let Some(expected) = &request.expected_bindings {
+        ensure!(
+            expected.keys().cloned().collect::<BTreeSet<_>>() == roots,
+            "Cached rename roots changed; reopen the file action"
+        );
+    }
+    let mut namespaces = BTreeMap::new();
+    let mut total = 0usize;
+    for root in roots {
+        let cached = load_cached_sources(
+            &root,
+            cache_root,
+            installed_dir,
+            request
+                .expected_bindings
+                .as_ref()
+                .and_then(|bindings| bindings.get(&root))
+                .map(String::as_str),
+        )
+        .await?;
+        total = total
+            .checked_add(serde_json::to_vec(&cached.loaded.profile)?.len())
+            .and_then(|bytes| {
+                cached
+                    .loaded
+                    .remote_documents
+                    .values()
+                    .try_fold(bytes, |total, document| {
+                        total.checked_add(document.text.len())
+                    })
+            })
+            .context("Cached rename namespace size overflow")?;
+        ensure!(
+            total <= 64 * 1024 * 1024,
+            "Cached rename namespaces exceed the size limit"
+        );
+        namespaces.insert(root, cached);
+    }
+    let plan = super::profile_rename::plan_resolved_profile_rename(
+        &directory, &request.path, &request.name, &request.protected_paths,
+        |root| cached_rename_namespace(namespaces.get(root).context("Cached rename root is unavailable")?, cache_root, installed_dir),
+    ).map_err(|_| anyhow::anyhow!("Rename is unavailable: check file references, source permissions, and module arguments; reload the sources"))?;
+    let mut namespace_bindings = BTreeMap::new();
+    for (root, cached) in &namespaces {
+        load_cached_sources(root, cache_root, installed_dir, Some(&cached.binding)).await?;
+        namespace_bindings.insert(root.clone(), cached.binding.clone());
+    }
+    ensure!(
+        super::profile_file_management::roots(&directory)? == plan.profiles,
+        "Cached rename roots changed; reopen the file action"
+    );
+    let result = CachedProfileRenamePlan {
+        plan,
+        namespace_bindings,
+    };
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+        "Cached rename plan exceeds the size limit"
+    );
+    Ok(result)
+}
+
+pub async fn validate_cached_profile_rename_plan(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    plan: &CachedProfileRenamePlan,
+    protected_paths: &[PathBuf],
+) -> Result<()> {
+    let name = plan
+        .plan
+        .destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid cached rename destination")?;
+    let request = CachedProfileRenameRequest {
+        directory: plan.plan.directory.clone(),
+        path: plan.plan.path.clone(),
+        name: name.into(),
+        protected_paths: protected_paths.into(),
+        expected_bindings: Some(plan.namespace_bindings.clone()),
+    };
+    let current = plan_cached_profile_rename(cache_root, installed_dir, &request).await?;
+    ensure!(
+        current == *plan,
+        "Cached rename sources or bindings changed; reopen the file action"
+    );
+    Ok(())
+}
+
+fn cached_rename_namespace(
+    cached: &CachedSources,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<super::profile_rename::ResolvedRenameNamespace> {
+    let options = ParseOptions::default();
+    let mut parsed = crate::profile::parse_file(&cached.root, &options)?;
+    let mut instance_arguments = Default::default();
+    let mut source_arguments = Default::default();
+    if let Some(dir) = installed_dir {
+        let catalog = super::modules::ModuleCatalog::at(dir);
+        instance_arguments = catalog.instance_arguments()?;
+        source_arguments = catalog.local_arguments()?;
+        catalog.merge_enabled_into_profile(&mut parsed)?;
+        catalog.merge_enabled_local_into_profile(&mut parsed, &cached.root)?;
+    }
+    let mut module_sources = crate::profile::resolve_profile_module_sources_with_arguments(
+        &parsed,
+        &cached.root,
+        &options,
+        installed_dir,
+    )?;
+    for declaration in &mut module_sources {
+        let mut arguments = BTreeMap::new();
+        if installed_dir.is_some_and(|dir| {
+            dir.join(format!("{}.sgmodule", declaration.source.name)) == declaration.source.path
+        }) && let Some(values) = instance_arguments.get(&declaration.source.name)
+        {
+            arguments.extend(values.clone());
+        }
+        if let Some(values) = source_arguments.get(&declaration.source.path.canonicalize()?) {
+            arguments.extend(values.clone());
+        }
+        arguments.extend(std::mem::take(&mut declaration.arguments));
+        declaration.arguments = arguments;
+    }
+    let local = crate::profile::apply_profile_modules_with_source_arguments(
+        parsed,
+        &cached.root,
+        &options,
+        installed_dir,
+        &instance_arguments,
+        &source_arguments,
+    )?;
+    let mut paths = BTreeSet::from([cached.root.clone()]);
+    paths.extend(
+        local
+            .expanded_includes
+            .iter()
+            .filter(|path| !remote_cache::looks_like_url(&path.to_string_lossy()))
+            .cloned(),
+    );
+    paths.extend(
+        module_sources
+            .iter()
+            .map(|declaration| declaration.source.path.clone()),
+    );
+    ensure!(
+        paths.len() <= 128,
+        "Cached rename sources exceed the file limit"
+    );
+    let mut snapshots = BTreeMap::new();
+    let mut total = 0usize;
+    for path in paths {
+        let bytes = super::profile_import::read_file(&path)?;
+        total = total
+            .checked_add(bytes.len())
+            .context("Cached rename source size overflow")?;
+        ensure!(
+            total <= 32 * 1024 * 1024,
+            "Cached rename sources exceed the size limit"
+        );
+        snapshots.insert(path, bytes);
+    }
+    let discovery = super::profile_import::resolved_local_profile_dependencies(
+        &cached.root,
+        &cached.loaded.profile,
+        &local,
+        snapshots,
+    )?;
+    let protected: Vec<_> = [
+        Some(cache_root),
+        Some(cached.lease.root.as_path()),
+        installed_dir,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|path| path.canonicalize().ok())
+    .collect();
+    let readonly_paths = discovery
+        .documents
+        .keys()
+        .filter(|path| {
+            path.canonicalize().is_ok_and(|path| {
+                protected
+                    .iter()
+                    .any(|directory| path.starts_with(directory))
+            })
+        })
+        .cloned()
+        .collect();
+    let readonly_documents = cached
+        .loaded
+        .remote_documents
+        .iter()
+        .map(|(url, document)| (PathBuf::from(url), document.text.to_string()))
+        .collect();
+    Ok(super::profile_rename::ResolvedRenameNamespace {
+        discovery,
+        profile: cached.loaded.profile.clone(),
+        module_sources,
+        readonly_paths,
+        readonly_documents,
+    })
+}
+
 fn resource_namespace(
     cached: &CachedSources,
     installed_dir: Option<&Path>,
@@ -1469,6 +1707,215 @@ mod tests {
             expected_raw_line: "Old = direct # keep\r\n".into(),
             expected_binding: None,
         }
+    }
+
+    #[tokio::test]
+    async fn cached_file_rename_binds_all_roots_and_external_startup_without_fetching_or_writing() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("profiles");
+        fs::create_dir(&directory).unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/readonly", server.local_addr().unwrap());
+        let selected = directory.join("Old.conf");
+        let root = directory.join("Root.conf");
+        let startup = fixture.0.join("Startup.conf");
+        let cache = fixture.0.join("cache");
+        let source = format!(
+            "[Script]\r\nLocal = type=generic,script-path=Old.conf\r\n[Ruleset RemoteNamed]\r\n#!include {url}\r\n[Rule]\r\nRULE-SET,RemoteNamed,DIRECT\r\n"
+        );
+        fs::write(&selected, "[General]\nloglevel = info\n").unwrap();
+        fs::write(&root, &source).unwrap();
+        let startup_source = format!(
+            "[Script]\nAudit = type=generic,script-path={}\n",
+            selected.canonicalize().unwrap().display()
+        );
+        fs::write(&startup, &startup_source).unwrap();
+        let remote = fixture.cache(&cache, &url, "[Ruleset RemoteNamed]\nDOMAIN,example.test\n");
+        let request = CachedProfileRenameRequest {
+            directory: directory.clone(),
+            path: selected.clone(),
+            name: "New".into(),
+            protected_paths: vec![startup.clone()],
+            expected_bindings: None,
+        };
+        let plan = plan_cached_profile_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        assert_eq!(plan.namespace_bindings.len(), 3);
+        assert!(
+            plan.plan
+                .affected_profiles
+                .contains(&startup.canonicalize().unwrap())
+        );
+        assert!(
+            plan.plan
+                .documents
+                .iter()
+                .any(|document| document.source.contains("script-path=New.conf\r\n"))
+        );
+        validate_cached_profile_rename_plan(&cache, None, &plan, &request.protected_paths)
+            .await
+            .unwrap();
+        let extra = directory.join("Extra.conf");
+        fs::write(&extra, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(
+            validate_cached_profile_rename_plan(&cache, None, &plan, &request.protected_paths)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&extra).unwrap();
+        fs::write(
+            &remote,
+            "[Ruleset RemoteNamed]\nDOMAIN,changed.example.test\n",
+        )
+        .unwrap();
+        assert!(
+            validate_cached_profile_rename_plan(&cache, None, &plan, &request.protected_paths)
+                .await
+                .is_err()
+        );
+        fs::remove_file(&remote).unwrap();
+        assert!(
+            plan_cached_profile_rename(&cache, None, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(fs::read_to_string(&startup).unwrap(), startup_source);
+        assert!(!directory.join("New.conf").exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_file_rename_preserves_catalog_arguments_and_readonly_modules() {
+        let fixture = Fixture::new();
+        let selected = fixture.0.join("Old.conf");
+        let root = fixture.0.join("Root.conf");
+        let modules = fixture.0.join("modules");
+        let cache = fixture.0.join("cache");
+        fs::write(&selected, "[General]\nloglevel = info\n").unwrap();
+        fs::write(
+            &root,
+            "[Module]\nInstall = https://modules.example.test/install,asset=Old.conf\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("Unused.js"), "$done(true);\n").unwrap();
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let module_source = b"#!name=Install\n#!arguments=asset=Unused.js&level=info\n[Script]\nAmbient = type=generic,script-path=%asset%\n[General]\nloglevel = %level%\n";
+        catalog
+            .install(
+                "Install",
+                "https://modules.example.test/install",
+                module_source,
+            )
+            .unwrap();
+        catalog
+            .set_arguments(
+                "Install",
+                BTreeMap::from([
+                    ("level".into(), "verbose".into()),
+                    ("asset".into(), "Unused.js".into()),
+                ]),
+            )
+            .unwrap();
+        let request = CachedProfileRenameRequest {
+            directory: fixture.0.clone(),
+            path: selected.clone(),
+            name: "New".into(),
+            protected_paths: vec![],
+            expected_bindings: None,
+        };
+        let plan = plan_cached_profile_rename(&cache, Some(&modules), &request)
+            .await
+            .unwrap();
+        assert!(
+            plan.plan
+                .documents
+                .iter()
+                .any(|document| document.source.contains("asset=New.conf"))
+        );
+        let module = modules.join("Install.sgmodule").canonicalize().unwrap();
+        let document = plan
+            .plan
+            .documents
+            .iter()
+            .find(|document| document.fingerprint.path == module)
+            .unwrap();
+        assert_eq!(document.original, document.source);
+        validate_cached_profile_rename_plan(&cache, Some(&modules), &plan, &[])
+            .await
+            .unwrap();
+        catalog.set_enabled("Install", false).unwrap();
+        assert!(
+            validate_cached_profile_rename_plan(&cache, Some(&modules), &plan, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&module).unwrap(), module_source);
+        assert!(!fixture.0.join("New.conf").exists());
+    }
+
+    #[tokio::test]
+    async fn cached_file_rename_rejects_readonly_remote_references_and_generation_changes() {
+        let fixture = Fixture::new();
+        let selected = fixture.0.join("Old.conf");
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/readonly?token=mock-secret";
+        fs::write(&selected, "[General]\nloglevel = info\n").unwrap();
+        let source = format!("[Script]\n#!include {url}\n");
+        fs::write(&root, &source).unwrap();
+        fixture.cache(
+            &cache,
+            url,
+            "[Script]\nRemote = type=generic,script-path=Old.conf\n",
+        );
+        let request = CachedProfileRenameRequest {
+            directory: fixture.0.clone(),
+            path: selected.clone(),
+            name: "New".into(),
+            protected_paths: vec![],
+            expected_bindings: None,
+        };
+        let error = plan_cached_profile_rename(&cache, None, &request)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("Rename is unavailable"));
+        assert!(!error.contains(url));
+        assert!(!error.contains("mock-secret"));
+        fixture.cache(
+            &cache,
+            url,
+            "[Script]\nRemote = type=generic,script-path=Unused.js\n",
+        );
+        let plan = plan_cached_profile_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        let generation = cache.join("remote-generations/g-00000000000000000000000000000001");
+        fixture.cache(
+            &generation,
+            url,
+            "[Script]\nRemote = type=generic,script-path=Unused.js\n",
+        );
+        fs::write(generation.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        assert!(
+            validate_cached_profile_rename_plan(&cache, None, &plan, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert!(!fixture.0.join("New.conf").exists());
     }
 
     #[tokio::test]

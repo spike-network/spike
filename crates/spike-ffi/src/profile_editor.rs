@@ -593,6 +593,18 @@ enum Request {
         plan: spike_core::runtime::profile_rename::ProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
+    PlanCachedProfileRename {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        #[serde(flatten)]
+        request: spike_core::runtime::profile_section_preview::CachedProfileRenameRequest,
+    },
+    ValidateCachedProfileRenamePlan {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        plan: spike_core::runtime::profile_section_preview::CachedProfileRenamePlan,
+        protected_paths: Vec<std::path::PathBuf>,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -809,7 +821,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::AddProxyEntry { .. }
         | Request::DuplicateProxyEntry { .. }
         | Request::DeleteProxyEntry { .. }
-        | Request::ValidateProfileRenamePlan { .. } => 64 * 1024 * 1024,
+        | Request::ValidateProfileRenamePlan { .. }
+        | Request::ValidateCachedProfileRenamePlan { .. } => 64 * 1024 * 1024,
         Request::KeystoreFormValues { .. }
         | Request::UpdateKeystoreFields { .. }
         | Request::ParseKeystoreDefinition { .. }
@@ -1873,6 +1886,35 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )?;
             Ok(json!({"valid": true}))
         }
+        Request::PlanCachedProfileRename {
+            cache_dir,
+            installed_dir,
+            request,
+        } => cached_editor_request(move || async move {
+            Ok(serde_json::to_value(
+                spike_core::runtime::profile_section_preview::plan_cached_profile_rename(
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &request,
+                )
+                .await?,
+            )?)
+        }),
+        Request::ValidateCachedProfileRenamePlan {
+            cache_dir,
+            installed_dir,
+            plan,
+            protected_paths,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::validate_cached_profile_rename_plan(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &plan,
+                &protected_paths,
+            )
+            .await?;
+            Ok(json!({"valid": true}))
+        }),
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
@@ -4165,6 +4207,46 @@ mod tests {
                 .to_string()
                 .contains("changed")
         );
+    }
+
+    #[test]
+    fn cached_file_rename_requests_roundtrip_large_bound_plans_and_reject_tampering() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-cached-file-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Old.conf");
+        let cache = directory.join("cache");
+        let source = format!("{}[Rule]\nFINAL,DIRECT\n", "# keep\n".repeat(80_000));
+        std::fs::write(&path, &source).unwrap();
+        let plan = request(
+            &json!({"command":"plan_cached_profile_rename", "directory":directory,
+            "path":path,"name":"New","protected_paths":[],"cache_dir":cache})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(plan["namespace_bindings"].as_object().unwrap().len(), 1);
+        let mut validation = json!({"command":"validate_cached_profile_rename_plan","cache_dir":cache,
+            "protected_paths":[],"plan":plan});
+        assert!(validation.to_string().len() > 1024 * 1024);
+        assert_eq!(request(&validation.to_string()).unwrap()["valid"], true);
+        validation["plan"]["plan"]["documents"][0]["source"] = "[Rule]\nFINAL,REJECT\n".into();
+        assert!(request(&validation.to_string()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!directory.join("New.conf").exists());
+        assert!(!cache.exists());
     }
 
     #[test]

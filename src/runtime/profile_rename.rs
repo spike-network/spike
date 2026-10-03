@@ -574,9 +574,16 @@ fn verify_shared_rename_sources(
             (namespace, true),
         )?;
         let owner = declaration.file.as_deref().unwrap_or(root);
-        let arguments =
-            profile::read_module_declaration_arguments(&snapshot(owner)?.source, declaration.line)
-                .map_err(|_| anyhow!("Could not verify module argument changes"))?;
+        let mut arguments = declaration.arguments.clone();
+        if declaration.line > 0 {
+            arguments.extend(
+                profile::read_module_declaration_arguments(
+                    &snapshot(owner)?.source,
+                    declaration.line,
+                )
+                .map_err(|_| anyhow!("Could not verify module argument changes"))?,
+            );
+        }
         let after =
             profile::expand_module_source_arguments(&document.source, module, &options, &arguments)
                 .map_err(|_| anyhow!("Could not verify module argument changes"))?;
