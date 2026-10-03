@@ -738,6 +738,15 @@ pub struct CachedProfileRenameRequest {
 pub struct CachedProfileRenamePlan {
     pub plan: super::profile_rename::ProfileRenamePlan,
     pub namespace_bindings: BTreeMap<PathBuf, String>,
+    pub directory_identity: Option<[u64; 2]>,
+    pub namespace_guards: BTreeMap<PathBuf, CachedRenameNamespaceGuard>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CachedRenameNamespaceGuard {
+    pub binding: String,
+    pub error_ids: BTreeSet<String>,
 }
 
 /// Plan a file rename against every root's pinned namespace, without writes or fetches.
@@ -747,6 +756,8 @@ pub async fn plan_cached_profile_rename(
     request: &CachedProfileRenameRequest,
 ) -> Result<CachedProfileRenamePlan> {
     let directory = request.directory.canonicalize()?;
+    let directory_identity =
+        super::profile_file_management::file_identity(&std::fs::metadata(&directory)?);
     ensure!(
         request.protected_paths.len() <= 128,
         "Too many protected configuration paths"
@@ -800,17 +811,26 @@ pub async fn plan_cached_profile_rename(
         |root| cached_rename_namespace(namespaces.get(root).context("Cached rename root is unavailable")?, cache_root, installed_dir),
     ).map_err(|_| anyhow::anyhow!("Rename is unavailable: check file references, source permissions, and module arguments; reload the sources"))?;
     let mut namespace_bindings = BTreeMap::new();
+    let mut namespace_guards = BTreeMap::new();
     for (root, cached) in &namespaces {
+        namespace_guards.insert(
+            root.clone(),
+            cached_rename_guard(cached, installed_dir, &plan, false)?,
+        );
         load_cached_sources(root, cache_root, installed_dir, Some(&cached.binding)).await?;
         namespace_bindings.insert(root.clone(), cached.binding.clone());
     }
     ensure!(
-        super::profile_file_management::roots(&directory)? == plan.profiles,
+        super::profile_file_management::roots(&directory)? == plan.profiles
+            && super::profile_file_management::file_identity(&std::fs::metadata(&directory)?)
+                == directory_identity,
         "Cached rename roots changed; reopen the file action"
     );
     let result = CachedProfileRenamePlan {
         plan,
         namespace_bindings,
+        directory_identity,
+        namespace_guards,
     };
     ensure!(
         serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
@@ -844,6 +864,216 @@ pub async fn validate_cached_profile_rename_plan(
         "Cached rename sources or bindings changed; reopen the file action"
     );
     Ok(())
+}
+
+fn rename_path(path: &Path, plan: &super::profile_rename::ProfileRenamePlan) -> PathBuf {
+    if path == plan.path {
+        plan.destination.clone()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn cached_rename_guard(
+    cached: &CachedSources,
+    installed_dir: Option<&Path>,
+    plan: &super::profile_rename::ProfileRenamePlan,
+    moved: bool,
+) -> Result<CachedRenameNamespaceGuard> {
+    let changed: BTreeSet<_> = plan
+        .documents
+        .iter()
+        .filter(|document| {
+            document.original != document.source || document.fingerprint.path == plan.path
+        })
+        .map(|document| document.fingerprint.path.clone())
+        .collect();
+    let normalize = |path: &Path| {
+        if moved && path == plan.destination {
+            plan.path.clone()
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let inputs = input_fingerprints(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+    )?;
+    let mut guarded = BTreeMap::new();
+    for (origin, fingerprint) in inputs {
+        let local = !remote_cache::looks_like_url(&origin.to_string_lossy())
+            && !origin.to_string_lossy().starts_with("ruleset:");
+        let origin = if local {
+            origin.canonicalize()?
+        } else {
+            origin
+        };
+        let origin = normalize(&origin);
+        ensure!(
+            guarded
+                .insert(
+                    origin.clone(),
+                    (!changed.contains(&origin)).then_some(fingerprint)
+                )
+                .is_none(),
+            "Cached rename input paths overlap"
+        );
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"cached-file-rename-v1");
+    digest.update(normalize(&cached.root).as_os_str().as_encoded_bytes());
+    digest.update(cached.environment_binding.as_bytes());
+    digest.update(serde_json::to_vec(plan)?);
+    digest.update(serde_json::to_vec(&guarded)?);
+    let error_ids = document_errors(&cached.loaded.profile)
+        .into_iter()
+        .map(|error| {
+            // Error messages may contain file paths. Compare both sides using the
+            // destination spelling, while retaining every other diagnostic detail.
+            let error = if moved {
+                error
+            } else {
+                error.replace(
+                    plan.path.to_string_lossy().as_ref(),
+                    plan.destination.to_string_lossy().as_ref(),
+                )
+            };
+            hex::encode(Sha256::digest(error.as_bytes()))
+        })
+        .collect();
+    Ok(CachedRenameNamespaceGuard {
+        binding: hex::encode(digest.finalize()),
+        error_ids,
+    })
+}
+
+/// Verify a native rename before publishing runtime or startup bindings.
+/// Identities for replaced documents are supplied by the native transaction;
+/// unchanged documents must retain the identities bound in the original plan.
+pub async fn validate_cached_profile_rename_result(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    envelope: &CachedProfileRenamePlan,
+    identities: &BTreeMap<PathBuf, Option<[u64; 2]>>,
+) -> Result<()> {
+    let checked = async {
+        let plan = &envelope.plan;
+        let expected_documents: BTreeSet<_> = plan
+            .documents
+            .iter()
+            .map(|document| rename_path(&document.fingerprint.path, plan))
+            .collect();
+        ensure!(
+            identities.keys().cloned().collect::<BTreeSet<_>>() == expected_documents,
+            "Native rename identities do not cover the planned sources"
+        );
+        let verify_files = || -> Result<()> {
+            let metadata = std::fs::symlink_metadata(&plan.directory)?;
+            ensure!(
+                metadata.is_dir()
+                    && plan.directory.canonicalize()? == plan.directory
+                    && super::profile_file_management::file_identity(&metadata)
+                        == envelope.directory_identity,
+                "Configuration directory changed"
+            );
+            let mut expected_roots: Vec<_> = plan
+                .profiles
+                .iter()
+                .map(|path| rename_path(path, plan))
+                .collect();
+            expected_roots.sort();
+            ensure!(
+                super::profile_file_management::roots(&plan.directory)? == expected_roots,
+                "Configuration roots changed"
+            );
+            ensure!(
+                plan.destination.canonicalize()? == plan.destination,
+                "Rename destination changed"
+            );
+            // A case-only rename can still resolve through the old spelling on
+            // a case-insensitive volume; the directory listing above is exact.
+            match std::fs::symlink_metadata(&plan.path) {
+                Ok(_) => ensure!(
+                    plan.path.canonicalize()? == plan.destination
+                        && plan
+                            .path
+                            .file_name()
+                            .zip(plan.destination.file_name())
+                            .is_some_and(|(old, new)| old
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&new.to_string_lossy())),
+                    "Original rename path still exists"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            for document in &plan.documents {
+                let path = rename_path(&document.fingerprint.path, plan);
+                ensure!(
+                    std::fs::symlink_metadata(&path)?.is_file() && path.canonicalize()? == path,
+                    "Rename sources must be regular files"
+                );
+                let current = super::profile_file_management::fingerprint(
+                    &path,
+                    Some(document.source.as_bytes()),
+                )?;
+                ensure!(
+                    identities.get(&path) == Some(&current.identity)
+                        && (document.original != document.source
+                            || current.identity == document.fingerprint.identity),
+                    "Rename source identity changed"
+                );
+            }
+            Ok(())
+        };
+        verify_files()?;
+        ensure!(
+            envelope
+                .namespace_guards
+                .keys()
+                .eq(envelope.namespace_bindings.keys()),
+            "Cached rename guard roots changed"
+        );
+        let expected_roots: BTreeSet<_> = plan
+            .profiles
+            .iter()
+            .chain(&plan.protected_paths)
+            .cloned()
+            .collect();
+        ensure!(
+            envelope
+                .namespace_guards
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                == expected_roots,
+            "Cached rename guard roots changed"
+        );
+        let mut bindings = BTreeMap::new();
+        for (original, previous) in &envelope.namespace_guards {
+            let root = rename_path(original, plan);
+            let cached = load_cached_sources(&root, cache_root, installed_dir, None).await?;
+            let current = cached_rename_guard(&cached, installed_dir, plan, true)?;
+            ensure!(
+                current.binding == previous.binding,
+                "Cached rename dependencies changed"
+            );
+            ensure!(
+                current.error_ids.is_subset(&previous.error_ids),
+                "Cached rename introduces invalid declarations or references"
+            );
+            bindings.insert(root, cached.binding);
+        }
+        for (root, binding) in bindings {
+            load_cached_sources(&root, cache_root, installed_dir, Some(&binding)).await?;
+        }
+        verify_files()?;
+        Ok(())
+    }
+    .await;
+    checked.map_err(|_: anyhow::Error| anyhow::anyhow!("Renamed configuration or cached dependencies changed; restore the files and reopen the file action"))
 }
 
 fn cached_rename_namespace(
@@ -1707,6 +1937,202 @@ mod tests {
             expected_raw_line: "Old = direct # keep\r\n".into(),
             expected_binding: None,
         }
+    }
+
+    fn apply_cached_rename(plan: &CachedProfileRenamePlan) -> BTreeMap<PathBuf, Option<[u64; 2]>> {
+        for (index, document) in plan.plan.documents.iter().enumerate() {
+            if document.original != document.source {
+                let temporary = document
+                    .fingerprint
+                    .path
+                    .with_extension(format!("rename-{index}"));
+                fs::write(&temporary, &document.source).unwrap();
+                fs::rename(temporary, &document.fingerprint.path).unwrap();
+            }
+        }
+        fs::rename(&plan.plan.path, &plan.plan.destination).unwrap();
+        plan.plan
+            .documents
+            .iter()
+            .map(|document| {
+                let path = rename_path(&document.fingerprint.path, &plan.plan);
+                let identity = super::super::profile_file_management::fingerprint(&path, None)
+                    .unwrap()
+                    .identity;
+                (path, identity)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cached_rename_result_checks_native_move_sources_and_remote_dependencies() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("profiles");
+        fs::create_dir(&directory).unwrap();
+        let selected = directory.join("Old.conf");
+        let root = directory.join("Root.conf");
+        let startup = fixture.0.join("Startup.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/rules?token=mock-secret";
+        fs::write(&selected, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        fs::write(&root, format!("[Script]\nLocal = type=generic,script-path=Old.conf\n[Ruleset Remote]\n#!include {url}\n[Rule]\nRULE-SET,Remote,DIRECT\n")).unwrap();
+        fs::write(
+            &startup,
+            format!(
+                "[Script]\nAudit = type=generic,script-path={}\n",
+                selected.canonicalize().unwrap().display()
+            ),
+        )
+        .unwrap();
+        let remote = fixture.cache(&cache, url, "[Ruleset Remote]\nDOMAIN,example.test\n");
+        let request = CachedProfileRenameRequest {
+            directory: directory.clone(),
+            path: selected,
+            name: "New".into(),
+            protected_paths: vec![startup],
+            expected_bindings: None,
+        };
+        let plan = plan_cached_profile_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        let identities = apply_cached_rename(&plan);
+        validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+            .await
+            .unwrap();
+        // Guard validation is repeatable for the final publication fence.
+        validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+            .await
+            .unwrap();
+        let extra = directory.join("Extra.conf");
+        fs::write(&extra, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+                .await
+                .is_err()
+        );
+        fs::remove_file(extra).unwrap();
+        let original = fs::read(&root).unwrap();
+        fs::write(&root, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+                .await
+                .is_err()
+        );
+        fs::write(&root, original).unwrap();
+        validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+            .await
+            .unwrap();
+        fs::write(remote, "[Ruleset Remote]\nDOMAIN,changed.example.test\n").unwrap();
+        let error = validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(url));
+        assert!(!error.contains("mock-secret"));
+        assert!(error.contains("cached dependencies changed"));
+    }
+
+    #[tokio::test]
+    async fn cached_rename_result_rejects_identity_swaps_and_incomplete_transaction_records() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Old.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let request = CachedProfileRenameRequest {
+            directory: fixture.0.clone(),
+            path,
+            name: "New".into(),
+            protected_paths: vec![],
+            expected_bindings: None,
+        };
+        let plan = plan_cached_profile_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        let identities = apply_cached_rename(&plan);
+        validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+            .await
+            .unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, None, &plan, &BTreeMap::new())
+                .await
+                .is_err()
+        );
+        let replacement = fixture.0.join("replacement.tmp");
+        fs::copy(&plan.plan.destination, &replacement).unwrap();
+        fs::rename(&replacement, &plan.plan.destination).unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+                .await
+                .is_err()
+        );
+        // Even a caller accepting the new identity cannot replace an unchanged
+        // selected document: it must be the inode that was actually moved.
+        let swapped = BTreeMap::from([(
+            plan.plan.destination.clone(),
+            super::super::profile_file_management::fingerprint(&plan.plan.destination, None)
+                .unwrap()
+                .identity,
+        )]);
+        assert!(
+            validate_cached_profile_rename_result(&cache, None, &plan, &swapped)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_result_binds_module_catalog_and_cache_generation() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Old.conf");
+        let root = fixture.0.join("Root.conf");
+        let modules = fixture.0.join("modules");
+        let cache = fixture.0.join("cache");
+        fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        fs::write(
+            &root,
+            "[Module]\nInstall = https://modules.example.test/install,asset=Old.conf\n",
+        )
+        .unwrap();
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog.install("Install", "https://modules.example.test/install",
+            b"#!name=Install\n#!arguments=asset=Unused.js\n[Script]\nLocal = type=generic,script-path=%asset%\n").unwrap();
+        let request = CachedProfileRenameRequest {
+            directory: fixture.0.clone(),
+            path,
+            name: "New".into(),
+            protected_paths: vec![],
+            expected_bindings: None,
+        };
+        let plan = plan_cached_profile_rename(&cache, Some(&modules), &request)
+            .await
+            .unwrap();
+        let identities = apply_cached_rename(&plan);
+        validate_cached_profile_rename_result(&cache, Some(&modules), &plan, &identities)
+            .await
+            .unwrap();
+        let generation = cache.join("remote-generations/g-00000000000000000000000000000001");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, Some(&modules), &plan, &identities)
+                .await
+                .is_err()
+        );
+        fs::remove_file(cache.join("remote-cache.json")).unwrap();
+        validate_cached_profile_rename_result(&cache, Some(&modules), &plan, &identities)
+            .await
+            .unwrap();
+        catalog.set_enabled("Install", false).unwrap();
+        assert!(
+            validate_cached_profile_rename_result(&cache, Some(&modules), &plan, &identities)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

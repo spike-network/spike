@@ -605,6 +605,12 @@ enum Request {
         plan: spike_core::runtime::profile_section_preview::CachedProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
+    ValidateCachedProfileRenameResult {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        plan: spike_core::runtime::profile_section_preview::CachedProfileRenamePlan,
+        identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -822,7 +828,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::DuplicateProxyEntry { .. }
         | Request::DeleteProxyEntry { .. }
         | Request::ValidateProfileRenamePlan { .. }
-        | Request::ValidateCachedProfileRenamePlan { .. } => 64 * 1024 * 1024,
+        | Request::ValidateCachedProfileRenamePlan { .. }
+        | Request::ValidateCachedProfileRenameResult { .. } => 64 * 1024 * 1024,
         Request::KeystoreFormValues { .. }
         | Request::UpdateKeystoreFields { .. }
         | Request::ParseKeystoreDefinition { .. }
@@ -1911,6 +1918,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
                 &plan,
                 &protected_paths,
+            )
+            .await?;
+            Ok(json!({"valid": true}))
+        }),
+        Request::ValidateCachedProfileRenameResult {
+            cache_dir,
+            installed_dir,
+            plan,
+            identities,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::validate_cached_profile_rename_result(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &plan,
+                &identities,
             )
             .await?;
             Ok(json!({"valid": true}))
@@ -4246,6 +4268,20 @@ mod tests {
         assert!(request(&validation.to_string()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         assert!(!directory.join("New.conf").exists());
+        assert!(!cache.exists());
+        let plan = validation["plan"].clone();
+        let mut plan = plan;
+        plan["plan"]["documents"][0]["source"] = source.into();
+        let destination = std::path::PathBuf::from(plan["plan"]["destination"].as_str().unwrap());
+        std::fs::rename(&path, &destination).unwrap();
+        let identity = plan["plan"]["documents"][0]["fingerprint"]["identity"].clone();
+        let post = json!({"command":"validate_cached_profile_rename_result", "cache_dir":cache,
+            "plan":plan, "identities":{destination.to_string_lossy().to_string():identity}});
+        assert!(post.to_string().len() > 1024 * 1024);
+        assert_eq!(request(&post.to_string()).unwrap()["valid"], true);
+        let mut stale = post;
+        stale["identities"] = json!({});
+        assert!(request(&stale.to_string()).is_err());
         assert!(!cache.exists());
     }
 

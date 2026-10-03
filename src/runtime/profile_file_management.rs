@@ -53,7 +53,7 @@ pub(super) fn roots(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-fn file_identity(metadata: &std::fs::Metadata) -> Option<[u64; 2]> {
+pub(super) fn file_identity(metadata: &std::fs::Metadata) -> Option<[u64; 2]> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
