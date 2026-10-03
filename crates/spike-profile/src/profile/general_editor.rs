@@ -43,6 +43,7 @@ enum EditableSection<'a> {
     Testing,
     Dhcp,
     SnellServer,
+    Ponte,
     WireGuard(&'a str),
     Tailscale(&'a str),
 }
@@ -56,6 +57,7 @@ impl<'a> EditableSection<'a> {
             Self::Testing => "Testing",
             Self::Dhcp => "DHCP",
             Self::SnellServer => "Snell Server",
+            Self::Ponte => "Ponte",
             Self::WireGuard(_) => "WireGuard",
             Self::Tailscale(_) => "Tailscale",
         }
@@ -94,6 +96,7 @@ impl<'a> EditableSection<'a> {
             Self::Testing => self.check_key(key)?,
             Self::Dhcp => self.check_key(key)?,
             Self::SnellServer => self.check_key(key)?,
+            Self::Ponte => self.check_key(key)?,
         }
         Ok(())
     }
@@ -120,6 +123,9 @@ impl<'a> EditableSection<'a> {
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
             Self::SnellServer => super::snell_server_editor::SNELL_SERVER_EDITOR_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
+            Self::Ponte => super::ponte_editor::PONTE_EDITOR_KEYS
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
         };
@@ -216,6 +222,24 @@ pub fn dhcp_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, S
 
 pub fn snell_server_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
     key_value_entries(source, EditableSection::SnellServer)
+}
+
+pub fn ponte_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::Ponte)
+}
+
+pub(super) fn update_ponte_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::Ponte)
+}
+
+pub(super) fn update_ponte_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::Ponte)
 }
 
 pub(super) fn update_snell_server_profile_values(
@@ -360,7 +384,11 @@ fn key_value_entries(
                     line,
                     requirement,
                     ..
-                } if matches!(target, EditableSection::Dhcp | EditableSection::SnellServer) => {
+                } if matches!(
+                    target,
+                    EditableSection::Dhcp | EditableSection::SnellServer | EditableSection::Ponte
+                ) =>
+                {
                     Some((name, body, line, requirement))
                 }
                 _ => None,

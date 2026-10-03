@@ -23,6 +23,7 @@ mod policy_file_rename;
 #[doc(hidden)]
 pub mod policy_priority;
 mod policy_rename;
+mod ponte_editor;
 mod port_forwarding;
 mod proxy_schema;
 mod rewrite_editor;
@@ -67,6 +68,7 @@ pub use general::{
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
 pub use general_editor::dhcp_profile_entries;
+pub use general_editor::ponte_profile_entries;
 pub use general_editor::snell_server_profile_entries;
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
@@ -124,6 +126,9 @@ pub use policy_file_rename::{
     PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_rename,
 };
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
+pub use ponte_editor::{
+    ponte_editor_fields, update_ponte_editor_source, validate_ponte_editor_file,
+};
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };

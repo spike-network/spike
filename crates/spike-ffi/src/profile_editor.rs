@@ -27,6 +27,18 @@ enum Request {
     TestingSchema {},
     DhcpSchema {},
     SnellServerSchema {},
+    PonteSchema {},
+    PonteEntries {
+        source: String,
+    },
+    UpdatePonteSource {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+    },
+    ValidatePonteFile {
+        path: String,
+    },
     SnellServerEntries {
         source: String,
     },
@@ -915,6 +927,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             json!({"fields": spike_core::profile::snell_server_editor_fields(),
             "notice": "Snell Server settings are saved, but Spike does not run a Snell server."}),
         ),
+        Request::PonteSchema {} => Ok(json!({"fields": spike_core::profile::ponte_editor_fields(),
+            "notice": "Ponte settings are saved, but Spike does not run Ponte or verify Full Cone UDP."})),
+        Request::PonteEntries { source } => Ok(
+            json!({"entries": spike_core::profile::ponte_profile_entries(&source)
+            .map_err(|_| anyhow!("Invalid Ponte source declarations"))?}),
+        ),
+        Request::UpdatePonteSource {
+            source,
+            changes,
+            declarations,
+        } => Ok(json!({"source":
+            spike_core::profile::update_ponte_editor_source(&source, &changes, &declarations).map_err(|error| anyhow!(error))?})),
+        Request::ValidatePonteFile { path } => {
+            spike_core::profile::validate_ponte_editor_file(std::path::Path::new(&path))
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({"valid":true}))
+        }
         Request::SnellServerEntries { source } => Ok(
             json!({"entries": spike_core::profile::snell_server_profile_entries(&source)
             .map_err(|_| anyhow!("Invalid Snell Server source declarations"))?}),
@@ -1528,6 +1557,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             } else if section == "Snell Server" {
                 spike_core::profile::update_snell_server_editor_source(&source, &[], &[])
+                    .map_err(|error| anyhow!(error))?;
+                validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            } else if section == "Ponte" {
+                spike_core::profile::update_ponte_editor_source(&source, &[], &[])
                     .map_err(|error| anyhow!(error))?;
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             } else {
@@ -2266,6 +2299,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn ponte_form_requests_preserve_source_only_status() {
+        let schema = request(r#"{"command":"ponte_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 2);
+        assert!(
+            schema["notice"]
+                .as_str()
+                .unwrap()
+                .contains("does not run Ponte")
+        );
+        let source = "[Ponte]\nclient-proxy-name = Old # keep\nfuture = retained\n";
+        let updated = request(&json!({"command":"update_ponte_source", "source":source,
+            "changes":[{"key":"client-proxy-name","expected_value":"Old","value":"New"}], "declarations":[]}).to_string()).unwrap();
+        assert_eq!(updated["source"], source.replace("= Old", "= New"));
+        let entries =
+            request(&json!({"command":"ponte_entries","source":source}).to_string()).unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 2);
     }
 
     #[test]

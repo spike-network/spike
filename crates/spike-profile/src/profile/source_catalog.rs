@@ -123,6 +123,7 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "Testing"
             | "DHCP"
             | "Snell Server"
+            | "Ponte"
             | "Keystore"
             | "URL Rewrite"
             | "Header Rewrite"
@@ -195,6 +196,7 @@ pub fn profile_section_view_source(
                     | "Ruleset"
                     | "DHCP"
                     | "Snell Server"
+                    | "Ponte"
             ) || super::REWRITE_EDITOR_SECTIONS.contains(&section))
         {
             source.push_str(&format!("[{header}]\n"));

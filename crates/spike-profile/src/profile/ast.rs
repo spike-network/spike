@@ -256,6 +256,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "ssid setting" => "SSID Setting".into(),
         "port forwarding" => "Port Forwarding".into(),
         "snell server" => "Snell Server".into(),
+        "ponte" => "Ponte".into(),
         "url rewrite" => "URL Rewrite".into(),
         "header rewrite" => "Header Rewrite".into(),
         "body rewrite" => "Body Rewrite".into(),

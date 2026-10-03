@@ -186,6 +186,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 本地策略重命名同时更新 `[Ponte]` 的 `client-proxy-name` 单策略和 `server-proxy-name` 逗号分隔策略列表，包括当前配置实际使用的本地 include 来源。保留条件、注释、未知字段和未被引用的段落；不能安全解析的服务端列表会拒绝整个重命名计划。该行为仅维护源码引用，不实现 Ponte 服务、iCloud 设备管理或 Full Cone UDP 验证。
 
+私有编辑接口 `ponte_schema` / `ponte_entries` / `update_ponte_source` 提供 `[Ponte]` 的两个策略引用字段，保留未知字段、条件、注释和行尾。客户端字段要求单个非空策略名称，服务端字段要求非空逗号分隔策略列表；包含逗号的名称须使用引号。片段编辑只校验字段形状，`validate_ponte_file` 展开本地来源后检查引用策略是否存在，不下载资源、不求值条件。该编辑功能不启动 Ponte，不提供设备向导、iCloud 管理或 Full Cone UDP 验证；删除策略的自动引用清理尚未实现。
+
 ## `[Proxy]` 值级兼容边界
 
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。
