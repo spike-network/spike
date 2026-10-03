@@ -107,6 +107,27 @@ pub fn parse_file_with_local_sources(
     options: &ParseOptions,
     local_sources: HashMap<PathBuf, String>,
 ) -> Result<Profile, ParseError> {
+    parse_file_from_sources(path, options, local_sources, HashMap::new(), false)
+}
+
+/// Expand a local candidate against already bound remote documents, without
+/// writing files or fetching missing inputs. Unresolved remote includes fail.
+pub fn parse_file_with_bound_sources(
+    path: &Path,
+    options: &ParseOptions,
+    local_sources: HashMap<PathBuf, String>,
+    remote_includes: HashMap<String, RemoteIncludeDocument>,
+) -> Result<Profile, ParseError> {
+    parse_file_from_sources(path, options, local_sources, remote_includes, true)
+}
+
+fn parse_file_from_sources(
+    path: &Path,
+    options: &ParseOptions,
+    local_sources: HashMap<PathBuf, String>,
+    remote_includes: HashMap<String, RemoteIncludeDocument>,
+    resolve_remote_includes: bool,
+) -> Result<Profile, ParseError> {
     let text = read_local_source(path, &local_sources)?;
     let base = options
         .base_dir
@@ -120,9 +141,9 @@ pub fn parse_file_with_local_sources(
         base_dir: base,
         expanded: Vec::new(),
         stack: HashSet::new(),
-        remote_includes: HashMap::new(),
+        remote_includes,
         local_sources,
-        resolve_remote_includes: false,
+        resolve_remote_includes,
         expanded_bytes: 0,
     };
     // Seed the cycle-detection stack with the entry file
@@ -139,30 +160,7 @@ pub fn parse_file_with_remote_includes(
     options: &ParseOptions,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
 ) -> Result<Profile, ParseError> {
-    let text = read_bounded_text(path, MAX_PROFILE_DOCUMENT_BYTES)?;
-    let base = options
-        .base_dir
-        .clone()
-        .or_else(|| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut opts = options.clone();
-    opts.base_dir = Some(base.clone());
-    let mut ctx = Context {
-        options: opts,
-        base_dir: base,
-        expanded: Vec::new(),
-        stack: HashSet::new(),
-        remote_includes,
-        local_sources: HashMap::new(),
-        resolve_remote_includes: true,
-        expanded_bytes: 0,
-    };
-    if let Ok(canonical) = path.canonicalize() {
-        ctx.stack.insert(IncludeIdentity::Local(canonical));
-    }
-    let mut profile = ctx.parse_document(&text, path, 0, None, None)?;
-    profile.path = Some(path.to_path_buf());
-    Ok(profile)
+    parse_file_with_bound_sources(path, options, HashMap::new(), remote_includes)
 }
 
 struct Context {
@@ -938,6 +936,161 @@ self-ip = 10.20.0.2
                 .all(|source| !source.to_string_lossy().contains("secret"))
         );
         fs::remove_file(profile_path).unwrap();
+    }
+
+    #[test]
+    fn bound_candidate_combines_local_changes_and_remote_namespace_without_writes() {
+        let child_original = "[Ruleset Shared]\r\nDOMAIN,original.example.test\r\n";
+        let child = temp_profile(child_original);
+        let remote = "https://config.example.test/base.conf";
+        let nested = "https://config.example.test/child.conf";
+        let original = format!(
+            "[Ruleset Shared]\n#!include {}\n#!include {remote}\n[Rule]\nRULE-SET,Shared,REJECT\nFINAL,DIRECT\n",
+            child.file_name().unwrap().to_str().unwrap()
+        );
+        let root = temp_profile(&original);
+        let candidate =
+            "[Ruleset Shared]\r\nDOMAIN,changed.example.test #!MACOS-ONLY # retained\r\n";
+        let documents = HashMap::from([
+            (remote.into(), RemoteIncludeDocument {
+                source: PathBuf::from("https://config.example.test/REDACTED"),
+                text: "[Ruleset Shared]\nDOMAIN,remote.example.test\n#!include child.conf\n[Ruleset Unused]\nDOMAIN,unused.example.test\n".into(),
+            }),
+            (nested.into(), RemoteIncludeDocument {
+                source: PathBuf::from("https://config.example.test/REDACTED-child"),
+                text: "[Ruleset Shared]\nDOMAIN,nested.example.test\n".into(),
+            }),
+        ]);
+        let parsed = parse_file_with_bound_sources(
+            &root,
+            &ParseOptions::default(),
+            HashMap::from([
+                (child.canonicalize().unwrap(), candidate.into()),
+                (
+                    root.canonicalize().unwrap(),
+                    original.replace("FINAL,DIRECT", "FINAL,REJECT"),
+                ),
+            ]),
+            documents,
+        )
+        .unwrap();
+        let entries: Vec<_> = parsed
+            .sections_named("Ruleset")
+            .flat_map(|section| &section.entries)
+            .collect();
+        let values: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::List { value, .. } => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [
+                "DOMAIN,changed.example.test",
+                "DOMAIN,remote.example.test",
+                "DOMAIN,nested.example.test"
+            ]
+        );
+        assert!(
+            matches!(entries[0], Entry::List { requirement: Some(_), file: Some(file), .. } if file == &child)
+        );
+        assert!(
+            parsed
+                .sections_named("Rule")
+                .flat_map(|section| &section.entries)
+                .any(|entry| matches!(entry, Entry::List { value, .. } if value == "FINAL,REJECT"))
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), original);
+        assert_eq!(fs::read_to_string(&child).unwrap(), child_original);
+        fs::remove_file(root).unwrap();
+        fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn bound_candidate_requires_remote_inputs_and_keeps_remote_relative_paths_remote() {
+        let child = temp_profile("[Rule]\nDOMAIN,local.example.test,REJECT\n");
+        let root =
+            temp_profile("[Rule]\n#!include https://config.example.test/base.conf\nFINAL,DIRECT\n");
+        let local = HashMap::from([(
+            child.canonicalize().unwrap(),
+            "[Rule]\nDOMAIN,candidate.example.test,REJECT\n".into(),
+        )]);
+        let error = parse_file_with_bound_sources(
+            &root,
+            &ParseOptions::default(),
+            local.clone(),
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("remote include document was not loaded")
+        );
+        let documents = HashMap::from([(
+            "https://config.example.test/base.conf".into(),
+            RemoteIncludeDocument {
+                source: PathBuf::from("https://config.example.test/REDACTED"),
+                text: format!(
+                    "[Rule]\n#!include {}\n",
+                    child.file_name().unwrap().to_str().unwrap()
+                ),
+            },
+        )]);
+        let error =
+            parse_file_with_bound_sources(&root, &ParseOptions::default(), local, documents)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("remote include document was not loaded")
+        );
+        let unresolved =
+            parse_file_with_local_sources(&root, &ParseOptions::default(), HashMap::new()).unwrap();
+        assert!(
+            unresolved
+                .sections_named("Rule")
+                .flat_map(|section| &section.entries)
+                .any(|entry| matches!(entry, Entry::Include { .. }))
+        );
+        fs::remove_file(root).unwrap();
+        fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn bound_candidate_keeps_local_cycle_and_size_guards() {
+        let child = temp_profile("[Rule]\nDOMAIN,local.example.test,REJECT\n");
+        let root = temp_profile(&format!(
+            "[Rule]\n#!include {}\n",
+            child.file_name().unwrap().to_str().unwrap()
+        ));
+        let candidate = format!(
+            "[Rule]\n#!include {}\n",
+            root.file_name().unwrap().to_str().unwrap()
+        );
+        let error = parse_file_with_bound_sources(
+            &root,
+            &ParseOptions::default(),
+            HashMap::from([(child.canonicalize().unwrap(), candidate)]),
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cyclic include"));
+        let error = parse_file_with_bound_sources(
+            &root,
+            &ParseOptions::default(),
+            HashMap::from([(
+                root.canonicalize().unwrap(),
+                "x".repeat(MAX_PROFILE_DOCUMENT_BYTES + 1),
+            )]),
+            HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        fs::remove_file(root).unwrap();
+        fs::remove_file(child).unwrap();
     }
 
     #[test]
