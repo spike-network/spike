@@ -501,6 +501,9 @@ enum Request {
     FilePolicyNames {
         path: std::path::PathBuf,
     },
+    FileClientCertificateNames {
+        path: std::path::PathBuf,
+    },
     FileDnsScriptNames {
         path: std::path::PathBuf,
     },
@@ -1946,6 +1949,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({ "policies": profile.all_policy_names() }))
+        }
+        Request::FileClientCertificateNames { path } => {
+            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            let source =
+                spike_core::profile::profile_section_view_source(&profile, "Keystore", None, None)
+                    .map_err(|error| anyhow!(error))?;
+            let entries = spike_core::profile::keystore_profile_entries(&source)
+                .map_err(|error| anyhow!(error))?;
+            let mut items = std::collections::BTreeMap::new();
+            for entry in entries {
+                let key = entry.name.to_ascii_lowercase();
+                if let Some((previous, _)) = items.get(&key) {
+                    ensure!(previous == &entry.name, "Keystore item name collision");
+                }
+                items.insert(key, (entry.name, entry.kind));
+            }
+            let names: Vec<_> = items
+                .into_values()
+                .filter_map(|(name, kind)| {
+                    (kind == Some(spike_core::profile::KeystoreKind::P12)).then_some(name)
+                })
+                .collect();
+            Ok(json!({ "names": names }))
         }
         Request::FileDnsScriptNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
@@ -3419,6 +3445,41 @@ mod tests {
         assert!(request_edit(original.replace("Example = direct", "Example = reject")).is_ok());
         assert!(request_edit(original.replace("192.0.2.1", "192.0.2.2")).is_err());
         assert!(request_edit(original.replace("# keep", "# changed")).is_err());
+    }
+
+    #[test]
+    fn client_certificate_names_expand_sources_without_returning_key_material() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-cert-names-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let keys = directory.join("Keys.dconf");
+        std::fs::write(&path, "[Keystore]\nRoot = type=p12,base64=bW9jaw==\n#!include Keys.dconf\nChanged = type=p12,base64=bW9jaw==\nChanged = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(&keys, "[Keystore]\nDetached = base64=bW9jaw==,password=mock-secret\nSSH = type=openssh-private-key,base64=bW9jaw==\nInvalid = type=unknown,base64=bW9jaw==\n").unwrap();
+        let input = json!({"command":"file_client_certificate_names", "path":path}).to_string();
+        let result = request(&input).unwrap();
+        assert_eq!(result, json!({"names":["Detached", "Root"]}));
+        assert!(!result.to_string().contains("bW9jaw"));
+        assert!(!result.to_string().contains("mock-secret"));
+        std::fs::write(&keys, "[Keystore]\nroot = type=p12,base64=bW9jaw==\n").unwrap();
+        assert!(request(&input).is_err());
+        std::fs::write(&keys, "[Keystore]\n#!include https://example.test/keys\n").unwrap();
+        assert!(request(&input).is_err());
+        std::fs::write(&keys, "[Keystore]\n#!include Missing.dconf\n").unwrap();
+        assert!(request(&input).is_err());
     }
 
     #[test]
