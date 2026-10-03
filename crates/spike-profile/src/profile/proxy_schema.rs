@@ -140,7 +140,15 @@ pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static 
     if schema.name == "vmess" && key.eq_ignore_ascii_case("encrypt-method") {
         return Some(&["aes-128-gcm", "chacha20-ietf-poly1305"]);
     }
-    proxy_parameter_choices(key)
+    let choices = proxy_parameter_choices(key)?;
+    // The shared list ends with VMess's `auto`; it is not an SS cipher.
+    Some(
+        if schema.name == "ss" && key.eq_ignore_ascii_case("encrypt-method") {
+            choices.strip_suffix(&["auto"]).unwrap_or(choices)
+        } else {
+            choices
+        },
+    )
 }
 
 /// Protocol-specific presentation fields based on the documented parameters.
@@ -149,22 +157,22 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let schema = lookup_proxy_type(name)?;
     if !matches!(
         schema.name,
-        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls"
+        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls" | "ss"
     ) {
         return None;
     }
     let mut fields = schema.required_params.to_vec();
-    fields.extend(
-        schema
-            .optional_params
-            .iter()
-            .copied()
-            .filter(|key| !(schema.name == "trojan" && *key == "udp-relay")),
-    );
+    let mut advanced = Vec::new();
+    fields.extend(schema.optional_params.iter().copied().filter(|key| {
+        if schema.name == "ss" && matches!(*key, "plugin" | "plugin-opts") {
+            advanced.push(*key);
+            return false;
+        }
+        !(schema.name == "trojan" && *key == "udp-relay")
+    }));
     if matches!(schema.name, "http" | "https" | "socks5" | "socks5-tls") {
         fields.extend_from_slice(&["username", "password"]);
     }
-    let mut advanced = Vec::new();
     for &key in COMMON_PROXY_PARAMS {
         if key.starts_with("shadow-tls-") {
             advanced.push(key);
@@ -178,7 +186,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "alpn"
                 | "client-cert"
         ) {
-            if !matches!(schema.name, "http" | "socks5")
+            if !matches!(schema.name, "http" | "socks5" | "ss")
                 && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
             {
                 fields.push(key);
@@ -1474,10 +1482,10 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             proxy_editor_parameter_choices("VMESS", "ENCRYPT-METHOD"),
             Some(&["aes-128-gcm", "chacha20-ietf-poly1305"][..])
         );
-        assert_eq!(
-            proxy_editor_parameter_choices("ss", "encrypt-method"),
-            proxy_parameter_choices("encrypt-method")
-        );
+        let choices = proxy_editor_parameter_choices("ss", "encrypt-method").unwrap();
+        assert!(choices.contains(&"none"));
+        assert!(choices.contains(&"2022-blake3-chacha20-poly1305"));
+        assert!(!choices.contains(&"auto"));
         assert_eq!(
             proxy_editor_parameter_choices("vmess", "ws"),
             Some(&["true", "false"][..])
@@ -1488,6 +1496,44 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 .unwrap()
                 .contains(&"auto")
         );
+    }
+
+    #[test]
+    fn editor_fields_scope_shadowsocks_credentials_and_extensions() {
+        let (fields, advanced) = proxy_editor_parameters("ss").unwrap();
+        for key in [
+            "password",
+            "encrypt-method",
+            "udp-relay",
+            "udp-port",
+            "obfs",
+            "obfs-host",
+            "obfs-uri",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "username",
+            "psk",
+            "sni",
+            "client-cert",
+            "skip-cert-verify",
+            "alpn",
+            "plugin",
+            "plugin-opts",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        for key in [
+            "plugin",
+            "plugin-opts",
+            "shadow-tls-password",
+            "shadow-tls-sni",
+            "shadow-tls-version",
+        ] {
+            assert!(advanced.contains(&key));
+        }
+        assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
     }
 
     #[test]

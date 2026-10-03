@@ -4816,9 +4816,16 @@ mod tests {
             json!(["aes-128-gcm", "chacha20-ietf-poly1305"])
         );
         let ss = types.iter().find(|entry| entry["name"] == "ss").unwrap();
-        assert_eq!(
-            ss["parameter_choices"]["encrypt-method"],
+        let ss_choices = ss["parameter_choices"]["encrypt-method"]
+            .as_array()
+            .unwrap();
+        assert!(!ss_choices.contains(&json!("auto")));
+        assert!(ss_choices.contains(&json!("none")));
+        assert!(
             schema["parameter_choices"]["encrypt-method"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("auto"))
         );
         assert!(
             types
