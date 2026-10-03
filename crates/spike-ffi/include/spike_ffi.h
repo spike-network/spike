@@ -273,6 +273,8 @@ char *spike_tun_prepare(const char *config_json);
  * read_rule_resource and plan_rule_resource_edit use the same bound request shape
  * for either DOMAIN-SET or RULE-SET. Documents add resource_type; RULE-SET plans
  * include unchanged snapshots of old and candidate nested local dependencies.
+ * read_rule_resource also returns read-only builtin:SYSTEM / builtin:LAN documents
+ * with RULE-SET members; edit plans reject these built-in resources.
  * ruleset_resource_entries {source} inspects plain RULE-SET text without a section.
  * edit_ruleset_resource_entry {source,mutation} uses the same typed add/update/delete/
  * move mutation as edit_ruleset_entry, with inherited policy and no conditions.

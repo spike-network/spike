@@ -75,7 +75,8 @@ const LAN_RULESET: &[&str] = &[
     "IP-CIDR6,fe80::/10",
 ];
 
-fn builtin_ruleset(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+/// Returns the policy-free members used by runtime expansion, without reading files.
+pub fn builtin_ruleset(name: &str) -> Option<(&'static str, &'static [&'static str])> {
     if name.eq_ignore_ascii_case("SYSTEM") {
         Some(("SYSTEM", SYSTEM_RULESET))
     } else if name.eq_ignore_ascii_case("LAN") {

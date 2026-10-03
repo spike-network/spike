@@ -270,14 +270,55 @@ fn load(
         &Default::default(),
         &Default::default(),
     )?;
+    if let Some((name, members)) = profile::builtin_ruleset(&value) {
+        let content = format!("{}\n", members.join("\n"));
+        let current = profile::profile_section_source_catalog(
+            &request.path,
+            &request.section,
+            request.arg.as_deref(),
+        )
+        .map_err(|error| anyhow!(error))?;
+        ensure!(
+            catalog.documents.len() == current.documents.len()
+                && catalog
+                    .documents
+                    .iter()
+                    .zip(&current.documents)
+                    .all(|(before, after)| before.path == after.path
+                        && before.original == after.original),
+            "profile sources changed; reopen the editor"
+        );
+        let path = PathBuf::from(format!("builtin:{name}"));
+        let mut digest = Sha256::new();
+        for document in catalog.documents.iter().chain(&module_documents) {
+            ensure!(
+                read_text(&document.path)? == document.original,
+                "profile sources changed; reopen the editor"
+            );
+            digest.update(document.path.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(Sha256::digest(document.original.as_bytes()));
+        }
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(Sha256::digest(content.as_bytes()));
+        return Ok((
+            RuleResourceDocument {
+                path,
+                entries: resource_entries(&content, "RULE-SET")?,
+                content,
+                binding: hex::encode(digest.finalize()),
+                read_only: true,
+                resource_type: "RULE-SET",
+            },
+            Vec::new(),
+        ));
+    }
     ensure!(
-        !profile::BUILTIN_RULESETS
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&value))
-            && !expanded.sections_named("Ruleset").any(|section| section
-                .arg
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&value))),
+        !expanded.sections_named("Ruleset").any(|section| section
+            .arg
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&value))),
         "this reference resolves to a named ruleset; use the ruleset editor"
     );
     let mut logical_resources = Vec::new();
@@ -492,6 +533,64 @@ fn plan_resource_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_resources_show_runtime_members_and_cannot_be_saved() {
+        let temp = Fixture::new();
+        let root = temp.path().join("Example.conf");
+        std::fs::write(temp.path().join("lan"), "DOMAIN,file.example.test\n").unwrap();
+        for (section, arg, header, raw) in [
+            ("Rule", None, "[Rule]", "RULE-SET,lan,DIRECT\n"),
+            (
+                "Ruleset",
+                Some("Outer"),
+                "[Ruleset Outer]",
+                "RULE-SET,lan\n",
+            ),
+            ("Host", None, "[Host]", "rule-set:lan = server:system\n"),
+            ("Host", None, "[Host]", "domain-set:lan = server:system\n"),
+        ] {
+            let source = format!("{header}\n{raw}[Ruleset lan]\nDOMAIN,named.example.test\n");
+            std::fs::write(&root, &source).unwrap();
+            let request = RuleResourceReadRequest {
+                path: root.clone(),
+                source_path: root.clone(),
+                section: section.into(),
+                arg: arg.map(str::to_owned),
+                line: 2,
+                expected_raw_line: raw.into(),
+                installed_dir: None,
+            };
+            let document = read_rule_resource(request.clone()).unwrap();
+            let (_, members) = profile::builtin_ruleset("LAN").unwrap();
+            assert_eq!(document.path, PathBuf::from("builtin:LAN"));
+            assert!(document.read_only);
+            assert_eq!(document.resource_type, "RULE-SET");
+            assert_eq!(document.entries.len(), members.len());
+            assert_eq!(document.content, format!("{}\n", members.join("\n")));
+            assert!(document.entries.iter().all(|entry| entry.error.is_none()));
+            assert!(
+                plan_rule_resource_edit(RuleResourceEditRequest {
+                    declaration: request.clone(),
+                    expected_resource_path: document.path,
+                    expected_binding: document.binding.clone(),
+                    content: "DOMAIN,new.example.test\n".into(),
+                })
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+            std::fs::write(&root, format!("{source}# changed\n")).unwrap();
+            assert_ne!(
+                read_rule_resource(request.clone()).unwrap().binding,
+                document.binding
+            );
+            let mut stale = request;
+            stale.expected_raw_line = "RULE-SET,SYSTEM,DIRECT\n".into();
+            assert!(read_rule_resource(stale).is_err());
+        }
+        assert!(profile::builtin_ruleset("SYSTEM").is_some());
+        assert!(profile::builtin_ruleset("unknown").is_none());
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
