@@ -56,7 +56,7 @@ pub async fn dial_trojan(
     .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
+        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
         stream = crate::runtime::outbound::ws::upgrade_websocket(
             stream,
             server_name,
@@ -143,7 +143,7 @@ pub async fn open_udp_tunnel_over(
     .await?;
     if ws {
         let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
+        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
         stream = crate::runtime::outbound::ws::upgrade_websocket(
             stream,
             server_name,

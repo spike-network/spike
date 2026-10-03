@@ -41,6 +41,7 @@ mod tailscale_editor;
 mod testing;
 mod testing_editor;
 mod validate;
+mod websocket_headers;
 mod wireguard_editor;
 
 pub use ast::{
@@ -209,4 +210,5 @@ pub use testing_editor::{
     validate_testing_editor_profile,
 };
 pub use validate::{ValidateOptions, validate};
+pub use websocket_headers::{parse_websocket_headers, serialize_websocket_headers};
 pub use wireguard_editor::{WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec};

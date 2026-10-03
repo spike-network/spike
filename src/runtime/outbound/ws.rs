@@ -6,7 +6,6 @@ use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rand::Rng;
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
@@ -22,18 +21,29 @@ pub async fn upgrade_websocket(
     host: &str,
     port: u16,
     path: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &[[String; 2]],
 ) -> Result<AnyStream> {
     let path = if path.is_empty() { "/" } else { path };
+    if !path.starts_with('/') || path.parse::<http::uri::PathAndQuery>().is_err() {
+        bail!("Invalid WebSocket handshake path");
+    }
+    crate::profile::serialize_websocket_headers(headers).map_err(anyhow::Error::msg)?;
     let mut key = [0u8; 16];
     rand::rng().fill_bytes(&mut key);
     let key_b64 = b64_std(&key);
 
-    let host_hdr = if port == 80 || port == 443 {
+    let default_host = if port == 80 || port == 443 {
         host.to_string()
     } else {
         format!("{host}:{port}")
     };
+    let host_hdr = headers
+        .iter()
+        .rev()
+        .find(|[name, _]| name.eq_ignore_ascii_case("host"))
+        .map(|[_, value]| value.as_str())
+        .unwrap_or(&default_host);
+    http::HeaderValue::from_str(host_hdr).context("Invalid WebSocket Host header")?;
 
     let mut req = format!(
         "GET {path} HTTP/1.1\r\n\
@@ -43,7 +53,10 @@ Connection: Upgrade\r\n\
 Sec-WebSocket-Key: {key_b64}\r\n\
 Sec-WebSocket-Version: 13\r\n"
     );
-    for (k, v) in headers {
+    for [k, v] in headers {
+        if k.eq_ignore_ascii_case("host") {
+            continue;
+        }
         req.push_str(k);
         req.push_str(": ");
         req.push_str(v);
@@ -87,22 +100,9 @@ Sec-WebSocket-Version: 13\r\n"
     }
 }
 
-/// Parse `k1:v1;k2:v2` style Surge `ws-headers`.
-pub fn parse_ws_headers(raw: Option<&str>) -> BTreeMap<String, String> {
-    let mut m = BTreeMap::new();
-    let Some(raw) = raw else {
-        return m;
-    };
-    for part in raw.split(';') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = part.split_once(':') {
-            m.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    m
+/// Parse ordered pipe-separated handshake headers without expanding templates.
+pub fn parse_ws_headers(raw: Option<&str>) -> Result<Vec<[String; 2]>> {
+    crate::profile::parse_websocket_headers(raw.unwrap_or("")).map_err(anyhow::Error::msg)
 }
 
 struct WsStream {
@@ -517,8 +517,93 @@ mod tests {
 
     #[test]
     fn parse_headers() {
-        let h = parse_ws_headers(Some("Host: example.com;User-Agent: surge"));
-        assert_eq!(h.get("Host").map(String::as_str), Some("example.com"));
+        let h = parse_ws_headers(Some("Host: example.test|User-Agent: mock-agent")).unwrap();
+        assert_eq!(h[0], ["Host", "example.test"]);
+        assert_eq!(h[1], ["User-Agent", "mock-agent"]);
+    }
+
+    #[tokio::test]
+    async fn pipe_headers_reach_tcp_handshake_in_order_with_one_overridden_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len() < 4096);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("GET /socket?mock=1 HTTP/1.1\r\n"));
+            assert_eq!(
+                request
+                    .lines()
+                    .filter(|line| line.to_ascii_lowercase().starts_with("host:"))
+                    .count(),
+                1
+            );
+            assert!(request.contains("Host: cover.example.test\r\n"));
+            assert!(!request.contains("old.example.test"));
+            assert!(
+                request
+                    .contains("X-Dup: first\r\nx-dup: second\r\nCookie: a=1;b=2\r\nX-Empty: \r\n")
+            );
+            let key = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let mut digest = Sha1::new();
+            digest.update(key.as_bytes());
+            digest.update(WS_GUID.as_bytes());
+            let accept = b64_std(&digest.finalize());
+            stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let headers = parse_ws_headers(Some("Host:old.example.test|host:cover.example.test|X-Dup:first|x-dup:second|Cookie:a=1;b=2|X-Empty:")).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            upgrade_websocket(
+                AnyStream::new(client),
+                "origin.example.test",
+                address.port(),
+                "/socket?mock=1",
+                &headers,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_handshake_fields_fail_before_network_io() {
+        for (host, path, headers) in [
+            ("example.test", "relative", Vec::new()),
+            ("example.test", "/socket\r\nInjected: bad", Vec::new()),
+            ("example.test\r\nInjected: bad", "/", Vec::new()),
+            (
+                "example.test",
+                "/",
+                vec![["X-Test".into(), "mock-secret\r\nInjected: bad".into()]],
+            ),
+            (
+                "example.test",
+                "/",
+                vec![["Connection".into(), "close".into()]],
+            ),
+        ] {
+            let (client, _server) = tokio::io::duplex(64);
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                upgrade_websocket(AnyStream::new(client), host, 443, path, &headers),
+            )
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+            assert!(!error.to_string().contains("mock-secret"));
+        }
     }
 
     #[test]

@@ -706,6 +706,12 @@ enum Request {
     SerializeProxyHeaders {
         headers: Vec<[String; 2]>,
     },
+    ParseWebsocketHeaders {
+        value: String,
+    },
+    SerializeWebsocketHeaders {
+        headers: Vec<[String; 2]>,
+    },
     ParseProxy {
         body: String,
     },
@@ -2375,6 +2381,16 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .filter_map(|key| proxy_parameter_choices(key).map(|choices| (*key, choices)))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         })),
+        Request::ParseWebsocketHeaders { value } => {
+            let headers =
+                spike_core::profile::parse_websocket_headers(&value).map_err(anyhow::Error::msg)?;
+            Ok(json!({"headers": headers}))
+        }
+        Request::SerializeWebsocketHeaders { headers } => {
+            let value = spike_core::profile::serialize_websocket_headers(&headers)
+                .map_err(anyhow::Error::msg)?;
+            Ok(json!({"value": value}))
+        }
         Request::ParseProxyHeaders { value } => {
             let headers = spike_core::runtime::parse_proxy_headers(&value)?;
             Ok(
@@ -3445,6 +3461,30 @@ mod tests {
         assert!(request_edit(original.replace("Example = direct", "Example = reject")).is_ok());
         assert!(request_edit(original.replace("192.0.2.1", "192.0.2.2")).is_err());
         assert!(request_edit(original.replace("# keep", "# changed")).is_err());
+    }
+
+    #[test]
+    fn websocket_header_requests_preserve_order_and_distinguish_http_grammar() {
+        let rows = json!([
+            ["Host", "cover.example.test"],
+            ["X-Test", "one"],
+            ["X-Test", "two"],
+            ["Cookie", "a=1;b=2"]
+        ]);
+        let encoded =
+            request(&json!({"command":"serialize_websocket_headers", "headers":rows}).to_string())
+                .unwrap();
+        assert_eq!(
+            encoded["value"],
+            "Host: cover.example.test|X-Test: one|X-Test: two|Cookie: a=1;b=2"
+        );
+        let decoded = request(
+            &json!({"command":"parse_websocket_headers", "value":encoded["value"]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(decoded["headers"], rows);
+        assert!(request(&json!({"command":"serialize_websocket_headers", "headers":[["X-Test", "mock|bad"]]}).to_string()).is_err());
+        assert!(request(&json!({"command":"parse_websocket_headers", "value":"X-Test:mock-secret\r\nInjected:bad"}).to_string()).unwrap_err().to_string().contains("Invalid WebSocket"));
     }
 
     #[test]

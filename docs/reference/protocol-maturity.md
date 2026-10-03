@@ -143,7 +143,7 @@ Profile schema 接受的参数多于运行时消费的参数。以下规则适�
 |--------|------|----------|
 | `username`, `password`, `psk`, `uuid`, `token`, `encrypt-method` | 🟡 按协议生效 | 只在对应协议分支消费；缺少必需值会在启动时失败 |
 | `sni`, `server-cert-verify-name`, `skip-cert-verify` 及已实现别名 | 🟡 按协议生效 | 用于支持 TLS/QUIC 的 HTTP、SOCKS5、Trojan、AnyTLS、Hysteria2、TUIC、VMess、h2 系协议；`server-cert-verify-name` 只改证书验证名并保留独立的 SNI，`sni=off` 会关闭 SNI，而不是发送字面量 `off` |
-| `ws`, `ws-path`, `ws-headers` | 🟡 按协议生效 | 仅 Trojan / VMess |
+| `ws`, `ws-path`, `ws-headers` | 🟡 按协议生效 | 仅 Trojan / VMess；path 必须以 `/` 开始。headers 使用竖线分隔、保留普通重复字段及顺序，最后一个 Host 替换默认值；分号保持字面值，旧分号多字段写法需迁移。非法字段与握手控制字段拒绝，不协商扩展或子协议，不展开随机模板 |
 | `obfs`, `obfs-host`, `obfs-uri` | 🟡 按协议生效 | Shadowsocks 支持 HTTP/TLS simple-obfs；Snell v1-v3 只接受 HTTP/TLS、v4/v5 只接受 HTTP，以上组合均有 CI reference，v6 对全部 obfs 参数 fail closed；URI 会作为 HTTP obfs 请求路径并拒绝换行/空白注入 |
 | Shadowsocks `plugin`, `plugin-opts` | 🟢 TCP 生效 | 按 SIP003 启动单一外部可执行文件，传入 `SS_REMOTE_HOST` / `PORT`、`SS_LOCAL_HOST` / `PORT` 与可选 `SS_PLUGIN_OPTIONS`；同 policy 并发连接共享进程，stream underlying 通过有界 loopback bridge 保持链路；不支持 SIP003u UDP |
 | `udp-port` | 🟢 按协议生效 | Shadowsocks 与 Snell 消费，用于替换 UDP 服务端口而不影响 TCP；Snell v1/v2 因协议本身无 UDP relay 而拒绝该用途 |

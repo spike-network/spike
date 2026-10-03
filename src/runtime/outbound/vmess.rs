@@ -177,7 +177,7 @@ async fn wrap_vmess_transport(
     }
     if ws {
         let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers);
+        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
         let (host, _) = crate::runtime::transport::tls::resolve_sni(server, sni);
         stream =
             crate::runtime::outbound::ws::upgrade_websocket(stream, host, port, path, &headers)

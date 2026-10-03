@@ -1008,7 +1008,7 @@ pub async fn dial_with_transport(
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers =
-                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref());
+                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
                     stream = crate::runtime::outbound::ws::upgrade_websocket(
                         stream,
                         server_name,
@@ -1341,7 +1341,7 @@ pub async fn dial_with_transport(
                 if *ws {
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers =
-                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref());
+                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
                     let (websocket_host, _) =
                         crate::runtime::transport::tls::resolve_sni(server, sni.as_deref());
                     t = crate::runtime::outbound::ws::upgrade_websocket(

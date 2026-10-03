@@ -945,6 +945,17 @@ fn validate_one_proxy(
         }
     }
 
+    // Validate handshake fields without exposing their configured values.
+    if matches!(schema.name, "trojan" | "vmess") {
+        for (key, value) in &parsed.params {
+            if key.eq_ignore_ascii_case("ws-headers")
+                && let Err(message) = super::parse_websocket_headers(value)
+            {
+                diags.push(err(format!("proxy `{name}`: {message}")));
+            }
+        }
+    }
+
     // WireGuard section cross-ref
     if schema.name == "wireguard"
         && let Some(sec) = parsed
@@ -1339,6 +1350,30 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         )
         .unwrap();
         assert!(validate_proxies(&profile, true, true).is_empty());
+    }
+
+    #[test]
+    fn websocket_headers_validate_without_exposing_values() {
+        let profile = parse_str(
+            "[Proxy]\nValid = trojan, proxy.example.test, 443, password=mock-pass, ws=true, ws-headers=Host:cover.example.test|Cookie:a=1;b=2\nInvalid = vmess, proxy.example.test, 443, username=00000000-0000-0000-0000-000000000001, ws=true, ws-headers=Sec-WebSocket-Key:mock-secret\n",
+            &ParseOptions::default(),
+        ).unwrap();
+        let diagnostics = validate_proxies(&profile, true, true);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("`Valid`"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("handshake control headers"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("mock-secret"))
+        );
     }
 
     #[test]
