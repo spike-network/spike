@@ -525,7 +525,7 @@ fn expand_one(
             });
             return;
         }
-        for (sub_line, text) in inline {
+        for (sub_line, text, sub_file) in inline {
             if state.budget_exhausted {
                 break;
             }
@@ -543,7 +543,7 @@ fn expand_one(
                 &policy,
                 &rule.flags,
                 sub_line,
-                file,
+                sub_file.as_deref().or(file),
                 true,
                 options,
                 depth,
@@ -881,22 +881,22 @@ pub(super) fn domain_set_line_to_rule(line: &str) -> String {
     }
 }
 
-fn find_inline_ruleset(profile: &Profile, name: &str) -> Option<Vec<(usize, String)>> {
+fn find_inline_ruleset(
+    profile: &Profile,
+    name: &str,
+) -> Option<Vec<(usize, String, Option<PathBuf>)>> {
     for section in profile.sections_named("Ruleset") {
         let arg = section.arg.as_deref().unwrap_or("");
         if arg.eq_ignore_ascii_case(name) {
             let mut lines = Vec::new();
             for entry in &section.entries {
-                match entry {
-                    Entry::List { value, line, .. } => lines.push((*line, value.clone())),
-                    Entry::KeyValue {
-                        key, value, line, ..
-                    } => lines.push((*line, format!("{key} = {value}"))),
-                    Entry::Named {
-                        name, body, line, ..
-                    } => lines.push((*line, format!("{name} = {body}"))),
-                    _ => {}
-                }
+                let body = match entry {
+                    Entry::List { value, .. } => value.clone(),
+                    Entry::KeyValue { key, value, .. } => format!("{key} = {value}"),
+                    Entry::Named { name, body, .. } => format!("{name} = {body}"),
+                    _ => continue,
+                };
+                lines.push((entry.line(), body, entry.file().cloned()));
             }
             return Some(lines);
         }
@@ -1238,6 +1238,47 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn inline_members_keep_their_physical_source_for_local_references() {
+        let dir = tempfile_dir();
+        let child = dir.join("child");
+        fs::create_dir(&child).unwrap();
+        let root = dir.join("Example.conf");
+        fs::write(&root, "[Ruleset Outer]\n#!include child/Inline.conf\n[Rule]\nRULE-SET,Outer,REJECT\nFINAL,DIRECT\n").unwrap();
+        fs::write(
+            child.join("Inline.conf"),
+            "[Ruleset Outer]\nRULE-SET,Rules.list\n",
+        )
+        .unwrap();
+        fs::write(child.join("Rules.list"), "DOMAIN,correct.example.test\n").unwrap();
+        fs::write(dir.join("Rules.list"), "DOMAIN,wrong.example.test\n").unwrap();
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir.clone(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == Severity::Error)
+        );
+        assert!(report.rules.iter().any(|entry| entry.rule.value.as_deref()
+            == Some("correct.example.test")
+            && entry.rule.policy.as_deref() == Some("REJECT")));
+        assert!(
+            !report
+                .rules
+                .iter()
+                .any(|entry| entry.rule.value.as_deref() == Some("wrong.example.test"))
+        );
+        super::super::validate_ruleset_file(&root, "Outer", None).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

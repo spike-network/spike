@@ -351,6 +351,8 @@ Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF`
 
 `read_rule_resource` / `plan_rule_resource_edit` 共用上述来源绑定，并支持本地 RULE-SET；返回 `resource_type` 区分逐行域名与无 section 的规则成员。`ruleset_resource_entries` / `edit_ruleset_resource_entry` 提供后者的类型化增删改及排序，成员继承引用处策略，保留修饰参数、注释、空行、CRLF 与未知旧行，不引入成员级策略、FINAL、pre-matching、条件或 section。新增条目沿用 Core 规则校验。列表及成员同样有 8 MiB / 1,000,000 上限；读取可展示待修复的未知行，保存还需通过完整配置校验，不能据此声称运行时会跳过无效规则。规则展开器可使用只读本地候选内容覆盖，不改写磁盘或下载资源；计划把原列表和候选列表涉及的本地嵌套依赖加入事务，外部变化使旧绑定失效。内置及命名规则集继续优先于同名磁盘文件，远程资源的内容不由此接口验证。
 
+命名 Ruleset 从 include 或本地模块合并成员时，展开保留每个成员的物理来源；其本地资源引用与普通 Rule 一样优先在成员声明文件所在目录解析，再回退到根配置目录。没有物理来源的内存声明沿用引用处路径。配置编辑器、完整配置校验与运行时使用同一个解析路径，不因进入命名规则集而丢失来源。
+
 | 资源 | 状态 | 当前行为与限制 |
 |------|------|----------------|
 | 远程 `RULE-SET` / `DOMAIN-SET` | 🟡 部分生效 | 公网地址要求 HTTPS；localhost/私网可用 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |
