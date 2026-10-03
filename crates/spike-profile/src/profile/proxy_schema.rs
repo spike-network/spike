@@ -116,11 +116,17 @@ const BOOLEAN_PROXY_PARAMS: &[&str] = &[
 /// Preferred editor choices. Existing alternative boolean spellings remain valid.
 pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
     param_enum_values(key).or_else(|| {
-        let interface_flag = matches!(
+        let runtime_flag = matches!(
             key.to_ascii_lowercase().as_str(),
-            "allow-other-interface" | "dns-follow-interface"
+            "allow-other-interface"
+                | "dns-follow-interface"
+                | "tfo"
+                | "tls"
+                | "skip-cert-verify"
+                | "skip-server-cert-verify"
+                | "skip-common-name-verify"
         );
-        (interface_flag
+        (runtime_flag
             || BOOLEAN_PROXY_PARAMS
                 .iter()
                 .any(|candidate| candidate.eq_ignore_ascii_case(key)))
@@ -1106,6 +1112,31 @@ mod tests {
         assert_eq!(parsed.params["allow-other-interface"], "YES");
         assert_eq!(parsed.params["dns-follow-interface"], "on");
         assert_eq!(proxy_parameter_choices("custom"), None);
+    }
+
+    #[test]
+    fn tls_and_tcp_editor_choices_do_not_normalize_existing_declarations() {
+        for key in [
+            "tfo",
+            "tls",
+            "skip-cert-verify",
+            "skip-server-cert-verify",
+            "skip-common-name-verify",
+        ] {
+            assert_eq!(proxy_parameter_choices(key), Some(&["true", "false"][..]));
+            assert_eq!(
+                proxy_parameter_choices(&key.to_ascii_uppercase()),
+                Some(&["true", "false"][..])
+            );
+            for value in ["true", "false", "YES", "no", "on", "off", "1", "0"] {
+                let parsed =
+                    parse_proxy_body(&format!("https, proxy.example.test, 443, {key}={value}"))
+                        .unwrap();
+                assert_eq!(parsed.params[key], value);
+            }
+        }
+        assert_eq!(proxy_parameter_choices("hybrid"), None);
+        assert_eq!(proxy_parameter_choices("no-error-alert"), None);
     }
 
     #[test]
