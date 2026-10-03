@@ -242,6 +242,8 @@ SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行
 
 私有节点 schema 为每种协议提供 `parameter_choices`，VMess 的 `encrypt-method` 候选仅包含 `aes-128-gcm` 和 `chacha20-ietf-poly1305`，Shadowsocks 排除仅供 VMess 使用的 `auto`、保留已有 cipher 及 `none`，其他参数沿用通用候选。Shadowsocks 主字段仅提供密码凭证，不补用户名或普通 TLS 字段；SIP003 插件及 ShadowTLS 在更多设置中编辑。根级通用候选保留，旧客户端可以继续读取；该元数据不改变 parser 或运行时取值，已有其他值应由客户端原样显示和保留。
 
+私有 `proxy_editor_presentation` 接受未完成的节点草稿，只返回字段与选项、不回传凭证或启动运行时。Snell 提供 PSK、1–6 版本选择和 ShadowTLS 高级设置，不补用户名、密码或普通 TLS。版本省略时按 v1 展示，显式非法版本不回退到 v1；同名重复及大小写变体遵循运行时的参数 map 优先级。v1–v3 提供 HTTP / TLS 混淆，v4/v5 只提供 HTTP，v6 不补混淆字段；连接复用在 v4–v6 提供，UDP 端口在 v3–v6 提供，mode / user-key 只在 v6 提供。已有不适用声明仍须由客户端显示和保留；字段变化不自动改写或删除配置，不改变运行时或条件求值。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |

@@ -700,6 +700,9 @@ enum Request {
         definition: GroupDefinition,
     },
     ProxySchema {},
+    ProxyEditorPresentation {
+        definition: ProxyDefinition,
+    },
     ParseProxyHeaders {
         value: String,
     },
@@ -2362,7 +2365,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .map_err(|error| anyhow!(error))?,
         })),
         Request::ProxySchema {} => Ok(json!({
-            "types": PROXY_TYPES.iter().map(|schema| json!({
+            "types": PROXY_TYPES.iter().map(|schema| {
+                let presentation = spike_core::profile::proxy_editor_presentation(&ProxyDefinition {
+                    protocol: schema.name.into(), server: None, port: None,
+                    positional: Vec::new(), parameters: Vec::new(),
+                }).expect("registered proxy protocol");
+                json!({
                 "name": schema.name,
                 "layout": match schema.layout {
                     ProxyLayout::ServerPort => "server_port",
@@ -2372,13 +2380,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "required_parameters": schema.required_params,
                 "optional_parameters": schema.optional_params,
                 "supports_udp_flag": schema.supports_udp_flag,
-                "editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(fields, _)| fields),
-                "advanced_editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(_, fields)| fields),
-                "parameter_choices": schema.required_params.iter().chain(schema.optional_params.iter())
-                    .chain(COMMON_PROXY_PARAMS.iter())
-                    .filter_map(|key| spike_core::profile::proxy_editor_parameter_choices(schema.name, key).map(|choices| (*key, choices)))
-                    .collect::<std::collections::BTreeMap<_, _>>(),
-            })).collect::<Vec<_>>(),
+                "editor_parameters": presentation.editor_parameters,
+                "advanced_editor_parameters": presentation.advanced_editor_parameters,
+                "parameter_choices": presentation.parameter_choices,
+                "refresh_parameters": presentation.refresh_parameters,
+            })}).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
             "credential_parameters": ["username", "password"],
             "parameter_choices": PROXY_TYPES.iter()
@@ -2387,6 +2393,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .filter_map(|key| proxy_parameter_choices(key).map(|choices| (*key, choices)))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         })),
+        Request::ProxyEditorPresentation { definition } => {
+            let presentation = spike_core::profile::proxy_editor_presentation(&definition)
+                .ok_or_else(|| anyhow!("Unknown proxy protocol"))?;
+            Ok(serde_json::to_value(presentation)?)
+        }
         Request::ParseWebsocketHeaders { value } => {
             let headers =
                 spike_core::profile::parse_websocket_headers(&value).map_err(anyhow::Error::msg)?;
@@ -4855,6 +4866,42 @@ mod tests {
         assert!(request(r#"{"command":"proxy_schema","unknown":true}"#).is_err());
         assert!(request(r#"{"command":"run"}"#).is_err());
         assert!(request(&" ".repeat(1024 * 1024 + 1)).is_err());
+    }
+
+    #[test]
+    fn proxy_editor_presentation_accepts_partial_drafts_without_echoing_credentials() {
+        let presentation = request(
+            &json!({"command":"proxy_editor_presentation", "definition":{
+                "protocol":"snell", "server":null, "port":null, "positional":[],
+                "parameters":[["version","6"],["psk","mock-secret"],["obfs","tls"]],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let fields = presentation["editor_parameters"].as_array().unwrap();
+        assert!(fields.contains(&json!("mode")));
+        assert!(!fields.contains(&json!("obfs")));
+        assert_eq!(presentation["parameter_choices"]["obfs"], json!([]));
+        assert_eq!(
+            presentation["parameter_choices"]["mode"],
+            json!(["default", "unshaped", "unsafe-raw"])
+        );
+        assert_eq!(presentation["refresh_parameters"], json!(["version"]));
+        assert!(!presentation.to_string().contains("mock-secret"));
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let snell = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "snell")
+            .unwrap();
+        assert!(
+            !snell["editor_parameters"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("mode"))
+        );
+        assert_eq!(snell["refresh_parameters"], json!(["version"]));
     }
 
     #[test]

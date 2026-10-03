@@ -6,6 +6,7 @@
 //! - https://manual.nssurge.com/policy/ssh.html
 //! - https://manual.nssurge.com/policy/wireguard.html
 
+use crate::profile::ProxyDefinition;
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +141,14 @@ pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static 
     if schema.name == "vmess" && key.eq_ignore_ascii_case("encrypt-method") {
         return Some(&["aes-128-gcm", "chacha20-ietf-poly1305"]);
     }
+    if schema.name == "snell" {
+        if key.eq_ignore_ascii_case("version") {
+            return Some(&["1", "2", "3", "4", "5", "6"]);
+        }
+        if key.eq_ignore_ascii_case("mode") {
+            return Some(&["default", "unshaped", "unsafe-raw"]);
+        }
+    }
     let choices = proxy_parameter_choices(key)?;
     // The shared list ends with VMess's `auto`; it is not an SS cipher.
     Some(
@@ -157,7 +166,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let schema = lookup_proxy_type(name)?;
     if !matches!(
         schema.name,
-        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls" | "ss"
+        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls" | "ss" | "snell"
     ) {
         return None;
     }
@@ -186,7 +195,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "alpn"
                 | "client-cert"
         ) {
-            if !matches!(schema.name, "http" | "socks5" | "ss")
+            if !matches!(schema.name, "http" | "socks5" | "ss" | "snell")
                 && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
             {
                 fields.push(key);
@@ -196,6 +205,80 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         }
     }
     Some((fields, advanced))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ProxyEditorPresentation {
+    pub editor_parameters: Option<Vec<&'static str>>,
+    pub advanced_editor_parameters: Option<Vec<&'static str>>,
+    pub parameter_choices: BTreeMap<&'static str, &'static [&'static str]>,
+    pub default_values: BTreeMap<&'static str, &'static str>,
+    pub refresh_parameters: Vec<&'static str>,
+}
+
+/// Read-only form metadata for partial drafts; no validation or runtime startup.
+pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEditorPresentation> {
+    let schema = lookup_proxy_type(&definition.protocol)?;
+    let fields = proxy_editor_parameters(schema.name);
+    let mut presentation = ProxyEditorPresentation {
+        editor_parameters: fields.as_ref().map(|(fields, _)| fields.clone()),
+        advanced_editor_parameters: fields.map(|(_, fields)| fields),
+        parameter_choices: schema
+            .required_params
+            .iter()
+            .chain(schema.optional_params.iter())
+            .chain(COMMON_PROXY_PARAMS.iter())
+            .filter_map(|key| {
+                proxy_editor_parameter_choices(schema.name, key).map(|choices| (*key, choices))
+            })
+            .collect(),
+        default_values: BTreeMap::new(),
+        refresh_parameters: Vec::new(),
+    };
+    if schema.name != "snell" {
+        return Some(presentation);
+    }
+
+    // Match runtime's map: last exact duplicate wins, then first spelling in
+    // case-sensitive map order wins among case-insensitive matches.
+    let parameters = definition
+        .parameters
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let declared = parameters
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("version"));
+    let version = declared
+        .map_or(Some(1), |(_, value)| value.parse::<u8>().ok())
+        .filter(|version| (1..=6).contains(version));
+    let enabled = |key: &&str| match *key {
+        "obfs" | "obfs-host" | "obfs-uri" => matches!(version, Some(1..=5)),
+        "reuse" => matches!(version, Some(4..=6)),
+        "udp-port" => matches!(version, Some(3..=6)),
+        "mode" | "user-key" => version == Some(6),
+        _ => true,
+    };
+    if let Some(fields) = presentation.editor_parameters.as_mut() {
+        fields.retain(enabled);
+    }
+    presentation.parameter_choices.insert(
+        "obfs",
+        match version {
+            Some(1..=3) => &["http", "tls"],
+            Some(4..=5) => &["http"],
+            _ => &[],
+        },
+    );
+    if !matches!(version, Some(4..=6)) {
+        presentation.parameter_choices.insert("reuse", &[]);
+    }
+    if version != Some(6) {
+        presentation.parameter_choices.insert("mode", &[]);
+    }
+    presentation.default_values.insert("version", "1");
+    presentation.refresh_parameters.push("version");
+    Some(presentation)
 }
 
 /// Known proxy protocol schemas.
@@ -1452,7 +1535,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         let (vmess, _) = proxy_editor_parameters("vmess").unwrap();
         assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
         assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
-        assert!(proxy_editor_parameters("snell").is_none());
+        assert!(proxy_editor_parameters("wireguard").is_none());
     }
 
     #[test]
@@ -1534,6 +1617,91 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert!(advanced.contains(&key));
         }
         assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+    }
+
+    #[test]
+    fn editor_snell_presentation_follows_versions_without_materializing_defaults() {
+        for declared in [
+            None,
+            Some("1"),
+            Some("2"),
+            Some("3"),
+            Some("4"),
+            Some("5"),
+            Some("6"),
+        ] {
+            let definition = ProxyDefinition {
+                protocol: "snell".into(),
+                server: None,
+                port: None,
+                positional: Vec::new(),
+                parameters: declared
+                    .map(|value| vec![("version".into(), value.into())])
+                    .unwrap_or_default(),
+            };
+            let version = declared.unwrap_or("1").parse::<u8>().unwrap();
+            let before = definition.clone();
+            let presentation = proxy_editor_presentation(&definition).unwrap();
+            let fields = presentation.editor_parameters.unwrap();
+            assert!(fields.contains(&"psk"));
+            for key in [
+                "username",
+                "password",
+                "sni",
+                "client-cert",
+                "skip-cert-verify",
+            ] {
+                assert!(!fields.contains(&key));
+            }
+            assert_eq!(fields.contains(&"obfs"), version < 6);
+            assert_eq!(fields.contains(&"reuse"), version >= 4);
+            assert_eq!(fields.contains(&"udp-port"), version >= 3);
+            assert_eq!(fields.contains(&"mode"), version == 6);
+            assert_eq!(fields.contains(&"user-key"), version == 6);
+            let obfs: &[&str] = match version {
+                1..=3 => &["http", "tls"],
+                4..=5 => &["http"],
+                _ => &[],
+            };
+            assert_eq!(presentation.parameter_choices["obfs"], obfs);
+            assert_eq!(presentation.default_values["version"], "1");
+            assert_eq!(presentation.refresh_parameters, ["version"]);
+            assert_eq!(definition, before);
+        }
+    }
+
+    #[test]
+    fn editor_snell_presentation_matches_runtime_parameter_precedence() {
+        for (parameters, mode, obfs) in [
+            (vec![("version", "4"), ("version", "6")], true, false),
+            (vec![("version", "6"), ("VERSION", "4")], false, true),
+            (
+                vec![("version", "4"), ("VERSION", "6"), ("version", "2")],
+                true,
+                false,
+            ),
+            (vec![("version", "01")], false, true),
+            (vec![("version", "")], false, false),
+            (vec![("version", "invalid")], false, false),
+            (vec![("version", "7")], false, false),
+        ] {
+            let definition = ProxyDefinition {
+                protocol: "snell".into(),
+                server: None,
+                port: None,
+                positional: Vec::new(),
+                parameters: parameters
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect(),
+            };
+            let fields = proxy_editor_presentation(&definition)
+                .unwrap()
+                .editor_parameters
+                .unwrap();
+            assert_eq!(fields.contains(&"mode"), mode);
+            assert_eq!(fields.contains(&"obfs"), obfs);
+        }
     }
 
     #[test]
