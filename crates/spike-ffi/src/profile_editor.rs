@@ -1455,6 +1455,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "Testing"
                         | "DHCP"
                         | "Snell Server"
+                        | "Ponte"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -2315,6 +2316,20 @@ mod tests {
         let updated = request(&json!({"command":"update_ponte_source", "source":source,
             "changes":[{"key":"client-proxy-name","expected_value":"Old","value":"New"}], "declarations":[]}).to_string()).unwrap();
         assert_eq!(updated["source"], source.replace("= Old", "= New"));
+        request(
+            &json!({"command":"validate_section_edit", "section":"Ponte", "original":source,
+            "source":updated["source"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            request(
+                &json!({"command":"validate_section_edit", "section":"Ponte", "original":source,
+            "source":format!("{}[Rule]\nFINAL,REJECT\n", updated["source"].as_str().unwrap())})
+                .to_string()
+            )
+            .is_err()
+        );
         let entries =
             request(&json!({"command":"ponte_entries","source":source}).to_string()).unwrap();
         assert_eq!(entries["entries"].as_array().unwrap().len(), 2);
