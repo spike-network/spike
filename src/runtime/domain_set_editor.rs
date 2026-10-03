@@ -59,8 +59,8 @@ fn read_text(path: &std::path::Path) -> Result<String> {
 
 fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<PolicyFileEdit>)> {
     ensure!(
-        matches!(request.section.as_str(), "Rule" | "Ruleset"),
-        "domain set declaration must be a rule"
+        matches!(request.section.as_str(), "Rule" | "Ruleset" | "Host"),
+        "domain set declaration must be in Rule, Ruleset, or Host"
     );
     ensure!(
         request.line > 0,
@@ -102,6 +102,19 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             .definition
             .ok_or_else(|| anyhow!("invalid domain set declaration"))?;
         (entry.raw_line, definition.rule_type, definition.value)
+    } else if request.section == "Host" {
+        let entry = profile::host_profile_entries(source)
+            .map_err(|error| anyhow!(error))?
+            .into_iter()
+            .find(|entry| entry.line == request.line)
+            .ok_or_else(|| anyhow!("domain set declaration moved or was removed"))?;
+        let (set_type, reference) = profile::host_set_reference(&entry.definition.name)
+            .ok_or_else(|| anyhow!("selected declaration does not reference a domain set"))?;
+        (
+            entry.raw_line,
+            set_type.to_owned(),
+            Some(reference.to_owned()),
+        )
     } else {
         let entry = profile::rule_profile_entries(source)
             .map_err(|error| anyhow!(error))?
@@ -119,7 +132,7 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
     );
     ensure!(
         rule_type.eq_ignore_ascii_case("DOMAIN-SET"),
-        "selected rule does not reference a domain set"
+        "selected declaration does not reference a domain set"
     );
     let value = value.ok_or_else(|| anyhow!("domain set resource path is missing"))?;
     ensure!(
@@ -344,6 +357,122 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn host_resources_bind_mapping_actions_and_include_relative_paths() {
+        let temp = Fixture::new();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let path = temp.path().join("Example.conf");
+        let selected = child.join("Hosts.conf");
+        let resource = child.join("Domains.list");
+        std::fs::write(
+            &path,
+            "[Host]\n#!include child/Hosts.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(&resource, "# retained\r\n.example.test\r\n").unwrap();
+        for action in [
+            "192.0.2.1, 2001:db8::1",
+            "server:system",
+            "script:MockResolver",
+            "alias.example.test",
+        ] {
+            let raw = format!("  domain-set:Domains.list = {action} #!MACOS-ONLY\r\n");
+            let original = format!("[Host]\r\n{raw}");
+            std::fs::write(&selected, &original).unwrap();
+            let request = DomainSetReadRequest {
+                path: path.clone(),
+                source_path: selected.clone(),
+                section: "Host".into(),
+                arg: None,
+                line: 2,
+                expected_raw_line: raw,
+                installed_dir: None,
+            };
+            let document = read_domain_set_resource(request.clone()).unwrap();
+            assert_eq!(document.path, resource.canonicalize().unwrap());
+            let edit = || DomainSetEditRequest {
+                declaration: request.clone(),
+                expected_resource_path: document.path.clone(),
+                expected_binding: document.binding.clone(),
+                content: "# retained\r\n.new.example.test\r\n".into(),
+            };
+            let plan = plan_domain_set_resource_edit(edit()).unwrap();
+            assert_eq!(plan.documents.len(), 3);
+            assert!(plan.documents.iter().any(|file| {
+                file.path == selected.canonicalize().unwrap()
+                    && file.original == original
+                    && file.source == original
+            }));
+            assert_eq!(
+                std::fs::read_to_string(&resource).unwrap(),
+                document.content
+            );
+            std::fs::write(
+                &selected,
+                "[Host]\r\n  domain-set:Domains.list = server:force-syslib #!MACOS-ONLY\r\n",
+            )
+            .unwrap();
+            assert!(plan_domain_set_resource_edit(edit()).is_err());
+        }
+    }
+
+    #[test]
+    fn host_declarations_keep_named_remote_and_managed_boundaries() {
+        let temp = Fixture::new();
+        let path = temp.path().join("Example.conf");
+        let resource = temp.path().join("Domains.list");
+        std::fs::write(&resource, "example.test\n").unwrap();
+        let request = |raw: &str, line| DomainSetReadRequest {
+            path: path.clone(),
+            source_path: path.clone(),
+            section: "Host".into(),
+            arg: None,
+            line,
+            expected_raw_line: raw.into(),
+            installed_dir: None,
+        };
+        let raw = "DOMAIN-SET:Domains.list = server:system\n";
+        std::fs::write(
+            &path,
+            format!("[Host]\n{raw}[Ruleset Domains.list]\nDOMAIN,shadow.example.test\n"),
+        )
+        .unwrap();
+        assert!(read_domain_set_resource(request(raw, 2)).is_err());
+        for raw in [
+            "RULE-SET:Domains.list = 192.0.2.1\n",
+            "example.test = 192.0.2.1\n",
+            "DOMAIN-SET:https://sets.example.test/domains.list = script:MockResolver\n",
+        ] {
+            std::fs::write(&path, format!("[Host]\n{raw}")).unwrap();
+            assert!(read_domain_set_resource(request(raw, 2)).is_err());
+        }
+        std::fs::write(
+            &path,
+            format!("#!MANAGED-CONFIG https://config.example.test/a.conf\n[Host]\n{raw}"),
+        )
+        .unwrap();
+        let managed = request(raw, 3);
+        let document = read_domain_set_resource(managed.clone()).unwrap();
+        assert!(document.read_only);
+        assert!(
+            plan_domain_set_resource_edit(DomainSetEditRequest {
+                declaration: managed,
+                expected_resource_path: document.path,
+                expected_binding: document.binding,
+                content: "new.example.test\n".into(),
+            })
+            .is_err()
+        );
+        std::fs::write(&path, format!("[Host]\n{raw}")).unwrap();
+        std::fs::write(
+            &resource,
+            "#!MANAGED-CONFIG https://sets.example.test/domains.list\nexample.test\n",
+        )
+        .unwrap();
+        assert!(read_domain_set_resource(request(raw, 2)).unwrap().read_only);
     }
 
     #[test]

@@ -263,12 +263,13 @@ char *spike_tun_prepare(const char *config_json);
  * DOMAIN-SET editor commands: domain_set_entries {source}, edit_domain_set_entry
  * {source,mutation:{operation:add|update|delete|move,value?,line?,expected_raw_line?,
  * before_line?,direction?}}. Preserves physical comments and line endings.
- * read_domain_set_resource {path,source_path,section:Rule|Ruleset,arg?,line,
+ * read_domain_set_resource {path,source_path,section:Rule|Ruleset|Host,arg?,line,
  * expected_raw_line} returns {path,content,binding,read_only,entries} for a local
  * declared resource. plan_domain_set_resource_edit adds
  * {declaration:{path,source_path,section,arg?,line,expected_raw_line},
  * expected_resource_path,expected_binding,content}; returns guarded documents.
  * Neither command writes or downloads; remote resources cannot be edited locally.
+ * host_entries includes resource_type:DOMAIN-SET|RULE-SET|null from the core parser.
  * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
  * returns {path,content,sha256,read_only,kind:local|inline}. For inline code, path is
  * the declaration's source document and the edit preserves its name/annotations.

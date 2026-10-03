@@ -1046,7 +1046,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &entry.definition.name,
                     &entry.definition.value,
                 );
+                let resource_type = spike_core::profile::host_set_reference(&entry.definition.name)
+                    .map(|(set_type, _)| set_type);
+                let resource_type = resource_type.map_or(Value::Null, |set_type| json!(set_type));
                 let mut value = serde_json::to_value(entry)?;
+                value["resource_type"] = resource_type;
                 value["kind"] = kind.as_ref().map_or(Value::Null, |kind| json!(kind));
                 value["error"] = kind
                     .err()
@@ -2207,19 +2211,23 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("Example.conf");
         let resource = directory.join("Domains.list");
-        let raw = "DOMAIN-SET,Domains.list,DIRECT\n";
-        std::fs::write(&path, format!("[Rule]\n{raw}FINAL,DIRECT\n")).unwrap();
-        std::fs::write(&resource, "# comment\n.example.test\n").unwrap();
-        let document = request(&json!({"command":"read_domain_set_resource","path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw}).to_string()).unwrap();
-        assert_eq!(document["entries"][0]["rule_type"], "DOMAIN-SUFFIX");
-        let candidate = request(&json!({"command":"edit_domain_set_entry","source":document["content"],"mutation":{"operation":"update","line":2,"expected_raw_line":".example.test\n","value":".new.example.test"}}).to_string()).unwrap();
-        let plan = request(&json!({"command":"plan_domain_set_resource_edit","declaration":{"path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw},"expected_resource_path":document["path"],"expected_binding":document["binding"],"content":candidate["source"]}).to_string()).unwrap();
-        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            std::fs::read_to_string(&resource).unwrap(),
-            "# comment\n.example.test\n"
-        );
-        assert!(request(&json!({"command":"edit_domain_set_entry","source":"example.test\n","mutation":{"operation":"add","value":"other.example.test","policy":"DIRECT"}}).to_string()).is_err());
+        for (section, raw) in [
+            ("Rule", "DOMAIN-SET,Domains.list,DIRECT\n"),
+            ("Host", "domain-set:Domains.list = server:system\n"),
+        ] {
+            std::fs::write(&path, format!("[{section}]\n{raw}[Rule]\nFINAL,DIRECT\n")).unwrap();
+            std::fs::write(&resource, "# comment\n.example.test\n").unwrap();
+            let document = request(&json!({"command":"read_domain_set_resource","path":path,"source_path":path,"section":section,"line":2,"expected_raw_line":raw}).to_string()).unwrap();
+            assert_eq!(document["entries"][0]["rule_type"], "DOMAIN-SUFFIX");
+            let candidate = request(&json!({"command":"edit_domain_set_entry","source":document["content"],"mutation":{"operation":"update","line":2,"expected_raw_line":".example.test\n","value":".new.example.test"}}).to_string()).unwrap();
+            let plan = request(&json!({"command":"plan_domain_set_resource_edit","declaration":{"path":path,"source_path":path,"section":section,"line":2,"expected_raw_line":raw},"expected_resource_path":document["path"],"expected_binding":document["binding"],"content":candidate["source"]}).to_string()).unwrap();
+            assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                std::fs::read_to_string(&resource).unwrap(),
+                "# comment\n.example.test\n"
+            );
+            assert!(request(&json!({"command":"edit_domain_set_entry","source":"example.test\n","mutation":{"operation":"add","value":"other.example.test","policy":"DIRECT"}}).to_string()).is_err());
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -2352,6 +2360,8 @@ mod tests {
             ),
             ("example.test", "script:Resolver", "script"),
             ("DOMAIN-SET:domains.list", "server:syslib", "resolvers"),
+            ("domain-set:domains.list", "script:MockResolver", "script"),
+            ("RULE-SET:rules.list", "192.0.2.1", "addresses"),
         ] {
             let definition = json!({"name": name, "value": value});
             let encoded =
@@ -2362,6 +2372,11 @@ mod tests {
                 request(&json!({"command":"host_entries", "source":source}).to_string()).unwrap();
             assert_eq!(entries["entries"][0]["kind"], kind);
             assert_eq!(entries["entries"][0]["definition"], definition);
+            assert_eq!(
+                entries["entries"][0]["resource_type"],
+                spike_core::profile::host_set_reference(name)
+                    .map_or(Value::Null, |(kind, _)| json!(kind))
+            );
         }
         for value in [
             "server:",
