@@ -6,7 +6,7 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
 
 #[derive(Debug, Serialize)]
-pub struct DomainSetEntry {
+pub struct RuleResourceEntry {
     pub line: usize,
     pub raw_line: String,
     pub value: String,
@@ -14,6 +14,8 @@ pub struct DomainSetEntry {
     pub error: Option<String>,
     pub definition: Option<super::RulesetDefinition>,
 }
+
+pub type DomainSetEntry = RuleResourceEntry;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]

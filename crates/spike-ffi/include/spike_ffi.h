@@ -270,6 +270,12 @@ char *spike_tun_prepare(const char *config_json);
  * expected_resource_path,expected_binding,content}; returns guarded documents.
  * Neither command writes or downloads; remote resources cannot be edited locally.
  * host_entries includes resource_type:DOMAIN-SET|RULE-SET|null from the core parser.
+ * read_rule_resource and plan_rule_resource_edit use the same bound request shape
+ * for either DOMAIN-SET or RULE-SET. Documents add resource_type; RULE-SET plans
+ * include unchanged snapshots of old and candidate nested local dependencies.
+ * ruleset_resource_entries {source} inspects plain RULE-SET text without a section.
+ * edit_ruleset_resource_entry {source,mutation} uses the same typed add/update/delete/
+ * move mutation as edit_ruleset_entry, with inherited policy and no conditions.
  * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
  * returns {path,content,sha256,read_only,kind:local|inline}. For inline code, path is
  * the declaration's source document and the edit preserves its name/annotations.

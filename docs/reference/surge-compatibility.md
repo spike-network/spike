@@ -349,6 +349,8 @@ Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF`
 
 私有 FFI 的 `read_domain_set_resource` 绑定 `[Rule]`、命名 `[Ruleset]` 或 `[Host]` 中的物理 DOMAIN-SET 声明，沿用引擎相对路径解析；返回原文、逐条模型、只读状态及包含本地配置来源的指纹。Host 引用类型由 Core 解析并通过 `host_entries.resource_type` 返回，读取和修改列表不会改写 DNS 映射值或求值条件。`plan_domain_set_resource_edit` 验证原声明、资源路径与指纹，返回全来源快照和资源修改计划，不写文件、不联网。托管声明或资源只读，远程资源不能冒充本地文件，配置文档不能作为域名集改写。调用方负责完整展开校验、事务发布及失败回滚；该接口不增加数据面兼容能力，也不公开资源原文到 Control API 或日志。
 
+`read_rule_resource` / `plan_rule_resource_edit` 共用上述来源绑定，并支持本地 RULE-SET；返回 `resource_type` 区分逐行域名与无 section 的规则成员。`ruleset_resource_entries` / `edit_ruleset_resource_entry` 提供后者的类型化增删改及排序，成员继承引用处策略，保留修饰参数、注释、空行、CRLF 与未知旧行，不引入成员级策略、FINAL、pre-matching、条件或 section。新增条目沿用 Core 规则校验。列表及成员同样有 8 MiB / 1,000,000 上限；读取可展示待修复的未知行，保存还需通过完整配置校验，不能据此声称运行时会跳过无效规则。规则展开器可使用只读本地候选内容覆盖，不改写磁盘或下载资源；计划把原列表和候选列表涉及的本地嵌套依赖加入事务，外部变化使旧绑定失效。内置及命名规则集继续优先于同名磁盘文件，远程资源的内容不由此接口验证。
+
 | 资源 | 状态 | 当前行为与限制 |
 |------|------|----------------|
 | 远程 `RULE-SET` / `DOMAIN-SET` | 🟡 部分生效 | 公网地址要求 HTTPS；localhost/私网可用 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |

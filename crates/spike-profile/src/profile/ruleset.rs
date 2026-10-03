@@ -95,6 +95,8 @@ pub struct ExpandOptions {
     pub max_depth: usize,
     /// Pre-fetched remote URL → body text (from runtime remote_cache).
     pub remote_texts: HashMap<String, String>,
+    /// Read-only candidate contents keyed by canonical local file path.
+    pub local_texts: HashMap<PathBuf, String>,
     /// Maximum bytes accepted from one local or pre-fetched remote set.
     pub max_source_bytes: usize,
     /// Maximum aggregate bytes accepted from unique set sources.
@@ -112,6 +114,7 @@ impl Default for ExpandOptions {
             expand_local: true,
             max_depth: 16,
             remote_texts: HashMap::new(),
+            local_texts: HashMap::new(),
             max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
             max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
@@ -589,7 +592,14 @@ fn expand_one(
     let text = if let Some(text) = state.local_sources.get(&canonical_path) {
         Arc::clone(text)
     } else {
-        let loaded = match read_bounded_text(&path, options.max_source_bytes) {
+        let loaded = match options.local_texts.get(&canonical_path) {
+            Some(text) if text.len() <= options.max_source_bytes => Ok(text.clone()),
+            Some(_) => Err(std::io::Error::other(
+                "local candidate exceeds source size limit",
+            )),
+            None => read_bounded_text(&path, options.max_source_bytes),
+        };
+        let loaded = match loaded {
             Ok(text) => text,
             Err(e) => {
                 report.diagnostics.push(Diagnostic {

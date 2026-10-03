@@ -176,6 +176,21 @@ enum Request {
         #[serde(flatten)]
         request: spike_core::runtime::DomainSetEditRequest,
     },
+    RulesetResourceEntries {
+        source: String,
+    },
+    EditRulesetResourceEntry {
+        source: String,
+        mutation: spike_core::profile::RulesetProfileMutation,
+    },
+    ReadRuleResource {
+        #[serde(flatten)]
+        request: spike_core::runtime::RuleResourceReadRequest,
+    },
+    PlanRuleResourceEdit {
+        #[serde(flatten)]
+        request: spike_core::runtime::RuleResourceEditRequest,
+    },
     PlanScriptSourceEdit {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -544,6 +559,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::DomainSetEntries { .. }
         | Request::EditDomainSetEntry { .. }
         | Request::PlanDomainSetResourceEdit { .. }
+        | Request::RulesetResourceEntries { .. }
+        | Request::EditRulesetResourceEntry { .. }
+        | Request::PlanRuleResourceEdit { .. }
         | Request::PlanScriptSourceEdit { .. }
         | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
@@ -627,6 +645,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
         )?),
         Request::PlanDomainSetResourceEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::plan_domain_set_resource_edit(request)?,
+        )?),
+        Request::RulesetResourceEntries { source } => Ok(
+            json!({"entries": spike_core::profile::ruleset_resource_entries(&source).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::EditRulesetResourceEntry { source, mutation } => Ok(
+            json!({"source": spike_core::profile::edit_ruleset_resource_entry(&source, mutation).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::ReadRuleResource { request } => Ok(serde_json::to_value(
+            spike_core::runtime::read_rule_resource(request)?,
+        )?),
+        Request::PlanRuleResourceEdit { request } => Ok(serde_json::to_value(
+            spike_core::runtime::plan_rule_resource_edit(request)?,
         )?),
         Request::ImportKeystoreFile {
             path,
@@ -2195,6 +2225,43 @@ mod tests {
         assert_eq!(result["sources"][1]["local_declarations"], 1);
         assert_eq!(result["has_remote_sources"], false);
         assert_eq!(result["documents"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn external_ruleset_requests_use_plain_members_and_guard_bound_plans() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ruleset-resource-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("Example.conf");
+        let resource = directory.join("Rules.list");
+        let raw = "RULE-SET:Rules.list = server:system\n";
+        std::fs::write(&path, format!("[Host]\n{raw}[Rule]\nFINAL,DIRECT\n")).unwrap();
+        let original = "# retained\r\nDOMAIN,example.test,extended-matching\r\n";
+        std::fs::write(&resource, original).unwrap();
+        let declaration = json!({"path":path,"source_path":path,"section":"Host","line":2,"expected_raw_line":raw});
+        let mut read = declaration.clone();
+        read["command"] = json!("read_rule_resource");
+        let document = request(&read.to_string()).unwrap();
+        assert_eq!(document["resource_type"], "RULE-SET");
+        let entries =
+            request(&json!({"command":"ruleset_resource_entries","source":original}).to_string())
+                .unwrap();
+        assert_eq!(
+            entries["entries"][0]["definition"]["modifiers"],
+            json!(["extended-matching"])
+        );
+        let candidate = request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"update","line":2,"expected_raw_line":document["entries"][0]["raw_line"],"definition":{"rule_type":"DOMAIN","value":"new.example.test","modifiers":["extended-matching"]}}}).to_string()).unwrap();
+        let plan = request(&json!({"command":"plan_rule_resource_edit","declaration":declaration,"expected_resource_path":document["path"],"expected_binding":document["binding"],"content":candidate["source"]}).to_string()).unwrap();
+        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&resource).unwrap(), original);
+        assert!(request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"add","definition":{"rule_type":"DOMAIN","value":"example.test","modifiers":[],"policy":"DIRECT"}}}).to_string()).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

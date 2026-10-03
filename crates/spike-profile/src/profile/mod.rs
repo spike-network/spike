@@ -29,6 +29,7 @@ mod rule_editor;
 mod rule_schema;
 mod ruleset;
 mod ruleset_editor;
+mod ruleset_resource_editor;
 mod script_editor;
 mod source_catalog;
 mod tailscale_editor;
@@ -48,8 +49,8 @@ pub use device::{
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
 pub use domain_set_editor::{
-    DomainSetEntry, DomainSetMutation, domain_set_entries, edit_domain_set_entry,
-    serialize_domain_set_definition,
+    DomainSetEntry, DomainSetMutation, RuleResourceEntry, domain_set_entries,
+    edit_domain_set_entry, serialize_domain_set_definition,
 };
 pub use editor::encode_token as encode_profile_csv_token;
 pub use editor::{
@@ -151,6 +152,7 @@ pub use ruleset_editor::{
     parse_ruleset_definition, ruleset_profile_entries, serialize_ruleset_definition,
     validate_ruleset_file,
 };
+pub use ruleset_resource_editor::{edit_ruleset_resource_entry, ruleset_resource_entries};
 pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,

@@ -29,13 +29,18 @@ pub struct DomainSetEditRequest {
 }
 
 #[derive(Serialize)]
-pub struct DomainSetDocument {
+pub struct RuleResourceDocument {
     pub path: PathBuf,
     pub content: String,
     pub binding: String,
     pub read_only: bool,
     pub entries: Vec<profile::DomainSetEntry>,
+    pub resource_type: &'static str,
 }
+
+pub type DomainSetDocument = RuleResourceDocument;
+pub type RuleResourceReadRequest = DomainSetReadRequest;
+pub type RuleResourceEditRequest = DomainSetEditRequest;
 
 #[derive(Serialize)]
 pub struct DomainSetEditPlan {
@@ -46,25 +51,107 @@ fn read_text(path: &std::path::Path) -> Result<String> {
     let file = std::fs::File::open(path)?;
     ensure!(
         file.metadata()?.is_file(),
-        "domain set resource must be a regular file"
+        "rule resource must be a regular file"
     );
     let mut bytes = Vec::new();
     file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= 8 * 1024 * 1024,
-        "domain set resource exceeds the size limit"
+        "rule resource exceeds the size limit"
     );
-    String::from_utf8(bytes).map_err(|_| anyhow!("domain set resource must be UTF-8 text"))
+    String::from_utf8(bytes).map_err(|_| anyhow!("rule resource must be UTF-8 text"))
 }
 
-fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<PolicyFileEdit>)> {
+#[allow(clippy::too_many_arguments)]
+fn snapshot_dependencies(
+    profile: &profile::Profile,
+    request: &DomainSetReadRequest,
+    declarations: &[PathBuf],
+    value: &str,
+    resource: &std::path::Path,
+    content: &str,
+    validate: bool,
+) -> Result<Vec<PolicyFileEdit>> {
+    let mut options = profile::ExpandOptions {
+        base_dir: request
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf(),
+        ..Default::default()
+    };
+    options
+        .local_texts
+        .insert(resource.to_path_buf(), content.to_owned());
+    let expand = |options: &profile::ExpandOptions, file: &std::path::Path| {
+        profile::expand_set_reference(
+            profile,
+            "RULE-SET",
+            value,
+            request.line,
+            Some(file),
+            options,
+        )
+    };
+    let paths = |report: &profile::ExpandReport| -> Result<std::collections::BTreeSet<PathBuf>> {
+        report
+            .loaded_files
+            .iter()
+            .map(|path| path.canonicalize().map_err(Into::into))
+            .collect()
+    };
+    let expected = paths(&expand(&options, &declarations[0]))?;
+    let mut documents = Vec::new();
+    for path in &expected {
+        if path == resource {
+            continue;
+        }
+        let original = read_text(path)?;
+        options.local_texts.insert(path.clone(), original.clone());
+        documents.push(PolicyFileEdit {
+            path: path.clone(),
+            source: original.clone(),
+            original,
+        });
+    }
+    // A second expansion uses the exact snapshots that will enter the transaction.
+    for file in declarations {
+        let report = expand(&options, file);
+        ensure!(
+            paths(&report)? == expected,
+            "rule resource has ambiguous or changed dependency paths"
+        );
+        if validate {
+            ensure!(
+                !report
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.severity == profile::Severity::Error),
+                "ruleset expansion failed; check references, cycles, and source limits"
+            );
+        }
+    }
+    for document in &documents {
+        ensure!(
+            read_text(&document.path)? == document.original,
+            "rule resource dependencies changed; reopen the editor"
+        );
+    }
+    Ok(documents)
+}
+
+fn load(
+    request: &DomainSetReadRequest,
+    expected_type: Option<&str>,
+    candidate: Option<&str>,
+) -> Result<(RuleResourceDocument, Vec<PolicyFileEdit>)> {
     ensure!(
         matches!(request.section.as_str(), "Rule" | "Ruleset" | "Host"),
-        "domain set declaration must be in Rule, Ruleset, or Host"
+        "rule resource declaration must be in Rule, Ruleset, or Host"
     );
     ensure!(
         request.line > 0,
-        "domain set declaration line must be positive"
+        "rule resource declaration line must be positive"
     );
     let catalog = profile::profile_section_source_catalog(
         &request.path,
@@ -74,19 +161,19 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
     .map_err(|error| anyhow!(error))?;
     ensure!(
         !catalog.has_remote_sources,
-        "domain set editing requires a resolved local configuration namespace"
+        "rule resource editing requires a resolved local configuration namespace"
     );
     let selected = request.source_path.canonicalize()?;
     let physical = catalog
         .sources
         .iter()
         .find(|source| source.path == selected)
-        .ok_or_else(|| anyhow!("domain set declaration is not part of this profile"))?;
+        .ok_or_else(|| anyhow!("rule resource declaration is not part of this profile"))?;
     let source = &catalog
         .documents
         .iter()
         .find(|document| document.path == selected)
-        .ok_or_else(|| anyhow!("domain set declaration source is missing"))?
+        .ok_or_else(|| anyhow!("rule resource declaration source is missing"))?
         .original;
     let (raw_line, rule_type, value) = if request.section == "Ruleset" {
         let name = request
@@ -97,19 +184,19 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             .map_err(|error| anyhow!(error))?
             .into_iter()
             .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("domain set declaration moved or was removed"))?;
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
         let definition = entry
             .definition
-            .ok_or_else(|| anyhow!("invalid domain set declaration"))?;
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
         (entry.raw_line, definition.rule_type, definition.value)
     } else if request.section == "Host" {
         let entry = profile::host_profile_entries(source)
             .map_err(|error| anyhow!(error))?
             .into_iter()
             .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("domain set declaration moved or was removed"))?;
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
         let (set_type, reference) = profile::host_set_reference(&entry.definition.name)
-            .ok_or_else(|| anyhow!("selected declaration does not reference a domain set"))?;
+            .ok_or_else(|| anyhow!("selected declaration does not reference a rule resource"))?;
         (
             entry.raw_line,
             set_type.to_owned(),
@@ -120,24 +207,32 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             .map_err(|error| anyhow!(error))?
             .into_iter()
             .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("domain set declaration moved or was removed"))?;
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
         let definition = entry
             .definition
-            .ok_or_else(|| anyhow!("invalid domain set declaration"))?;
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
         (entry.raw_line, definition.rule_type, definition.value)
     };
     ensure!(
         raw_line == request.expected_raw_line,
-        "domain set declaration changed; reopen the editor"
+        "rule resource declaration changed; reopen the editor"
     );
     ensure!(
-        rule_type.eq_ignore_ascii_case("DOMAIN-SET"),
-        "selected declaration does not reference a domain set"
+        matches!(
+            rule_type.to_ascii_uppercase().as_str(),
+            "DOMAIN-SET" | "RULE-SET"
+        ) && expected_type.is_none_or(|expected| rule_type.eq_ignore_ascii_case(expected)),
+        "selected declaration does not reference the requested rule resource type"
     );
-    let value = value.ok_or_else(|| anyhow!("domain set resource path is missing"))?;
+    let resource_type = if rule_type.eq_ignore_ascii_case("DOMAIN-SET") {
+        "DOMAIN-SET"
+    } else {
+        "RULE-SET"
+    };
+    let value = value.ok_or_else(|| anyhow!("rule resource path is missing"))?;
     ensure!(
         !super::provider::remote_cache::looks_like_url(&value),
-        "remote domain sets cannot be edited as local files"
+        "remote rule resources cannot be edited as local files"
     );
     let base = request
         .path
@@ -158,7 +253,7 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
         module_bytes = module_bytes.saturating_add(original.len());
         ensure!(
             original.len() <= 1024 * 1024 && module_bytes <= 8 * 1024 * 1024,
-            "domain set module sources exceed the size limit"
+            "rule resource module sources exceed the size limit"
         );
         module_documents.push(PolicyFileEdit {
             path,
@@ -183,9 +278,10 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
                 .arg
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(&value))),
-        "this domain set reference resolves to a named ruleset; use the ruleset editor"
+        "this reference resolves to a named ruleset; use the ruleset editor"
     );
     let mut logical_resources = Vec::new();
+    let mut declarations = Vec::new();
     for section in expanded
         .sections
         .iter()
@@ -201,24 +297,25 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
                     Some(file),
                     &value,
                 ));
+                declarations.push(file.to_path_buf());
             }
         }
     }
     ensure!(
         !logical_resources.is_empty(),
-        "domain set declaration moved or was removed"
+        "rule resource declaration moved or was removed"
     );
     let path = logical_resources[0].canonicalize()?;
     ensure!(
         !module_documents
             .iter()
             .any(|document| document.path == path),
-        "a profile document cannot be edited as a domain set"
+        "a profile document cannot be edited as a rule resource"
     );
     for logical in &logical_resources {
         ensure!(
             logical.canonicalize()? == path,
-            "domain set resource has ambiguous source paths"
+            "rule resource has ambiguous source paths"
         );
     }
     ensure!(
@@ -226,10 +323,21 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             .documents
             .iter()
             .any(|document| document.path == path),
-        "a profile document cannot be edited as a domain set"
+        "a profile document cannot be edited as a rule resource"
     );
     let content = read_text(&path)?;
-    let entries = profile::domain_set_entries(&content).map_err(|error| anyhow!(error))?;
+    let entries = resource_entries(&content, resource_type)?;
+    if resource_type == "RULE-SET" {
+        module_documents.extend(snapshot_dependencies(
+            &expanded,
+            request,
+            &declarations,
+            &value,
+            &path,
+            &content,
+            false,
+        )?);
+    }
     let current = profile::profile_section_source_catalog(
         &request.path,
         &request.section,
@@ -252,7 +360,7 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             .iter()
             .all(|logical| logical.canonicalize().is_ok_and(|current| current == path))
             && read_text(&path)? == content,
-        "domain set resource changed; reopen the editor"
+        "rule resource changed; reopen the editor"
     );
     for document in &catalog.documents {
         digest.update(document.path.as_os_str().as_encoded_bytes());
@@ -281,35 +389,82 @@ fn load(request: &DomainSetReadRequest) -> Result<(DomainSetDocument, Vec<Policy
             documents.push(document);
         }
     }
+    if resource_type == "RULE-SET"
+        && let Some(candidate) = candidate
+    {
+        for dependency in snapshot_dependencies(
+            &expanded,
+            request,
+            &declarations,
+            &value,
+            &path,
+            candidate,
+            true,
+        )? {
+            if let Some(existing) = documents
+                .iter()
+                .find(|document| document.path == dependency.path)
+            {
+                ensure!(
+                    existing.original == dependency.original,
+                    "profile sources changed; reopen the editor"
+                );
+            } else {
+                documents.push(dependency);
+            }
+        }
+    }
     Ok((
-        DomainSetDocument {
+        RuleResourceDocument {
             path,
             content,
             binding: hex::encode(digest.finalize()),
             read_only,
             entries,
+            resource_type,
         },
         documents,
     ))
 }
 
 pub fn read_domain_set_resource(request: DomainSetReadRequest) -> Result<DomainSetDocument> {
-    Ok(load(&request)?.0)
+    Ok(load(&request, Some("DOMAIN-SET"), None)?.0)
 }
 
 pub fn plan_domain_set_resource_edit(request: DomainSetEditRequest) -> Result<DomainSetEditPlan> {
-    let (document, mut documents) = load(&request.declaration)?;
-    ensure!(
-        !document.read_only,
-        "managed domain set sources are read-only"
-    );
+    plan_resource_edit(request, Some("DOMAIN-SET"))
+}
+
+pub fn read_rule_resource(request: RuleResourceReadRequest) -> Result<RuleResourceDocument> {
+    Ok(load(&request, None, None)?.0)
+}
+
+pub fn plan_rule_resource_edit(request: RuleResourceEditRequest) -> Result<DomainSetEditPlan> {
+    plan_resource_edit(request, None)
+}
+
+fn resource_entries(source: &str, resource_type: &str) -> Result<Vec<profile::DomainSetEntry>> {
+    match resource_type {
+        "DOMAIN-SET" => profile::domain_set_entries(source),
+        "RULE-SET" => profile::ruleset_resource_entries(source),
+        _ => return Err(anyhow!("unsupported rule resource type")),
+    }
+    .map_err(|error| anyhow!(error))
+}
+
+fn plan_resource_edit(
+    request: DomainSetEditRequest,
+    expected_type: Option<&str>,
+) -> Result<DomainSetEditPlan> {
+    let (document, mut documents) =
+        load(&request.declaration, expected_type, Some(&request.content))?;
+    ensure!(!document.read_only, "managed rule resources are read-only");
     ensure!(
         document.path == request.expected_resource_path
             && document.binding == request.expected_binding,
-        "domain set or profile sources changed; reopen the editor"
+        "rule resource or profile sources changed; reopen the editor"
     );
-    let original_entries =
-        profile::domain_set_entries(&document.content).map_err(|error| anyhow!(error))?;
+    let original_entries = resource_entries(&document.content, document.resource_type)?;
     let mut invalid = std::collections::BTreeMap::<&str, usize>::new();
     for entry in original_entries
         .iter()
@@ -317,12 +472,12 @@ pub fn plan_domain_set_resource_edit(request: DomainSetEditRequest) -> Result<Do
     {
         *invalid.entry(&entry.value).or_default() += 1;
     }
-    for entry in profile::domain_set_entries(&request.content).map_err(|error| anyhow!(error))? {
+    for entry in resource_entries(&request.content, document.resource_type)? {
         if entry.error.is_some() {
             let count = invalid
                 .get_mut(entry.value.as_str())
                 .filter(|count| **count > 0)
-                .ok_or_else(|| anyhow!("domain set edit introduces an invalid entry"))?;
+                .ok_or_else(|| anyhow!("rule resource edit introduces an invalid entry"))?;
             *count -= 1;
         }
     }
@@ -356,6 +511,171 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ruleset_aliases_reject_ambiguous_nested_dependency_paths() {
+        let temp = Fixture::new();
+        let actual = temp.path().join("actual");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for directory in [&actual, &first, &second] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let selected = actual.join("Rules.conf");
+        let resource = actual.join("Main.list");
+        let raw = "RULE-SET,Main.list,DIRECT\n";
+        std::fs::write(&selected, format!("[Rule]\n{raw}")).unwrap();
+        std::fs::write(&resource, "RULE-SET,Nested.list\n").unwrap();
+        for directory in [&first, &second] {
+            std::os::unix::fs::symlink(&selected, directory.join("Rules.conf")).unwrap();
+            std::os::unix::fs::symlink(&resource, directory.join("Main.list")).unwrap();
+            std::fs::write(directory.join("Nested.list"), "DOMAIN,example.test\n").unwrap();
+        }
+        let root = temp.path().join("Example.conf");
+        std::fs::write(&root, "[Rule]\n#!include first/Rules.conf\nFINAL,DIRECT\n").unwrap();
+        let request = DomainSetReadRequest {
+            path: root.clone(),
+            source_path: selected,
+            section: "Rule".into(),
+            arg: None,
+            line: 2,
+            expected_raw_line: raw.into(),
+            installed_dir: None,
+        };
+        assert!(read_rule_resource(request.clone()).is_ok());
+        std::fs::write(
+            &root,
+            "[Rule]\n#!include first/Rules.conf,second/Rules.conf\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        assert!(read_rule_resource(request).is_err());
+    }
+
+    #[test]
+    fn ruleset_plans_bind_existing_and_new_nested_local_dependencies() {
+        let temp = Fixture::new();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let root = temp.path().join("Example.conf");
+        let selected = child.join("Rules.conf");
+        let resource = child.join("Main.list");
+        let nested = child.join("Nested.list");
+        let added = child.join("Added.list");
+        std::fs::write(&root, "[Rule]\n#!include child/Rules.conf\nFINAL,DIRECT\n").unwrap();
+        let raw = "RULE-SET,Main.list,DIRECT\n";
+        std::fs::write(&selected, format!("[Rule]\n{raw}")).unwrap();
+        std::fs::write(
+            &resource,
+            "# retained\r\nRULE-SET,Nested.list\r\nDOMAIN,example.test,extended-matching\r\n",
+        )
+        .unwrap();
+        std::fs::write(&nested, "DOMAIN,nested.example.test\n").unwrap();
+        std::fs::write(&added, "DOMAIN,added.example.test\n").unwrap();
+        let request = DomainSetReadRequest {
+            path: root,
+            source_path: selected,
+            section: "Rule".into(),
+            arg: None,
+            line: 2,
+            expected_raw_line: raw.into(),
+            installed_dir: None,
+        };
+        let document = read_rule_resource(request.clone()).unwrap();
+        assert_eq!(document.resource_type, "RULE-SET");
+        assert_eq!(
+            document.entries[1].definition.as_ref().unwrap().modifiers,
+            ["extended-matching"]
+        );
+        assert!(read_domain_set_resource(request.clone()).is_err());
+        let edit = |content: &str| DomainSetEditRequest {
+            declaration: request.clone(),
+            expected_resource_path: document.path.clone(),
+            expected_binding: document.binding.clone(),
+            content: content.into(),
+        };
+        let plan =
+            plan_rule_resource_edit(edit("RULE-SET,Nested.list\nRULE-SET,Added.list\n")).unwrap();
+        assert_eq!(plan.documents.len(), 5);
+        for path in [&nested, &added] {
+            let entry = plan
+                .documents
+                .iter()
+                .find(|entry| entry.path == path.canonicalize().unwrap())
+                .unwrap();
+            assert_eq!(entry.original, entry.source);
+            assert_eq!(entry.original, std::fs::read_to_string(path).unwrap());
+        }
+        assert_eq!(
+            std::fs::read_to_string(&resource).unwrap(),
+            document.content
+        );
+        assert!(plan_rule_resource_edit(edit("RULE-SET,Main.list\n")).is_err());
+        assert!(plan_rule_resource_edit(edit("RULE-SET,Missing.list\n")).is_err());
+        std::fs::write(&nested, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(plan_rule_resource_edit(edit("DOMAIN,new.example.test\n")).is_err());
+    }
+
+    #[test]
+    fn ruleset_resource_declarations_use_rule_named_and_host_bindings() {
+        let temp = Fixture::new();
+        let path = temp.path().join("Example.conf");
+        let resource = temp.path().join("Rules.list");
+        std::fs::write(
+            &resource,
+            "DOMAIN,example.test\nIP-CIDR,192.0.2.0/24,no-resolve\n",
+        )
+        .unwrap();
+        for (section, arg, header, raw) in [
+            ("Rule", None, "[Rule]", "RULE-SET,Rules.list,DIRECT\n"),
+            (
+                "Ruleset",
+                Some("Outer"),
+                "[Ruleset Outer]",
+                "RULE-SET,Rules.list\n",
+            ),
+            (
+                "Host",
+                None,
+                "[Host]",
+                "rule-set:Rules.list = server:system #!MACOS-ONLY\n",
+            ),
+        ] {
+            let original = format!("{header}\n{raw}[Rule]\nFINAL,DIRECT\n");
+            std::fs::write(&path, &original).unwrap();
+            let request = DomainSetReadRequest {
+                path: path.clone(),
+                source_path: path.clone(),
+                section: section.into(),
+                arg: arg.map(str::to_owned),
+                line: 2,
+                expected_raw_line: raw.into(),
+                installed_dir: None,
+            };
+            let document = read_rule_resource(request.clone()).unwrap();
+            let plan = plan_rule_resource_edit(DomainSetEditRequest {
+                declaration: request.clone(),
+                expected_resource_path: document.path,
+                expected_binding: document.binding,
+                content: "DOMAIN,new.example.test\n".into(),
+            })
+            .unwrap();
+            assert_eq!(plan.documents[0].source, original);
+            std::fs::write(
+                &path,
+                format!("{original}[Ruleset Rules.list]\nDOMAIN,shadow.example.test\n"),
+            )
+            .unwrap();
+            assert!(read_rule_resource(request.clone()).is_err());
+            std::fs::write(
+                &path,
+                format!("#!MANAGED-CONFIG https://config.example.test/main.conf\n{original}"),
+            )
+            .unwrap();
+            let managed = DomainSetReadRequest { line: 3, ..request };
+            assert!(read_rule_resource(managed).unwrap().read_only);
         }
     }
 
@@ -598,7 +918,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("remote domain sets cannot be edited as local files")
+                .contains("remote rule resources cannot be edited as local files")
         );
     }
 
