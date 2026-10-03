@@ -1,7 +1,7 @@
 //! Section-scoped linked copy preparation. File binding and installation are
 //! separate transactions; these functions never read or write external sources.
 
-use super::{Entry, ParseOptions, local_profile_copy, parse_str};
+use super::{Entry, ManagedConfig, ParseOptions, local_profile_copy, parse_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -10,6 +10,76 @@ use std::collections::BTreeSet;
 pub struct LinkedProfileSection {
     pub name: String,
     pub arg: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LinkedProfileEditPlan {
+    pub sections: Vec<LinkedProfileSection>,
+    pub synchronized_sections: Vec<LinkedProfileSection>,
+    pub editable_sections: Vec<LinkedProfileSection>,
+}
+
+/// Prepare the managed-profile conversion choice without reading dependencies.
+pub fn linked_profile_edit_plan(
+    source: &str,
+    editable: &[LinkedProfileSection],
+) -> Result<LinkedProfileEditPlan, String> {
+    let parsed = parse_str(source, &options())
+        .map_err(|_| "Cannot inspect sections for a linked configuration")?;
+    if ManagedConfig::from_profile(&parsed)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return Err("Linked editing requires a valid managed original configuration".into());
+    }
+    if editable.is_empty()
+        || editable.iter().cloned().collect::<BTreeSet<_>>().len() != editable.len()
+    {
+        return Err("Editable section selection changed; reopen the configuration action".into());
+    }
+    for identity in editable {
+        let header = identity.arg.as_ref().map_or_else(
+            || format!("[{}]\n", identity.name),
+            |arg| format!("[{} {arg}]\n", identity.name),
+        );
+        if linked_profile_sections(&header)? != [identity.clone()] {
+            return Err(
+                "Editable section selection changed; reopen the configuration action".into(),
+            );
+        }
+    }
+    linked_profile_copy(source, "Original.conf", &[])?;
+    let sections = linked_profile_sections(source)?;
+    let synchronized_sections = sections
+        .iter()
+        .filter(|section| {
+            section.arg.is_none()
+                && matches!(section.name.as_str(), "Proxy" | "Rule" | "Proxy Group")
+        })
+        .cloned()
+        .collect();
+    Ok(LinkedProfileEditPlan {
+        sections,
+        synchronized_sections,
+        editable_sections: editable.to_vec(),
+    })
+}
+
+pub fn linked_profile_edit_copy(
+    source: &str,
+    reference: &str,
+    selected: &[LinkedProfileSection],
+    editable: &[LinkedProfileSection],
+) -> Result<String, String> {
+    let plan = linked_profile_edit_plan(source, editable)?;
+    if selected
+        .iter()
+        .any(|section| plan.editable_sections.contains(section))
+    {
+        return Err("The section being edited must not remain synchronized".into());
+    }
+    linked_profile_copy(source, reference, selected)
 }
 
 fn options() -> ParseOptions {
@@ -129,6 +199,72 @@ mod tests {
             name: name.into(),
             arg: arg.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn managed_edit_plan_defaults_and_guard_keep_target_independent() {
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Proxy Group]\r\nGroup = select,One\r\n[Rule]\r\nFINAL,Group\r\n";
+        let target = [section("Proxy", None)];
+        let plan = linked_profile_edit_plan(source, &target).unwrap();
+        assert_eq!(
+            plan.synchronized_sections,
+            vec![
+                section("Proxy", None),
+                section("Proxy Group", None),
+                section("Rule", None)
+            ]
+        );
+        assert!(
+            linked_profile_edit_copy(
+                source,
+                "Original.conf",
+                &plan.synchronized_sections,
+                &target
+            )
+            .is_err()
+        );
+        let selected: Vec<_> = plan
+            .synchronized_sections
+            .into_iter()
+            .filter(|item| !target.contains(item))
+            .collect();
+        let copy = linked_profile_edit_copy(source, "Original.conf", &selected, &target).unwrap();
+        assert!(copy.contains("[Proxy]\r\nOne = direct\r\n"));
+        assert!(copy.contains("[Rule]\r\n#!include Original.conf\r\n"));
+        assert!(!copy.contains("MANAGED-CONFIG"));
+    }
+
+    #[test]
+    fn managed_conversion_handles_named_and_new_sections_without_loading_sources() {
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile\n[WireGuard First]\nprivate-key = mock\n[WireGuard Second]\nprivate-key = mock\n[Rule]\nFINAL,DIRECT\n";
+        let target = [section("WireGuard", Some("First"))];
+        let plan = linked_profile_edit_plan(source, &target).unwrap();
+        assert_eq!(plan.synchronized_sections, vec![section("Rule", None)]);
+        assert!(
+            linked_profile_edit_copy(
+                source,
+                "Original.conf",
+                &[section("WireGuard", Some("Second"))],
+                &target
+            )
+            .is_ok()
+        );
+        assert!(linked_profile_edit_plan(source, &[section("Host", None)]).is_ok());
+        assert!(linked_profile_edit_plan(source, &[]).is_err());
+        assert!(
+            linked_profile_edit_plan(source, &[section("Rule", None), section("Rule", None)])
+                .is_err()
+        );
+        assert!(
+            linked_profile_edit_plan(source, &[section("WireGuard", Some("First]\n[Rule"))])
+                .is_err()
+        );
+        assert!(linked_profile_edit_plan("[Rule]\nFINAL,DIRECT\n", &target).is_err());
+        assert!(
+            linked_profile_edit_plan("#!MANAGED-CONFIG invalid\n[Rule]\nFINAL,DIRECT\n", &target)
+                .is_err()
+        );
+        assert!(linked_profile_edit_plan("#!MANAGED-CONFIG https://config.example.test/profile\n[Rule]\n#!include Child.conf\n", &target).is_err());
     }
 
     #[test]

@@ -442,6 +442,11 @@ enum Request {
         source: String,
         reference: String,
         sections: Vec<spike_core::profile::LinkedProfileSection>,
+        editable_sections: Option<Vec<spike_core::profile::LinkedProfileSection>>,
+    },
+    LinkedDocumentEditPlan {
+        source: String,
+        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
     },
     ValidateDocumentEdit {
         original: String,
@@ -736,6 +741,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::LocalDocumentCopy { .. }
         | Request::LinkedDocumentSections { .. }
         | Request::LinkedDocumentCopy { .. }
+        | Request::LinkedDocumentEditPlan { .. }
         | Request::ValidateDocumentEdit { .. }
         | Request::DocumentInfo { .. }
         | Request::ValidateSectionEdit { .. }
@@ -1530,9 +1536,20 @@ pub(super) fn request(source: &str) -> Result<Value> {
             source,
             reference,
             sections,
+            editable_sections,
         } => Ok(json!({
-            "source": spike_core::profile::linked_profile_copy(&source, &reference, &sections).map_err(|error| anyhow!(error))?
+            "source": match editable_sections {
+                Some(editable) => spike_core::profile::linked_profile_edit_copy(&source, &reference, &sections, &editable),
+                None => spike_core::profile::linked_profile_copy(&source, &reference, &sections),
+            }.map_err(|error| anyhow!(error))?
         })),
+        Request::LinkedDocumentEditPlan {
+            source,
+            editable_sections,
+        } => Ok(serde_json::to_value(
+            spike_core::profile::linked_profile_edit_plan(&source, &editable_sections)
+                .map_err(|error| anyhow!(error))?,
+        )?),
         Request::ValidateDocumentEdit { original, source } => {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
@@ -3911,6 +3928,24 @@ mod tests {
             );
         }
         assert!(request(&json!({ "command": "validate_general_values", "values": { "ipv6":"false", "loglevel":"notify", "test-timeout":"5", "dns-server":"" } }).to_string()).is_ok());
+    }
+
+    #[test]
+    fn managed_linked_edit_requests_keep_target_local_and_reject_stale_metadata() {
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n";
+        let editable = json!([{"name":"Proxy", "arg":null}]);
+        let plan = request(&json!({"command":"linked_document_edit_plan", "source":source, "editable_sections":editable}).to_string()).unwrap();
+        assert_eq!(plan["sections"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["editable_sections"], editable);
+        assert!(request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":plan["synchronized_sections"], "editable_sections":editable}).to_string()).is_err());
+        let copy = request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":[{"name":"Rule","arg":null}], "editable_sections":editable}).to_string()).unwrap();
+        assert!(
+            copy["source"]
+                .as_str()
+                .unwrap()
+                .contains("[Proxy]\nOne = direct\n")
+        );
+        assert!(request(&json!({"command":"linked_document_edit_plan", "source":"[Proxy]\nOne = direct\n", "editable_sections":editable}).to_string()).is_err());
     }
 
     #[test]

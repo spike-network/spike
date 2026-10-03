@@ -106,7 +106,10 @@ pub use keystore_editor::{
     resolve_keystore_definition, resolve_mitm_keystore_material, serialize_keystore_definition,
     update_keystore_form_values,
 };
-pub use linked_editor::{LinkedProfileSection, linked_profile_copy, linked_profile_sections};
+pub use linked_editor::{
+    LinkedProfileEditPlan, LinkedProfileSection, linked_profile_copy, linked_profile_edit_copy,
+    linked_profile_edit_plan, linked_profile_sections,
+};
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
