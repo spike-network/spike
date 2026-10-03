@@ -600,6 +600,12 @@ enum Request {
         expected_raw_line: String,
         name: String,
     },
+    PlanCachedFileEntryRename {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        #[serde(flatten)]
+        request: spike_core::runtime::profile_section_preview::CachedEntryRenameRequest,
+    },
     PlanFilePolicyDelete {
         path: String,
         source_path: String,
@@ -1773,6 +1779,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(serde_json::to_value(result)?)
         }
+        Request::PlanCachedFileEntryRename {
+            cache_dir,
+            installed_dir,
+            request,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::plan_cached_file_entry_rename(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &request,
+            )
+            .await
+        }),
         Request::PlanFileKeystoreRename {
             path,
             source_path,
@@ -4088,6 +4106,47 @@ mod tests {
         assert!(!cache.exists());
         input.as_object_mut().unwrap().remove("allowed_error_ids");
         assert!(request(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn cached_rename_requests_bind_plans_and_reject_stale_sources() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-cached-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let cache = directory.join("cache");
+        let source = "[Proxy]\nOld = direct\n[Rule]\nFINAL,Old\n";
+        std::fs::write(&path, source).unwrap();
+        let mut input = json!({"command":"plan_cached_file_entry_rename", "path":path,
+            "source_path":path, "cache_dir":cache, "line":2,
+            "expected_raw_line":"Old = direct\n", "name":"New"});
+        let plan = request(&input.to_string()).unwrap();
+        assert_eq!(plan["declarations_changed"], 1);
+        assert_eq!(plan["references_changed"], 1);
+        assert!(plan["namespace_binding"].is_string());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+        input["expected_binding"] = plan["namespace_binding"].clone();
+        std::fs::write(&path, format!("{source}# changed\n")).unwrap();
+        assert!(
+            request(&input.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
     }
 
     #[test]

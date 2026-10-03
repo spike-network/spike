@@ -47,6 +47,115 @@ pub fn file_editor_namespace_info(path: &Path, installed_dir: Option<&Path>) -> 
     Ok(serde_json::json!({"requires_cached_validation": requires_cached_validation}))
 }
 
+#[derive(serde::Deserialize)]
+pub struct CachedEntryRenameRequest {
+    pub path: PathBuf,
+    pub source_path: PathBuf,
+    pub line: usize,
+    pub expected_raw_line: String,
+    pub name: String,
+    #[serde(default)]
+    pub keystore: bool,
+    pub expected_binding: Option<String>,
+}
+
+/// Prepare local edits using a pinned cache namespace, without fetching or writing.
+pub async fn plan_cached_file_entry_rename(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedEntryRenameRequest,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        &request.path,
+        cache_root,
+        installed_dir,
+        request.expected_binding.as_deref(),
+    )
+    .await?;
+    let prepare = || -> Result<Value> {
+        ensure!(
+            std::fs::symlink_metadata(&request.source_path)?.is_file(),
+            "Rename requires a regular local source file"
+        );
+        let selected = request.source_path.canonicalize()?;
+        let sections: &[&str] = if request.keystore {
+            &["Keystore", "Proxy", "MITM"]
+        } else {
+            &["Proxy", "Proxy Group", "Rule", "Port Forwarding", "Ponte"]
+        };
+        let mut documents = BTreeMap::new();
+        let mut readonly = resolved_module_paths(&cached.root, installed_dir)?
+            .into_iter()
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        for section in sections {
+            let catalog =
+                crate::profile::profile_section_source_catalog(&cached.root, section, None)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            readonly.extend(
+                catalog
+                    .sources
+                    .into_iter()
+                    .filter(|source| source.read_only)
+                    .map(|source| source.path),
+            );
+            for document in catalog.documents {
+                if let Some(previous) = documents.insert(document.path, document.original.clone()) {
+                    ensure!(previous == document.original, "Rename sources changed");
+                }
+            }
+        }
+        let protected: Vec<_> = [
+            Some(cache_root),
+            Some(cached.lease.root.as_path()),
+            installed_dir,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+        documents.retain(|path, _| {
+            !readonly.contains(path)
+                && !protected
+                    .iter()
+                    .any(|directory| path.starts_with(directory))
+        });
+        ensure!(
+            documents.contains_key(&selected),
+            "Selected rename source is read-only or unrelated"
+        );
+        let plan = crate::profile::plan_resolved_file_entry_rename(
+            &cached.loaded.profile,
+            documents,
+            &selected,
+            request.line,
+            &request.expected_raw_line,
+            &request.name,
+            request.keystore,
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
+        let mut result = serde_json::to_value(plan)?;
+        result["namespace_binding"] = cached.binding.clone().into();
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+            "Cached rename plan exceeds the size limit"
+        );
+        Ok(result)
+    };
+    // Parser/planner failures may contain private declaration names or URLs.
+    let result = prepare().map_err(|_| anyhow::anyhow!(
+        "Rename is unavailable: check the source, name conflicts, and read-only references; reload the sources"
+    ))?;
+    load_cached_sources(
+        &request.path,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+    )
+    .await?;
+    Ok(result)
+}
+
 /// Validate a complete editor namespace without constructing a data plane.
 pub fn document_errors(profile: &Profile) -> Vec<String> {
     let report = crate::profile::validate(
@@ -908,6 +1017,24 @@ fn input_fingerprints(
     input_fingerprints_with_resources(profile, root, cache_root, installed_dir, BTreeSet::new())
 }
 
+fn resolved_module_paths(root: &Path, installed_dir: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
+    let mut discovery = crate::profile::parse_file(root, &ParseOptions::default())?;
+    if let Some(dir) = installed_dir {
+        let catalog = super::modules::ModuleCatalog::at(dir);
+        catalog.merge_enabled_into_profile(&mut discovery)?;
+        catalog.merge_enabled_local_into_profile(&mut discovery, root)?;
+    }
+    Ok(crate::profile::resolve_profile_module_sources(
+        &discovery,
+        root,
+        &ParseOptions::default(),
+        installed_dir,
+    )?
+    .into_iter()
+    .map(|source| source.path)
+    .collect())
+}
+
 fn input_fingerprints_with_resources(
     profile: &Profile,
     root: &Path,
@@ -931,22 +1058,7 @@ fn input_fingerprints_with_resources(
     paths.remove(Path::new("<string>"));
     // Include empty/overridden module documents, which may have no remaining
     // declarations in the merged profile.
-    let mut discovery = crate::profile::parse_file(root, &ParseOptions::default())?;
-    if let Some(dir) = installed_dir {
-        let catalog = super::modules::ModuleCatalog::at(dir);
-        catalog.merge_enabled_into_profile(&mut discovery)?;
-        catalog.merge_enabled_local_into_profile(&mut discovery, root)?;
-    }
-    paths.extend(
-        crate::profile::resolve_profile_module_sources(
-            &discovery,
-            root,
-            &ParseOptions::default(),
-            installed_dir,
-        )?
-        .into_iter()
-        .map(|source| source.path),
-    );
+    paths.extend(resolved_module_paths(root, installed_dir)?);
     ensure!(
         paths.len() <= 256,
         "Cached section exceeds the source limit"
@@ -1257,6 +1369,263 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rename_request(path: &Path, source_path: &Path) -> CachedEntryRenameRequest {
+        CachedEntryRenameRequest {
+            path: path.into(),
+            source_path: source_path.into(),
+            line: 2,
+            expected_raw_line: "Old = direct # keep\r\n".into(),
+            name: "New".into(),
+            keystore: false,
+            expected_binding: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_rename_plans_bound_local_references_without_writes_or_fetches() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/readonly", server.local_addr().unwrap());
+        let root = fixture.0.join("Example.conf");
+        let nodes = fixture.0.join("Nodes.conf");
+        let cache = fixture.0.join("cache");
+        let root_source = format!(
+            "[Proxy]\r\n#!include Nodes.conf\r\n#!include {url}\r\n[Proxy Group]\r\nGroup = select,Old,Remote\r\n[Rule]\r\nFINAL,Old\r\n"
+        );
+        let node_source = "[Proxy]\r\nOld = direct # keep\r\n";
+        fs::write(&root, &root_source).unwrap();
+        fs::write(&nodes, node_source).unwrap();
+        let remote_source = "[Proxy]\nRemote = reject\n";
+        let remote = fixture.cache(&cache, &url, remote_source);
+        let request = rename_request(&root, &nodes);
+        let plan = plan_cached_file_entry_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        assert_eq!(plan["declarations_changed"], 1);
+        assert_eq!(plan["references_changed"], 2);
+        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+        let binding = plan["namespace_binding"].as_str().unwrap().to_owned();
+        load_cached_sources(&root, &cache, None, Some(&binding))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), root_source);
+        assert_eq!(fs::read_to_string(&nodes).unwrap(), node_source);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), remote_source);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+        fixture.cache(&cache, &url, "[Proxy]\nRemote = direct\n");
+        let stale = CachedEntryRenameRequest {
+            expected_binding: Some(binding),
+            ..request
+        };
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &stale)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        assert_eq!(fs::read_to_string(&nodes).unwrap(), node_source);
+    }
+
+    #[tokio::test]
+    async fn cached_rename_rejects_remote_and_module_conflicts_and_references() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/readonly?token=mock-secret";
+        let source = format!(
+            "[Proxy]\r\nOld = direct # keep\r\n#!include {url}\r\n[Proxy Group]\r\n#!include {url}\r\n"
+        );
+        fs::write(&root, &source).unwrap();
+        let request = rename_request(&root, &root);
+        for body in [
+            "[Proxy]\nNew = reject\n",
+            "[Proxy Group]\nRemote = select,Old\n",
+        ] {
+            fixture.cache(&cache, url, body);
+            let error = plan_cached_file_entry_rename(&cache, None, &request)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Rename is unavailable"));
+            assert!(!error.contains(url));
+            assert!(!error.contains("mock-secret"));
+        }
+        fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
+        let module = fixture.0.join("Mock.sgmodule");
+        fs::write(
+            &module,
+            "#!name=Mock\n[Proxy Group]\nModule Group = select,Old\n",
+        )
+        .unwrap();
+        fs::write(&root, format!("{source}[Module]\r\nMock.sgmodule\r\n")).unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&module).unwrap(),
+            "#!name=Mock\n[Proxy Group]\nModule Group = select,Old\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_rejects_managed_ancestors_unrelated_and_symlink_selections() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let nodes = fixture.0.join("Nodes.conf");
+        let parent = fixture.0.join("Parent.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(&root, "[Proxy]\n#!include Parent.conf\n").unwrap();
+        fs::write(&parent, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\n#!include Nodes.conf\n").unwrap();
+        fs::write(&nodes, "[Proxy]\r\nOld = direct # keep\r\n").unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &rename_request(&root, &nodes))
+                .await
+                .is_err()
+        );
+        let unrelated = fixture.0.join("Unrelated.conf");
+        fs::write(&unrelated, "[Proxy]\r\nOld = direct # keep\r\n").unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &rename_request(&root, &unrelated))
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            fs::write(&root, "[Proxy]\n#!include Nodes.conf\n").unwrap();
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&nodes, &alias).unwrap();
+            assert!(
+                plan_cached_file_entry_rename(&cache, None, &rename_request(&root, &alias))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&nodes).unwrap(),
+            "[Proxy]\r\nOld = direct # keep\r\n"
+        );
+        let folder = fixture.0.join("profiles");
+        fs::create_dir(&folder).unwrap();
+        let confined_root = folder.join("Example.conf");
+        fs::write(&confined_root, "[Proxy]\n#!include ../Nodes.conf\n").unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &rename_request(&confined_root, &nodes))
+                .await
+                .is_err()
+        );
+        fs::create_dir_all(&cache).unwrap();
+        let protected = cache.join("Owned.conf");
+        fs::write(&protected, "[Proxy]\r\nOld = direct # keep\r\n").unwrap();
+        fs::write(&root, "[Proxy]\n#!include cache/Owned.conf\n").unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &rename_request(&root, &protected))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&protected).unwrap(),
+            "[Proxy]\r\nOld = direct # keep\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_keystore_rename_updates_local_and_rejects_readonly_cert_references() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/readonly";
+        let source = format!(
+            "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass\n[Proxy]\nLocal = https, tls.example.test, 443, client-cert=Key\n#!include {url}\n"
+        );
+        fs::write(&root, &source).unwrap();
+        let request = CachedEntryRenameRequest {
+            expected_raw_line: "Key = type=p12, base64=bW9jaw==, password=mock-pass\n".into(),
+            keystore: true,
+            ..rename_request(&root, &root)
+        };
+        fixture.cache(&cache, url, "[Proxy]\nRemote = direct\n");
+        let plan = plan_cached_file_entry_rename(&cache, None, &request)
+            .await
+            .unwrap();
+        assert_eq!(plan["declarations_changed"], 1);
+        assert_eq!(plan["references_changed"], 1);
+        fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nRemote = https, remote.example.test, 443, client-cert=Key\n",
+        );
+        assert!(
+            plan_cached_file_entry_rename(&cache, None, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn cached_rename_binds_installed_modules_and_cache_generation() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/readonly";
+        let source = format!("[Proxy]\r\nOld = direct # keep\r\n#!include {url}\r\n");
+        fs::write(&root, &source).unwrap();
+        let generation = cache.join("remote-generations/g-00000000000000000000000000000001");
+        fixture.cache(&generation, url, "[Proxy]\nRemote = reject\n");
+        fs::write(generation.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        let modules = fixture.0.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = verbose\n",
+            )
+            .unwrap();
+        let mut request = rename_request(&root, &root);
+        let plan = plan_cached_file_entry_rename(&cache, Some(&modules), &request)
+            .await
+            .unwrap();
+        request.expected_binding = Some(plan["namespace_binding"].as_str().unwrap().into());
+        catalog.set_enabled("Mock", false).unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, Some(&modules), &request)
+                .await
+                .is_err()
+        );
+        request.expected_binding = None;
+        let current = plan_cached_file_entry_rename(&cache, Some(&modules), &request)
+            .await
+            .unwrap();
+        request.expected_binding = Some(current["namespace_binding"].as_str().unwrap().into());
+        let successor = cache.join("remote-generations/g-00000000000000000000000000000002");
+        fixture.cache(&successor, url, "[Proxy]\nRemote = reject\n");
+        fs::write(successor.join("generation.lock"), "").unwrap();
+        fs::write(
+            cache.join("remote-cache.json"),
+            r#"{"schema_version":1,"generation":"g-00000000000000000000000000000002"}"#,
+        )
+        .unwrap();
+        assert!(
+            plan_cached_file_entry_rename(&cache, Some(&modules), &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+    }
 
     #[tokio::test]
     async fn external_local_members_resolve_remote_names_before_same_named_files() {
