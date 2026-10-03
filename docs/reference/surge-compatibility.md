@@ -192,6 +192,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 `linked_managed_document_copy` 是托管上游关联层的独立生成接口：同步 section 的引用由 Core 从有效 `MANAGED-CONFIG` 元数据读取，不接受调用方提供的替代 URL。本地独立段、注释、行尾和条件保留，副本移除托管标记；编辑目标仍同步、引用不能完整往返 include 语法、无效 URL、已有分离引用及陈旧选择均拒绝。生成不下载、不安装、不验证上游内容；调用方须使用完整缓存命名空间绑定及候选校验后才能发布。此接口尚不代表 Mac 创建事务已接入远程转换，也不提供自动更新或解除同步。
 
+远程 include 的后台计划独立于编辑器正文保留开关，只记录实际成功加载的 URL 与刷新间隔，包括可达嵌套文档。`provider_refresh.include_providers` 及 Prometheus `spike_provider_sources{kind="include"}` 报告其数量；旧 JSON 缺少该字段时按零解码。仅含远程关联、没有节点或规则 provider 的配置也启用刷新；成功发布后按新配置重新计算计划，移除关联即移出该计划。此调度不更新本地 include 原文件，也不创建 Mac 的关联副本。
+
 现有运行时对同名 Keystore 条目的取值有所区别：TLS/SSH 使用最后条目（不同大小写的名称冲突会失败）；MITM 使用第一个大小写不敏感匹配项，并要求非空归档密码。编辑器引用检查分别复用这些规则，不改变这一运行时行为。
 
 本地策略重命名同时更新 `[Ponte]` 的 `client-proxy-name` 单策略和 `server-proxy-name` 逗号分隔策略列表，包括当前配置实际使用的本地 include 来源。保留条件、注释、未知字段和未被引用的段落；不能安全解析的服务端列表会拒绝整个重命名计划。该行为仅维护源码引用，不实现 Ponte 服务、iCloud 设备管理或 Full Cone UDP 验证。
@@ -401,7 +403,7 @@ Host 的 `RULE-SET:` / `DOMAIN-SET:` URL 可包含查询参数中的 `=`，引�
 |------|------|----------------|
 | 远程 `RULE-SET` / `DOMAIN-SET` | 🟡 部分生效 | 公网地址要求 HTTPS；localhost/私网可用 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |
 | 远程 `policy-path` | 🟡 部分生效 | 与规则集使用同一安全下载和缓存边界；启动/普通 reload **只读缓存**；到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy，URL 命中资源所属组时也使用该组当前已激活的成员 |
-| 远程 `#!include` | ✅ 生效 | 与其他远程资源共用 HTTPS/SSRF/redirect/cache/stale 边界；单文档上限 8 MiB、一次展开最多 128 个文档/32 MiB、默认深度 32；语法无效的文档不保留 fresh cache；仅在命令执行、启动或 reload 时加载，不独立后台刷新；强制 provider 刷新同时绕过可达远程 include 的 fresh cache，嵌套引用沿用相同刷新及失败回退策略 |
+| 远程 `#!include` | ✅ 生效 | 与其他远程资源共用 HTTPS/SSRF/redirect/cache/stale 边界；单文档上限 8 MiB、一次展开最多 128 个文档/32 MiB、默认深度 32；语法无效的文档不保留 fresh cache；实际加载的可达文档纳入 provider 自动刷新，托管文档采用其 interval，其余默认 24 小时；强制 provider 刷新绕过 fresh cache，嵌套引用沿用相同刷新及失败回退策略 |
 | 后台刷新 | ✅ 生效 | 按 cache age 调度并加入有界抖动；远程资源先进入候选缓存代，snapshot 验证及启用准备成功后整体发布；失败保留旧 revision 和已发布缓存，并指数退避；`/status.provider_refresh` 暴露 enabled、计数、refreshing、last_result 与累计 attempts/successes/failures |
 | 外部资源清单 API | ✅ 生效 | `GET /providers` 列出当前 profile 的 policy-path / 远程 ruleset：`type`、`source`、`source_kind`、`group`（若有）、`status`（`ready`/`missing`/`refreshing`）、`last_updated_unix`（缓存/本地文件 mtime）、`update_interval_seconds`（`0` 表示关闭自动刷新）；成功刷新响应可附带最新 `providers` 清单供 UI 更新 “Last updated” |
 

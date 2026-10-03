@@ -59,9 +59,16 @@ impl RetainedRemoteDocument {
 
 pub(crate) type RemoteProfileDocuments = BTreeMap<String, RetainedRemoteDocument>;
 
+#[derive(Clone)]
+pub(crate) struct RemoteIncludeResource {
+    pub(crate) url: String,
+    pub(crate) update_interval: Duration,
+}
+
 pub(crate) struct ProfileWithDocuments {
     pub(crate) profile: Profile,
     pub(crate) remote_documents: RemoteProfileDocuments,
+    pub(crate) remote_resources: Vec<RemoteIncludeResource>,
 }
 
 /// Parse a Profile and expand local plus safely fetched remote includes.
@@ -181,6 +188,7 @@ pub(crate) async fn load_profile_documents(
         return Ok(ProfileWithDocuments {
             profile: discovered,
             remote_documents: BTreeMap::new(),
+            remote_resources: Vec::new(),
         });
     }
 
@@ -208,6 +216,7 @@ pub(crate) async fn load_profile_documents(
                 source_overrides,
             )?,
             remote_documents: BTreeMap::new(),
+            remote_resources: Vec::new(),
         });
     }
 
@@ -275,12 +284,48 @@ pub(crate) async fn load_profile_documents(
         }
 
         let mut fetches = stream::iter(fetch_urls.into_iter().map(|url| async {
+            let interval = if remote_options.force_refresh || remote_options.cache_only {
+                REMOTE_INCLUDE_UPDATE_INTERVAL
+            } else {
+                let cached_options = RemoteCacheOptions {
+                    cache_only: true,
+                    cache_writes: false,
+                    ..remote_options.clone()
+                };
+                remote_cache::load_text_with_policy(
+                    &url,
+                    base_dir,
+                    "include",
+                    "include",
+                    REMOTE_INCLUDE_UPDATE_INTERVAL,
+                    &cached_options,
+                    &fetch_policy,
+                )
+                .await
+                .ok()
+                .and_then(|(text, _)| {
+                    parse_str(
+                        &text,
+                        &ParseOptions {
+                            expand_includes: false,
+                            ..Default::default()
+                        },
+                    )
+                    .ok()
+                })
+                .and_then(|profile| {
+                    crate::profile::ManagedConfig::from_profile(&profile)
+                        .ok()
+                        .flatten()
+                })
+                .map_or(REMOTE_INCLUDE_UPDATE_INTERVAL, |managed| managed.interval)
+            };
             let result = remote_cache::load_text_with_policy(
                 &url,
                 base_dir,
                 "include",
                 "include",
-                REMOTE_INCLUDE_UPDATE_INTERVAL,
+                interval,
                 &remote_options,
                 &fetch_policy,
             )
@@ -360,6 +405,17 @@ pub(crate) async fn load_profile_documents(
         }
     }
 
+    let mut remote_resources = loaded
+        .iter()
+        .map(|(url, document)| RemoteIncludeResource {
+            url: url.clone(),
+            update_interval: crate::profile::ManagedConfig::from_profile(&document.discovery)
+                .ok()
+                .flatten()
+                .map_or(REMOTE_INCLUDE_UPDATE_INTERVAL, |managed| managed.interval),
+        })
+        .collect::<Vec<_>>();
+    remote_resources.sort_by(|left, right| left.url.cmp(&right.url));
     let remote_documents = if retain_documents {
         loaded
             .iter()
@@ -394,6 +450,7 @@ pub(crate) async fn load_profile_documents(
     Ok(ProfileWithDocuments {
         profile: apply_loaded_modules(expanded, path, options, installed_dir, source_overrides)?,
         remote_documents,
+        remote_resources,
     })
 }
 
@@ -612,6 +669,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_include_interval_refreshes_without_retaining_editor_documents() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "spike-include-interval-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("profile.conf");
+        let cache = root.join("cache");
+        let url = format!("http://{address}/managed.conf");
+        let source = format!("[Proxy]\n#!include {url}\n");
+        std::fs::write(&path, &source).unwrap();
+        let old = format!("#!MANAGED-CONFIG {url} interval=60\n[Proxy]\nOld = direct\n");
+        let new = format!("#!MANAGED-CONFIG {url} interval=120\n[Proxy]\nNew = reject\n");
+        let cache_file = remote_cache::cache_file(&cache, "include", &url);
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        std::fs::write(&cache_file, old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(61)),
+            )
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{new}",
+                        new.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let loaded = tokio::time::timeout(
+            Duration::from_secs(3),
+            load_profile_documents(
+                &path,
+                &ParseOptions::default(),
+                &cache,
+                false,
+                true,
+                &remote_cache::RemoteFetchPolicy::default(),
+                None,
+                None,
+                false,
+                false,
+                false,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(loaded.remote_documents.is_empty());
+        assert_eq!(loaded.remote_resources.len(), 1);
+        assert_eq!(loaded.remote_resources[0].url, url);
+        assert_eq!(
+            loaded.remote_resources[0].update_interval,
+            Duration::from_secs(120)
+        );
+        assert!(
+            loaded
+                .profile
+                .sections_named("Proxy")
+                .flat_map(|section| &section.entries)
+                .any(|entry| matches!(entry, Entry::Named { name, .. } if name == "New"))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        server.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn forced_refresh_updates_fresh_nested_includes_and_rejects_stale_fallback() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -672,6 +811,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(refreshed.remote_documents[&nested_url].text.as_ref(), new);
+        assert_eq!(refreshed.remote_resources.len(), 2);
+        assert!(
+            refreshed
+                .remote_resources
+                .iter()
+                .all(|resource| { resource.update_interval == REMOTE_INCLUDE_UPDATE_INTERVAL })
+        );
         assert_eq!(std::fs::read_to_string(&cached_nested).unwrap(), new);
         assert!(load(true).await.is_err());
         assert_eq!(

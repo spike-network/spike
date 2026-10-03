@@ -2208,6 +2208,7 @@ impl ControlPlane {
             serde_json::json!({
                 "policy_providers": plan.policy_providers,
                 "ruleset_providers": plan.ruleset_providers,
+                "include_providers": plan.include_providers,
                 "geoip_provider": plan.geoip_provider,
                 "id": selected.as_ref().map(|provider| provider.id.clone()),
             }),
@@ -2852,7 +2853,8 @@ impl ControlPlane {
                     snap.geoip.asn_database_info().is_some(),
                 ),
                 !snap.general.disable_geoip_db_auto_update,
-            );
+            )
+            .with_remote_includes(&snap.remote_include_resources, &self.directories.cache_dir);
             Arc::get_mut(&mut snap)
                 .context("provider refresh candidate snapshot is unexpectedly shared")?
                 .provider_refresh = provider_refresh;

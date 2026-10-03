@@ -30,6 +30,7 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30 * 60);
 pub(crate) struct ProviderRefreshPlan {
     pub(crate) policy_providers: usize,
     pub(crate) ruleset_providers: usize,
+    pub(crate) include_providers: usize,
     pub(crate) geoip_provider: bool,
     pub(crate) next_refresh_after: Option<Duration>,
     pub(crate) interval: Option<Duration>,
@@ -117,6 +118,21 @@ impl ProviderRefreshPlan {
         }
 
         plan
+    }
+
+    pub(crate) fn with_remote_includes(
+        mut self,
+        resources: &[super::remote_include::RemoteIncludeResource],
+        cache_root: &Path,
+    ) -> Self {
+        for resource in resources {
+            self.include_providers += 1;
+            let interval = normalize_interval(resource.update_interval);
+            let remaining =
+                remote_cache::next_refresh_after(cache_root, "include", &resource.url, interval);
+            self.consider(remaining, interval);
+        }
+        self
     }
 
     pub(crate) fn enabled(self) -> bool {
@@ -232,6 +248,7 @@ impl ProviderRefreshState {
             enabled: state.plan.enabled(),
             policy_providers: state.plan.policy_providers,
             ruleset_providers: state.plan.ruleset_providers,
+            include_providers: state.plan.include_providers,
             interval_seconds: state.plan.interval.map(|duration| duration.as_secs()),
             next_attempt_unix: state.next_attempt_unix,
             refreshing: state.refreshing,
@@ -603,10 +620,42 @@ mod tests {
     }
 
     #[test]
+    fn include_only_profiles_schedule_updates_and_report_their_sources() {
+        use super::super::remote_include::RemoteIncludeResource;
+        let root =
+            std::env::temp_dir().join(format!("spike-include-plan-{:x}", rand::random::<u64>()));
+        let resources = [RemoteIncludeResource {
+            url: "https://config.example.test/profile".into(),
+            update_interval: Duration::from_secs(60),
+        }];
+        let missing = ProviderRefreshPlan::default().with_remote_includes(&resources, &root);
+        assert!(missing.enabled());
+        assert_eq!(missing.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(missing.interval, Some(Duration::from_secs(60)));
+        let cache = remote_cache::cache_file(&root, "include", &resources[0].url);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(cache, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let fresh = ProviderRefreshPlan::default().with_remote_includes(&resources, &root);
+        assert!(fresh.next_refresh_after.unwrap() > Duration::from_secs(55));
+        let state = ProviderRefreshState::new(fresh).snapshot();
+        assert!(state.enabled);
+        assert_eq!(state.include_providers, 1);
+        assert_eq!(state.policy_providers, 0);
+        assert_eq!(state.ruleset_providers, 0);
+        assert!(
+            !ProviderRefreshPlan::default()
+                .with_remote_includes(&[], &root)
+                .enabled()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scheduled_delay_is_jittered_and_backoff_grows() {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
             ruleset_providers: 0,
+            include_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(10)),
             interval: Some(Duration::from_secs(10)),
@@ -631,6 +680,7 @@ mod tests {
             scheduled_delay(ProviderRefreshPlan {
                 policy_providers: 1,
                 ruleset_providers: 0,
+                include_providers: 0,
                 geoip_provider: false,
                 next_refresh_after: Some(Duration::MAX),
                 interval: Some(Duration::MAX),
@@ -645,6 +695,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
             ruleset_providers: 0,
+            include_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::ZERO),
             interval: Some(Duration::from_secs(24 * 60 * 60)),
@@ -657,6 +708,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
             ruleset_providers: 0,
+            include_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::ZERO),
             interval: Some(Duration::from_secs(3_600)),
@@ -673,6 +725,7 @@ mod tests {
         let plan = ProviderRefreshPlan {
             policy_providers: 2,
             ruleset_providers: 1,
+            include_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(5)),
             interval: Some(Duration::from_secs(5)),

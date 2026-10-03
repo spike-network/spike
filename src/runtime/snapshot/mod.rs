@@ -21,6 +21,8 @@ use std::sync::Arc;
 
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
+    pub(crate) remote_include_resources:
+        Vec<crate::runtime::provider::remote_include::RemoteIncludeResource>,
     cache_generation: Option<Arc<crate::runtime::provider::cache_generation::CacheGeneration>>,
     pub revision: u64,
     pub profile: Arc<crate::profile::Profile>,

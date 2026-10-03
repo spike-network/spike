@@ -357,7 +357,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             geoip.asn_database_info().is_some(),
         ),
         !general.disable_geoip_db_auto_update,
-    );
+    )
+    .with_remote_includes(&loaded.remote_resources, cache_root);
     engine.attach_runtime_router(&router, &geoip);
 
     let mut dns_cfg = DnsConfig::from_general(&profile, &general)
@@ -478,6 +479,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     };
 
     Ok(Arc::new(RuntimeSnapshot {
+        remote_include_resources: loaded.remote_resources,
         cache_generation,
         revision,
         profile: Arc::new(profile),
