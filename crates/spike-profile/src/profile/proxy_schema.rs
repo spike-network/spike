@@ -116,10 +116,15 @@ const BOOLEAN_PROXY_PARAMS: &[&str] = &[
 /// Preferred editor choices. Existing alternative boolean spellings remain valid.
 pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
     param_enum_values(key).or_else(|| {
-        BOOLEAN_PROXY_PARAMS
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(key))
-            .then_some(&["true", "false"][..])
+        let interface_flag = matches!(
+            key.to_ascii_lowercase().as_str(),
+            "allow-other-interface" | "dns-follow-interface"
+        );
+        (interface_flag
+            || BOOLEAN_PROXY_PARAMS
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(key)))
+        .then_some(&["true", "false"][..])
     })
 }
 
@@ -1087,6 +1092,20 @@ mod tests {
             p.params.get("username").map(String::as_str),
             Some("username")
         );
+    }
+
+    #[test]
+    fn interface_editor_choices_preserve_existing_boolean_spellings() {
+        for key in ["allow-other-interface", "DNS-FOLLOW-INTERFACE"] {
+            assert_eq!(proxy_parameter_choices(key), Some(&["true", "false"][..]));
+        }
+        let parsed = parse_proxy_body(
+            "direct, interface=mock0, allow-other-interface=YES, dns-follow-interface=on",
+        )
+        .unwrap();
+        assert_eq!(parsed.params["allow-other-interface"], "YES");
+        assert_eq!(parsed.params["dns-follow-interface"], "on");
+        assert_eq!(proxy_parameter_choices("custom"), None);
     }
 
     #[test]
