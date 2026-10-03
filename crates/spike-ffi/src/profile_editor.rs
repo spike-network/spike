@@ -435,6 +435,14 @@ enum Request {
     LocalDocumentCopy {
         source: String,
     },
+    LinkedDocumentSections {
+        source: String,
+    },
+    LinkedDocumentCopy {
+        source: String,
+        reference: String,
+        sections: Vec<spike_core::profile::LinkedProfileSection>,
+    },
     ValidateDocumentEdit {
         original: String,
         source: String,
@@ -726,6 +734,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::UpdateGeneralEntryValues { .. }
         | Request::ValidateGeneralValues { .. }
         | Request::LocalDocumentCopy { .. }
+        | Request::LinkedDocumentSections { .. }
+        | Request::LinkedDocumentCopy { .. }
         | Request::ValidateDocumentEdit { .. }
         | Request::DocumentInfo { .. }
         | Request::ValidateSectionEdit { .. }
@@ -1513,6 +1523,16 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let source = local_profile_copy(&source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
+        Request::LinkedDocumentSections { source } => Ok(json!({
+            "sections": spike_core::profile::linked_profile_sections(&source).map_err(|error| anyhow!(error))?
+        })),
+        Request::LinkedDocumentCopy {
+            source,
+            reference,
+            sections,
+        } => Ok(json!({
+            "source": spike_core::profile::linked_profile_copy(&source, &reference, &sections).map_err(|error| anyhow!(error))?
+        })),
         Request::ValidateDocumentEdit { original, source } => {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
@@ -3891,6 +3911,21 @@ mod tests {
             );
         }
         assert!(request(&json!({ "command": "validate_general_values", "values": { "ipv6":"false", "loglevel":"notify", "test-timeout":"5", "dns-server":"" } }).to_string()).is_ok());
+    }
+
+    #[test]
+    fn linked_copy_selects_section_references_without_loading_sources() {
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile?token=mock-secret\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nFINAL,One\r\n";
+        let sections =
+            request(&json!({"command":"linked_document_sections", "source":source}).to_string())
+                .unwrap();
+        assert_eq!(sections["sections"].as_array().unwrap().len(), 3);
+        let copy = request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":[{"name":"Proxy", "arg":null}]}).to_string()).unwrap();
+        let text = copy["source"].as_str().unwrap();
+        assert!(text.contains("[Proxy]\r\n#!include Original.conf\r\n"));
+        assert!(text.contains("FINAL,One"));
+        assert!(!text.contains("mock-secret"));
+        assert!(request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":[{"name":"Proxy", "arg":null, "extra":true}]}).to_string()).is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod group_schema;
 mod host_editor;
 mod keystore_editor;
 mod keystore_rename;
+mod linked_editor;
 mod managed;
 mod mitm;
 mod mitm_editor;
@@ -105,6 +106,7 @@ pub use keystore_editor::{
     resolve_keystore_definition, resolve_mitm_keystore_material, serialize_keystore_definition,
     update_keystore_form_values,
 };
+pub use linked_editor::{LinkedProfileSection, linked_profile_copy, linked_profile_sections};
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
