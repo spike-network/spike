@@ -606,6 +606,12 @@ enum Request {
         #[serde(flatten)]
         request: spike_core::runtime::profile_section_preview::CachedEntryRenameRequest,
     },
+    PlanCachedFilePolicyDelete {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        #[serde(flatten)]
+        request: spike_core::runtime::profile_section_preview::CachedEntryDeleteRequest,
+    },
     PlanFilePolicyDelete {
         path: String,
         source_path: String,
@@ -1785,6 +1791,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
             request,
         } => cached_editor_request(move || async move {
             spike_core::runtime::profile_section_preview::plan_cached_file_entry_rename(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &request,
+            )
+            .await
+        }),
+        Request::PlanCachedFilePolicyDelete {
+            cache_dir,
+            installed_dir,
+            request,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::plan_cached_file_policy_delete(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &request,
@@ -4146,6 +4164,61 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("changed")
+        );
+    }
+
+    #[test]
+    fn cached_delete_requests_bind_plans_without_writes_and_reject_stale_sources() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-cached-delete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let cache = directory.join("cache");
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old\nserver-proxy-name = DIRECT,Old\n";
+        std::fs::write(&path, source).unwrap();
+        let mut input = json!({"command":"plan_cached_file_policy_delete", "path":path,
+            "source_path":path,"cache_dir":cache,"line":2,"expected_raw_line":"Old = direct\n"});
+        let plan = request(&input.to_string()).unwrap();
+        assert_eq!(plan["declarations_changed"], 1);
+        assert_eq!(plan["references_changed"], 2);
+        assert!(plan["namespace_binding"].is_string());
+        assert!(
+            !plan["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("Old")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+        input["expected_binding"] = plan["namespace_binding"].clone();
+        std::fs::write(&path, format!("{source}# changed\n")).unwrap();
+        assert!(
+            request(&input.to_string())
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        input.as_object_mut().unwrap().remove("expected_binding");
+        std::fs::write(&path, format!("{source}[Rule]\nFINAL,Old\n")).unwrap();
+        let error = request(&input.to_string()).unwrap_err().to_string();
+        assert!(error.contains("Delete is unavailable"));
+        assert!(!error.contains("Old"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{source}[Rule]\nFINAL,Old\n")
         );
     }
 

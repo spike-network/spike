@@ -59,23 +59,106 @@ pub struct CachedEntryRenameRequest {
     pub expected_binding: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+pub struct CachedEntryDeleteRequest {
+    pub path: PathBuf,
+    pub source_path: PathBuf,
+    pub line: usize,
+    pub expected_raw_line: String,
+    pub expected_binding: Option<String>,
+}
+
+struct CachedEntrySelection<'a> {
+    path: &'a Path,
+    source_path: &'a Path,
+    expected_binding: Option<&'a str>,
+    keystore: bool,
+}
+
 /// Prepare local edits using a pinned cache namespace, without fetching or writing.
 pub async fn plan_cached_file_entry_rename(
     cache_root: &Path,
     installed_dir: Option<&Path>,
     request: &CachedEntryRenameRequest,
 ) -> Result<Value> {
-    let cached = load_cached_sources(
-        &request.path,
+    let selection = CachedEntrySelection {
+        path: &request.path,
+        source_path: &request.source_path,
+        expected_binding: request.expected_binding.as_deref(),
+        keystore: request.keystore,
+    };
+    plan_cached_file_entry_edit(
         cache_root,
         installed_dir,
-        request.expected_binding.as_deref(),
+        &selection,
+        "Rename",
+        |profile, documents, selected| {
+            crate::profile::plan_resolved_file_entry_rename(
+                profile,
+                documents,
+                selected,
+                request.line,
+                &request.expected_raw_line,
+                &request.name,
+                request.keystore,
+            )
+        },
+    )
+    .await
+}
+
+/// Plan deletion of one writable declaration against the entire cache namespace.
+pub async fn plan_cached_file_policy_delete(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedEntryDeleteRequest,
+) -> Result<Value> {
+    let selection = CachedEntrySelection {
+        path: &request.path,
+        source_path: &request.source_path,
+        expected_binding: request.expected_binding.as_deref(),
+        keystore: false,
+    };
+    plan_cached_file_entry_edit(
+        cache_root,
+        installed_dir,
+        &selection,
+        "Delete",
+        |profile, documents, selected| {
+            crate::profile::plan_resolved_file_policy_delete(
+                profile,
+                documents,
+                selected,
+                request.line,
+                &request.expected_raw_line,
+            )
+        },
+    )
+    .await
+}
+
+async fn plan_cached_file_entry_edit(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedEntrySelection<'_>,
+    operation: &str,
+    planner: impl FnOnce(
+        &Profile,
+        BTreeMap<PathBuf, String>,
+        &Path,
+    ) -> std::result::Result<crate::profile::PolicyFileRenamePlan, String>,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        request.path,
+        cache_root,
+        installed_dir,
+        request.expected_binding,
     )
     .await?;
     let prepare = || -> Result<Value> {
         ensure!(
-            std::fs::symlink_metadata(&request.source_path)?.is_file(),
-            "Rename requires a regular local source file"
+            std::fs::symlink_metadata(request.source_path)?.is_file(),
+            "Entry edit requires a regular local source file"
         );
         let selected = request.source_path.canonicalize()?;
         let sections: &[&str] = if request.keystore {
@@ -102,7 +185,7 @@ pub async fn plan_cached_file_entry_rename(
             );
             for document in catalog.documents {
                 if let Some(previous) = documents.insert(document.path, document.original.clone()) {
-                    ensure!(previous == document.original, "Rename sources changed");
+                    ensure!(previous == document.original, "Entry edit sources changed");
                 }
             }
         }
@@ -123,18 +206,10 @@ pub async fn plan_cached_file_entry_rename(
         });
         ensure!(
             documents.contains_key(&selected),
-            "Selected rename source is read-only or unrelated"
+            "Selected entry source is read-only or unrelated"
         );
-        let plan = crate::profile::plan_resolved_file_entry_rename(
-            &cached.loaded.profile,
-            documents,
-            &selected,
-            request.line,
-            &request.expected_raw_line,
-            &request.name,
-            request.keystore,
-        )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        let plan = planner(&cached.loaded.profile, documents, &selected)
+            .map_err(|error| anyhow::anyhow!(error))?;
         let mut result = serde_json::to_value(plan)?;
         if external_sources {
             result["external_references"] = true.into();
@@ -142,16 +217,16 @@ pub async fn plan_cached_file_entry_rename(
         result["namespace_binding"] = cached.binding.clone().into();
         ensure!(
             serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
-            "Cached rename plan exceeds the size limit"
+            "Cached entry edit plan exceeds the size limit"
         );
         Ok(result)
     };
     // Parser/planner failures may contain private declaration names or URLs.
     let result = prepare().map_err(|_| anyhow::anyhow!(
-        "Rename is unavailable: check the source, name conflicts, and read-only references; reload the sources"
+        "{operation} is unavailable: check the source, name conflicts, and read-only references; reload the sources"
     ))?;
     load_cached_sources(
-        &request.path,
+        request.path,
         cache_root,
         installed_dir,
         Some(&cached.binding),
@@ -1386,6 +1461,157 @@ mod tests {
         }
     }
 
+    fn delete_request(path: &Path, source_path: &Path) -> CachedEntryDeleteRequest {
+        CachedEntryDeleteRequest {
+            path: path.into(),
+            source_path: source_path.into(),
+            line: 2,
+            expected_raw_line: "Old = direct # keep\r\n".into(),
+            expected_binding: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_delete_binds_complete_namespace_and_never_fetches_or_writes() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/readonly", server.local_addr().unwrap());
+        let root = fixture.0.join("Example.conf");
+        let nodes = fixture.0.join("Nodes.conf");
+        let cache = fixture.0.join("cache");
+        let source = format!(
+            "[Proxy]\r\n#!include Nodes.conf\r\n#!include {url}\r\n[Ponte]\r\nclient-proxy-name = Old\r\nserver-proxy-name = DIRECT,Old\r\n#!include {url}\r\n[Proxy Group]\r\n#!include {url}\r\n"
+        );
+        let node_source = "[Proxy]\r\nOld = direct # keep\r\n";
+        fs::write(&root, &source).unwrap();
+        fs::write(&nodes, node_source).unwrap();
+        let remote = fixture.cache(&cache, &url, "[Proxy]\nRemote = reject\n");
+        let mut request = delete_request(&root, &nodes);
+        let plan = plan_cached_file_policy_delete(&cache, None, &request)
+            .await
+            .unwrap();
+        assert_eq!(plan["declarations_changed"], 1);
+        assert_eq!(plan["references_changed"], 2);
+        assert_eq!(plan["external_references"], true);
+        assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
+        request.expected_binding = Some(plan["namespace_binding"].as_str().unwrap().into());
+        plan_cached_file_policy_delete(&cache, None, &request)
+            .await
+            .unwrap();
+        fixture.cache(&cache, &url, "[Proxy]\nRemote = direct\n");
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &request)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        request.expected_binding = None;
+        for body in [
+            "[Ponte]\nclient-proxy-name = Old\n",
+            "[Ponte]\nserver-proxy-name = DIRECT,Old\n",
+            "[Proxy Group]\nRemote = select,Old\n",
+        ] {
+            fixture.cache(&cache, &url, body);
+            let error = plan_cached_file_policy_delete(&cache, None, &request)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Delete is unavailable"));
+            assert!(!error.contains(&url));
+            assert_eq!(fs::read_to_string(&remote).unwrap(), body);
+        }
+        fixture.cache(&cache, &url, "[Proxy]\nOld = reject #!IOS-ONLY\n");
+        fs::write(&nodes, "[Proxy]\r\nOld = direct #!MACOS-ONLY\r\n").unwrap();
+        request.expected_raw_line = "Old = direct #!MACOS-ONLY\r\n".into();
+        let plan = plan_cached_file_policy_delete(&cache, None, &request)
+            .await
+            .unwrap();
+        assert_eq!(plan["references_changed"], 0);
+        fs::write(&nodes, node_source).unwrap();
+        request.expected_raw_line = "Old = direct # keep\r\n".into();
+        fixture.cache(&cache, &url, "[Proxy]\nRemote = reject\n");
+        let module = fixture.0.join("Mock.sgmodule");
+        fs::write(&module, "#!name=Mock\n[Ponte]\nclient-proxy-name = Old\n").unwrap();
+        fs::write(&root, format!("{source}[Module]\r\nMock.sgmodule\r\n")).unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &request)
+                .await
+                .is_err()
+        );
+        fs::write(&root, &source).unwrap();
+        fs::remove_file(&remote).unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &request)
+                .await
+                .is_err()
+        );
+        assert!(!remote.exists());
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(fs::read_to_string(&nodes).unwrap(), node_source);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_delete_refuses_managed_unrelated_module_cache_and_symlink_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let nodes = fixture.0.join("Nodes.conf");
+        let parent = fixture.0.join("Parent.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[Proxy]\r\nOld = direct # keep\r\n";
+        fs::write(&nodes, source).unwrap();
+        fs::write(&root, "[Proxy]\n#!include Parent.conf\n").unwrap();
+        fs::write(&parent, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\n#!include Nodes.conf\n").unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &delete_request(&root, &nodes))
+                .await
+                .is_err()
+        );
+        fs::write(&root, "[Proxy]\n#!include Nodes.conf\n").unwrap();
+        let unrelated = fixture.0.join("Unrelated.conf");
+        fs::write(&unrelated, source).unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &delete_request(&root, &unrelated))
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&nodes, &alias).unwrap();
+            assert!(
+                plan_cached_file_policy_delete(&cache, None, &delete_request(&root, &alias))
+                    .await
+                    .is_err()
+            );
+        }
+        fs::create_dir_all(&cache).unwrap();
+        let owned = cache.join("Owned.conf");
+        fs::write(&owned, source).unwrap();
+        fs::write(&root, "[Proxy]\n#!include cache/Owned.conf\n").unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &delete_request(&root, &owned))
+                .await
+                .is_err()
+        );
+        let module = fixture.0.join("Mock.sgmodule");
+        fs::write(&module, source).unwrap();
+        fs::write(&root, "[Module]\nMock.sgmodule\n").unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, None, &delete_request(&root, &module))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&nodes).unwrap(), source);
+        assert_eq!(fs::read_to_string(&owned).unwrap(), source);
+        assert_eq!(fs::read_to_string(&module).unwrap(), source);
+    }
+
     #[tokio::test]
     async fn cached_rename_plans_bound_local_references_without_writes_or_fetches() {
         let fixture = Fixture::new();
@@ -1576,7 +1802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_rename_binds_installed_modules_and_cache_generation() {
+    async fn cached_entry_edits_bind_installed_modules_and_cache_generation() {
         let fixture = Fixture::new();
         let root = fixture.0.join("Example.conf");
         let cache = fixture.0.join("cache");
@@ -1601,18 +1827,34 @@ mod tests {
             )
             .unwrap();
         let mut request = rename_request(&root, &root);
+        let mut deletion = delete_request(&root, &root);
         let plan = plan_cached_file_entry_rename(&cache, Some(&modules), &request)
             .await
             .unwrap();
         assert_eq!(plan["external_references"], true);
         request.expected_binding = Some(plan["namespace_binding"].as_str().unwrap().into());
+        let plan = plan_cached_file_policy_delete(&cache, Some(&modules), &deletion)
+            .await
+            .unwrap();
+        assert_eq!(plan["external_references"], true);
+        deletion.expected_binding = Some(plan["namespace_binding"].as_str().unwrap().into());
         catalog.set_enabled("Mock", false).unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, Some(&modules), &deletion)
+                .await
+                .is_err()
+        );
         assert!(
             plan_cached_file_entry_rename(&cache, Some(&modules), &request)
                 .await
                 .is_err()
         );
         request.expected_binding = None;
+        deletion.expected_binding = None;
+        let current = plan_cached_file_policy_delete(&cache, Some(&modules), &deletion)
+            .await
+            .unwrap();
+        deletion.expected_binding = Some(current["namespace_binding"].as_str().unwrap().into());
         let current = plan_cached_file_entry_rename(&cache, Some(&modules), &request)
             .await
             .unwrap();
@@ -1625,6 +1867,11 @@ mod tests {
             r#"{"schema_version":1,"generation":"g-00000000000000000000000000000002"}"#,
         )
         .unwrap();
+        assert!(
+            plan_cached_file_policy_delete(&cache, Some(&modules), &deletion)
+                .await
+                .is_err()
+        );
         assert!(
             plan_cached_file_entry_rename(&cache, Some(&modules), &request)
                 .await
