@@ -37,7 +37,9 @@ impl Transport {
     fn profile_options(self) -> &'static str {
         match self {
             Self::Tls => "",
-            Self::WebSocket => ", ws=true, ws-path=/ws",
+            Self::WebSocket => {
+                ", ws=true, ws-path=/ws, ws-headers=Host:trojan.test|X-Mock:one|Cookie:a=1;b=2"
+            }
         }
     }
 }
