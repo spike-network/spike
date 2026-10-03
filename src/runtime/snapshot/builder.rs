@@ -165,6 +165,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         Some(installed_dir.as_path()),
         options.module_source_overrides,
         options.retain_profile_documents,
+        options.force_provider_refresh,
+        options.allow_stale_on_error,
     )
     .await
     .with_context(|| format!("load {}", profile_path.display()))?;

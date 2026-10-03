@@ -142,6 +142,8 @@ pub(crate) async fn load_profile_with_module_sources(
         installed_dir,
         source_overrides,
         false,
+        false,
+        true,
     )
     .await?
     .profile)
@@ -158,6 +160,8 @@ pub(crate) async fn load_profile_documents(
     installed_dir: Option<&Path>,
     source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
     retain_documents: bool,
+    force_refresh: bool,
+    allow_stale_on_error: bool,
 ) -> Result<ProfileWithDocuments> {
     let module_base = options
         .base_dir
@@ -227,6 +231,8 @@ pub(crate) async fn load_profile_documents(
         cache_dir: cache_root.to_path_buf(),
         cache_only,
         cache_writes,
+        force_refresh,
+        allow_stale_on_error,
         redact_resource_urls: cache_only && !cache_writes,
         ..Default::default()
     };
@@ -602,6 +608,79 @@ mod tests {
                 .count(),
             2
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_updates_fresh_nested_includes_and_rejects_stale_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("spike-force-include-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("profile.conf");
+        let cache = root.join("cache");
+        let url = format!("http://{address}/root.conf");
+        let nested_url = format!("http://{address}/nested.conf");
+        let source = format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n");
+        std::fs::write(&path, &source).unwrap();
+        let cached_root = remote_cache::cache_file(&cache, "include", &url);
+        let cached_nested = remote_cache::cache_file(&cache, "include", &nested_url);
+        std::fs::create_dir_all(cached_root.parent().unwrap()).unwrap();
+        let upstream_root = "[Proxy]\n#!include nested.conf\n";
+        let old = "[Proxy]\nOld = http, old.example.test, 8080\n";
+        let new = "[Proxy]\nNew = http, new.example.test, 8080\n";
+        std::fs::write(&cached_root, upstream_root).unwrap();
+        std::fs::write(&cached_nested, old).unwrap();
+        let server = tokio::spawn(async move {
+            for body in [Some(upstream_root), Some(new), None] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let status = if body.is_some() {
+                    "200 OK"
+                } else {
+                    "500 Failed"
+                };
+                let body = body.unwrap_or("");
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let options = ParseOptions::default();
+        let policy = remote_cache::RemoteFetchPolicy::default();
+        let load = |force| {
+            load_profile_documents(
+                &path, &options, &cache, false, true, &policy, None, None, true, force, false,
+            )
+        };
+        let initial = load(false).await.unwrap();
+        assert_eq!(initial.remote_documents[&nested_url].text.as_ref(), old);
+        let refreshed = tokio::time::timeout(Duration::from_secs(3), load(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.remote_documents[&nested_url].text.as_ref(), new);
+        assert_eq!(std::fs::read_to_string(&cached_nested).unwrap(), new);
+        assert!(load(true).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cached_root).unwrap(),
+            upstream_root
+        );
+        assert_eq!(std::fs::read_to_string(&cached_nested).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        server.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

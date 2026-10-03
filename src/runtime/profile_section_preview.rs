@@ -462,7 +462,7 @@ async fn load(
     policy: &remote_cache::RemoteFetchPolicy,
 ) -> Result<remote_include::ProfileWithDocuments> {
     remote_include::load_profile_documents(
-        path, options, cache_root, true, false, policy, installed_dir, None, true,
+        path, options, cache_root, true, false, policy, installed_dir, None, true, false, false,
     )
     .await
     // Parser and loader contexts can contain source URLs or raw declarations.
