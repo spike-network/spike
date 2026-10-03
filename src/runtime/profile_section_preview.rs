@@ -451,6 +451,7 @@ mod tests {
             .selections
             .push(crate::runtime::RuleResourceSelection {
                 expected_path: named.path,
+                source_path: None,
                 expected_binding: named.binding,
                 line: entry.line,
                 expected_raw_line: entry.raw_line,
@@ -465,6 +466,7 @@ mod tests {
             .selections
             .push(crate::runtime::RuleResourceSelection {
                 expected_path: outer.path,
+                source_path: None,
                 expected_binding: outer.binding,
                 line: entry.line,
                 expected_raw_line: entry.raw_line,

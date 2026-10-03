@@ -91,6 +91,13 @@ char *spike_tun_prepare(const char *config_json);
  * No arbitrary resource URL is accepted. Replies use the rule resource document
  * shape, are always read-only, and identify remote resources by an opaque path.
  * Raw documents are private editor data and must never be logged or published.
+ * read_rule_resource_sources {declaration,selections?,expected_resource_path,expected_binding,source_path?}
+ * lists bound named resource sources and optionally reads one physical source.
+ * A local navigation selection may use source_path with line=0 and an empty raw line
+ * to select that source; loaded/cache snapshot navigation rejects such selections.
+ * plan_rule_resource_source_edit {resource,expected_source_binding,content} returns
+ * a guarded source plan. Named edits preserve other contributions, sections and metadata;
+ * configuration, ancestor and original/candidate dependencies enter the transaction.
  * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
  * Each source has {path,display_path,read_only,local_declarations}; documents contain
  * guarded original/source snapshots. Reads only physical local files in the profile

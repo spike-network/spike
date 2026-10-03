@@ -88,6 +88,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         expanded: Vec::new(),
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
+        local_sources: HashMap::new(),
         resolve_remote_includes: false,
         expanded_bytes: 0,
     };
@@ -96,8 +97,17 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
 
 /// Parse a profile file from disk.
 pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Profile, ParseError> {
-    let path = path.as_ref();
-    let text = read_bounded_text(path, MAX_PROFILE_DOCUMENT_BYTES)?;
+    parse_file_with_local_sources(path.as_ref(), options, HashMap::new())
+}
+
+/// Expand a candidate from bound local source text without writing it to disk.
+/// Unlisted files retain the ordinary parser's path and include restrictions.
+pub fn parse_file_with_local_sources(
+    path: &Path,
+    options: &ParseOptions,
+    local_sources: HashMap<PathBuf, String>,
+) -> Result<Profile, ParseError> {
+    let text = read_local_source(path, &local_sources)?;
     let base = options
         .base_dir
         .clone()
@@ -111,6 +121,7 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions) -> Result<Prof
         expanded: Vec::new(),
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
+        local_sources,
         resolve_remote_includes: false,
         expanded_bytes: 0,
     };
@@ -142,6 +153,7 @@ pub fn parse_file_with_remote_includes(
         expanded: Vec::new(),
         stack: HashSet::new(),
         remote_includes,
+        local_sources: HashMap::new(),
         resolve_remote_includes: true,
         expanded_bytes: 0,
     };
@@ -159,6 +171,7 @@ struct Context {
     expanded: Vec<PathBuf>,
     stack: HashSet<IncludeIdentity>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
+    local_sources: HashMap<PathBuf, String>,
     resolve_remote_includes: bool,
     expanded_bytes: usize,
 }
@@ -468,7 +481,7 @@ impl Context {
                 ));
             }
 
-            let text = read_bounded_text(&resolved, MAX_PROFILE_DOCUMENT_BYTES)?;
+            let text = read_local_source(&resolved, &self.local_sources)?;
             self.stack.insert(identity.clone());
             self.expanded.push(resolved.clone());
 
@@ -485,6 +498,21 @@ impl Context {
         }
         Ok(())
     }
+}
+
+fn read_local_source(path: &Path, sources: &HashMap<PathBuf, String>) -> std::io::Result<String> {
+    if !sources.is_empty()
+        && let Some(source) = sources.get(&path.canonicalize()?)
+    {
+        if source.len() > MAX_PROFILE_DOCUMENT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "profile document exceeds size limit",
+            ));
+        }
+        return Ok(source.clone());
+    }
+    read_bounded_text(path, MAX_PROFILE_DOCUMENT_BYTES)
 }
 
 pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> std::io::Result<String> {
