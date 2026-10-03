@@ -323,6 +323,34 @@ fn plan_module_argument_sources(
     Ok(sources)
 }
 
+fn merge_shared_argument_line(original: &str, current: &str, incoming: &str) -> Result<String> {
+    let conflict = "Shared module argument defaults conflict; rename them manually";
+    let original_arguments = profile::inspect_module_source(original)?.arguments;
+    ensure!(!original_arguments.is_empty(), conflict);
+    let mut merged = original.to_string();
+    let mut changes = BTreeMap::new();
+    for proposal in [current, incoming] {
+        let arguments = profile::inspect_module_source(proposal)?.arguments;
+        ensure!(original_arguments.keys().eq(arguments.keys()), conflict);
+        let mut reconstructed = original.to_string();
+        for (key, value) in arguments {
+            if original_arguments.get(&key) == Some(&value) {
+                continue;
+            }
+            reconstructed = profile::update_module_default_argument(&reconstructed, &key, &value)?;
+            if let Some(previous) = changes.get(&key) {
+                ensure!(previous == &value, conflict);
+            } else {
+                merged = profile::update_module_default_argument(&merged, &key, &value)?;
+                changes.insert(key, value);
+            }
+        }
+        // Only accept proposals reproduced exactly by the existing bound editor.
+        ensure!(reconstructed == proposal, conflict);
+    }
+    Ok(merged)
+}
+
 fn merge_shared_source(original: &str, current: &str, incoming: &str) -> Result<String> {
     if current == incoming || incoming == original {
         return Ok(current.to_string());
@@ -346,7 +374,10 @@ fn merge_shared_source(original: &str, current: &str, incoming: &str) -> Result<
         } else if current == original {
             merged.push_str(incoming);
         } else {
-            return Err(anyhow!(conflict));
+            merged.push_str(
+                &merge_shared_argument_line(original, current, incoming)
+                    .map_err(|_| anyhow!(conflict))?,
+            );
         }
     }
     Ok(merged)
@@ -1035,6 +1066,74 @@ mod tests {
         for root in [first, second] {
             let dependencies =
                 super::super::profile_import::local_profile_dependencies(&root).unwrap();
+            assert!(dependencies.paths.contains(&plan.destination));
+            assert!(dependencies.paths.contains(&f.0.join("Other.conf")));
+            assert!(!dependencies.paths.contains(&selected));
+        }
+    }
+
+    #[test]
+    fn merges_independent_defaults_on_one_line_without_reformatting() {
+        let original =
+            "#!arguments=first=Old.conf&f%69rst=Old.conf&second=Old.conf&note=keep+space\r\n";
+        let current =
+            profile::update_module_default_argument(original, "first", "New.conf").unwrap();
+        let incoming =
+            profile::update_module_default_argument(original, "second", "New.conf").unwrap();
+        let expected =
+            "#!arguments=first=Old.conf&f%69rst=New.conf&second=New.conf&note=keep+space\r\n";
+        assert_eq!(
+            merge_shared_source(original, &current, &incoming).unwrap(),
+            expected
+        );
+        assert_eq!(
+            merge_shared_source(original, &incoming, &current).unwrap(),
+            expected
+        );
+        let conflicting =
+            profile::update_module_default_argument(original, "first", "Other.conf").unwrap();
+        assert!(merge_shared_source(original, &current, &conflicting).is_err());
+        assert!(
+            merge_shared_source(
+                original,
+                &current,
+                &incoming.replace("keep+space", "keep%20space")
+            )
+            .is_err()
+        );
+        assert!(merge_shared_source(original, &current, &format!("{incoming}# extra\n")).is_err());
+    }
+
+    #[test]
+    fn merges_shared_default_pairs_and_checks_expanded_roots() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        f.write("Other.conf", "[Rule]\nFINAL,DIRECT\n");
+        let module = f.write("Shared.sgmodule", "#!arguments=first=Old.conf&second=Old.conf\r\n[Script]\r\nOne = type=rule,script-path=%first%\r\nTwo = type=rule,script-path=%second%\r\n");
+        for (name, override_key) in [("A.conf", "second"), ("B.conf", "first")] {
+            f.write(name, &format!("[Module]\nShared = Shared.sgmodule, {override_key}=Other.conf\n[Rule]\nFINAL,DIRECT\n"));
+        }
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        let document = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path == module)
+            .unwrap();
+        assert!(
+            document
+                .source
+                .starts_with("#!arguments=first=New.conf&second=New.conf\r\n")
+        );
+        validate_profile_rename_plan(&plan, &[]).unwrap();
+        for document in &plan.documents {
+            if document.source != document.original {
+                std::fs::write(&document.fingerprint.path, &document.source).unwrap();
+            }
+        }
+        std::fs::rename(&plan.path, &plan.destination).unwrap();
+        for name in ["A.conf", "B.conf"] {
+            let dependencies =
+                super::super::profile_import::local_profile_dependencies(&f.0.join(name)).unwrap();
             assert!(dependencies.paths.contains(&plan.destination));
             assert!(dependencies.paths.contains(&f.0.join("Other.conf")));
             assert!(!dependencies.paths.contains(&selected));
