@@ -116,9 +116,9 @@ pub use module::{
     apply_profile_modules_with_source_arguments, apply_profile_modules_with_sources,
     expand_module_source_arguments, inspect_module_source, parse_module_source_with_arguments,
     profile_has_remote_modules, profile_local_module_import, profile_module_names,
-    resolve_profile_module_sources, resolve_profile_module_sources_with_arguments,
-    update_module_declaration_argument, update_module_default_argument,
-    validate_module_argument_overrides,
+    read_module_declaration_arguments, resolve_profile_module_sources,
+    resolve_profile_module_sources_with_arguments, update_module_declaration_argument,
+    update_module_default_argument, validate_module_argument_overrides,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]

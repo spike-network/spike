@@ -209,6 +209,44 @@ pub fn file_profile_references(source: &str) -> Result<Vec<FileProfileReference>
     Ok(references)
 }
 
+/// Compare physical configuration semantics after shared rename proposals are
+/// combined. Module arguments are checked through their expanded instances by
+/// the graph planner, rather than as unrelated declaration text here.
+pub(super) fn rename_configuration_shape(source: &str) -> Result<Value> {
+    ensure!(
+        source.len() <= MAX_DOCUMENT_BYTES,
+        "Configuration source exceeds the size limit"
+    );
+    let parsed = profile::parse_str(source, &options())
+        .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
+    let mut sections = Vec::new();
+    for section in &parsed.sections {
+        let mut entries = Vec::new();
+        for entry in &section.entries {
+            if matches!(entry, Entry::Comment { .. }) {
+                continue;
+            }
+            let mut value = shape(&section.name, entry)?.value;
+            if section.name == "Module"
+                && let Entry::Named { body, .. } = entry
+            {
+                let fields = profile::split_rule_csv(body)
+                    .map_err(|_| anyhow!("Could not verify module sources"))?;
+                value["body"] = json!(fields.first().copied().unwrap_or_default());
+            }
+            entries.push(value);
+        }
+        sections.push(json!({"header":section.raw_name, "entries":entries}));
+    }
+    let metadata: Vec<_> = parsed
+        .meta
+        .iter()
+        .filter(|meta| !meta.key.eq_ignore_ascii_case("arguments"))
+        .map(|meta| json!({"key":meta.key, "value":meta.value}))
+        .collect();
+    Ok(json!({"sections":sections, "metadata":metadata}))
+}
+
 /// Inspect a physical ruleset without introducing section headers into its
 /// stored content. Line numbers remain relative to the original resource.
 pub fn ruleset_file_references(source: &str) -> Result<Vec<FileProfileReference>> {

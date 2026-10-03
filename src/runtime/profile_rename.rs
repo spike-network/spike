@@ -323,6 +323,131 @@ fn plan_module_argument_sources(
     Ok(sources)
 }
 
+fn merge_shared_source(original: &str, current: &str, incoming: &str) -> Result<String> {
+    if current == incoming || incoming == original {
+        return Ok(current.to_string());
+    }
+    if current == original {
+        return Ok(incoming.to_string());
+    }
+    let original: Vec<_> = original.split_inclusive('\n').collect();
+    let current: Vec<_> = current.split_inclusive('\n').collect();
+    let incoming: Vec<_> = incoming.split_inclusive('\n').collect();
+    let conflict =
+        "Shared configuration sources resolve file references differently; rename them manually";
+    ensure!(
+        original.len() == current.len() && original.len() == incoming.len(),
+        conflict
+    );
+    let mut merged = String::new();
+    for ((original, current), incoming) in original.into_iter().zip(current).zip(incoming) {
+        if current == incoming || incoming == original {
+            merged.push_str(current);
+        } else if current == original {
+            merged.push_str(incoming);
+        } else {
+            return Err(anyhow!(conflict));
+        }
+    }
+    Ok(merged)
+}
+
+fn verify_shared_rename_sources(
+    root: &Path,
+    selected: &Path,
+    destination: &Path,
+    documents: &BTreeMap<PathBuf, ProfileRenameDocument>,
+) -> Result<bool> {
+    let options = profile::ParseOptions::default();
+    let discovery = super::profile_import::local_profile_dependencies(root)
+        .map_err(|_| anyhow!("Could not verify local configuration references"))?;
+    let parsed = profile::parse_file(root, &options)
+        .map_err(|_| anyhow!("Could not verify local configuration references"))?;
+    let declarations =
+        profile::resolve_profile_module_sources_with_arguments(&parsed, root, &options, None)
+            .map_err(|_| anyhow!("Could not verify module sources"))?;
+    let (namespace, _) = profile::profile_local_module_import(parsed, root, &options)
+        .map_err(|_| anyhow!("Could not verify local module references"))?;
+    let snapshot = |path: &Path| -> Result<&ProfileRenameDocument> {
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| anyhow!("Configuration source path changed"))?;
+        documents
+            .get(&canonical)
+            .ok_or_else(|| anyhow!("Configuration sources changed; reopen the file action"))
+    };
+    let mut changed = false;
+    let mut managed = false;
+    for (logical, bytes) in &discovery.documents {
+        let document = snapshot(logical)?;
+        ensure!(
+            document.original.as_bytes() == bytes,
+            "Configuration sources changed; reopen the file action"
+        );
+        changed |= document.original != document.source;
+        let configuration = discovery.configurations.contains(logical);
+        let expected = rewrite_document(
+            &document.original,
+            root,
+            logical,
+            selected,
+            destination,
+            (&namespace, configuration),
+        )?;
+        if configuration {
+            managed |= profile::profile_source_metadata(&document.original)
+                .map_err(|_| anyhow!("Cannot inspect configuration source metadata"))?
+                .iter()
+                .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
+            ensure!(
+                editor::rename_configuration_shape(&expected)?
+                    == editor::rename_configuration_shape(&document.source)?,
+                "Shared configuration sources resolve file references differently; rename them manually"
+            );
+        } else {
+            ensure!(
+                expected == document.source,
+                "Shared configuration sources resolve file references differently; rename them manually"
+            );
+        }
+    }
+    for declaration in declarations {
+        let module = &declaration.source.path;
+        let document = snapshot(module)?;
+        let before = profile::expand_module_source_arguments(
+            &document.original,
+            module,
+            &options,
+            &declaration.arguments,
+        )
+        .map_err(|_| anyhow!("Could not verify module arguments"))?;
+        let expected = rewrite_document(
+            &before,
+            root,
+            module,
+            selected,
+            destination,
+            (&namespace, true),
+        )?;
+        let owner = declaration.file.as_deref().unwrap_or(root);
+        let arguments =
+            profile::read_module_declaration_arguments(&snapshot(owner)?.source, declaration.line)
+                .map_err(|_| anyhow!("Could not verify module argument changes"))?;
+        let after =
+            profile::expand_module_source_arguments(&document.source, module, &options, &arguments)
+                .map_err(|_| anyhow!("Could not verify module argument changes"))?;
+        ensure!(
+            without_argument_metadata(&expected)? == without_argument_metadata(&after)?,
+            "Module argument changes would modify unrelated configuration fields; update that source before renaming"
+        );
+    }
+    ensure!(
+        !managed || !changed,
+        "Renaming would modify a managed configuration or its sources; create a local copy first"
+    );
+    Ok(changed)
+}
+
 /// Plans local, parser-known references without moving files or downloading
 /// remote content. Argument-generated references that cannot be tied to a
 /// physical field fail visibly instead of being left broken after a rename.
@@ -442,15 +567,20 @@ pub fn plan_profile_rename(
             )?;
             changed |= updated != source;
             let fingerprint = fingerprint(&document, Some(bytes))?;
-            if let Some(previous) = documents.get(&document) {
+            if let Some(previous) = documents.get_mut(&document) {
                 ensure!(
                     previous.fingerprint == fingerprint && previous.original == source,
                     "Configuration sources changed; reopen the file action"
                 );
-                ensure!(
-                    previous.source == updated,
-                    "Shared configuration sources resolve file references differently; rename them manually"
-                );
+                let merged = merge_shared_source(source, &previous.source, &updated)?;
+                total_bytes = total_bytes
+                    .checked_sub(previous.source.len())
+                    .and_then(|size| size.checked_add(merged.len()))
+                    .filter(|size| *size <= 64 * 1024 * 1024)
+                    .ok_or_else(|| {
+                        anyhow!("Configuration rename snapshots exceed the size limit")
+                    })?;
+                previous.source = merged;
             } else {
                 total_bytes = total_bytes
                     .checked_add(source.len() + updated.len())
@@ -486,6 +616,13 @@ pub fn plan_profile_rename(
             "Renaming would modify a managed configuration or its sources; create a local copy first"
         );
         if changed || root == &selected {
+            affected.insert(root.clone());
+        }
+    }
+    for root in &dependency_roots {
+        if verify_shared_rename_sources(root, &selected, &destination, &documents)?
+            || root == &selected
+        {
             affected.insert(root.clone());
         }
     }
@@ -824,6 +961,145 @@ mod tests {
         let discovery = super::super::profile_import::local_profile_dependencies(&root).unwrap();
         assert!(discovery.paths.contains(&plan.destination));
         assert!(!discovery.paths.contains(&selected));
+    }
+
+    #[test]
+    fn consolidates_shared_defaults_even_when_another_root_shadows_them() {
+        for order in [false, true] {
+            let f = Fixture::new();
+            let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+            f.write("Other.conf", "[Rule]\nFINAL,DIRECT\n");
+            let module = f.write(
+                "Shared.sgmodule",
+                "#!arguments=path=Old.conf\n[Script]\nMock = type=rule,script-path=%path%\n",
+            );
+            let default = if order { "A.conf" } else { "B.conf" };
+            let shadow = if order { "B.conf" } else { "A.conf" };
+            let default = f.write(
+                default,
+                "[Module]\nShared = Shared.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+            );
+            let shadow = f.write(
+                shadow,
+                "[Module]\nShared = Shared.sgmodule, path=Other.conf\n[Rule]\nFINAL,DIRECT\n",
+            );
+            let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+            let document = plan
+                .documents
+                .iter()
+                .find(|doc| doc.fingerprint.path == module)
+                .unwrap();
+            assert!(document.source.contains("#!arguments=path=New.conf"));
+            assert!(plan.affected_profiles.contains(&default));
+            assert!(plan.affected_profiles.contains(&shadow));
+            let document = plan
+                .documents
+                .iter()
+                .find(|doc| doc.fingerprint.path == shadow)
+                .unwrap();
+            assert_eq!(document.original, document.source);
+            validate_profile_rename_plan(&plan, &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn merges_independent_shared_default_lines_and_verifies_every_instance() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        f.write("Other.conf", "[Rule]\nFINAL,DIRECT\n");
+        let module = f.write("Shared.sgmodule", "#!arguments=first=Old.conf\r\n#!arguments=second=Old.conf\r\n[Script]\r\nOne = type=rule,script-path=%first%\r\nTwo = type=rule,script-path=%second%\r\n");
+        let first = f.write(
+            "A.conf",
+            "[Module]\nShared = Shared.sgmodule, second=Other.conf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let second = f.write(
+            "B.conf",
+            "[Module]\nShared = Shared.sgmodule, first=Other.conf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        let document = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path == module)
+            .unwrap();
+        assert_eq!(
+            document.source,
+            "#!arguments=first=New.conf\r\n#!arguments=second=New.conf\r\n[Script]\r\nOne = type=rule,script-path=%first%\r\nTwo = type=rule,script-path=%second%\r\n"
+        );
+        for document in &plan.documents {
+            if document.source != document.original {
+                std::fs::write(&document.fingerprint.path, &document.source).unwrap();
+            }
+        }
+        std::fs::rename(&plan.path, &plan.destination).unwrap();
+        for root in [first, second] {
+            let dependencies =
+                super::super::profile_import::local_profile_dependencies(&root).unwrap();
+            assert!(dependencies.paths.contains(&plan.destination));
+            assert!(dependencies.paths.contains(&f.0.join("Other.conf")));
+            assert!(!dependencies.paths.contains(&selected));
+        }
+    }
+
+    #[test]
+    fn shared_changes_cannot_rebind_named_rulesets_or_modify_managed_ancestors() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nDOMAIN,example.test,DIRECT\n");
+        let module = f.write(
+            "Shared.sgmodule",
+            "#!arguments=path=Old.conf\n[Rule]\nRULE-SET,%path%,DIRECT\n",
+        );
+        f.write(
+            "A.conf",
+            "[Module]\nShared = Shared.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        );
+        f.write("B.conf", "[Module]\nShared = Shared.sgmodule\n[Ruleset Old.conf]\nDOMAIN,other.example.test\n[Rule]\nFINAL,DIRECT\n");
+        assert!(plan_profile_rename(&f.0, &selected, "New", &[]).is_err());
+        f.write("Other.conf", "[Rule]\nDOMAIN,other.example.test,DIRECT\n");
+        f.write("B.conf", "#!MANAGED-CONFIG https://config.example.test/profile?token=mock-secret\n[Module]\nShared = Shared.sgmodule, path=Other.conf\n[Rule]\nFINAL,DIRECT\n");
+        let error = plan_profile_rename(&f.0, &selected, "New", &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("managed"));
+        assert!(!error.contains("mock-secret"));
+        assert!(
+            std::fs::read_to_string(module)
+                .unwrap()
+                .contains("path=Old.conf")
+        );
+        assert!(!f.0.join("New.conf").exists());
+    }
+
+    #[test]
+    fn preserves_module_list_includes_while_editing_a_physical_declaration() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Rule]\nFINAL,DIRECT\n");
+        f.write("Other.conf", "[Rule]\nFINAL,DIRECT\n");
+        f.write(
+            "Here.sgmodule",
+            "#!arguments=path=Other.conf\n[Script]\nOne = type=rule,script-path=%path%\n",
+        );
+        f.write(
+            "Extra.sgmodule",
+            "[Script]\nTwo = type=rule,script-path=Other.conf\n",
+        );
+        f.write(
+            "List.conf",
+            "[Module]\nExtra = Extra.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let root = f.write("Root.conf", "[Module]\n#!include List.conf\nHere = Here.sgmodule, path=Old.conf\n[Rule]\nFINAL,DIRECT\n");
+        let plan = plan_profile_rename(&f.0, &selected, "New", &[]).unwrap();
+        let document = plan
+            .documents
+            .iter()
+            .find(|doc| doc.fingerprint.path == root)
+            .unwrap();
+        assert_eq!(
+            document.source,
+            "[Module]\n#!include List.conf\nHere = Here.sgmodule, path=New.conf\n[Rule]\nFINAL,DIRECT\n"
+        );
+        validate_profile_rename_plan(&plan, &[]).unwrap();
     }
 
     #[test]

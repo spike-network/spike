@@ -702,7 +702,7 @@ pub fn update_module_declaration_argument(
         ..Default::default()
     };
     let parsed = parse_str(source, &options)?;
-    let mut expected = module_references(&parsed)?;
+    let mut expected = physical_module_declarations(&parsed)?;
     let reference = expected
         .iter_mut()
         .find(|entry| entry.line == line)
@@ -754,7 +754,7 @@ pub fn update_module_declaration_argument(
             continue;
         }
         if let Ok(parsed) = parse_str(&updated, &options)
-            && module_references(&parsed).is_ok_and(|references| references == expected)
+            && physical_module_declarations(&parsed).is_ok_and(|references| references == expected)
         {
             return Ok(updated);
         }
@@ -762,6 +762,43 @@ pub fn update_module_declaration_argument(
     Err(anyhow!(
         "Module argument assignment could not be edited safely"
     ))
+}
+
+fn physical_module_declarations(profile: &Profile) -> Result<Vec<ModuleReference>, ParseError> {
+    let mut physical = profile.clone();
+    physical
+        .sections
+        .retain(|section| section.name == MODULE_SECTION);
+    for section in &mut physical.sections {
+        section
+            .entries
+            .retain(|entry| matches!(entry, Entry::Named { .. }));
+    }
+    module_references(&physical)
+}
+
+/// Read one physical declaration without resolving its sibling includes.
+/// The caller must separately validate the complete expanded namespace.
+pub fn read_module_declaration_arguments(
+    source: &str,
+    line: usize,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    anyhow::ensure!(
+        source.len() <= 8 * 1024 * 1024,
+        "Module declaration exceeds the edit limits"
+    );
+    let parsed = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )?;
+    physical_module_declarations(&parsed)?
+        .into_iter()
+        .find(|reference| reference.line == line)
+        .map(|reference| reference.arguments)
+        .ok_or_else(|| anyhow::anyhow!("Module declaration changed"))
 }
 
 fn parse_argument_assignment(
@@ -1290,6 +1327,26 @@ mod tests {
             );
         }
         assert!(update_module_declaration_argument(source, 1, "path", "New.conf").is_err());
+    }
+
+    #[test]
+    fn physical_declaration_access_does_not_resolve_sibling_includes() {
+        let source =
+            "[Module]\n#!include missing.conf\nHere = Local.sgmodule, path=Old.conf # keep\n";
+        assert_eq!(
+            read_module_declaration_arguments(source, 3).unwrap()["path"],
+            "Old.conf"
+        );
+        let updated = update_module_declaration_argument(source, 3, "path", "New.conf").unwrap();
+        assert_eq!(
+            updated,
+            "[Module]\n#!include missing.conf\nHere = Local.sgmodule, path=New.conf # keep\n"
+        );
+        assert_eq!(
+            read_module_declaration_arguments(&updated, 3).unwrap()["path"],
+            "New.conf"
+        );
+        assert!(read_module_declaration_arguments(source, 2).is_err());
     }
     use std::time::{SystemTime, UNIX_EPOCH};
 
