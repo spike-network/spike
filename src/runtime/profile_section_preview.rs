@@ -88,6 +88,7 @@ pub async fn plan_cached_file_entry_rename(
             .into_iter()
             .map(|path| path.canonicalize())
             .collect::<std::io::Result<BTreeSet<_>>>()?;
+        let external_sources = !readonly.is_empty() || !cached.loaded.remote_documents.is_empty();
         for section in sections {
             let catalog =
                 crate::profile::profile_section_source_catalog(&cached.root, section, None)
@@ -135,6 +136,9 @@ pub async fn plan_cached_file_entry_rename(
         )
         .map_err(|error| anyhow::anyhow!(error))?;
         let mut result = serde_json::to_value(plan)?;
+        if external_sources {
+            result["external_references"] = true.into();
+        }
         result["namespace_binding"] = cached.binding.clone().into();
         ensure!(
             serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
@@ -1404,6 +1408,7 @@ mod tests {
             .unwrap();
         assert_eq!(plan["declarations_changed"], 1);
         assert_eq!(plan["references_changed"], 2);
+        assert_eq!(plan["external_references"], true);
         assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
         let binding = plan["namespace_binding"].as_str().unwrap().to_owned();
         load_cached_sources(&root, &cache, None, Some(&binding))
@@ -1599,6 +1604,7 @@ mod tests {
         let plan = plan_cached_file_entry_rename(&cache, Some(&modules), &request)
             .await
             .unwrap();
+        assert_eq!(plan["external_references"], true);
         request.expected_binding = Some(plan["namespace_binding"].as_str().unwrap().into());
         catalog.set_enabled("Mock", false).unwrap();
         assert!(
