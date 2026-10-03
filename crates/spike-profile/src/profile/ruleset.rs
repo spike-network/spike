@@ -96,6 +96,8 @@ pub struct ExpandOptions {
     pub max_depth: usize,
     /// Pre-fetched remote URL → body text (from runtime remote_cache).
     pub remote_texts: HashMap<String, String>,
+    /// Default refresh interval for remote references discovered during expansion.
+    pub remote_update_interval: Duration,
     /// Read-only candidate contents keyed by canonical local file path.
     pub local_texts: HashMap<PathBuf, String>,
     /// Maximum bytes accepted from one local or pre-fetched remote set.
@@ -115,6 +117,7 @@ impl Default for ExpandOptions {
             expand_local: true,
             max_depth: 16,
             remote_texts: HashMap::new(),
+            remote_update_interval: DEFAULT_RULESET_UPDATE_INTERVAL,
             local_texts: HashMap::new(),
             max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
             max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
@@ -140,6 +143,8 @@ pub struct ExpandReport {
     pub diagnostics: Vec<Diagnostic>,
     /// Remote set refs not fetched.
     pub remote_refs: Vec<String>,
+    /// Unique remote dependencies, including nested references and their refresh policy.
+    pub remote_rulesets: Vec<RemoteRuleset>,
     /// Local files successfully loaded.
     pub loaded_files: Vec<PathBuf>,
 }
@@ -378,6 +383,11 @@ fn expand_one(
     // Remote URL
     if looks_like_url(&ref_name) {
         report.remote_refs.push(ref_name.clone());
+        merge_remote_ruleset(
+            &mut report.remote_rulesets,
+            &ref_name,
+            remote_rule_interval(&rule, options.remote_update_interval),
+        );
         if let Some(text) = options.remote_texts.get(&ref_name) {
             if text.len() > options.max_source_bytes {
                 report.diagnostics.push(Diagnostic {
@@ -994,14 +1004,7 @@ pub fn collect_remote_rulesets(
             if let Some(url) = &parsed.value
                 && looks_like_url(url)
             {
-                let interval = parsed
-                    .params
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("update-interval"))
-                    .and_then(|(_, value)| value.trim().parse::<i64>().ok())
-                    .map_or(Some(default_interval), |seconds| {
-                        (seconds >= 0).then(|| Duration::from_secs(seconds.max(1).unsigned_abs()))
-                    });
+                let interval = remote_rule_interval(&parsed, default_interval);
                 merge_remote_ruleset(&mut resources, url, interval);
             }
         }
@@ -1023,7 +1026,21 @@ pub fn collect_remote_rulesets(
     resources
 }
 
-fn merge_remote_ruleset(resources: &mut Vec<RemoteRuleset>, url: &str, interval: Option<Duration>) {
+fn remote_rule_interval(rule: &ParsedRule, default_interval: Duration) -> Option<Duration> {
+    rule.params
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("update-interval"))
+        .and_then(|(_, value)| value.trim().parse::<i64>().ok())
+        .map_or(Some(default_interval), |seconds| {
+            (seconds >= 0).then(|| Duration::from_secs(seconds.max(1).unsigned_abs()))
+        })
+}
+
+pub fn merge_remote_ruleset(
+    resources: &mut Vec<RemoteRuleset>,
+    url: &str,
+    interval: Option<Duration>,
+) {
     if let Some(existing) = resources.iter_mut().find(|resource| resource.url == url) {
         existing.update_interval = match (existing.update_interval, interval) {
             (Some(left), Some(right)) => Some(left.min(right)),
@@ -1086,6 +1103,53 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.message.contains("remote expanded"))
+        );
+    }
+
+    #[test]
+    fn nested_remote_refresh_metadata_tracks_reachable_named_sets() {
+        let parent = "https://sets.example.test/parent.list";
+        let child = "https://sets.example.test/child.list";
+        let disabled = "https://sets.example.test/disabled.list";
+        let profile = crate::profile::parse_str(
+            &format!("[Ruleset Unused]\nRULE-SET,https://sets.example.test/unused.list\n[Ruleset Used]\nRULE-SET,{parent},update-interval=-1\n[Rule]\nRULE-SET,Used,REJECT\nFINAL,DIRECT\n"),
+            &ParseOptions::default(),
+        ).unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                remote_update_interval: Duration::from_secs(300),
+                remote_texts: HashMap::from([(
+                    parent.into(),
+                    format!(
+                        "DOMAIN-SET,{child},update-interval=120\nDOMAIN-SET,{child},update-interval=-1\nDOMAIN-SET,{child},update-interval=60\nDOMAIN-SET,{disabled},update-interval=-1\n"
+                    ),
+                )]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            report.remote_rulesets,
+            vec![
+                RemoteRuleset {
+                    url: parent.into(),
+                    update_interval: None
+                },
+                RemoteRuleset {
+                    url: child.into(),
+                    update_interval: Some(Duration::from_secs(60))
+                },
+                RemoteRuleset {
+                    url: disabled.into(),
+                    update_interval: None
+                },
+            ]
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
         );
     }
 

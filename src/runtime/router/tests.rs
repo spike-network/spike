@@ -2,6 +2,7 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
+use std::path::Path;
 
 #[tokio::test]
 async fn temporary_rules_precede_profile_rules_and_survive_router_replacement() {
@@ -197,7 +198,7 @@ async fn prepared_resources_survive_source_removal_before_compilation() {
     .await;
     std::fs::remove_dir_all(root).unwrap();
     let (report, remote_texts, loaded) = result.unwrap();
-    assert!(remote_texts.is_empty());
+    assert!(remote_texts.texts.is_empty());
     assert_eq!(loaded, 0);
     let router = Router::from_expand_report(report, &profile);
     let detail = router.match_detail(
@@ -2229,6 +2230,212 @@ async fn async_router_loads_remote_rulesets_concurrently() {
     .unwrap();
     assert_eq!(loaded, 2);
     assert_eq!(arrived.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let parent = format!("http://{address}/parent.list");
+    let child = format!("http://{address}/child.list");
+    let child_ref = child.clone();
+    let server = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let size = socket.read(&mut request).await.unwrap();
+            let request = std::str::from_utf8(&request[..size]).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap().to_string();
+            let body = match path.as_str() {
+                "/parent.list" => format!(
+                    "DOMAIN,parent.example.test\nDOMAIN-SET,{child_ref},update-interval=20\nDOMAIN-SET,{child_ref},update-interval=-1\n"
+                ),
+                "/child.list" => ".nested.example.test\n".into(),
+                _ => panic!("unexpected fixture request"),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            paths.push(path);
+        }
+        paths
+    });
+    let root = std::env::temp_dir().join(format!(
+        "spike-nested-resources-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("local.list"),
+        "DOMAIN,local.example.test\nRULE-SET,Named\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("Named"), "invalid shadow file\n").unwrap();
+    let profile = parse_str(
+        &format!("[Ruleset Named]\nRULE-SET,{parent}\n[Host]\nRULE-SET:local.list = 192.0.2.53\n[Rule]\nRULE-SET,local.list,REJECT\nDOMAIN,local.example.test,DIRECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    ).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        resources::load(
+            &profile,
+            root.clone(),
+            RemoteCacheOptions {
+                cache_dir: root.join("cache"),
+                cache_writes: false,
+                force_refresh: true,
+                allow_stale_on_error: false,
+                timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+            Duration::from_secs(60),
+            &remote_cache::RemoteFetchPolicy::default(),
+            None,
+        ),
+    )
+    .await;
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+    let (report, sources, loaded) = result.unwrap().unwrap();
+    assert_eq!(loaded, 2);
+    assert_eq!(sources.texts.len(), 2);
+    assert_eq!(sources.resources.len(), 2);
+    assert_eq!(
+        sources
+            .resources
+            .iter()
+            .find(|r| r.url == child)
+            .unwrap()
+            .update_interval,
+        Some(Duration::from_secs(20))
+    );
+    let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+    let cache_root =
+        std::env::temp_dir().join(format!("spike-nested-plan-{:016x}", rand::random::<u64>()));
+    let plan = crate::runtime::provider::refresh::ProviderRefreshPlan::from_resources(
+        &sources.resources,
+        &table,
+        &cache_root,
+        (None, false),
+        (None, false),
+        false,
+    );
+    assert_eq!(plan.ruleset_providers, 2);
+    assert_eq!(plan.interval, Some(Duration::from_secs(20)));
+    let inventory = crate::runtime::provider::refresh::list_external_providers(
+        &sources.resources,
+        &table,
+        &cache_root,
+        Path::new("."),
+    );
+    assert_eq!(inventory.len(), 2);
+    assert!(
+        inventory
+            .iter()
+            .any(|p| p.source == child && p.update_interval_seconds == 20)
+    );
+    let router = Router::from_expand_report(report, &profile);
+    for host in [
+        "local.example.test",
+        "parent.example.test",
+        "www.nested.example.test",
+    ] {
+        assert_eq!(
+            router
+                .match_detail(
+                    &RequestMeta {
+                        host: host.into(),
+                        ..Default::default()
+                    },
+                    None
+                )
+                .policy,
+            "REJECT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_remote_cycle_fails_after_one_fetch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/cycle.list");
+    let body = format!("RULE-SET,{url}\n");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+    let profile = parse_str(
+        &format!("[Ruleset Named]\nRULE-SET,{url}\n[Rule]\nRULE-SET,Named,REJECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        resources::load(
+            &profile,
+            PathBuf::from("."),
+            RemoteCacheOptions {
+                cache_dir: std::env::temp_dir()
+                    .join(format!("spike-nested-cycle-{:016x}", rand::random::<u64>())),
+                cache_writes: false,
+                force_refresh: true,
+                allow_stale_on_error: false,
+                timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+            Duration::from_secs(60),
+            &remote_cache::RemoteFetchPolicy::default(),
+            None,
+        ),
+    )
+    .await;
+    server.abort();
+    assert!(
+        result
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("cyclic remote ruleset")
+    );
+}
+
+#[tokio::test]
+async fn remote_ruleset_discovery_rejects_document_limit_before_fetching() {
+    let rules = (0..129)
+        .map(|index| format!("DOMAIN-SET,http://127.0.0.1:9/{index}.list,REJECT\n"))
+        .collect::<String>();
+    let profile = parse_str(
+        &format!("[Rule]\n{rules}FINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let error = resources::load(
+        &profile,
+        PathBuf::from("."),
+        RemoteCacheOptions::default(),
+        Duration::from_secs(60),
+        &remote_cache::RemoteFetchPolicy::default(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("remote ruleset document limit exceeded")
+    );
 }
 
 #[tokio::test]

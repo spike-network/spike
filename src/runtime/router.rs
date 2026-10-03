@@ -13,6 +13,20 @@ use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::provider::refresh::ProviderRefreshProgress;
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
+
+pub(crate) struct LoadedRulesetSources {
+    pub(crate) texts: HashMap<String, String>,
+    pub(crate) resources: Vec<crate::profile::RemoteRuleset>,
+}
+
+impl std::fmt::Debug for LoadedRulesetSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedRulesetSources")
+            .field("documents", &self.texts.len())
+            .field("resources", &self.resources.len())
+            .finish()
+    }
+}
 use arc_swap::ArcSwap;
 use compiled::{CompiledRules, MatchRule};
 #[cfg(test)]
@@ -168,7 +182,7 @@ impl Router {
         update_interval: Duration,
         fetch_policy: &remote_cache::RemoteFetchPolicy,
         progress: Option<&ProviderRefreshProgress>,
-    ) -> Result<(Self, HashMap<String, String>, usize)> {
+    ) -> Result<(Self, LoadedRulesetSources, usize)> {
         let (report, remote_texts, loaded) = resources::load(
             profile,
             base_dir,

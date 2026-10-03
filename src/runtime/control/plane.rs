@@ -1970,7 +1970,7 @@ impl ControlPlane {
         let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let refreshing = self.provider_refresh_status().refreshing;
         let providers = list_external_providers(
-            &snap.profile,
+            &snap.ruleset_resources,
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
@@ -1997,7 +1997,7 @@ impl ControlPlane {
         let snap = self.current();
         let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let inventory = list_external_providers(
-            &snap.profile,
+            &snap.ruleset_resources,
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
@@ -2184,7 +2184,7 @@ impl ControlPlane {
         let snap = self.current();
         let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let inventory = list_external_providers(
-            &snap.profile,
+            &snap.ruleset_resources,
             snap.engine.table(),
             &self.directories.cache_dir,
             base_dir,
@@ -2839,8 +2839,8 @@ impl ControlPlane {
                     ));
                 }
             };
-            let provider_refresh = ProviderRefreshPlan::from_profile(
-                &snap.profile,
+            let provider_refresh = ProviderRefreshPlan::from_resources(
+                &snap.ruleset_resources,
                 snap.engine.table(),
                 &self.directories.cache_dir,
                 (

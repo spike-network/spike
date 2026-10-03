@@ -313,7 +313,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             && !options.remote_cache_only,
         ..remote_opts.clone()
     };
-    let (router, ruleset_texts, rulesets_loaded) = Router::from_profile_async_with_resources(
+    let (router, ruleset_sources, rulesets_loaded) = Router::from_profile_async_with_resources(
         &profile,
         base_dir.clone(),
         ruleset_opts,
@@ -323,6 +323,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     )
     .await
     .context("load rulesets")?;
+    let ruleset_texts = ruleset_sources.texts;
+    let ruleset_resources = ruleset_sources.resources;
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let testing = crate::profile::TestingConfig::from_profile(&profile)
@@ -343,8 +345,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
             .await?
         }
     };
-    let provider_refresh = ProviderRefreshPlan::from_profile(
-        &profile,
+    let provider_refresh = ProviderRefreshPlan::from_resources(
+        &ruleset_resources,
         engine.table(),
         cache_root,
         (general.geoip_maxmind_url.as_deref(), geoip.loaded()),
@@ -477,6 +479,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         cache_generation,
         revision,
         profile: Arc::new(profile),
+        ruleset_resources,
         remote_profile_documents: loaded.remote_documents,
         remote_rule_documents: super::super::domain_set_editor::retain_remote_rule_documents(
             ruleset_texts,

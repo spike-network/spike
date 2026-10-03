@@ -1,6 +1,8 @@
 //! Background refresh planning and observable scheduler state.
 
-use crate::profile::{DEFAULT_RULESET_UPDATE_INTERVAL, Profile, collect_remote_rulesets};
+use crate::profile::{DEFAULT_RULESET_UPDATE_INTERVAL, RemoteRuleset};
+#[cfg(test)]
+use crate::profile::{Profile, collect_remote_rulesets};
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{
@@ -34,8 +36,27 @@ pub(crate) struct ProviderRefreshPlan {
 }
 
 impl ProviderRefreshPlan {
+    #[cfg(test)]
     pub(crate) fn from_profile(
         profile: &Profile,
+        table: &PolicyTable,
+        cache_root: &std::path::Path,
+        country: (Option<&str>, bool),
+        asn: (Option<&str>, bool),
+        geoip_auto_update: bool,
+    ) -> Self {
+        Self::from_resources(
+            &collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL),
+            table,
+            cache_root,
+            country,
+            asn,
+            geoip_auto_update,
+        )
+    }
+
+    pub(crate) fn from_resources(
+        rulesets: &[RemoteRuleset],
         table: &PolicyTable,
         cache_root: &std::path::Path,
         country: (Option<&str>, bool),
@@ -59,7 +80,7 @@ impl ProviderRefreshPlan {
             plan.consider(remaining, interval);
         }
 
-        for resource in collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL) {
+        for resource in rulesets {
             plan.ruleset_providers += 1;
             let Some(interval) = resource.update_interval else {
                 continue;
@@ -334,7 +355,7 @@ impl ExternalProvider {
 }
 
 pub(crate) fn list_external_providers(
-    profile: &Profile,
+    rulesets: &[RemoteRuleset],
     table: &PolicyTable,
     cache_root: &Path,
     base_dir: &Path,
@@ -371,8 +392,8 @@ pub(crate) fn list_external_providers(
         });
     }
 
-    for resource in collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL) {
-        let source = resource.url;
+    for resource in rulesets {
+        let source = resource.url.clone();
         let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "ruleset", &source);
         providers.push(ExternalProvider {
             id: provider_id("ruleset", "", &source),
@@ -437,7 +458,12 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
         let cache_root = std::env::temp_dir().join("spike-provider-list-test");
         let base = std::env::temp_dir();
-        let list = list_external_providers(&profile, &table, &cache_root, &base);
+        let list = list_external_providers(
+            &collect_remote_rulesets(&profile, RULESET_REFRESH_INTERVAL),
+            &table,
+            &cache_root,
+            &base,
+        );
         assert_eq!(list.len(), 3);
         assert!(
             list.iter()
@@ -566,8 +592,12 @@ mod tests {
         assert_eq!(plan.next_refresh_after, None);
         assert_eq!(plan.interval, None);
 
-        let providers =
-            list_external_providers(&profile, &table, &cache_root, &std::env::temp_dir());
+        let providers = list_external_providers(
+            &collect_remote_rulesets(&profile, RULESET_REFRESH_INTERVAL),
+            &table,
+            &cache_root,
+            &std::env::temp_dir(),
+        );
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].update_interval_seconds, 0);
     }

@@ -24,6 +24,7 @@ pub struct RuntimeSnapshot {
     cache_generation: Option<Arc<crate::runtime::provider::cache_generation::CacheGeneration>>,
     pub revision: u64,
     pub profile: Arc<crate::profile::Profile>,
+    pub(crate) ruleset_resources: Vec<crate::profile::RemoteRuleset>,
     pub(crate) remote_profile_documents:
         crate::runtime::provider::remote_include::RemoteProfileDocuments,
     pub(crate) remote_rule_documents: Option<std::collections::HashMap<String, String>>,
