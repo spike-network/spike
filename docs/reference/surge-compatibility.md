@@ -351,6 +351,8 @@ Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF`
 
 `read_rule_resource` / `plan_rule_resource_edit` 共用上述来源绑定，并支持本地 RULE-SET；返回 `resource_type` 区分逐行域名与无 section 的规则成员。`ruleset_resource_entries` / `edit_ruleset_resource_entry` 提供后者的类型化增删改及排序，成员继承引用处策略，保留修饰参数、注释、空行、CRLF 与未知旧行，不引入成员级策略、FINAL、pre-matching、条件或 section。新增条目沿用 Core 规则校验。列表及成员同样有 8 MiB / 1,000,000 上限；读取可展示待修复的未知行，保存还需通过完整配置校验，不能据此声称运行时会跳过无效规则。规则展开器可使用只读本地候选内容覆盖，不改写磁盘或下载资源；计划把原列表和候选列表涉及的本地嵌套依赖加入事务，外部变化使旧绑定失效。内置及命名规则集继续优先于同名磁盘文件，远程资源的内容不由此接口验证。
 
+`read_nested_rule_resource` / `plan_nested_rule_resource_edit` 从上述物理声明沿最多 16 个父级选择逐层导航本地子资源。每级绑定父路径、内容 binding、行号及原始行，Core 解析相对路径并拒绝循环、配置文件作为资源、陈旧声明及错误命名空间；托管祖先的只读状态向下传递，内置列表只读。读取返回资源文档及 Core 生成的选择链；显式读取 `refresh=true` 可在路径与声明不变时刷新 binding，保存计划始终复核原 binding，不接受刷新绕过。保存计划包含配置、所有祖先及原始 / 候选本地依赖，不写磁盘、不下载。命名与远程子资源在此物理接口明确拒绝，不能错误回退同名文件；它们的专用导航仍需单独接入。
+
 Host 的 `RULE-SET:` / `DOMAIN-SET:` URL 可包含查询参数中的 `=`，引用前缀后也可保留空白；带空白的赋值分隔符负责分开资源地址与 DNS 映射值。解析器与原生编辑的字段定位共用分隔符规则，修改映射值或 URL 时保留注释、条件与行尾；普通域名映射的无空白赋值语法保持原样。
 
 资源读取接口也可查看 `SYSTEM` / `LAN` 内置规则集，直接返回 Core 展开器使用的无策略成员，路径标记为 `builtin:SYSTEM` / `builtin:LAN`、类型为 `RULE-SET` 且始终只读。大小写匹配与优先级沿用展开器，同名命名 Ruleset 或文件不会遮蔽内置列表；来源声明和配置快照仍需核对，编辑计划明确拒绝保存。该查看路径不读同名磁盘资源、不下载或修改列表。

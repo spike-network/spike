@@ -191,6 +191,14 @@ enum Request {
         #[serde(flatten)]
         request: spike_core::runtime::RuleResourceEditRequest,
     },
+    ReadNestedRuleResource {
+        #[serde(flatten)]
+        request: spike_core::runtime::NestedRuleResourceReadRequest,
+    },
+    PlanNestedRuleResourceEdit {
+        #[serde(flatten)]
+        request: spike_core::runtime::NestedRuleResourceEditRequest,
+    },
     PlanScriptSourceEdit {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -569,6 +577,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::RulesetResourceEntries { .. }
         | Request::EditRulesetResourceEntry { .. }
         | Request::PlanRuleResourceEdit { .. }
+        | Request::PlanNestedRuleResourceEdit { .. }
         | Request::PlanScriptSourceEdit { .. }
         | Request::PlanScriptSourceCopy { .. }
         | Request::WireguardEntries { .. }
@@ -664,6 +673,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
         )?),
         Request::PlanRuleResourceEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::plan_rule_resource_edit(request)?,
+        )?),
+        Request::ReadNestedRuleResource { request } => Ok(serde_json::to_value(
+            spike_core::runtime::read_nested_rule_resource(request)?,
+        )?),
+        Request::PlanNestedRuleResourceEdit { request } => Ok(serde_json::to_value(
+            spike_core::runtime::plan_nested_rule_resource_edit(request)?,
         )?),
         Request::ImportKeystoreFile {
             path,

@@ -42,6 +42,39 @@ pub type DomainSetDocument = RuleResourceDocument;
 pub type RuleResourceReadRequest = DomainSetReadRequest;
 pub type RuleResourceEditRequest = DomainSetEditRequest;
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleResourceSelection {
+    pub expected_path: PathBuf,
+    pub expected_binding: String,
+    pub line: usize,
+    pub expected_raw_line: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedRuleResourceReadRequest {
+    pub declaration: DomainSetReadRequest,
+    pub selections: Vec<RuleResourceSelection>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Serialize)]
+pub struct NestedRuleResourceDocument {
+    pub document: RuleResourceDocument,
+    pub selections: Vec<RuleResourceSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedRuleResourceEditRequest {
+    pub navigation: NestedRuleResourceReadRequest,
+    pub expected_resource_path: PathBuf,
+    pub expected_binding: String,
+    pub content: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleResourceViewRequest {
@@ -333,11 +366,16 @@ fn snapshot_dependencies(
     Ok(documents)
 }
 
+struct ResourceNamespace {
+    profile: profile::Profile,
+    protected_paths: std::collections::BTreeSet<PathBuf>,
+}
+
 fn load(
     request: &DomainSetReadRequest,
     expected_type: Option<&str>,
     candidate: Option<&str>,
-) -> Result<(RuleResourceDocument, Vec<PolicyFileEdit>)> {
+) -> Result<(RuleResourceDocument, Vec<PolicyFileEdit>, ResourceNamespace)> {
     ensure!(
         matches!(request.section.as_str(), "Rule" | "Ruleset" | "Host"),
         "rule resource declaration must be in Rule, Ruleset, or Host"
@@ -463,6 +501,12 @@ fn load(
         &Default::default(),
         &Default::default(),
     )?;
+    let protected_paths = catalog
+        .documents
+        .iter()
+        .chain(&module_documents)
+        .map(|document| document.path.clone())
+        .collect();
     if let Some((name, members)) = profile::builtin_ruleset(&value) {
         let content = format!("{}\n", members.join("\n"));
         let current = profile::profile_section_source_catalog(
@@ -505,6 +549,10 @@ fn load(
                 resource_type: "RULE-SET",
             },
             Vec::new(),
+            ResourceNamespace {
+                profile: expanded,
+                protected_paths,
+            },
         ));
     }
     ensure!(
@@ -658,7 +706,212 @@ fn load(
             resource_type,
         },
         documents,
+        ResourceNamespace {
+            profile: expanded,
+            protected_paths,
+        },
     ))
+}
+
+fn load_nested(
+    request: &NestedRuleResourceReadRequest,
+    candidate: Option<&str>,
+) -> Result<(NestedRuleResourceDocument, Vec<PolicyFileEdit>)> {
+    ensure!(
+        !request.selections.is_empty() && request.selections.len() <= 16,
+        "rule resource navigation requires between 1 and 16 selections"
+    );
+    let (mut document, mut documents, namespace) = load(&request.declaration, None, None)?;
+    let expanded = &namespace.profile;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut selections = Vec::new();
+    for selection in &request.selections {
+        ensure!(
+            document.path == selection.expected_path
+                && (request.refresh && candidate.is_none()
+                    || document.binding == selection.expected_binding),
+            "parent rule resource changed; reopen the editor"
+        );
+        ensure!(
+            document.resource_type == "RULE-SET"
+                && !document.path.to_string_lossy().starts_with("builtin:"),
+            "selected resource has no nested rule declarations"
+        );
+        ensure!(
+            visited.insert(document.path.clone()),
+            "cyclic rule resource navigation"
+        );
+        let entry = document
+            .entries
+            .iter()
+            .find(|entry| entry.line == selection.line)
+            .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
+        ensure!(
+            entry.raw_line == selection.expected_raw_line,
+            "nested rule resource declaration changed; reopen the editor"
+        );
+        let definition = entry
+            .definition
+            .as_ref()
+            .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
+        let mut kind = match definition.rule_type.as_str() {
+            "RULE-SET" => "RULE-SET",
+            "DOMAIN-SET" => "DOMAIN-SET",
+            _ => {
+                return Err(anyhow!(
+                    "selected declaration does not reference a rule resource"
+                ));
+            }
+        };
+        let value = definition
+            .value
+            .as_deref()
+            .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+        let parent_binding = document.binding.clone();
+        let mut refreshed_selection = selection.clone();
+        refreshed_selection
+            .expected_binding
+            .clone_from(&parent_binding);
+        selections.push(refreshed_selection);
+        let ancestor_read_only = document.read_only;
+        if !documents.iter().any(|source| source.path == document.path) {
+            documents.push(PolicyFileEdit {
+                path: document.path.clone(),
+                original: document.content.clone(),
+                source: document.content.clone(),
+            });
+        }
+        let (path, content, read_only) = if let Some((name, members)) =
+            profile::builtin_ruleset(value)
+        {
+            kind = "RULE-SET";
+            (
+                PathBuf::from(format!("builtin:{name}")),
+                format!("{}\n", members.join("\n")),
+                true,
+            )
+        } else {
+            ensure!(
+                !expanded.sections_named("Ruleset").any(|section| section
+                    .arg
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(value))),
+                "this reference resolves to a named ruleset; use the ruleset editor"
+            );
+            ensure!(
+                !super::provider::remote_cache::looks_like_url(value),
+                "nested remote rule resources require a bound runtime or cached view"
+            );
+            let logical = profile::resolve_ruleset_local_path(
+                request
+                    .declaration
+                    .path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+                Some(&document.path),
+                value,
+            );
+            let path = logical.canonicalize()?;
+            ensure!(!visited.contains(&path), "cyclic rule resource navigation");
+            ensure!(
+                !namespace.protected_paths.contains(&path),
+                "a profile document cannot be edited as a rule resource"
+            );
+            let content = read_text(&path)?;
+            if let Some(snapshot) = documents.iter().find(|source| source.path == path) {
+                ensure!(
+                    snapshot.original == content,
+                    "rule resource dependencies changed; reopen the editor"
+                );
+            }
+            ensure!(
+                logical.canonicalize()? == path,
+                "rule resource path changed; reopen the editor"
+            );
+            let read_only = ancestor_read_only || profile::ManagedConfig::still_managed(&content);
+            (path, content, read_only)
+        };
+        let mut digest = Sha256::new();
+        digest.update(parent_binding.as_bytes());
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update(Sha256::digest(content.as_bytes()));
+        document = RuleResourceDocument {
+            path,
+            entries: resource_entries(&content, kind)?,
+            content,
+            binding: hex::encode(digest.finalize()),
+            read_only,
+            resource_type: kind,
+        };
+    }
+    if !document.path.to_string_lossy().starts_with("builtin:")
+        && !documents.iter().any(|source| source.path == document.path)
+    {
+        documents.push(PolicyFileEdit {
+            path: document.path.clone(),
+            original: document.content.clone(),
+            source: document.content.clone(),
+        });
+    }
+    if let Some(candidate) = candidate {
+        ensure!(!document.read_only, "managed rule resources are read-only");
+        if document.resource_type == "RULE-SET" {
+            let dependencies = snapshot_dependencies(
+                expanded,
+                &request.declaration,
+                std::slice::from_ref(&document.path),
+                &document.path.to_string_lossy(),
+                &document.path,
+                candidate,
+                true,
+            )?;
+            for dependency in dependencies {
+                if let Some(existing) = documents
+                    .iter()
+                    .find(|source| source.path == dependency.path)
+                {
+                    ensure!(
+                        existing.original == dependency.original,
+                        "rule resource dependencies changed; reopen the editor"
+                    );
+                } else {
+                    documents.push(dependency);
+                }
+            }
+        }
+    }
+    for source in &documents {
+        ensure!(
+            read_text(&source.path)? == source.original,
+            "rule resource or profile sources changed; reopen the editor"
+        );
+    }
+    Ok((
+        NestedRuleResourceDocument {
+            document,
+            selections,
+        },
+        documents,
+    ))
+}
+
+pub fn read_nested_rule_resource(
+    request: NestedRuleResourceReadRequest,
+) -> Result<NestedRuleResourceDocument> {
+    Ok(load_nested(&request, None)?.0)
+}
+
+pub fn plan_nested_rule_resource_edit(
+    request: NestedRuleResourceEditRequest,
+) -> Result<DomainSetEditPlan> {
+    let (document, documents) = load_nested(&request.navigation, Some(&request.content))?;
+    finish_resource_plan(
+        document.document,
+        documents,
+        request.expected_resource_path,
+        request.expected_binding,
+        request.content,
+    )
 }
 
 pub fn read_domain_set_resource(request: DomainSetReadRequest) -> Result<DomainSetDocument> {
@@ -690,12 +943,27 @@ fn plan_resource_edit(
     request: DomainSetEditRequest,
     expected_type: Option<&str>,
 ) -> Result<DomainSetEditPlan> {
-    let (document, mut documents) =
+    let (document, documents, _) =
         load(&request.declaration, expected_type, Some(&request.content))?;
+    finish_resource_plan(
+        document,
+        documents,
+        request.expected_resource_path,
+        request.expected_binding,
+        request.content,
+    )
+}
+
+fn finish_resource_plan(
+    document: RuleResourceDocument,
+    mut documents: Vec<PolicyFileEdit>,
+    expected_resource_path: PathBuf,
+    expected_binding: String,
+    content: String,
+) -> Result<DomainSetEditPlan> {
     ensure!(!document.read_only, "managed rule resources are read-only");
     ensure!(
-        document.path == request.expected_resource_path
-            && document.binding == request.expected_binding,
+        document.path == expected_resource_path && document.binding == expected_binding,
         "rule resource or profile sources changed; reopen the editor"
     );
     let original_entries = resource_entries(&document.content, document.resource_type)?;
@@ -706,7 +974,7 @@ fn plan_resource_edit(
     {
         *invalid.entry(&entry.value).or_default() += 1;
     }
-    for entry in resource_entries(&request.content, document.resource_type)? {
+    for entry in resource_entries(&content, document.resource_type)? {
         if entry.error.is_some() {
             let count = invalid
                 .get_mut(entry.value.as_str())
@@ -715,11 +983,22 @@ fn plan_resource_edit(
             *count -= 1;
         }
     }
-    documents.push(PolicyFileEdit {
-        path: document.path,
-        original: document.content,
-        source: request.content,
-    });
+    if let Some(existing) = documents
+        .iter_mut()
+        .find(|source| source.path == document.path)
+    {
+        ensure!(
+            existing.original == document.content,
+            "rule resource dependencies changed; reopen the editor"
+        );
+        existing.source = content;
+    } else {
+        documents.push(PolicyFileEdit {
+            path: document.path,
+            original: document.content,
+            source: content,
+        });
+    }
     Ok(DomainSetEditPlan { documents })
 }
 
@@ -822,6 +1101,218 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn nested_resource_navigation_binds_ancestors_and_child_plans() {
+        let fixture = Fixture::new();
+        let root = fixture.path().join("Example.conf");
+        let directory = fixture.path().join("lists");
+        std::fs::create_dir(&directory).unwrap();
+        let outer = directory.join("Outer.list");
+        let inner = directory.join("Inner.list");
+        let domains = directory.join("Domains.list");
+        std::fs::write(
+            &root,
+            "[Rule]\nRULE-SET,lists/Outer.list,DIRECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &outer,
+            "# retained\r\nRULE-SET,Inner.list\r\nRULE-SET,LAN\r\n",
+        )
+        .unwrap();
+        std::fs::write(&inner, "DOMAIN-SET,Domains.list\nDOMAIN,example.test\n").unwrap();
+        std::fs::write(&domains, ".example.test\r\n").unwrap();
+        let declaration = DomainSetReadRequest {
+            path: root.clone(),
+            source_path: root.clone(),
+            section: "Rule".into(),
+            arg: None,
+            line: 2,
+            expected_raw_line: "RULE-SET,lists/Outer.list,DIRECT\n".into(),
+            installed_dir: None,
+        };
+        let parent = read_rule_resource(declaration.clone()).unwrap();
+        let select = |document: &RuleResourceDocument, line| RuleResourceSelection {
+            expected_path: document.path.clone(),
+            expected_binding: document.binding.clone(),
+            line,
+            expected_raw_line: document
+                .entries
+                .iter()
+                .find(|entry| entry.line == line)
+                .unwrap()
+                .raw_line
+                .clone(),
+        };
+        let selections = vec![select(&parent, 2)];
+        let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
+            declaration: declaration.clone(),
+            selections: selections.clone(),
+            refresh: false,
+        })
+        .unwrap()
+        .document;
+        assert_eq!(child.path, inner.canonicalize().unwrap());
+        let mut deep = selections.clone();
+        deep.push(select(&child, 1));
+        let leaf = read_nested_rule_resource(NestedRuleResourceReadRequest {
+            declaration: declaration.clone(),
+            selections: deep.clone(),
+            refresh: false,
+        })
+        .unwrap()
+        .document;
+        assert_eq!(leaf.path, domains.canonicalize().unwrap());
+        assert_eq!(leaf.resource_type, "DOMAIN-SET");
+        let plan = plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
+            navigation: NestedRuleResourceReadRequest {
+                declaration: declaration.clone(),
+                selections: deep.clone(),
+                refresh: false,
+            },
+            expected_resource_path: leaf.path.clone(),
+            expected_binding: leaf.binding.clone(),
+            content: ".new.example.test\r\n".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            plan.documents
+                .iter()
+                .filter(|document| document.original != document.source)
+                .count(),
+            1
+        );
+        assert!(
+            plan.documents
+                .iter()
+                .any(|document| document.path == outer.canonicalize().unwrap())
+        );
+        assert!(
+            plan.documents
+                .iter()
+                .any(|document| document.path == inner.canonicalize().unwrap())
+        );
+        let builtin = read_nested_rule_resource(NestedRuleResourceReadRequest {
+            declaration: declaration.clone(),
+            selections: vec![select(&parent, 3)],
+            refresh: false,
+        })
+        .unwrap()
+        .document;
+        assert_eq!(builtin.path, PathBuf::from("builtin:LAN"));
+        assert!(builtin.read_only);
+        let mut stale = selections.clone();
+        stale[0].expected_raw_line = "RULE-SET,Other.list\r\n".into();
+        assert!(
+            read_nested_rule_resource(NestedRuleResourceReadRequest {
+                declaration: declaration.clone(),
+                selections: stale,
+                refresh: true,
+            })
+            .is_err()
+        );
+        std::fs::write(&inner, "DOMAIN,external.example.test\n").unwrap();
+        assert!(
+            read_nested_rule_resource(NestedRuleResourceReadRequest {
+                declaration: declaration.clone(),
+                selections: selections.clone(),
+                refresh: false,
+            })
+            .is_err()
+        );
+        assert!(
+            read_nested_rule_resource(NestedRuleResourceReadRequest {
+                declaration,
+                selections,
+                refresh: true,
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            std::fs::read_to_string(domains).unwrap(),
+            ".example.test\r\n"
+        );
+    }
+
+    #[test]
+    fn nested_resources_preserve_namespace_and_ancestor_protection() {
+        let fixture = Fixture::new();
+        let root = fixture.path().join("Example.conf");
+        let outer = fixture.path().join("Outer.list");
+        std::fs::write(&root, "[Rule]\nRULE-SET,Outer.list,DIRECT\nFINAL,DIRECT\n[Ruleset Named]\nDOMAIN,named.example.test\n").unwrap();
+        std::fs::write(fixture.path().join("Named"), "DOMAIN,file.example.test\n").unwrap();
+        let declaration = DomainSetReadRequest {
+            path: root.clone(),
+            source_path: root.clone(),
+            section: "Rule".into(),
+            arg: None,
+            line: 2,
+            expected_raw_line: "RULE-SET,Outer.list,DIRECT\n".into(),
+            installed_dir: None,
+        };
+        for value in [
+            "Named",
+            "Outer.list",
+            "Example.conf",
+            "https://resource.example.test/rules",
+        ] {
+            std::fs::write(&outer, format!("RULE-SET,{value}\n")).unwrap();
+            let parent = read_rule_resource(declaration.clone()).unwrap();
+            assert!(
+                read_nested_rule_resource(NestedRuleResourceReadRequest {
+                    declaration: declaration.clone(),
+                    selections: vec![RuleResourceSelection {
+                        expected_path: parent.path,
+                        expected_binding: parent.binding,
+                        line: 1,
+                        expected_raw_line: format!("RULE-SET,{value}\n"),
+                    }],
+                    refresh: false
+                })
+                .is_err()
+            );
+        }
+        let nested = fixture.path().join("Child.list");
+        std::fs::write(&nested, "DOMAIN,example.test\n").unwrap();
+        std::fs::write(
+            &outer,
+            "#!MANAGED-CONFIG https://resource.example.test/rules\nRULE-SET,Child.list\n",
+        )
+        .unwrap();
+        let parent = read_rule_resource(declaration.clone()).unwrap();
+        let selections = vec![RuleResourceSelection {
+            expected_path: parent.path,
+            expected_binding: parent.binding,
+            line: 2,
+            expected_raw_line: "RULE-SET,Child.list\n".into(),
+        }];
+        let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
+            declaration: declaration.clone(),
+            selections: selections.clone(),
+            refresh: false,
+        })
+        .unwrap()
+        .document;
+        assert!(child.read_only);
+        assert!(
+            plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
+                navigation: NestedRuleResourceReadRequest {
+                    declaration,
+                    selections,
+                    refresh: true
+                },
+                expected_resource_path: child.path,
+                expected_binding: child.binding,
+                content: "DOMAIN,new.example.test\n".into()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(nested).unwrap(),
+            "DOMAIN,example.test\n"
+        );
     }
 
     #[test]

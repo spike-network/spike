@@ -178,9 +178,11 @@ pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
 pub use domain_set_editor::{
     DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
-    RuleResourceDocument, RuleResourceEditRequest, RuleResourceReadRequest,
-    RuleResourceViewRequest, plan_domain_set_resource_edit, plan_rule_resource_edit,
-    read_domain_set_resource, read_rule_resource,
+    NestedRuleResourceDocument, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
+    RuleResourceDocument, RuleResourceEditRequest, RuleResourceReadRequest, RuleResourceSelection,
+    RuleResourceViewRequest, plan_domain_set_resource_edit, plan_nested_rule_resource_edit,
+    plan_rule_resource_edit, read_domain_set_resource, read_nested_rule_resource,
+    read_rule_resource,
 };
 pub use engine::{
     LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,

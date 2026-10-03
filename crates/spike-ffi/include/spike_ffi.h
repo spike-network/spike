@@ -283,6 +283,14 @@ char *spike_tun_prepare(const char *config_json);
  * include unchanged snapshots of old and candidate nested local dependencies.
  * read_rule_resource also returns read-only builtin:SYSTEM / builtin:LAN documents
  * with RULE-SET members; edit plans reject these built-in resources.
+ * read_nested_rule_resource {declaration,selections:[{expected_path,expected_binding,
+ * line,expected_raw_line}],refresh?} returns {document,selections} for bound local
+ * child resources. Maximum depth is 16; ancestors, namespace and relative paths
+ * are verified. Explicit read refresh rebinds unchanged paths/declarations, never
+ * edit plans. plan_nested_rule_resource_edit {navigation,expected_resource_path,
+ * expected_binding,content} guards profile, ancestors and nested dependencies.
+ * Managed ancestors stay read-only; named and remote children require their own
+ * bound editor/view and are not resolved as local filenames or downloaded.
  * ruleset_resource_entries {source} inspects plain RULE-SET text without a section.
  * edit_ruleset_resource_entry {source,mutation} uses the same typed add/update/delete/
  * move mutation as edit_ruleset_entry, with inherited policy and no conditions.
