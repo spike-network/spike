@@ -391,7 +391,7 @@ pub(crate) async fn load_profile_documents(
     })
 }
 
-fn apply_loaded_modules(
+pub(crate) fn apply_loaded_modules(
     mut profile: Profile,
     path: &Path,
     options: &ParseOptions,

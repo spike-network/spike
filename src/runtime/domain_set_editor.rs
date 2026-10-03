@@ -7,6 +7,12 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::PathBuf;
 
+pub(crate) struct BoundResourceNamespace {
+    pub profile: profile::Profile,
+    pub remote_includes: std::collections::HashMap<String, profile::RemoteIncludeDocument>,
+    pub documents: Vec<PolicyFileEdit>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DomainSetReadRequest {
@@ -524,11 +530,12 @@ fn named_resource_document(
     documents: &mut Vec<PolicyFileEdit>,
     ancestor_read_only: bool,
     parent_binding: &str,
+    bound: Option<&BoundResourceNamespace>,
 ) -> Result<RuleResourceDocument> {
     let catalog = profile::profile_section_source_catalog(&request.path, "Ruleset", Some(name))
         .map_err(anyhow::Error::msg)?;
     ensure!(
-        !catalog.has_remote_sources,
+        !catalog.has_remote_sources || bound.is_some(),
         "named rule resource requires a resolved configuration namespace"
     );
     for source in &catalog.documents {
@@ -568,6 +575,7 @@ fn named_resource_document(
     if origins.len() == 1
         && let Some(origin) = origins.first()
         && origin != std::path::Path::new("<string>")
+        && !super::provider::remote_cache::looks_like_url(&origin.to_string_lossy())
     {
         let canonical = origin.canonicalize()?;
         if let Some(source) = catalog
@@ -603,7 +611,10 @@ fn named_resource_document(
             }
         }
     }
-    let declarations: Vec<_> = origins.into_iter().collect();
+    let declarations: Vec<_> = origins
+        .into_iter()
+        .filter(|origin| !super::provider::remote_cache::looks_like_url(&origin.to_string_lossy()))
+        .collect();
     let declarations = if declarations.is_empty() {
         vec![request.path.clone()]
     } else {
@@ -669,6 +680,7 @@ fn named_candidate_dependencies(
     document: &RuleResourceDocument,
     documents: &mut Vec<PolicyFileEdit>,
     content: &str,
+    bound: Option<&BoundResourceNamespace>,
 ) -> Result<()> {
     let name = document
         .ruleset_name
@@ -677,7 +689,7 @@ fn named_candidate_dependencies(
     ensure!(!document.read_only, "managed rule resources are read-only");
     profile::validate_ruleset_source_edit(&document.content, content, name)
         .map_err(anyhow::Error::msg)?;
-    let expanded = guarded_candidate_namespace(request, documents, &document.path, content)?;
+    let expanded = guarded_candidate_namespace(request, documents, &document.path, content, bound)?;
     ensure!(
         named_ruleset_name(&expanded, name)?.as_deref() == Some(name),
         "referenced ruleset cannot be removed"
@@ -807,6 +819,15 @@ fn load(
     expected_type: Option<&str>,
     candidate: Option<&str>,
 ) -> Result<(RuleResourceDocument, Vec<PolicyFileEdit>, ResourceNamespace)> {
+    load_with_namespace(request, expected_type, candidate, None)
+}
+
+fn load_with_namespace(
+    request: &DomainSetReadRequest,
+    expected_type: Option<&str>,
+    candidate: Option<&str>,
+    bound: Option<&BoundResourceNamespace>,
+) -> Result<(RuleResourceDocument, Vec<PolicyFileEdit>, ResourceNamespace)> {
     ensure!(
         matches!(request.section.as_str(), "Rule" | "Ruleset" | "Host"),
         "rule resource declaration must be in Rule, Ruleset, or Host"
@@ -822,7 +843,7 @@ fn load(
     )
     .map_err(|error| anyhow!(error))?;
     ensure!(
-        !catalog.has_remote_sources,
+        !catalog.has_remote_sources || bound.is_some(),
         "rule resource editing requires a resolved local configuration namespace"
     );
     let selected = request.source_path.canonicalize()?;
@@ -900,14 +921,34 @@ fn load(
         .path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
-    let expanded = profile::parse_file(&request.path, &profile::ParseOptions::default())?;
-    let module_sources = profile::resolve_profile_module_sources(
-        &expanded,
-        &request.path,
-        &profile::ParseOptions::default(),
-        request.installed_dir.as_deref(),
-    )?;
+    let expanded = if let Some(bound) = bound {
+        bound.profile.clone()
+    } else {
+        profile::parse_file(&request.path, &profile::ParseOptions::default())?
+    };
+    ensure!(
+        bound.is_some()
+            || !expanded
+                .sections
+                .iter()
+                .flat_map(|section| &section.entries)
+                .any(|entry| matches!(entry, profile::Entry::Include { .. })),
+        "rule resource editing requires a resolved local configuration namespace"
+    );
+    let module_sources = if bound.is_some() {
+        Vec::new()
+    } else {
+        profile::resolve_profile_module_sources(
+            &expanded,
+            &request.path,
+            &profile::ParseOptions::default(),
+            request.installed_dir.as_deref(),
+        )?
+    };
     let mut module_documents = Vec::new();
+    if let Some(bound) = bound {
+        merge_dependencies(&mut module_documents, bound.documents.clone())?;
+    }
     let mut module_bytes = 0usize;
     for module in &module_sources {
         let path = module.path.canonicalize()?;
@@ -923,15 +964,19 @@ fn load(
             original,
         });
     }
-    let expanded = profile::apply_profile_modules_with_sources(
-        expanded,
-        &request.path,
-        &profile::ParseOptions::default(),
-        request.installed_dir.as_deref(),
-        &Default::default(),
-        &Default::default(),
-        &Default::default(),
-    )?;
+    let expanded = if bound.is_some() {
+        expanded
+    } else {
+        profile::apply_profile_modules_with_sources(
+            expanded,
+            &request.path,
+            &profile::ParseOptions::default(),
+            request.installed_dir.as_deref(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )?
+    };
     let mut protected_paths: std::collections::BTreeSet<PathBuf> = catalog
         .documents
         .iter()
@@ -944,7 +989,9 @@ fn load(
             .iter()
             .chain(section.entries.iter().filter_map(|entry| entry.file()))
     }) {
-        if source != std::path::Path::new("<string>") {
+        if source != std::path::Path::new("<string>")
+            && !super::provider::remote_cache::looks_like_url(&source.to_string_lossy())
+        {
             protected_paths.insert(source.canonicalize()?);
         }
     }
@@ -1005,7 +1052,7 @@ fn load(
         );
         let ancestor_read_only = physical.read_only;
         let mut documents = catalog.documents;
-        documents.extend(module_documents);
+        merge_dependencies(&mut documents, module_documents)?;
         let document = named_resource_document(
             &expanded,
             request,
@@ -1013,9 +1060,17 @@ fn load(
             &mut documents,
             ancestor_read_only,
             "",
+            bound,
         )?;
         if let Some(candidate) = candidate {
-            named_candidate_dependencies(&expanded, request, &document, &mut documents, candidate)?;
+            named_candidate_dependencies(
+                &expanded,
+                request,
+                &document,
+                &mut documents,
+                candidate,
+                bound,
+            )?;
         }
         return Ok((
             document,
@@ -1037,6 +1092,7 @@ fn load(
         for entry in &section.entries {
             if entry.line() == request.line
                 && let Some(file) = entry.file()
+                && !super::provider::remote_cache::looks_like_url(&file.to_string_lossy())
                 && file.canonicalize()? == selected
             {
                 logical_resources.push(profile::resolve_ruleset_local_path(
@@ -1190,6 +1246,13 @@ pub(crate) struct BoundLocalRemoteReference {
 pub(crate) fn bound_local_remote_reference(
     request: &LocalRuleResourceSnapshotRequest,
 ) -> Result<BoundLocalRemoteReference> {
+    local_remote_reference_with_namespace(request, None)
+}
+
+pub(crate) fn local_remote_reference_with_namespace(
+    request: &LocalRuleResourceSnapshotRequest,
+    bound: Option<&BoundResourceNamespace>,
+) -> Result<BoundLocalRemoteReference> {
     ensure!(
         !request.navigation.selections.is_empty()
             && request.navigation.selections.len() + request.selections.len() <= 16,
@@ -1202,10 +1265,10 @@ pub(crate) fn bound_local_remote_reference(
     let mut prefix = request.navigation.clone();
     let mut selected = prefix.selections.pop().expect("nonempty selection chain");
     let (document, namespace, mut selections) = if prefix.selections.is_empty() {
-        let (document, _, namespace) = load(&prefix.declaration, None, None)?;
+        let (document, _, namespace) = load_with_namespace(&prefix.declaration, None, None, bound)?;
         (document, namespace, Vec::new())
     } else {
-        let (nested, _, namespace) = load_nested(&prefix, None)?;
+        let (nested, _, namespace) = load_nested_with_namespace(&prefix, None, bound)?;
         (nested.document, namespace, nested.selections)
     };
     ensure!(
@@ -1280,11 +1343,24 @@ fn load_nested(
     Vec<PolicyFileEdit>,
     ResourceNamespace,
 )> {
+    load_nested_with_namespace(request, candidate, None)
+}
+
+fn load_nested_with_namespace(
+    request: &NestedRuleResourceReadRequest,
+    candidate: Option<&str>,
+    bound: Option<&BoundResourceNamespace>,
+) -> Result<(
+    NestedRuleResourceDocument,
+    Vec<PolicyFileEdit>,
+    ResourceNamespace,
+)> {
     ensure!(
         !request.selections.is_empty() && request.selections.len() <= 16,
         "rule resource navigation requires between 1 and 16 selections"
     );
-    let (mut document, mut documents, namespace) = load(&request.declaration, None, None)?;
+    let (mut document, mut documents, namespace) =
+        load_with_namespace(&request.declaration, None, None, bound)?;
     let expanded = &namespace.profile;
     let mut source_read_only = namespace.source_read_only;
     let mut visited = std::collections::BTreeSet::new();
@@ -1307,6 +1383,7 @@ fn load_nested(
                 &mut documents,
                 &namespace.protected_paths,
                 source_read_only,
+                bound.is_some(),
             )?;
             let mut refreshed = selection.clone();
             refreshed.expected_binding.clone_from(&document.binding);
@@ -1437,6 +1514,7 @@ fn load_nested(
                 &mut documents,
                 ancestor_read_only,
                 &parent_binding,
+                bound,
             )?;
             continue;
         }
@@ -1519,6 +1597,7 @@ fn load_nested(
                 &document,
                 &mut documents,
                 candidate,
+                bound,
             )?;
         } else if document.resource_type == "RULE-SET" {
             let dependencies = snapshot_dependencies(
@@ -1602,16 +1681,24 @@ pub fn plan_rule_resource_edit(request: RuleResourceEditRequest) -> Result<Domai
 fn load_rule_resource_sources(
     request: &RuleResourceSourceRequest,
 ) -> Result<(RuleResourceSources, Vec<PolicyFileEdit>, ResourceNamespace)> {
+    load_rule_resource_sources_with_namespace(request, None)
+}
+
+fn load_rule_resource_sources_with_namespace(
+    request: &RuleResourceSourceRequest,
+    bound: Option<&BoundResourceNamespace>,
+) -> Result<(RuleResourceSources, Vec<PolicyFileEdit>, ResourceNamespace)> {
     let (document, mut documents, namespace) = if request.selections.is_empty() {
-        load(&request.declaration, None, None)?
+        load_with_namespace(&request.declaration, None, None, bound)?
     } else {
-        let (nested, documents, namespace) = load_nested(
+        let (nested, documents, namespace) = load_nested_with_namespace(
             &NestedRuleResourceReadRequest {
                 declaration: request.declaration.clone(),
                 selections: request.selections.clone(),
                 refresh: false,
             },
             None,
+            bound,
         )?;
         (nested.document, documents, namespace)
     };
@@ -1626,6 +1713,7 @@ fn load_rule_resource_sources(
         &mut documents,
         &namespace.protected_paths,
         namespace.source_read_only,
+        bound.is_some(),
     )?;
     let document = if let Some(path) = &request.source_path {
         selected_named_source(&document, path, &documents, &sources)?
@@ -1651,6 +1739,7 @@ fn named_source_catalog(
     documents: &mut Vec<PolicyFileEdit>,
     protected_paths: &std::collections::BTreeSet<PathBuf>,
     source_read_only: bool,
+    resolved: bool,
 ) -> Result<Vec<profile::ProfileSectionPhysicalSource>> {
     let name = document
         .ruleset_name
@@ -1660,7 +1749,7 @@ fn named_source_catalog(
         profile::profile_section_source_catalog(&declaration.path, "Ruleset", Some(name))
             .map_err(anyhow::Error::msg)?;
     ensure!(
-        !catalog.has_remote_sources,
+        !catalog.has_remote_sources || resolved,
         "named rule resource requires a resolved configuration namespace"
     );
     merge_dependencies(documents, catalog.documents)?;
@@ -1725,20 +1814,121 @@ pub fn read_rule_resource_sources(
     Ok(load_rule_resource_sources(&request)?.0)
 }
 
+pub(crate) fn read_bound_rule_resource(
+    bound: &BoundResourceNamespace,
+    request: &NestedRuleResourceReadRequest,
+) -> Result<NestedRuleResourceDocument> {
+    if request.selections.is_empty() {
+        let (document, _, _) = load_with_namespace(&request.declaration, None, None, Some(bound))?;
+        Ok(NestedRuleResourceDocument {
+            document,
+            selections: Vec::new(),
+        })
+    } else {
+        Ok(load_nested_with_namespace(request, None, Some(bound))?.0)
+    }
+}
+
+pub(crate) fn read_bound_rule_resource_sources(
+    bound: &BoundResourceNamespace,
+    request: &RuleResourceSourceRequest,
+) -> Result<RuleResourceSources> {
+    Ok(load_rule_resource_sources_with_namespace(request, Some(bound))?.0)
+}
+
+pub(crate) fn plan_bound_rule_resource_edit(
+    bound: &BoundResourceNamespace,
+    request: &NestedRuleResourceEditRequest,
+) -> Result<DomainSetEditPlan> {
+    let (document, documents) = if request.navigation.selections.is_empty() {
+        let (document, documents, _) = load_with_namespace(
+            &request.navigation.declaration,
+            None,
+            Some(&request.content),
+            Some(bound),
+        )?;
+        (document, documents)
+    } else {
+        let (nested, documents, _) =
+            load_nested_with_namespace(&request.navigation, Some(&request.content), Some(bound))?;
+        (nested.document, documents)
+    };
+    finish_resource_plan(
+        document,
+        documents,
+        request.expected_resource_path.clone(),
+        request.expected_binding.clone(),
+        request.content.clone(),
+    )
+}
+
+pub(crate) fn bound_resource_candidate(
+    bound: &BoundResourceNamespace,
+    declaration: &DomainSetReadRequest,
+    documents: &[PolicyFileEdit],
+) -> Result<profile::Profile> {
+    let sources = documents
+        .iter()
+        .map(|document| (document.path.clone(), document.source.clone()))
+        .collect();
+    let parsed = profile::parse_file_with_bound_sources(
+        &declaration.path,
+        &Default::default(),
+        sources,
+        bound.remote_includes.clone(),
+    )
+    .map_err(|_| anyhow!("cannot resolve ruleset configuration sources"))?;
+    let overrides = documents
+        .iter()
+        .map(|document| (document.path.clone(), document.source.clone()))
+        .collect();
+    super::provider::remote_include::apply_loaded_modules(
+        parsed,
+        &declaration.path,
+        &Default::default(),
+        declaration.installed_dir.as_deref(),
+        Some(&overrides),
+    )
+    .map_err(|_| anyhow!("cannot resolve ruleset module sources"))
+}
+
 fn candidate_source_namespace(
     declaration: &DomainSetReadRequest,
     documents: &[PolicyFileEdit],
     path: &std::path::Path,
     content: &str,
+    bound: Option<&BoundResourceNamespace>,
 ) -> Result<profile::Profile> {
     let mut sources: std::collections::HashMap<_, _> = documents
         .iter()
         .map(|document| (document.path.clone(), document.original.clone()))
         .collect();
     sources.insert(path.to_path_buf(), content.to_owned());
-    let parsed =
+    let parsed = if let Some(bound) = bound {
+        profile::parse_file_with_bound_sources(
+            &declaration.path,
+            &Default::default(),
+            sources,
+            bound.remote_includes.clone(),
+        )
+    } else {
         profile::parse_file_with_local_sources(&declaration.path, &Default::default(), sources)
-            .map_err(|_| anyhow!("cannot resolve ruleset configuration sources"))?;
+    }
+    .map_err(|_| anyhow!("cannot resolve ruleset configuration sources"))?;
+    if bound.is_some() {
+        let overrides = documents
+            .iter()
+            .map(|document| (document.path.clone(), document.original.clone()))
+            .collect();
+        return super::provider::remote_include::apply_loaded_modules(
+            parsed,
+            &declaration.path,
+            &Default::default(),
+            declaration.installed_dir.as_deref(),
+            Some(&overrides),
+        )
+        .map_err(|_| anyhow!("cannot resolve ruleset module sources"));
+    }
     profile::apply_profile_modules_with_sources(
         parsed,
         &declaration.path,
@@ -1756,8 +1946,9 @@ fn guarded_candidate_namespace(
     documents: &mut Vec<PolicyFileEdit>,
     path: &std::path::Path,
     content: &str,
+    bound: Option<&BoundResourceNamespace>,
 ) -> Result<profile::Profile> {
-    let candidate = candidate_source_namespace(declaration, documents, path, content)?;
+    let candidate = candidate_source_namespace(declaration, documents, path, content, bound)?;
     let origins: std::collections::BTreeSet<_> = candidate
         .expanded_includes
         .iter()
@@ -1768,6 +1959,7 @@ fn guarded_candidate_namespace(
                 .chain(section.entries.iter().filter_map(|entry| entry.file()))
         }))
         .filter(|path| path.as_path() != std::path::Path::new("<string>"))
+        .filter(|path| !super::provider::remote_cache::looks_like_url(&path.to_string_lossy()))
         .map(|path| path.canonicalize().map_err(Into::into))
         .collect::<Result<_>>()?;
     for path in origins {
@@ -1780,7 +1972,7 @@ fn guarded_candidate_namespace(
             });
         }
     }
-    let verified = candidate_source_namespace(declaration, documents, path, content)?;
+    let verified = candidate_source_namespace(declaration, documents, path, content, bound)?;
     ensure!(
         serde_json::to_value(&candidate)? == serde_json::to_value(&verified)?,
         "profile sources changed; reopen the editor"

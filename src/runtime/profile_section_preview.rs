@@ -103,7 +103,302 @@ struct CachedSources {
     root: PathBuf,
     loaded: remote_include::ProfileWithDocuments,
     binding: String,
+    environment_binding: String,
     lease: CacheRead,
+}
+
+fn resource_namespace(
+    cached: &CachedSources,
+    installed_dir: Option<&Path>,
+) -> Result<super::domain_set_editor::BoundResourceNamespace> {
+    let inputs = input_fingerprints(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+    )?;
+    let mut documents = BTreeMap::new();
+    let mut total = 0usize;
+    for (origin, fingerprint) in &inputs {
+        if fingerprint == "missing" {
+            continue;
+        }
+        let path = if let Some(url) = origin.to_string_lossy().strip_prefix("ruleset:") {
+            remote_cache::cache_file(&cached.lease.root, "ruleset", url)
+        } else if remote_cache::looks_like_url(&origin.to_string_lossy()) {
+            remote_cache::cache_file(&cached.lease.root, "include", &origin.to_string_lossy())
+        } else {
+            origin.clone()
+        };
+        let path = path.canonicalize()?;
+        let bytes = super::profile_import::read_file(&path)?;
+        total = total
+            .checked_add(bytes.len())
+            .context("Resource editor source size overflow")?;
+        ensure!(
+            total <= 64 * 1024 * 1024,
+            "Resource editor sources exceed the size limit"
+        );
+        let original = String::from_utf8(bytes).context("Resource editor sources must be UTF-8")?;
+        documents.insert(
+            path.clone(),
+            crate::profile::PolicyFileEdit {
+                path,
+                source: original.clone(),
+                original,
+            },
+        );
+    }
+    let remote_includes = cached
+        .loaded
+        .remote_documents
+        .iter()
+        .map(|(url, document)| {
+            (
+                url.clone(),
+                crate::profile::RemoteIncludeDocument {
+                    source: PathBuf::from(remote_cache::display_remote_resource(url)),
+                    text: document.text.to_string(),
+                },
+            )
+        })
+        .collect();
+    Ok(super::domain_set_editor::BoundResourceNamespace {
+        profile: cached.loaded.profile.clone(),
+        remote_includes,
+        documents: documents.into_values().collect(),
+    })
+}
+
+async fn resource_expand_options(
+    cached: &CachedSources,
+    installed_dir: Option<&Path>,
+    documents: &[crate::profile::PolicyFileEdit],
+) -> Result<crate::profile::ExpandOptions> {
+    let mut options = crate::profile::ExpandOptions {
+        base_dir: cached.root.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        local_texts: documents
+            .iter()
+            .map(|document| (document.path.clone(), document.source.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    for (origin, fingerprint) in input_fingerprints(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+    )? {
+        if let Some(url) = origin.to_string_lossy().strip_prefix("ruleset:")
+            && fingerprint != "missing"
+        {
+            options.remote_texts.insert(
+                url.to_owned(),
+                read_cached_rule_text(cached, url.to_owned()).await?,
+            );
+        }
+    }
+    Ok(options)
+}
+
+pub async fn read_cached_editable_rule_resource(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+    request: &super::domain_set_editor::NestedRuleResourceReadRequest,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        &request.declaration.path,
+        cache_root,
+        installed_dir,
+        expected_binding,
+    )
+    .await?;
+    let bound = resource_namespace(&cached, installed_dir)?;
+    let document = super::domain_set_editor::read_bound_rule_resource(&bound, request)?;
+    load_cached_sources(
+        &cached.root,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+    )
+    .await?;
+    let mut result = serde_json::to_value(document)?;
+    result["namespace_binding"] = cached.binding.into();
+    Ok(result)
+}
+
+pub async fn read_cached_rule_resource_sources(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: &str,
+    request: &super::domain_set_editor::RuleResourceSourceRequest,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        &request.declaration.path,
+        cache_root,
+        installed_dir,
+        Some(expected_binding),
+    )
+    .await?;
+    let bound = resource_namespace(&cached, installed_dir)?;
+    let sources = super::domain_set_editor::read_bound_rule_resource_sources(&bound, request)?;
+    load_cached_sources(
+        &cached.root,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+    )
+    .await?;
+    Ok(serde_json::to_value(sources)?)
+}
+
+pub async fn plan_cached_rule_resource_edit(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: &str,
+    request: &super::domain_set_editor::NestedRuleResourceEditRequest,
+) -> Result<Value> {
+    let cached = load_cached_sources(
+        &request.navigation.declaration.path,
+        cache_root,
+        installed_dir,
+        Some(expected_binding),
+    )
+    .await?;
+    let bound = resource_namespace(&cached, installed_dir)?;
+    let document = super::domain_set_editor::read_bound_rule_resource(&bound, &request.navigation)?;
+    let plan = super::domain_set_editor::plan_bound_rule_resource_edit(&bound, request)?;
+    let candidate = super::domain_set_editor::bound_resource_candidate(
+        &bound,
+        &request.navigation.declaration,
+        &plan.documents,
+    )?;
+    let options = resource_expand_options(&cached, installed_dir, &plan.documents).await?;
+    validate_resource_namespace(
+        &candidate,
+        &cached.root,
+        document.document.ruleset_name.as_deref(),
+        &options,
+    )?;
+    load_cached_sources(
+        &cached.root,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+    )
+    .await?;
+    let mut result = serde_json::to_value(plan)?;
+    result["source_environment_binding"] = cached.environment_binding.into();
+    result["ruleset_name"] = serde_json::to_value(document.document.ruleset_name)?;
+    Ok(result)
+}
+
+pub async fn validate_cached_rule_resource_changes(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    environment_binding: &str,
+    documents: &[crate::profile::PolicyFileEdit],
+    ruleset_name: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !documents.is_empty() && documents.len() <= 512,
+        "Invalid resource editor source plan"
+    );
+    for document in documents {
+        ensure!(
+            super::profile_import::read_file(&document.path)? == document.source.as_bytes(),
+            "Resource editor sources changed; reopen the editor"
+        );
+    }
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    ensure!(
+        cached.environment_binding == environment_binding,
+        "Resource editor sources changed; reopen the editor"
+    );
+    let options = resource_expand_options(&cached, installed_dir, documents).await?;
+    validate_resource_namespace(&cached.loaded.profile, path, ruleset_name, &options)?;
+    for document in documents {
+        ensure!(
+            super::profile_import::read_file(&document.path)? == document.source.as_bytes(),
+            "Resource editor sources changed; reopen the editor"
+        );
+    }
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(())
+}
+
+fn validate_resource_namespace(
+    profile: &Profile,
+    path: &Path,
+    ruleset_name: Option<&str>,
+    options: &crate::profile::ExpandOptions,
+) -> Result<()> {
+    ensure!(
+        resource_expansions(profile, path, options).all(|report| report
+            .remote_refs
+            .iter()
+            .all(|reference| options.remote_texts.contains_key(reference))),
+        "Rule resources are outside the bound cache; update the resources and reopen the editor"
+    );
+    if let Some(name) = ruleset_name {
+        crate::profile::validate_ruleset_profile(profile, path, name, options)
+            .map_err(anyhow::Error::msg)?;
+    } else {
+        ensure!(
+            !crate::profile::validate_rulesets(profile, options)
+                .iter()
+                .any(|diagnostic| diagnostic.severity == crate::profile::Severity::Error),
+            "Ruleset expansion failed; check references, cycles, and source limits"
+        );
+    }
+    Ok(())
+}
+
+fn resource_expansions<'a>(
+    profile: &'a Profile,
+    path: &'a Path,
+    options: &'a crate::profile::ExpandOptions,
+) -> impl Iterator<Item = crate::profile::ExpandReport> + 'a {
+    let named = profile
+        .sections_named("Ruleset")
+        .filter_map(move |section| {
+            section.arg.as_deref().map(|name| {
+                crate::profile::expand_set_reference(
+                    profile,
+                    "RULE-SET",
+                    name,
+                    section.line,
+                    Some(path),
+                    options,
+                )
+            })
+        });
+    let hosts = profile
+        .sections_named("Host")
+        .flat_map(|section| &section.entries)
+        .filter_map(move |entry| {
+            let crate::profile::Entry::KeyValue {
+                key, line, file, ..
+            } = entry
+            else {
+                return None;
+            };
+            crate::profile::host_set_reference(key).map(|(kind, reference)| {
+                crate::profile::expand_set_reference(
+                    profile,
+                    kind,
+                    reference,
+                    *line,
+                    file.as_deref(),
+                    options,
+                )
+            })
+        });
+    std::iter::once_with(move || crate::profile::expand_profile_rules(profile, options))
+        .chain(named)
+        .chain(hosts)
 }
 
 async fn load_cached_sources(
@@ -142,6 +437,10 @@ async fn load_cached_sources(
     digest.update(serde_json::to_vec(&original_index)?);
     digest.update(lease.root.as_os_str().as_encoded_bytes());
     let binding = hex::encode(digest.finalize());
+    let mut environment = Sha256::new();
+    environment.update(lease.root.as_os_str().as_encoded_bytes());
+    environment.update(serde_json::to_vec(&original_index)?);
+    let environment_binding = hex::encode(environment.finalize());
     ensure!(
         expected_binding.is_none_or(|expected| expected == binding),
         "Cached configuration sources changed; reload the sources"
@@ -150,6 +449,7 @@ async fn load_cached_sources(
         root,
         loaded: first,
         binding,
+        environment_binding,
         lease,
     })
 }
@@ -250,6 +550,18 @@ fn input_fingerprints_with_resources(
     .map(|resource| resource.url)
     .collect();
     resources.extend(additional_resources);
+    let expand_options = crate::profile::ExpandOptions {
+        base_dir: root.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        ..Default::default()
+    };
+    for report in resource_expansions(profile, root, &expand_options) {
+        resources.extend(
+            report
+                .remote_rulesets
+                .into_iter()
+                .map(|resource| resource.url),
+        );
+    }
     for section in profile.sections_named("Ruleset") {
         let Some(name) = section.arg.as_deref() else {
             continue;
@@ -392,16 +704,38 @@ pub async fn read_cached_local_rule_resource(
     expected_binding: Option<&str>,
     request: &super::LocalRuleResourceSnapshotRequest,
 ) -> Result<super::LocalRuleResourceSnapshotDocument> {
-    use super::domain_set_editor::{bound_local_remote_reference, follow_snapshot_rule_resource};
+    read_cached_resolved_local_rule_resource(
+        cache_root,
+        installed_dir,
+        expected_binding,
+        None,
+        request,
+    )
+    .await
+}
+
+pub async fn read_cached_resolved_local_rule_resource(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+    namespace_binding: Option<&str>,
+    request: &super::LocalRuleResourceSnapshotRequest,
+) -> Result<super::LocalRuleResourceSnapshotDocument> {
+    use super::domain_set_editor::{
+        follow_snapshot_rule_resource, local_remote_reference_with_namespace,
+    };
     let mut navigation = request.navigation.clone();
     navigation.declaration.installed_dir = installed_dir.map(Path::to_path_buf);
     let request = super::LocalRuleResourceSnapshotRequest {
         navigation,
         selections: request.selections.clone(),
     };
-    let local = bound_local_remote_reference(&request)?;
     let path = &request.navigation.declaration.path;
-    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let cached = load_cached_sources(path, cache_root, installed_dir, namespace_binding).await?;
+    let bound = namespace_binding
+        .map(|_| resource_namespace(&cached, installed_dir))
+        .transpose()?;
+    let local = local_remote_reference_with_namespace(&request, bound.as_ref())?;
     let inputs = input_fingerprints_with_resources(
         &cached.loaded.profile,
         &cached.root,
@@ -438,7 +772,7 @@ pub async fn read_cached_local_rule_resource(
         document.binding == verified.binding,
         "parent rule resource changed; reopen the editor"
     );
-    let current = bound_local_remote_reference(&request)?;
+    let current = local_remote_reference_with_namespace(&request, bound.as_ref())?;
     ensure!(
         local.binding == current.binding,
         "parent rule resource changed; reopen the editor"
@@ -494,6 +828,276 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn external_local_members_resolve_remote_names_before_same_named_files() {
+        use crate::runtime::{
+            DomainSetReadRequest, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Outer.list");
+        let shadow = fixture.0.join("RemoteNamed");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir_all(cache.join("include")).unwrap();
+        let url = "http://127.0.0.1:9/include";
+        std::fs::write(&root, format!("[Rule]\nRULE-SET,Outer.list,DIRECT\nFINAL,DIRECT\n[Ruleset RemoteNamed]\n#!include {url}\n")).unwrap();
+        let original = "# retained\r\nRULE-SET,RemoteNamed\r\n";
+        std::fs::write(&local, original).unwrap();
+        std::fs::write(&shadow, "invalid-shadow\n").unwrap();
+        std::fs::write(
+            remote_cache::cache_file(&cache, "include", url),
+            "[Ruleset RemoteNamed]\nDOMAIN,remote.example.test\n",
+        )
+        .unwrap();
+        let navigation = NestedRuleResourceReadRequest {
+            declaration: DomainSetReadRequest {
+                path: root,
+                source_path: fixture.0.join("Example.conf"),
+                section: "Rule".into(),
+                arg: None,
+                line: 2,
+                expected_raw_line: "RULE-SET,Outer.list,DIRECT\n".into(),
+                installed_dir: None,
+            },
+            selections: Vec::new(),
+            refresh: false,
+        };
+        assert!(crate::runtime::read_rule_resource(navigation.declaration.clone()).is_err());
+        let document = read_cached_editable_rule_resource(&cache, None, None, &navigation)
+            .await
+            .unwrap();
+        assert_eq!(document["document"]["read_only"], false);
+        let binding = document["namespace_binding"].as_str().unwrap();
+        let mut request = NestedRuleResourceEditRequest {
+            navigation,
+            expected_resource_path: local.canonicalize().unwrap(),
+            expected_binding: document["document"]["binding"].as_str().unwrap().into(),
+            content: format!("{original}DOMAIN,added.example.test\r\n"),
+        };
+        let plan = plan_cached_rule_resource_edit(&cache, None, binding, &request)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["source"] != d["original"])
+                .count(),
+            1
+        );
+        request.content = "RULE-SET,Missing\n".into();
+        assert!(
+            plan_cached_rule_resource_edit(&cache, None, binding, &request)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(local).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(shadow).unwrap(), "invalid-shadow\n");
+    }
+
+    #[tokio::test]
+    async fn resolved_named_sources_save_only_local_section_and_reject_stale_cache() {
+        use crate::runtime::{
+            DomainSetReadRequest, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
+            RuleResourceSelection, RuleResourceSourceRequest,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Local.conf");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir_all(cache.join("include")).unwrap();
+        std::fs::create_dir_all(cache.join("ruleset")).unwrap();
+        let url = "http://127.0.0.1:9/include";
+        let rules_url = "http://127.0.0.1:9/rules";
+        let root_source = format!(
+            "[Rule]\nRULE-SET,Shared,DIRECT\nFINAL,DIRECT\n[Ruleset Shared]\n#!include Local.conf\n#!include {url}\n"
+        );
+        let local_source = "# retained\r\n[Ruleset Shared]\r\nDOMAIN,local.example.test\r\n[Host]\r\nkept.example.test = server:system\r\n";
+        let remote_path = remote_cache::cache_file(&cache, "include", url);
+        let remote_source = format!("[Ruleset Shared]\nRULE-SET,{rules_url}\n");
+        let rules_path = remote_cache::cache_file(&cache, "ruleset", rules_url);
+        std::fs::write(&root, &root_source).unwrap();
+        std::fs::write(&local, local_source).unwrap();
+        std::fs::write(&remote_path, &remote_source).unwrap();
+        std::fs::write(&rules_path, "DOMAIN,remote.example.test\n").unwrap();
+        let mut navigation = NestedRuleResourceReadRequest {
+            declaration: DomainSetReadRequest {
+                path: root.clone(),
+                source_path: root.clone(),
+                section: "Rule".into(),
+                arg: None,
+                line: 2,
+                expected_raw_line: "RULE-SET,Shared,DIRECT\n".into(),
+                installed_dir: None,
+            },
+            selections: Vec::new(),
+            refresh: false,
+        };
+        let merged = read_cached_editable_rule_resource(&cache, None, None, &navigation)
+            .await
+            .unwrap();
+        assert_eq!(merged["document"]["read_only"], true);
+        assert!(
+            merged["document"]["content"]
+                .as_str()
+                .unwrap()
+                .contains(rules_url)
+        );
+        let binding = merged["namespace_binding"].as_str().unwrap();
+        let remote_entry = crate::profile::ruleset_profile_entries(
+            merged["document"]["content"].as_str().unwrap(),
+            "Shared",
+        )
+        .unwrap()
+        .into_iter()
+        .find(|entry| {
+            entry
+                .definition
+                .as_ref()
+                .is_some_and(|definition| definition.rule_type == "RULE-SET")
+        })
+        .unwrap();
+        let mut remote_navigation = navigation.clone();
+        remote_navigation.selections.push(RuleResourceSelection {
+            expected_path: merged["document"]["path"].as_str().unwrap().into(),
+            expected_binding: merged["document"]["binding"].as_str().unwrap().into(),
+            line: remote_entry.line,
+            expected_raw_line: remote_entry.raw_line,
+            source_path: None,
+        });
+        let remote = read_cached_resolved_local_rule_resource(
+            &cache,
+            None,
+            None,
+            Some(binding),
+            &crate::runtime::LocalRuleResourceSnapshotRequest {
+                navigation: remote_navigation,
+                selections: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(remote.document.read_only);
+        assert_eq!(remote.document.content, "DOMAIN,remote.example.test\n");
+        let sources = read_cached_rule_resource_sources(
+            &cache,
+            None,
+            binding,
+            &RuleResourceSourceRequest {
+                declaration: navigation.declaration.clone(),
+                selections: Vec::new(),
+                expected_resource_path: merged["document"]["path"].as_str().unwrap().into(),
+                expected_binding: merged["document"]["binding"].as_str().unwrap().into(),
+                source_path: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            sources["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|source| !source["path"].as_str().unwrap().starts_with("http"))
+        );
+        assert!(
+            sources["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|source| source["path"].as_str().unwrap()
+                    == local.canonicalize().unwrap().to_str().unwrap())
+        );
+        navigation.selections.push(RuleResourceSelection {
+            expected_path: merged["document"]["path"].as_str().unwrap().into(),
+            expected_binding: merged["document"]["binding"].as_str().unwrap().into(),
+            line: 0,
+            expected_raw_line: String::new(),
+            source_path: Some(local.canonicalize().unwrap()),
+        });
+        let selected = read_cached_editable_rule_resource(&cache, None, Some(binding), &navigation)
+            .await
+            .unwrap();
+        assert_eq!(selected["document"]["read_only"], false);
+        let mut request = NestedRuleResourceEditRequest {
+            navigation: navigation.clone(),
+            expected_resource_path: local.canonicalize().unwrap(),
+            expected_binding: selected["document"]["binding"].as_str().unwrap().into(),
+            content: local_source.replace("local.example.test", "updated.example.test"),
+        };
+        let plan = plan_cached_rule_resource_edit(&cache, None, binding, &request)
+            .await
+            .unwrap();
+        let documents: Vec<crate::profile::PolicyFileEdit> =
+            serde_json::from_value(plan["documents"].clone()).unwrap();
+        assert_eq!(
+            documents.iter().filter(|d| d.original != d.source).count(),
+            1
+        );
+        assert_eq!(
+            documents
+                .iter()
+                .map(|d| &d.path)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            documents.len()
+        );
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), local_source);
+        request.content = local_source.replace("DOMAIN,local.example.test", "RULE-SET,Shared");
+        assert!(
+            plan_cached_rule_resource_edit(&cache, None, binding, &request)
+                .await
+                .is_err()
+        );
+        std::fs::write(&rules_path, "RULE-SET,Shared\n").unwrap();
+        assert!(
+            read_cached_editable_rule_resource(&cache, None, Some(binding), &navigation)
+                .await
+                .is_err()
+        );
+        std::fs::write(&rules_path, "DOMAIN,remote.example.test\n").unwrap();
+        for document in &documents {
+            if document.original != document.source {
+                std::fs::write(&document.path, &document.source).unwrap();
+            }
+        }
+        let environment = plan["source_environment_binding"].as_str().unwrap();
+        validate_cached_rule_resource_changes(
+            &root,
+            &cache,
+            None,
+            environment,
+            &documents,
+            Some("Shared"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), root_source);
+        assert_eq!(
+            std::fs::read_to_string(&remote_path).unwrap(),
+            remote_source
+        );
+        assert!(
+            std::fs::read_to_string(&local)
+                .unwrap()
+                .contains("[Host]\r\nkept.example.test = server:system\r\n")
+        );
+        std::fs::write(&rules_path, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(
+            validate_cached_rule_resource_changes(
+                &root,
+                &cache,
+                None,
+                environment,
+                &documents,
+                Some("Shared")
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn local_resource_chains_cross_into_bound_cache_without_writes() {

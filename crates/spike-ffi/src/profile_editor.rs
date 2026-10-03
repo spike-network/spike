@@ -489,7 +489,34 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
+        namespace_binding: Option<String>,
         resource: spike_core::runtime::LocalRuleResourceSnapshotRequest,
+    },
+    CachedEditableRuleResource {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: Option<String>,
+        request: spike_core::runtime::NestedRuleResourceReadRequest,
+    },
+    CachedRuleResourceSources {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        request: spike_core::runtime::RuleResourceSourceRequest,
+    },
+    PlanCachedRuleResourceEdit {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        request: spike_core::runtime::NestedRuleResourceEditRequest,
+    },
+    ValidateCachedRuleResourceChanges {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        environment_binding: String,
+        documents: Vec<spike_core::profile::PolicyFileEdit>,
+        ruleset_name: Option<String>,
     },
     PlanProfileImport {
         path: std::path::PathBuf,
@@ -655,6 +682,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::EditRulesetResourceEntry { .. }
         | Request::PlanRuleResourceEdit { .. }
         | Request::PlanNestedRuleResourceEdit { .. }
+        | Request::PlanCachedRuleResourceEdit { .. }
+        | Request::ValidateCachedRuleResourceChanges { .. }
         | Request::PlanRuleResourceSourceEdit { .. }
         | Request::PlanScriptSourceEdit { .. }
         | Request::PlanScriptSourceCopy { .. }
@@ -1775,19 +1804,83 @@ pub(super) fn request(source: &str) -> Result<Value> {
             cache_dir,
             installed_dir,
             expected_binding,
+            namespace_binding,
             resource,
         } => cached_editor_request(move || async move {
             serde_json::to_value(
-                spike_core::runtime::profile_section_preview::read_cached_local_rule_resource(
+                spike_core::runtime::profile_section_preview::read_cached_resolved_local_rule_resource(
                     &cache_dir,
                     installed_dir.as_deref(),
                     expected_binding.as_deref(),
+                    namespace_binding.as_deref(),
                     &resource,
                 )
                 .await?,
             )
             .context("serialize rule resource")
         }),
+        Request::CachedEditableRuleResource {
+            cache_dir,
+            installed_dir,
+            expected_binding,
+            mut request,
+        } => cached_editor_request(move || async move {
+            request.declaration.installed_dir.clone_from(&installed_dir);
+            spike_core::runtime::profile_section_preview::read_cached_editable_rule_resource(
+                &cache_dir,
+                installed_dir.as_deref(),
+                expected_binding.as_deref(),
+                &request,
+            )
+            .await
+        }),
+        Request::CachedRuleResourceSources {
+            cache_dir,
+            installed_dir,
+            expected_binding,
+            mut request,
+        } => cached_editor_request(move || async move {
+            request.declaration.installed_dir.clone_from(&installed_dir);
+            spike_core::runtime::profile_section_preview::read_cached_rule_resource_sources(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &expected_binding,
+                &request,
+            )
+            .await
+        }),
+        Request::PlanCachedRuleResourceEdit {
+            cache_dir,
+            installed_dir,
+            expected_binding,
+            mut request,
+        } => cached_editor_request(move || async move {
+            request
+                .navigation
+                .declaration
+                .installed_dir
+                .clone_from(&installed_dir);
+            spike_core::runtime::profile_section_preview::plan_cached_rule_resource_edit(
+                &cache_dir,
+                installed_dir.as_deref(),
+                &expected_binding,
+                &request,
+            )
+            .await
+        }),
+        Request::ValidateCachedRuleResourceChanges {
+            path,
+            cache_dir,
+            installed_dir,
+            environment_binding,
+            documents,
+            ruleset_name,
+        } => {
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_section_preview::validate_cached_rule_resource_changes(&path, &cache_dir, installed_dir.as_deref(), &environment_binding, &documents, ruleset_name.as_deref()).await?;
+                Ok(json!({"valid": true}))
+            })
+        }
         Request::CachedSourceDocument {
             path,
             cache_dir,

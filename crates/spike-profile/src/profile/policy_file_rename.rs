@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 const MAX_RENAME_FILES: usize = 128;
 const MAX_RENAME_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyFileEdit {
     pub path: PathBuf,
     pub original: String,

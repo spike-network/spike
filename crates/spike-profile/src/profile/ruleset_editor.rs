@@ -253,6 +253,28 @@ pub fn validate_ruleset_file(
         &Default::default(),
     )
     .map_err(|_| "cannot resolve ruleset module sources")?;
+    validate_ruleset_profile(
+        &profile,
+        path,
+        name,
+        &super::ExpandOptions {
+            base_dir: path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+            ..Default::default()
+        },
+    )
+}
+
+/// Validate a named set against a caller-owned, fully resolved namespace.
+pub fn validate_ruleset_profile(
+    profile: &super::Profile,
+    path: &Path,
+    name: &str,
+    options: &super::ExpandOptions,
+) -> Result<(), String> {
+    checked_profile("", name)?;
     let sections: Vec<_> = profile
         .sections_named("Ruleset")
         .filter(|section| {
@@ -265,32 +287,25 @@ pub fn validate_ruleset_file(
     if sections.len() != 1 || sections[0].arg.as_deref() != Some(name) {
         return Err("ruleset section is missing or has colliding headers".into());
     }
-    validate_named_members(&profile, name)?;
+    validate_named_members(profile, name)?;
     if super::BUILTIN_RULESETS
         .iter()
         .any(|builtin| builtin.eq_ignore_ascii_case(name))
     {
         return Err("ruleset name is reserved for a built-in set".into());
     }
-    let options = super::ExpandOptions {
-        base_dir: path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf(),
-        ..Default::default()
-    };
     let report = super::expand_set_reference(
-        &profile,
+        profile,
         "RULE-SET",
         name,
         sections[0].line,
         Some(path),
-        &options,
+        options,
     );
     if report
         .diagnostics
         .iter()
-        .chain(super::validate_rulesets(&profile, &options).iter())
+        .chain(super::validate_rulesets(profile, options).iter())
         .any(|diagnostic| diagnostic.severity == super::Severity::Error)
     {
         return Err("ruleset expansion failed; check references, cycles, and source limits".into());
