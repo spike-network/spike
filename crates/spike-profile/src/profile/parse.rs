@@ -355,8 +355,7 @@ impl Context {
                 .as_mut()
                 .ok_or_else(|| ParseError::at(file, line_no, "content outside of any section"))?;
 
-            let entry =
-                entry_for_section(sec.kind, code, requirement, line_no, &file_owned, code_part)?;
+            let entry = entry_for_section(sec, code, requirement, line_no, &file_owned, code_part)?;
             sec.entries.push(entry);
         }
 
@@ -694,7 +693,7 @@ fn parse_meta_directive(trimmed: &str, line: usize, file: &Path) -> Option<Meta>
 }
 
 fn entry_for_section(
-    kind: SectionKind,
+    section: &Section,
     code: &str,
     requirement: Option<String>,
     line: usize,
@@ -705,8 +704,13 @@ fn entry_for_section(
     let raw = raw.to_string();
 
     // Prefer key = value / name = body when present
-    if let Some((left, right)) = split_kv(code) {
-        return Ok(match kind {
+    let assignment = if section.name == "Host" {
+        host_mapping_equals(code).and_then(|equals| split_kv_at(code, equals))
+    } else {
+        split_kv(code)
+    };
+    if let Some((left, right)) = assignment {
+        return Ok(match section.kind {
             SectionKind::KeyValue => Entry::KeyValue {
                 key: left,
                 value: right,
@@ -738,7 +742,7 @@ fn entry_for_section(
     }
 
     // No '=' form
-    match kind {
+    match section.kind {
         SectionKind::Ordered | SectionKind::Unknown => Ok(Entry::List {
             value: code.to_string(),
             requirement,
@@ -761,6 +765,28 @@ fn entry_for_section(
 /// Surge uses `key = value` with optional spaces around `=`.
 fn split_kv(code: &str) -> Option<(String, String)> {
     let eq = code.find('=')?;
+    split_kv_at(code, eq)
+}
+
+pub(super) fn host_mapping_equals(code: &str) -> Option<usize> {
+    // An unquoted resource URL may contain '=' in its query. The spaced
+    // assignment delimiter separates it from the DNS mapping value.
+    if let Some((kind, value)) = code.split_once(':')
+        && (kind.eq_ignore_ascii_case("RULE-SET") || kind.eq_ignore_ascii_case("DOMAIN-SET"))
+        && (value.to_ascii_lowercase().starts_with("https://")
+            || value.to_ascii_lowercase().starts_with("http://"))
+        && let Some((equals, _)) = code.char_indices().find(|(index, character)| {
+            *character == '='
+                && (code[..*index].ends_with(char::is_whitespace)
+                    || code[*index + 1..].starts_with(char::is_whitespace))
+        })
+    {
+        return Some(equals);
+    }
+    code.find('=')
+}
+
+fn split_kv_at(code: &str, eq: usize) -> Option<(String, String)> {
     let key = code[..eq].trim();
     let value = code[eq + 1..].trim();
     if key.is_empty() {

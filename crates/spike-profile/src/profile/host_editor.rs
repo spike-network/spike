@@ -131,9 +131,8 @@ pub fn update_host_profile_entry(
         return Err("Host declaration moved outside the editor".into());
     };
     let offset = code.as_ptr() as usize - content.as_ptr() as usize + declaration_start;
-    let equals = declaration
-        .find('=')
-        .ok_or("Host declaration is missing '='")?;
+    let equals =
+        super::parse::host_mapping_equals(&declaration).ok_or("Host declaration is missing '='")?;
     let name_start = offset
         + declaration[..equals]
             .find(&entry.definition.name)
@@ -257,6 +256,38 @@ pub fn move_host_profile_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_url_queries_preserve_assignment_and_lossless_updates() {
+        for kind in ["RULE-SET", "DOMAIN-SET"] {
+            let name =
+                format!("{kind}:https://resource.example.test/list?token=mock-secret&format=plain");
+            let source = format!("[Host]\r\n  {name}\t= server:system #!MACOS-ONLY # retained\r\n");
+            let entry = host_profile_entries(&source).unwrap().remove(0);
+            assert_eq!(entry.definition.name, name);
+            assert_eq!(entry.definition.value, "server:system");
+            let updated = HostDefinition {
+                name: name.clone(),
+                value: "192.0.2.1".into(),
+            };
+            assert_eq!(
+                serialize_host_definition(&updated).unwrap(),
+                format!("{name} = 192.0.2.1")
+            );
+            assert_eq!(
+                update_host_profile_entry(&source, entry.line, &entry.raw_line, &updated).unwrap(),
+                source.replace("server:system", "192.0.2.1")
+            );
+            let renamed = HostDefinition {
+                name: name.replace("format=plain", "format=text"),
+                value: entry.definition.value.clone(),
+            };
+            assert_eq!(
+                update_host_profile_entry(&source, entry.line, &entry.raw_line, &renamed).unwrap(),
+                source.replace("format=plain", "format=text")
+            );
+        }
+    }
 
     #[test]
     fn source_edits_preserve_duplicate_names_conditions_comments_and_crlf() {
