@@ -29,6 +29,114 @@ pub struct ProfileRenamePlan {
     pub affected_profiles: Vec<PathBuf>,
 }
 
+/// Caller-bound namespace for one root. Remote documents and protected local
+/// sources participate in reference checks without becoming writable.
+pub(super) struct ResolvedRenameNamespace {
+    pub discovery: super::profile_import::LocalProfileDependencies,
+    pub profile: profile::Profile,
+    pub module_sources: Vec<profile::ModuleResolvedDeclaration>,
+    pub readonly_paths: BTreeSet<PathBuf>,
+    pub readonly_documents: BTreeMap<PathBuf, String>,
+}
+
+fn local_rename_namespace(root: &Path) -> Result<ResolvedRenameNamespace> {
+    let discovery = super::profile_import::local_profile_dependencies(root).map_err(|_| {
+        anyhow!(
+            "Could not verify local configuration references; repair the profiles before renaming"
+        )
+    })?;
+    let options = profile::ParseOptions::default();
+    let parsed = profile::parse_file(root, &options)
+        .map_err(|_| anyhow!("Could not verify local configuration references"))?;
+    ensure!(
+        !profile::profile_has_remote_modules(&parsed)
+            .map_err(|_| anyhow!("Could not verify module sources"))?,
+        "Remote module sources must be resolved before renaming configuration files"
+    );
+    let module_sources =
+        profile::resolve_profile_module_sources_with_arguments(&parsed, root, &options, None)
+            .map_err(|_| anyhow!("Could not verify module sources"))?;
+    let (parsed, _) = profile::profile_local_module_import(parsed, root, &options)
+        .map_err(|_| anyhow!("Could not verify local module references"))?;
+    ensure!(
+        !parsed
+            .sections
+            .iter()
+            .flat_map(|section| &section.entries)
+            .any(
+                |entry| matches!(entry, profile::Entry::Include { paths, .. }
+            if paths.iter().any(|path| super::provider::remote_cache::looks_like_url(path)))
+            ),
+        "Remote include sources must be resolved before renaming configuration files"
+    );
+    Ok(ResolvedRenameNamespace {
+        discovery,
+        profile: parsed,
+        module_sources,
+        readonly_paths: BTreeSet::new(),
+        readonly_documents: BTreeMap::new(),
+    })
+}
+
+fn checked_namespace(
+    root: &Path,
+    mut namespace: ResolvedRenameNamespace,
+) -> Result<ResolvedRenameNamespace> {
+    ensure!(
+        namespace.discovery.documents.contains_key(root),
+        "Configuration root snapshot is missing"
+    );
+    ensure!(
+        namespace.readonly_paths.len() <= 128,
+        "Read-only rename sources exceed the file limit"
+    );
+    namespace.readonly_paths = namespace
+        .readonly_paths
+        .into_iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<_>>()?;
+    Ok(namespace)
+}
+
+fn verify_readonly_references(
+    namespace: &ResolvedRenameNamespace,
+    root: &Path,
+    selected: &Path,
+    destination: &Path,
+) -> Result<()> {
+    ensure!(
+        !namespace.readonly_paths.contains(selected),
+        "Selected configuration is read-only"
+    );
+    ensure!(
+        namespace.readonly_documents.len() <= 128
+            && namespace
+                .readonly_documents
+                .values()
+                .all(|source| source.len() <= 8 * 1024 * 1024)
+            && namespace
+                .readonly_documents
+                .values()
+                .try_fold(0usize, |total, source| total.checked_add(source.len()))
+                .is_some_and(|bytes| bytes <= 32 * 1024 * 1024),
+        "Read-only rename sources exceed the size limit"
+    );
+    for (document, source) in &namespace.readonly_documents {
+        ensure!(
+            rewrite_document(
+                source,
+                root,
+                document,
+                selected,
+                destination,
+                (&namespace.profile, true)
+            )? == *source,
+            "Renaming would modify a read-only file reference; create a local copy first"
+        );
+    }
+    Ok(())
+}
+
 fn destination(directory: &Path, selected: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         !name.is_empty()
@@ -83,7 +191,12 @@ fn resolve_reference(
     let base = root.parent()?;
     let value = &reference.value;
     match reference.kind {
-        FileReferenceKind::Include => Some(profile::resolve_include_path(base, document, value)),
+        FileReferenceKind::Include => {
+            if super::provider::remote_cache::looks_like_url(&document.to_string_lossy()) {
+                return None;
+            }
+            Some(profile::resolve_include_path(base, document, value))
+        }
         FileReferenceKind::RuleSet | FileReferenceKind::DomainSet => {
             if profile::BUILTIN_RULESETS
                 .iter()
@@ -388,17 +501,12 @@ fn verify_shared_rename_sources(
     selected: &Path,
     destination: &Path,
     documents: &BTreeMap<PathBuf, ProfileRenameDocument>,
+    context: &ResolvedRenameNamespace,
 ) -> Result<bool> {
     let options = profile::ParseOptions::default();
-    let discovery = super::profile_import::local_profile_dependencies(root)
-        .map_err(|_| anyhow!("Could not verify local configuration references"))?;
-    let parsed = profile::parse_file(root, &options)
-        .map_err(|_| anyhow!("Could not verify local configuration references"))?;
-    let declarations =
-        profile::resolve_profile_module_sources_with_arguments(&parsed, root, &options, None)
-            .map_err(|_| anyhow!("Could not verify module sources"))?;
-    let (namespace, _) = profile::profile_local_module_import(parsed, root, &options)
-        .map_err(|_| anyhow!("Could not verify local module references"))?;
+    let discovery = &context.discovery;
+    let namespace = &context.profile;
+    verify_readonly_references(context, root, selected, destination)?;
     let snapshot = |path: &Path| -> Result<&ProfileRenameDocument> {
         let canonical = path
             .canonicalize()
@@ -416,6 +524,11 @@ fn verify_shared_rename_sources(
             "Configuration sources changed; reopen the file action"
         );
         changed |= document.original != document.source;
+        ensure!(
+            !context.readonly_paths.contains(&document.fingerprint.path)
+                || document.original == document.source,
+            "Renaming would modify a read-only configuration source"
+        );
         let configuration = discovery.configurations.contains(logical);
         let expected = rewrite_document(
             &document.original,
@@ -423,7 +536,7 @@ fn verify_shared_rename_sources(
             logical,
             selected,
             destination,
-            (&namespace, configuration),
+            (namespace, configuration),
         )?;
         if configuration {
             managed |= profile::profile_source_metadata(&document.original)
@@ -442,7 +555,7 @@ fn verify_shared_rename_sources(
             );
         }
     }
-    for declaration in declarations {
+    for declaration in &context.module_sources {
         let module = &declaration.source.path;
         let document = snapshot(module)?;
         let before = profile::expand_module_source_arguments(
@@ -458,7 +571,7 @@ fn verify_shared_rename_sources(
             module,
             selected,
             destination,
-            (&namespace, true),
+            (namespace, true),
         )?;
         let owner = declaration.file.as_deref().unwrap_or(root);
         let arguments =
@@ -487,6 +600,25 @@ pub fn plan_profile_rename(
     path: &Path,
     name: &str,
     protected_paths: &[PathBuf],
+) -> Result<ProfileRenamePlan> {
+    plan_resolved_profile_rename(
+        directory,
+        path,
+        name,
+        protected_paths,
+        local_rename_namespace,
+    )
+}
+
+/// Shared planner for caller-bound namespaces. The caller supplies every profile
+/// root and protected binding on both passes and must recheck external dependencies
+/// before applying the result. This planner never fetches or writes.
+pub(super) fn plan_resolved_profile_rename(
+    directory: &Path,
+    path: &Path,
+    name: &str,
+    protected_paths: &[PathBuf],
+    mut load: impl FnMut(&Path) -> Result<ResolvedRenameNamespace>,
 ) -> Result<ProfileRenamePlan> {
     ensure!(
         protected_paths.len() <= 128,
@@ -528,45 +660,19 @@ pub fn plan_profile_rename(
     let mut total_bytes = 0usize;
     let dependency_roots: BTreeSet<_> = profiles.iter().chain(&bindings).cloned().collect();
     for root in &dependency_roots {
-        let discovery = super::profile_import::local_profile_dependencies(root)
-            .map_err(|_| anyhow!("Could not verify local configuration references; repair the profiles before renaming"))?;
-        let parsed = profile::parse_file(root, &profile::ParseOptions::default())
-            .map_err(|_| anyhow!("Could not verify local configuration references"))?;
-        ensure!(
-            !profile::profile_has_remote_modules(&parsed)
-                .map_err(|_| anyhow!("Could not verify module sources"))?,
-            "Remote module sources must be resolved before renaming configuration files"
-        );
-        let module_sources = profile::resolve_profile_module_sources_with_arguments(
-            &parsed,
-            root,
-            &profile::ParseOptions::default(),
-            None,
-        )
-        .map_err(|_| anyhow!("Could not verify module sources"))?;
-        let (parsed, _) =
-            profile::profile_local_module_import(parsed, root, &profile::ParseOptions::default())
-                .map_err(|_| anyhow!("Could not verify local module references"))?;
-        ensure!(
-            !parsed
-                .sections
-                .iter()
-                .flat_map(|section| &section.entries)
-                .any(
-                    |entry| matches!(entry, profile::Entry::Include { paths, .. }
-                if paths.iter().any(|path| super::provider::remote_cache::looks_like_url(path)))
-                ),
-            "Remote include sources must be resolved before renaming configuration files"
-        );
+        let context = checked_namespace(root, load(root)?)?;
+        let discovery = &context.discovery;
+        let parsed = &context.profile;
+        verify_readonly_references(&context, root, &selected, &destination)?;
         let mut changed = false;
         let mut managed = false;
         let argument_sources = plan_module_argument_sources(
-            &discovery,
-            &module_sources,
+            discovery,
+            &context.module_sources,
             root,
             &selected,
             &destination,
-            &parsed,
+            parsed,
         )?;
         for (logical, bytes) in &discovery.documents {
             ensure!(
@@ -594,8 +700,12 @@ pub fn plan_profile_rename(
                 logical,
                 &selected,
                 &destination,
-                (&parsed, configuration),
+                (parsed, configuration),
             )?;
+            ensure!(
+                !context.readonly_paths.contains(&document) || updated == source,
+                "Renaming would modify a read-only configuration source"
+            );
             changed |= updated != source;
             let fingerprint = fingerprint(&document, Some(bytes))?;
             if let Some(previous) = documents.get_mut(&document) {
@@ -651,8 +761,13 @@ pub fn plan_profile_rename(
         }
     }
     for root in &dependency_roots {
-        if verify_shared_rename_sources(root, &selected, &destination, &documents)?
-            || root == &selected
+        if verify_shared_rename_sources(
+            root,
+            &selected,
+            &destination,
+            &documents,
+            &checked_namespace(root, load(root)?)?,
+        )? || root == &selected
         {
             affected.insert(root.clone());
         }
@@ -732,6 +847,194 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn resolved_plans_use_complete_named_priority_and_preserve_readonly_documents() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[General]\r\nloglevel = info\r\n");
+        let root_source = "[Rule]\r\nRULE-SET,Old.conf,DIRECT # keep\r\n[Script]\r\nLocal = type=generic,script-path=Old.conf\r\n";
+        let root = f.write("Root.conf", root_source);
+        let remote = "[Ruleset Old.conf]\nDOMAIN,example.test\n";
+        let plan = plan_resolved_profile_rename(&f.0, &selected, "New", &[], |root| {
+            resolved_test_namespace(root, remote)
+        })
+        .unwrap();
+        let updated = &plan
+            .documents
+            .iter()
+            .find(|document| document.fingerprint.path == root)
+            .unwrap()
+            .source;
+        assert!(updated.contains("RULE-SET,Old.conf,DIRECT # keep\r\n"));
+        assert!(updated.contains("script-path=New.conf\r\n"));
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), root_source);
+        assert!(!plan.destination.exists());
+    }
+
+    fn resolved_test_namespace(root: &Path, remote: &str) -> Result<ResolvedRenameNamespace> {
+        let local = local_rename_namespace(root)?;
+        let mut namespace = local.profile.clone();
+        namespace
+            .sections
+            .extend(profile::parse_str(remote, &profile::ParseOptions::default())?.sections);
+        let snapshots = local
+            .discovery
+            .documents
+            .iter()
+            .filter(|(path, _)| local.discovery.configurations.contains(*path))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        let discovery = super::super::profile_import::resolved_local_profile_dependencies(
+            root,
+            &namespace,
+            &local.profile,
+            snapshots,
+        )?;
+        Ok(ResolvedRenameNamespace {
+            discovery,
+            profile: namespace,
+            module_sources: local.module_sources,
+            readonly_paths: BTreeSet::new(),
+            readonly_documents: BTreeMap::from([(
+                PathBuf::from("https://profiles.example.test/readonly"),
+                remote.into(),
+            )]),
+        })
+    }
+
+    #[test]
+    fn resolved_plans_reject_readonly_path_references_without_writes() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[General]\nloglevel = info\n");
+        for remote in [
+            "[Script]\nRemote = type=generic,script-path=Old.conf\n",
+            "[Rule]\nRULE-SET,Old.conf,DIRECT\n",
+            "[Proxy Group]\nRemote = select,policy-path=Old.conf\n",
+        ] {
+            assert!(
+                plan_resolved_profile_rename(&f.0, &selected, "New", &[], |root| {
+                    resolved_test_namespace(root, remote)
+                })
+                .is_err()
+            );
+        }
+        assert!(!f.0.join("New.conf").exists());
+        let plan = plan_resolved_profile_rename(&f.0, &selected, "New", &[], |root| {
+            let mut context = local_rename_namespace(root)?;
+            context.readonly_documents.insert(
+                PathBuf::from("https://profiles.example.test/readonly"),
+                "[Rule]\n#!include /Old.conf\n".into(),
+            );
+            Ok(context)
+        })
+        .unwrap();
+        assert!(!plan.destination.exists());
+        assert_eq!(
+            std::fs::read_to_string(&selected).unwrap(),
+            "[General]\nloglevel = info\n"
+        );
+    }
+
+    #[test]
+    fn resolved_plans_recheck_readonly_sources_after_shared_source_merges() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[Host]\nexample.test = 203.0.113.1\n");
+        let root = f.write("Root.conf", "[Host]\n#!include Old.conf\n");
+        let mut visits = BTreeMap::<PathBuf, usize>::new();
+        let result = plan_resolved_profile_rename(&f.0, &selected, "New", &[], |path| {
+            let mut context = local_rename_namespace(path)?;
+            let visit = visits.entry(path.to_path_buf()).or_default();
+            *visit += 1;
+            if path == root && *visit > 1 {
+                context.readonly_paths.insert(root.clone());
+            }
+            Ok(context)
+        });
+        assert!(result.err().unwrap().to_string().contains("read-only"));
+        let mut visits = 0;
+        assert!(
+            plan_resolved_profile_rename(&f.0, &selected, "New", &[], |path| {
+                let mut context = local_rename_namespace(path)?;
+                if path == selected {
+                    visits += 1;
+                    if visits > 1 {
+                        context.readonly_paths.insert(selected.clone());
+                    }
+                }
+                Ok(context)
+            })
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let alias = f.0.join("Alias.txt");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            assert!(
+                plan_resolved_profile_rename(&f.0, &selected, "New", &[], |path| {
+                    let mut context = local_rename_namespace(path)?;
+                    if path == root {
+                        context.readonly_paths.insert(alias.clone());
+                    }
+                    Ok(context)
+                })
+                .is_err()
+            );
+        }
+        assert!(!f.0.join("New.conf").exists());
+    }
+
+    #[test]
+    fn resolved_plans_migrate_explicit_overrides_without_writing_readonly_modules() {
+        let f = Fixture::new();
+        let selected = f.write("Old.conf", "[General]\nloglevel = info\n");
+        let root = f.write(
+            "Root.conf",
+            "[Module]\nLocal = Feature.sgmodule,asset=Old.conf\n",
+        );
+        let module_source =
+            "#!arguments=asset=Old.conf\n[Script]\nLocal = type=generic,script-path=%asset%\n";
+        let module = f.write("Feature.sgmodule", module_source);
+        let load = |path: &Path| -> Result<ResolvedRenameNamespace> {
+            let mut context = local_rename_namespace(path)?;
+            context.readonly_paths.insert(module.clone());
+            Ok(context)
+        };
+        let plan = plan_resolved_profile_rename(&f.0, &selected, "New", &[], load).unwrap();
+        assert!(
+            plan.documents
+                .iter()
+                .find(|document| document.fingerprint.path == root)
+                .unwrap()
+                .source
+                .contains("asset=New.conf")
+        );
+        let unchanged = plan
+            .documents
+            .iter()
+            .find(|document| document.fingerprint.path == module)
+            .unwrap();
+        assert_eq!(unchanged.original, unchanged.source);
+        f.write("Root.conf", "[Module]\nLocal = Feature.sgmodule\n");
+        assert!(
+            plan_resolved_profile_rename(&f.0, &selected, "New", &[], load)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("read-only")
+        );
+        f.write(
+            "Feature.sgmodule",
+            "[Script]\nLocal = type=generic,script-path=Old.conf\n",
+        );
+        assert!(
+            plan_resolved_profile_rename(&f.0, &selected, "New", &[], load)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("read-only")
+        );
+        assert!(!f.0.join("New.conf").exists());
     }
 
     #[test]
