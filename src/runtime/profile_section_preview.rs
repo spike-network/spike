@@ -8,6 +8,108 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// Validate a complete editor namespace without constructing a data plane.
+pub fn document_errors(profile: &Profile) -> Vec<String> {
+    let report = crate::profile::validate(
+        profile,
+        &crate::profile::ValidateOptions {
+            check_rulesets: false,
+            ..Default::default()
+        },
+    );
+    let mut errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == crate::profile::Severity::Error)
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    errors.extend(crate::profile::keystore_reference_errors(profile));
+    let scripts = super::dns_script_names(profile);
+    let mut script_kinds = BTreeMap::new();
+    let mut unconditional_names = BTreeSet::new();
+    for section in profile
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Script" | "Scripting"))
+    {
+        for entry in &section.entries {
+            let crate::profile::Entry::Named {
+                name,
+                body,
+                requirement,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let key = name.to_ascii_lowercase();
+            if requirement.is_none() && !unconditional_names.insert(key.clone()) {
+                errors.push(format!("duplicate Script declaration `{name}`"));
+            }
+            match super::inspect_script_declaration(body) {
+                Ok(info) => {
+                    script_kinds.entry(key).or_insert(info.kind);
+                }
+                Err(_) => errors.push(format!("invalid Script declaration `{name}`")),
+            }
+        }
+    }
+    for (rule, _, _) in crate::profile::collect_rules(profile) {
+        match crate::profile::referenced_rule_scripts(&rule) {
+            Ok(names) => {
+                for name in names {
+                    if script_kinds.get(&name.to_ascii_lowercase()) != Some(&"rule") {
+                        errors.push(format!("rule references undefined rule script `{name}`"));
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    for section in profile.sections_named("Host") {
+        for entry in &section.entries {
+            let (name, value) = match entry {
+                crate::profile::Entry::Named { name, body, .. } => (name, body),
+                crate::profile::Entry::KeyValue { key, value, .. } => (key, value),
+                _ => continue,
+            };
+            let label =
+                crate::profile::host_set_reference(name).map_or(name.as_str(), |(kind, _)| kind);
+            match super::inspect_host_mapping(name, value) {
+                Err(error) => errors.push(format!("invalid Host mapping `{label}`: {error}")),
+                Ok("script") => {
+                    let script = value.split_once(':').map_or("", |(_, name)| name.trim());
+                    if !scripts.iter().any(|name| name.eq_ignore_ascii_case(script)) {
+                        errors.push(format!(
+                            "Host mapping `{label}` references undefined DNS script `{script}`"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    errors
+}
+
+/// Verify all locally available sources and return a reusable namespace binding.
+/// This does not fetch, write cache entries, or activate a runtime.
+pub async fn validate_cached_document(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    ensure!(
+        document_errors(&cached.loaded.profile).is_empty(),
+        "Cached configuration contains invalid declarations or references"
+    );
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(serde_json::json!({"valid": true, "binding": cached.binding,
+        "environment_binding": cached.environment_binding}))
+}
+
 /// Preview an arbitrary profile using only locally available documents. The
 /// binding identifies the projection's inputs, not a loaded runtime revision.
 pub async fn read_cached_section_view(
@@ -1529,6 +1631,87 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cached_document_validation_binds_complete_references_without_writes_or_fetches() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/source?token=mock-secret",
+            server.local_addr().unwrap()
+        );
+        let path = fixture.0.join("Linked.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(&path, format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,Remote\n[Script]\n#!include {url}\n[Host]\nexample.test = script:Resolver\n")).unwrap();
+        let upstream =
+            "[Proxy]\nRemote = direct\n[Script]\nResolver = type=dns,script-path=missing.js\n";
+        let cached_file = fixture.cache(&cache, &url, upstream);
+        let modified = fs::metadata(&cached_file).unwrap().modified().unwrap();
+        let checked = validate_cached_document(&path, &cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        let binding = checked["binding"].as_str().unwrap();
+        validate_cached_document(&path, &cache, None, Some(binding))
+            .await
+            .unwrap();
+        assert!(!checked.to_string().contains("mock-secret"));
+        assert_eq!(
+            fs::metadata(&cached_file).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(!cache.join("remote-cache.lock").exists());
+        fs::write(
+            &cached_file,
+            "[Proxy]\nRemote = direct\n[Script]\nResolver = type=generic,script-path=missing.js\n",
+        )
+        .unwrap();
+        assert!(
+            validate_cached_document(&path, &cache, None, Some(binding))
+                .await
+                .is_err()
+        );
+        let error = validate_cached_document(&path, &cache, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid declarations or references"));
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains(&url));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_document_validation_rejects_missing_remote_and_changed_local_sources() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Linked.conf");
+        let local = fixture.0.join("Proxy.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(&path, "[Proxy]\n#!include Proxy.conf\n[Rule]\nFINAL,One\n").unwrap();
+        fs::write(&local, "[Proxy]\nOne = direct\n").unwrap();
+        let checked = validate_cached_document(&path, &cache, None, None)
+            .await
+            .unwrap();
+        fs::write(&local, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            validate_cached_document(&path, &cache, None, checked["binding"].as_str())
+                .await
+                .is_err()
+        );
+        assert!(!cache.exists());
+        fs::write(&path, "[Proxy]\n#!include https://config.example.test/source?token=mock-secret\n[Rule]\nFINAL,One\n").unwrap();
+        let error = validate_cached_document(&path, &cache, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("https://"));
+        assert!(!cache.exists());
     }
 
     #[tokio::test]

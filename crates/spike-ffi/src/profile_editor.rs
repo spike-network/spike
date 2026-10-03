@@ -463,6 +463,12 @@ enum Request {
     FileErrors {
         path: std::path::PathBuf,
     },
+    ValidateCachedDocument {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: Option<String>,
+    },
     FilePolicyNames {
         path: std::path::PathBuf,
     },
@@ -1979,89 +1985,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
+        Request::ValidateCachedDocument {
+            path,
+            cache_dir,
+            installed_dir,
+            expected_binding,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::validate_cached_document(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                expected_binding.as_deref(),
+            )
+            .await
+        }),
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            let result = spike_core::profile::validate(
-                &profile,
-                &spike_core::profile::ValidateOptions {
-                    check_rulesets: false,
-                    ..Default::default()
-                },
-            );
-            let mut errors: Vec<_> = result
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.severity == spike_core::profile::Severity::Error)
-                .map(|diagnostic| diagnostic.message.clone())
-                .collect();
-            errors.extend(spike_core::profile::keystore_reference_errors(&profile));
-            let scripts = spike_core::runtime::dns_script_names(&profile);
-            let mut script_kinds = std::collections::BTreeMap::new();
-            let mut unconditional_names = std::collections::BTreeSet::new();
-            for section in profile
-                .sections
-                .iter()
-                .filter(|section| matches!(section.name.as_str(), "Script" | "Scripting"))
-            {
-                for entry in &section.entries {
-                    let spike_core::profile::Entry::Named {
-                        name,
-                        body,
-                        requirement,
-                        ..
-                    } = entry
-                    else {
-                        continue;
-                    };
-                    let key = name.to_ascii_lowercase();
-                    if requirement.is_none() && !unconditional_names.insert(key.clone()) {
-                        errors.push(format!("duplicate Script declaration `{name}`"));
-                    }
-                    match spike_core::runtime::inspect_script_declaration(body) {
-                        Ok(info) => {
-                            script_kinds.entry(key).or_insert(info.kind);
-                        }
-                        Err(_) => errors.push(format!("invalid Script declaration `{name}`")),
-                    }
-                }
-            }
-            for (rule, _, _) in spike_core::profile::collect_rules(&profile) {
-                match spike_core::profile::referenced_rule_scripts(&rule) {
-                    Ok(names) => {
-                        for name in names {
-                            if script_kinds.get(&name.to_ascii_lowercase()) != Some(&"rule") {
-                                errors.push(format!(
-                                    "rule references undefined rule script `{name}`"
-                                ));
-                            }
-                        }
-                    }
-                    Err(error) => errors.push(error),
-                }
-            }
-            for section in profile.sections_named("Host") {
-                for entry in &section.entries {
-                    let (name, value) = match entry {
-                        spike_core::profile::Entry::Named { name, body, .. } => (name, body),
-                        spike_core::profile::Entry::KeyValue { key, value, .. } => (key, value),
-                        _ => continue,
-                    };
-                    let label = spike_core::profile::host_set_reference(name)
-                        .map_or(name.as_str(), |(kind, _)| kind);
-                    match spike_core::runtime::inspect_host_mapping(name, value) {
-                        Err(error) => {
-                            errors.push(format!("invalid Host mapping `{label}`: {error}"))
-                        }
-                        Ok("script") => {
-                            let script = value.split_once(':').map_or("", |(_, name)| name.trim());
-                            if !scripts.iter().any(|name| name.eq_ignore_ascii_case(script)) {
-                                errors.push(format!("Host mapping `{label}` references undefined DNS script `{script}`"));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            let errors = spike_core::runtime::profile_section_preview::document_errors(&profile);
             Ok(json!({ "errors": errors }))
         }
         Request::DocumentInfo { source } => {
@@ -3960,6 +3900,43 @@ mod tests {
                 .contains("[Proxy]\nOne = direct\n")
         );
         assert!(request(&json!({"command":"linked_document_edit_plan", "source":"[Proxy]\nOne = direct\n", "editable_sections":editable}).to_string()).is_err());
+    }
+
+    #[test]
+    fn cached_document_validation_requests_guard_bindings_and_keep_failures_private() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-cached-validation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Profile.conf");
+        let cache = directory.join("cache");
+        std::fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let mut input =
+            json!({"command":"validate_cached_document", "path":path, "cache_dir":cache});
+        let checked = request(&input.to_string()).unwrap();
+        assert_eq!(checked["valid"], true);
+        input["expected_binding"] = checked["binding"].clone();
+        request(&input.to_string()).unwrap();
+        std::fs::write(&path, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(request(&input.to_string()).is_err());
+        input["expected_binding"] = serde_json::Value::Null;
+        std::fs::write(&path, "[Proxy]\n#!include https://config.example.test/source?token=mock-secret\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        let error = request(&input.to_string()).unwrap_err().to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("https://"));
+        assert!(!cache.exists());
     }
 
     #[test]

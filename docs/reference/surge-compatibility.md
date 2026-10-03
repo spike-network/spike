@@ -194,6 +194,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 远程 include 的后台计划独立于编辑器正文保留开关，只记录实际成功加载的 URL 与刷新间隔，包括可达嵌套文档。`provider_refresh.include_providers` 及 Prometheus `spike_provider_sources{kind="include"}` 报告其数量；旧 JSON 缺少该字段时按零解码。仅含远程关联、没有节点或规则 provider 的配置也启用刷新；成功发布后按新配置重新计算计划，移除关联即移出该计划。此调度不更新本地 include 原文件，也不创建 Mac 的关联副本。
 
+私有 `validate_cached_document` 使用缓存展开本地 / 远程 include 和已安装模块，复用 `file_errors` 的声明、策略、Keystore、规则脚本及 Host DNS 脚本引用检查。成功返回来源内容与缓存环境的绑定，可用 `expected_binding` 拒绝配置、依赖或缓存 generation 变化；验证后再次复核绑定。缺失缓存、无效声明或引用明确拒绝，私有错误不返回订阅 URL 或原始诊断。该接口不下载、不写缓存、不启动数据面；沿用文件编辑校验的边界，不校验外部 ruleset 内容或证明运行时可激活，也不独立发布候选文件。
+
 现有运行时对同名 Keystore 条目的取值有所区别：TLS/SSH 使用最后条目（不同大小写的名称冲突会失败）；MITM 使用第一个大小写不敏感匹配项，并要求非空归档密码。编辑器引用检查分别复用这些规则，不改变这一运行时行为。
 
 本地策略重命名同时更新 `[Ponte]` 的 `client-proxy-name` 单策略和 `server-proxy-name` 逗号分隔策略列表，包括当前配置实际使用的本地 include 来源。保留条件、注释、未知字段和未被引用的段落；不能安全解析的服务端列表会拒绝整个重命名计划。该行为仅维护源码引用，不实现 Ponte 服务、iCloud 设备管理或 Full Cone UDP 验证。
