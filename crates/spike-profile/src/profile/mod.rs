@@ -148,6 +148,7 @@ pub use ponte_editor::{
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };
+pub use proxy_schema::proxy_editor_parameters;
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, proxy_parameter_choices, validate_proxies,

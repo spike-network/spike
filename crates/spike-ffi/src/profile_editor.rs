@@ -2372,6 +2372,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "required_parameters": schema.required_params,
                 "optional_parameters": schema.optional_params,
                 "supports_udp_flag": schema.supports_udp_flag,
+                "editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(fields, _)| fields),
+                "advanced_editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(_, fields)| fields),
             })).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
             "credential_parameters": ["username", "password"],

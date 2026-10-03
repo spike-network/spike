@@ -236,6 +236,8 @@ WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {so
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
+私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |

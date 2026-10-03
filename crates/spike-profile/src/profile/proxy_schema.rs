@@ -134,6 +134,42 @@ pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Presentation fields for the protocols whose native forms have been reviewed.
+/// This does not narrow parser acceptance or runtime capabilities.
+pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
+    let schema = lookup_proxy_type(name)?;
+    if !matches!(schema.name, "http" | "https" | "vmess") {
+        return None;
+    }
+    let mut fields = schema.required_params.to_vec();
+    fields.extend_from_slice(schema.optional_params);
+    if matches!(schema.name, "http" | "https") {
+        fields.extend_from_slice(&["username", "password"]);
+    }
+    let mut advanced = Vec::new();
+    for &key in COMMON_PROXY_PARAMS {
+        if key.starts_with("shadow-tls-") {
+            advanced.push(key);
+        } else if matches!(
+            key,
+            "skip-cert-verify"
+                | "skip-server-cert-verify"
+                | "sni"
+                | "server-cert-verify-name"
+                | "server-cert-fingerprint-sha256"
+                | "alpn"
+                | "client-cert"
+        ) {
+            if schema.name != "http" {
+                fields.push(key);
+            }
+        } else {
+            fields.push(key);
+        }
+    }
+    Some((fields, advanced))
+}
+
 /// Known proxy protocol schemas.
 pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
     ProxyTypeSchema {
@@ -1374,6 +1410,21 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 .iter()
                 .all(|diagnostic| !diagnostic.message.contains("mock-secret"))
         );
+    }
+
+    #[test]
+    fn editor_fields_distinguish_http_tls_and_vmess_credentials() {
+        let (http, advanced) = proxy_editor_parameters("HTTP").unwrap();
+        assert!(http.contains(&"username") && http.contains(&"password"));
+        assert!(!http.contains(&"sni") && !http.contains(&"client-cert"));
+        assert!(!http.contains(&"shadow-tls-password"));
+        assert!(advanced.contains(&"shadow-tls-password"));
+        let (https, _) = proxy_editor_parameters("https").unwrap();
+        assert!(https.contains(&"sni") && https.contains(&"client-cert"));
+        let (vmess, _) = proxy_editor_parameters("vmess").unwrap();
+        assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
+        assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
+        assert!(proxy_editor_parameters("snell").is_none());
     }
 
     #[test]
