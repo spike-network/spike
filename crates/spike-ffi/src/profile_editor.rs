@@ -4944,6 +4944,32 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_hysteria2_schema_scopes_main_and_advanced_bandwidth_fields() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let entry = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "hysteria2")
+            .unwrap();
+        let fields = entry["editor_parameters"].as_array().unwrap();
+        assert!(fields.contains(&json!("password")));
+        assert!(fields.contains(&json!("download-bandwidth")));
+        assert!(fields.contains(&json!("salamander-password")));
+        assert!(fields.contains(&json!("gecko-password")));
+        assert!(!fields.contains(&json!("username")));
+        assert!(!fields.contains(&json!("upload-bandwidth")));
+        assert_eq!(
+            entry["advanced_editor_parameters"],
+            json!(["upload-bandwidth"])
+        );
+        assert_eq!(
+            entry["default_values"],
+            json!({"alpn":"h3", "port-hopping-interval":"30"})
+        );
+    }
+
+    #[test]
     fn source_requests_preserve_annotation_and_enforce_the_raw_line_precondition() {
         let source = "[Proxy]\nExample = http, proxy.example.test, 8080 # note\n";
         let rows =

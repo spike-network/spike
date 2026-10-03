@@ -178,12 +178,17 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "ssh"
             | "tuic"
             | "tuic-v5"
+            | "hysteria2"
     ) {
         return None;
     }
     let mut fields = schema.required_params.to_vec();
     let mut advanced = Vec::new();
     fields.extend(schema.optional_params.iter().copied().filter(|key| {
+        if schema.name == "hysteria2" && *key == "upload-bandwidth" {
+            advanced.push(*key);
+            return false;
+        }
         if schema.name == "ss" && matches!(*key, "plugin" | "plugin-opts") {
             advanced.push(*key);
             return false;
@@ -198,7 +203,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             continue;
         }
         if key.starts_with("shadow-tls-") {
-            if !matches!(schema.name, "ssh" | "tuic" | "tuic-v5") {
+            if !matches!(schema.name, "ssh" | "tuic" | "tuic-v5" | "hysteria2") {
                 advanced.push(key);
             }
         } else if matches!(
@@ -251,7 +256,7 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         default_values: BTreeMap::new(),
         refresh_parameters: Vec::new(),
     };
-    if matches!(schema.name, "tuic" | "tuic-v5") {
+    if matches!(schema.name, "tuic" | "tuic-v5" | "hysteria2") {
         presentation.default_values.insert("alpn", "h3");
         presentation
             .default_values
@@ -1760,6 +1765,60 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
             assert_eq!(definition, before);
         }
+    }
+
+    #[test]
+    fn editor_hysteria2_fields_scope_auth_obfuscation_and_bandwidth() {
+        let definition = ProxyDefinition {
+            protocol: "hysteria2".into(),
+            server: None,
+            port: None,
+            positional: Vec::new(),
+            parameters: vec![
+                ("password".into(), "mock-pass".into()),
+                ("salamander-password".into(), "mock-secret".into()),
+                ("gecko-password".into(), "mock-secret".into()),
+                ("upload-bandwidth".into(), "20".into()),
+            ],
+        };
+        let before = definition.clone();
+        let presentation = proxy_editor_presentation(&definition).unwrap();
+        let fields = presentation.editor_parameters.unwrap();
+        for key in [
+            "password",
+            "download-bandwidth",
+            "salamander-password",
+            "gecko-password",
+            "port-hopping",
+            "port-hopping-interval",
+            "alpn",
+            "sni",
+            "client-cert",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "username",
+            "tls",
+            "udp-relay",
+            "upload-bandwidth",
+            "shadow-tls-password",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        assert_eq!(
+            presentation.advanced_editor_parameters.unwrap(),
+            ["upload-bandwidth"]
+        );
+        assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+        assert_eq!(presentation.default_values["alpn"], "h3");
+        assert_eq!(presentation.default_values["port-hopping-interval"], "30");
+        assert!(
+            !presentation
+                .default_values
+                .contains_key("download-bandwidth")
+        );
+        assert_eq!(definition, before);
     }
 
     #[test]
