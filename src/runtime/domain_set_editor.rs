@@ -44,7 +44,7 @@ pub type DomainSetDocument = RuleResourceDocument;
 pub type RuleResourceReadRequest = DomainSetReadRequest;
 pub type RuleResourceEditRequest = DomainSetEditRequest;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleResourceSelection {
     pub expected_path: PathBuf,
@@ -86,6 +86,8 @@ pub struct RuleResourceViewRequest {
     pub source_path: Option<PathBuf>,
     pub line: usize,
     pub expected_raw_line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selections: Vec<RuleResourceSelection>,
 }
 
 pub(crate) fn retain_remote_rule_documents(
@@ -100,6 +102,106 @@ pub(crate) fn retain_remote_rule_documents(
             .filter(|total| *total <= 64 * 1024 * 1024)
     });
     total.map(|_| documents)
+}
+
+/// Follow only the bound namespace and owned remote documents. Local files are
+/// deliberately excluded from snapshot navigation.
+pub(crate) async fn read_snapshot_rule_resource<F, Fut>(
+    profile: &profile::Profile,
+    request: &RuleResourceViewRequest,
+    mut remote: F,
+) -> Result<RuleResourceDocument>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    ensure!(
+        request.selections.len() <= 16,
+        "rule resource navigation requires between 1 and 16 selections"
+    );
+    let mut root = request.clone();
+    root.selections.clear();
+    let (mut kind, mut value) = rule_resource_view_reference(profile, &root)?;
+    let mut visited = std::collections::BTreeSet::new();
+    let mut parent_binding = None::<String>;
+    let mut total = 0usize;
+    for index in 0..=request.selections.len() {
+        let mut document = if let Some(content) = builtin_resource_content(&value) {
+            read_only_rule_resource_document(&root, "RULE-SET", &value, content)?
+        } else if let Some(document) = read_only_named_resource_document(profile, &root, &value)? {
+            document
+        } else {
+            ensure!(
+                super::provider::remote_cache::looks_like_url(&value),
+                "Local rule resources require a physical source selection"
+            );
+            let content = remote(value.clone()).await?;
+            read_only_rule_resource_document(&root, kind, &value, content)?
+        };
+        total = total
+            .checked_add(document.content.len())
+            .ok_or_else(|| anyhow!("rule resource exceeds the size limit"))?;
+        ensure!(
+            total <= 64 * 1024 * 1024,
+            "rule resource exceeds the size limit"
+        );
+        if let Some(parent) = &parent_binding {
+            let mut digest = Sha256::new();
+            digest.update(parent.as_bytes());
+            digest.update(serde_json::to_vec(&request.selections[index - 1])?);
+            digest.update(document.binding.as_bytes());
+            document.binding = hex::encode(digest.finalize());
+        }
+        ensure!(
+            visited.insert((document.path.clone(), document.ruleset_name.clone())),
+            "cyclic rule resource navigation"
+        );
+        let Some(selection) = request.selections.get(index) else {
+            return Ok(document);
+        };
+        ensure!(
+            document.path == selection.expected_path
+                && document.binding == selection.expected_binding,
+            "parent rule resource changed; reopen the editor"
+        );
+        ensure!(
+            document.resource_type == "RULE-SET"
+                && !document.path.to_string_lossy().starts_with("builtin:"),
+            "selected resource has no nested rule declarations"
+        );
+        let entries = if document.ruleset_name.is_some() {
+            document.entries
+        } else {
+            resource_entries(&document.content, "RULE-SET")?
+        };
+        let entry = entries
+            .iter()
+            .find(|entry| entry.line == selection.line)
+            .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
+        ensure!(
+            entry.raw_line == selection.expected_raw_line,
+            "nested rule resource declaration changed; reopen the editor"
+        );
+        let definition = entry
+            .definition
+            .as_ref()
+            .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
+        kind = match definition.rule_type.as_str() {
+            "RULE-SET" => "RULE-SET",
+            "DOMAIN-SET" => "DOMAIN-SET",
+            _ => {
+                return Err(anyhow!(
+                    "selected declaration does not reference a rule resource"
+                ));
+            }
+        };
+        value = definition
+            .value
+            .clone()
+            .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+        parent_binding = Some(document.binding);
+    }
+    unreachable!("bounded navigation always returns its final document")
 }
 
 pub(crate) fn rule_resource_view_reference(
@@ -1703,6 +1805,7 @@ mod tests {
             source_path: None,
             line: 2,
             expected_raw_line: "RULE-SET,First,DIRECT\n".into(),
+            selections: Vec::new(),
         };
         let (_, value) = rule_resource_view_reference(&parsed, &request).unwrap();
         let snapshot = read_only_named_resource_document(&parsed, &request, &value)
@@ -1711,6 +1814,113 @@ mod tests {
         assert_eq!(snapshot.ruleset_name.as_deref(), Some("First"));
         assert!(snapshot.read_only);
         assert!(snapshot.content.contains("snapshot.example.test"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_navigation_binds_named_remote_and_builtin_descendants() {
+        let remote = "https://rules.example.test/outer";
+        let domains = "https://rules.example.test/domains";
+        let parsed = profile::parse_str(&format!("[Rule]\nRULE-SET,First,DIRECT\n[Ruleset First]\nRULE-SET,Second\n[Ruleset Second]\nRULE-SET,{remote}\n"), &Default::default()).unwrap();
+        let texts = std::collections::HashMap::from([
+            (
+                remote.to_owned(),
+                format!(
+                    "# retained\r\nDOMAIN-SET,{domains}\r\nRULE-SET,LAN\r\nRULE-SET,First\r\nRULE-SET,missing.list\r\n"
+                ),
+            ),
+            (domains.to_owned(), ".example.test\r\n".to_owned()),
+        ]);
+        let read = |value: String| {
+            std::future::ready(
+                texts
+                    .get(&value)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("missing mock resource")),
+            )
+        };
+        let mut request = RuleResourceViewRequest {
+            section: "Rule".into(),
+            arg: None,
+            source_id: None,
+            source_path: None,
+            line: 2,
+            expected_raw_line: "RULE-SET,First,DIRECT\n".into(),
+            selections: Vec::new(),
+        };
+        let select = |document: &RuleResourceDocument, index: usize| {
+            let entries = if document.ruleset_name.is_some() {
+                named_entries(&document.content, document.ruleset_name.as_deref().unwrap()).unwrap()
+            } else {
+                resource_entries(&document.content, "RULE-SET").unwrap()
+            };
+            let entry = &entries[index];
+            RuleResourceSelection {
+                expected_path: document.path.clone(),
+                expected_binding: document.binding.clone(),
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+            }
+        };
+        let first = read_snapshot_rule_resource(&parsed, &request, read)
+            .await
+            .unwrap();
+        request.selections.push(select(&first, 0));
+        let second = read_snapshot_rule_resource(&parsed, &request, read)
+            .await
+            .unwrap();
+        assert_eq!(second.ruleset_name.as_deref(), Some("Second"));
+        request.selections.push(select(&second, 0));
+        let outer = read_snapshot_rule_resource(&parsed, &request, read)
+            .await
+            .unwrap();
+        let branch = request.clone();
+        request.selections.push(select(&outer, 0));
+        let leaf = read_snapshot_rule_resource(&parsed, &request, read)
+            .await
+            .unwrap();
+        assert_eq!(leaf.resource_type, "DOMAIN-SET");
+        assert_eq!(leaf.content, ".example.test\r\n");
+        assert!(leaf.read_only);
+        request = branch.clone();
+        request.selections.push(select(&outer, 1));
+        assert!(
+            read_snapshot_rule_resource(&parsed, &request, read)
+                .await
+                .unwrap()
+                .path
+                .to_string_lossy()
+                .starts_with("builtin:")
+        );
+        for index in [2, 3] {
+            request = branch.clone();
+            request.selections.push(select(&outer, index));
+            assert!(
+                read_snapshot_rule_resource(&parsed, &request, read)
+                    .await
+                    .is_err()
+            );
+        }
+        request = branch.clone();
+        request.selections[0].expected_binding = "stale".into();
+        assert!(
+            read_snapshot_rule_resource(&parsed, &request, read)
+                .await
+                .is_err()
+        );
+        request = branch.clone();
+        request.selections[0].expected_raw_line = "stale".into();
+        assert!(
+            read_snapshot_rule_resource(&parsed, &request, read)
+                .await
+                .is_err()
+        );
+        request = branch;
+        request.selections = vec![select(&first, 0); 17];
+        assert!(
+            read_snapshot_rule_resource(&parsed, &request, read)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

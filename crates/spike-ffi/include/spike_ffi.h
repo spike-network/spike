@@ -84,7 +84,10 @@ char *spike_tun_prepare(const char *config_json);
  * read_cached_profile_rule_resource {profile_path,expected_binding,declaration} and
  * static cached_rule_resource {path,cache_dir,installed_dir?,expected_binding,declaration}
  * use only a pinned cache generation. Declaration is {section,arg?,source_id?,line,
- * expected_raw_line,source_path?}; source_path is only for cached physical selections.
+ * expected_raw_line,source_path?,selections?}; source_path is only for cached physical selections.
+ * selections contains at most 16 {expected_path,expected_binding,line,expected_raw_line}
+ * parent declarations. Every ancestor is checked against the same revision/cache binding.
+ * Named, retained remote and built-in descendants remain read-only; local paths are rejected.
  * No arbitrary resource URL is accepted. Replies use the rule resource document
  * shape, are always read-only, and identify remote resources by an opaque path.
  * Raw documents are private editor data and must never be logged or published.

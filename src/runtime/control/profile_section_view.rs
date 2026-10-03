@@ -29,36 +29,22 @@ impl ControlPlane {
             snapshot.revision == expected_revision,
             "Loaded configuration changed; reload the sources"
         );
-        let (kind, value) = crate::runtime::domain_set_editor::rule_resource_view_reference(
+        crate::runtime::domain_set_editor::read_snapshot_rule_resource(
             &snapshot.profile,
             request,
-        )?;
-        if let Some(document) =
-            crate::runtime::domain_set_editor::read_only_named_resource_document(
-                &snapshot.profile,
-                request,
-                &value,
-            )?
-        {
-            return Ok(document);
-        }
-        let (kind, content) = if let Some(content) =
-            crate::runtime::domain_set_editor::builtin_resource_content(&value)
-        {
-            ("RULE-SET", content)
-        } else {
-            let documents = snapshot
-                .remote_rule_documents
-                .as_ref()
-                .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"))?;
-            let content = documents.get(&value).ok_or_else(|| {
-                anyhow!("Remote rule resource is unavailable; reload the sources")
-            })?;
-            (kind, content.clone())
-        };
-        crate::runtime::domain_set_editor::read_only_rule_resource_document(
-            request, kind, &value, content,
+            |value| {
+                let documents = snapshot
+                    .remote_rule_documents
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"));
+                std::future::ready(documents.and_then(|documents| {
+                    documents.get(&value).cloned().ok_or_else(|| {
+                        anyhow!("Remote rule resource is unavailable; reload the sources")
+                    })
+                }))
+            },
         )
+        .await
     }
 
     pub async fn read_cached_profile_rule_resource(

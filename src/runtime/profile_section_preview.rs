@@ -232,15 +232,46 @@ fn input_fingerprints(
             Ok((path, fingerprint_bytes(&physical, &bytes)?))
         })
         .collect::<Result<_>>()?;
-    for resource in crate::profile::collect_remote_rulesets(
+    let mut resources: BTreeSet<String> = crate::profile::collect_remote_rulesets(
         profile,
         crate::profile::DEFAULT_RULESET_UPDATE_INTERVAL,
-    ) {
+    )
+    .into_iter()
+    .map(|resource| resource.url)
+    .collect();
+    for section in profile.sections_named("Ruleset") {
+        let Some(name) = section.arg.as_deref() else {
+            continue;
+        };
+        let source =
+            crate::profile::profile_section_view_source(profile, "Ruleset", Some(name), None)
+                .map_err(anyhow::Error::msg)?;
+        resources.extend(
+            crate::profile::ruleset_profile_entries(&source, name)
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .filter_map(|entry| entry.definition)
+                .filter(|definition| {
+                    matches!(definition.rule_type.as_str(), "RULE-SET" | "DOMAIN-SET")
+                })
+                .filter_map(|definition| definition.value)
+                .filter(|value| remote_cache::looks_like_url(value)),
+        );
+    }
+    ensure!(
+        resources.len() <= 512,
+        "Cached section exceeds the source limit"
+    );
+    let mut seen_resources = BTreeSet::new();
+    while let Some(resource) = resources.pop_first() {
+        if !seen_resources.insert(resource.clone()) {
+            continue;
+        }
         ensure!(
             fingerprints.len() < 512,
             "Cached section exceeds the source limit"
         );
-        let path = remote_cache::cache_file(cache_root, "ruleset", &resource.url);
+        let path = remote_cache::cache_file(cache_root, "ruleset", &resource);
         let fingerprint = match remote_cache::read_bounded_bytes(&path, 8 * 1024 * 1024, true) {
             Ok(bytes) => {
                 total = total
@@ -250,6 +281,24 @@ fn input_fingerprints(
                     total <= 64 * 1024 * 1024,
                     "Cached section exceeds the size limit"
                 );
+                if let Ok(source) = std::str::from_utf8(&bytes) {
+                    resources.extend(
+                        crate::profile::ruleset_resource_entries(source)
+                            .map_err(anyhow::Error::msg)?
+                            .into_iter()
+                            .filter_map(|entry| entry.definition)
+                            .filter(|definition| {
+                                matches!(definition.rule_type.as_str(), "RULE-SET" | "DOMAIN-SET")
+                            })
+                            .filter_map(|definition| definition.value)
+                            .filter(|value| remote_cache::looks_like_url(value)),
+                    );
+                    resources.retain(|value| !seen_resources.contains(value));
+                    ensure!(
+                        resources.len() + seen_resources.len() <= 512,
+                        "Cached section exceeds the source limit"
+                    );
+                }
                 fingerprint_bytes(&path, &bytes)?
             }
             Err(error)
@@ -262,10 +311,7 @@ fn input_fingerprints(
             }
             Err(error) => return Err(error),
         };
-        fingerprints.insert(
-            PathBuf::from(format!("ruleset:{}", resource.url)),
-            fingerprint,
-        );
+        fingerprints.insert(PathBuf::from(format!("ruleset:{resource}")), fingerprint);
     }
     Ok(fingerprints)
 }
@@ -279,21 +325,7 @@ pub async fn read_cached_rule_resource(
 ) -> Result<crate::runtime::RuleResourceDocument> {
     let cached =
         load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
-    let (kind, value) =
-        super::domain_set_editor::rule_resource_view_reference(&cached.loaded.profile, request)?;
-    if let Some(document) = super::domain_set_editor::read_only_named_resource_document(
-        &cached.loaded.profile,
-        request,
-        &value,
-    )? {
-        load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
-        return Ok(document);
-    }
-    let (kind, content) = if let Some(content) =
-        super::domain_set_editor::builtin_resource_content(&value)
-    {
-        ("RULE-SET", content)
-    } else {
+    let read = |value: String| {
         let options = remote_cache::RemoteCacheOptions {
             cache_dir: cached.lease.root.clone(),
             cache_only: true,
@@ -303,21 +335,42 @@ pub async fn read_cached_rule_resource(
         };
         let mut policy = remote_cache::RemoteFetchPolicy::default();
         policy.pinned_cache = true;
-        let (content, _) = remote_cache::load_text_with_policy(
-            &value,
-            cached.root.parent().unwrap_or(Path::new(".")),
-            "ruleset",
-            "ruleset",
-            std::time::Duration::MAX,
-            &options,
-            &policy,
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("Remote rule resource is unavailable; reload the sources"))?;
-        (kind, content)
+        let base = cached.root.parent().unwrap_or(Path::new("."));
+        async move {
+            let (content, _) = remote_cache::load_text_with_policy(
+                &value,
+                base,
+                "ruleset",
+                "ruleset",
+                std::time::Duration::MAX,
+                &options,
+                &policy,
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Remote rule resource is unavailable; reload the sources")
+            })?;
+            Ok(content)
+        }
     };
-    let document =
-        super::domain_set_editor::read_only_rule_resource_document(request, kind, &value, content)?;
+    let document = super::domain_set_editor::read_snapshot_rule_resource(
+        &cached.loaded.profile,
+        request,
+        read,
+    )
+    .await?;
+    // Selected descendants may not occur directly in the profile's resource
+    // inventory. Re-read their complete chain before publishing the result.
+    let verified = super::domain_set_editor::read_snapshot_rule_resource(
+        &cached.loaded.profile,
+        request,
+        read,
+    )
+    .await?;
+    ensure!(
+        document.binding == verified.binding,
+        "parent rule resource changed; reopen the editor"
+    );
     // Recheck all inputs and the published generation after the bounded read.
     load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
     Ok(document)
@@ -355,6 +408,96 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_nested_rule_resources_bind_the_complete_selected_namespace() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir_all(cache.join("ruleset")).unwrap();
+        let outer_url = "http://127.0.0.1:9/outer";
+        let leaf_url = "http://127.0.0.1:9/leaf";
+        std::fs::write(&root, format!("[Rule]\nRULE-SET,Named,DIRECT\nFINAL,DIRECT\n[Ruleset Named]\nRULE-SET,{outer_url}\n")).unwrap();
+        std::fs::write(
+            remote_cache::cache_file(&cache, "ruleset", outer_url),
+            format!("# retained\r\nDOMAIN-SET,{leaf_url}\r\n"),
+        )
+        .unwrap();
+        let leaf_path = remote_cache::cache_file(&cache, "ruleset", leaf_url);
+        std::fs::write(&leaf_path, ".example.test\r\n").unwrap();
+        let view = read_cached_section_view(&root, &cache, None, "Rule", None, None)
+            .await
+            .unwrap();
+        let binding = view["binding"].as_str().unwrap();
+        let entry = crate::profile::rule_profile_entries(view["source"].as_str().unwrap())
+            .unwrap()
+            .remove(0);
+        let mut request = crate::runtime::RuleResourceViewRequest {
+            section: "Rule".into(),
+            arg: None,
+            source_id: None,
+            source_path: None,
+            line: entry.line,
+            expected_raw_line: entry.raw_line,
+            selections: Vec::new(),
+        };
+        let named = read_cached_rule_resource(&root, &cache, None, binding, &request)
+            .await
+            .unwrap();
+        let entry = crate::profile::ruleset_profile_entries(&named.content, "Named")
+            .unwrap()
+            .remove(0);
+        request
+            .selections
+            .push(crate::runtime::RuleResourceSelection {
+                expected_path: named.path,
+                expected_binding: named.binding,
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+            });
+        let outer = read_cached_rule_resource(&root, &cache, None, binding, &request)
+            .await
+            .unwrap();
+        let entry = crate::profile::ruleset_resource_entries(&outer.content)
+            .unwrap()
+            .remove(0);
+        request
+            .selections
+            .push(crate::runtime::RuleResourceSelection {
+                expected_path: outer.path,
+                expected_binding: outer.binding,
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+            });
+        let leaf = read_cached_rule_resource(&root, &cache, None, binding, &request)
+            .await
+            .unwrap();
+        assert_eq!(leaf.content, ".example.test\r\n");
+        assert!(leaf.read_only);
+        assert_eq!(leaf.resource_type, "DOMAIN-SET");
+        std::fs::write(&leaf_path, ".changed.example.test\n").unwrap();
+        assert!(
+            read_cached_rule_resource(&root, &cache, None, binding, &request)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&leaf_path).unwrap();
+        let changed = read_cached_section_view(&root, &cache, None, "Rule", None, None)
+            .await
+            .unwrap();
+        assert!(
+            read_cached_rule_resource(
+                &root,
+                &cache,
+                None,
+                changed["binding"].as_str().unwrap(),
+                &request
+            )
+            .await
+            .is_err()
+        );
+        assert!(!cache.join("remote-cache.lock").exists());
+    }
 
     #[tokio::test]
     async fn cached_rule_resources_preserve_raw_text_and_bind_cache_changes() {
@@ -404,6 +547,7 @@ mod tests {
                 source_path: None,
                 line,
                 expected_raw_line,
+                selections: Vec::new(),
             };
             let binding = view["binding"].as_str().unwrap();
             let document = read_cached_rule_resource(&root, &cache, None, binding, &request)
@@ -476,6 +620,7 @@ mod tests {
             source_path: None,
             line: entry.line,
             expected_raw_line: entry.raw_line,
+            selections: Vec::new(),
         };
         assert!(
             read_cached_rule_resource(
