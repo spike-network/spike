@@ -428,6 +428,12 @@ enum Request {
         expected_binding: String,
         declaration: spike_core::runtime::RuleResourceViewRequest,
     },
+    CachedLocalRuleResource {
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: Option<String>,
+        resource: spike_core::runtime::LocalRuleResourceSnapshotRequest,
+    },
     PlanProfileImport {
         path: std::path::PathBuf,
     },
@@ -1589,6 +1595,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )
             .context("serialize rule resource")
         }),
+        Request::CachedLocalRuleResource {
+            cache_dir,
+            installed_dir,
+            expected_binding,
+            resource,
+        } => cached_editor_request(move || async move {
+            serde_json::to_value(
+                spike_core::runtime::profile_section_preview::read_cached_local_rule_resource(
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    expected_binding.as_deref(),
+                    &resource,
+                )
+                .await?,
+            )
+            .context("serialize rule resource")
+        }),
         Request::CachedSourceDocument {
             path,
             cache_dir,
@@ -2308,6 +2331,49 @@ mod tests {
         assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
         assert_eq!(std::fs::read_to_string(&resource).unwrap(), original);
         assert!(request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"add","definition":{"rule_type":"DOMAIN","value":"example.test","modifiers":[],"policy":"DIRECT"}}}).to_string()).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn local_cached_resource_command_preserves_ancestors_and_rejects_stale_bindings() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-local-cache-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = directory.join("cache");
+        std::fs::create_dir_all(cache.join("ruleset")).unwrap();
+        let path = directory.join("Example.conf");
+        let local = directory.join("Outer.list");
+        let url = "http://127.0.0.1:9/domains";
+        let raw = "RULE-SET,Outer.list,DIRECT\n";
+        let source = format!("[Rule]\n{raw}FINAL,DIRECT\n");
+        std::fs::write(&path, &source).unwrap();
+        std::fs::write(&local, format!("DOMAIN-SET,{url}\n")).unwrap();
+        // SHA-256 cache identity of the loopback URL above.
+        let cached = cache
+            .join("ruleset/0fe57ff121ab547238bfa99c7cce8eeba6dc8e8a0c448f5f155dfd5766b99273.txt");
+        std::fs::write(&cached, ".example.test\r\n").unwrap();
+        let document = request(&json!({"command":"read_rule_resource","path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw}).to_string()).unwrap();
+        let resource = json!({"navigation":{"declaration":{"path":path,"source_path":path,"section":"Rule","line":2,"expected_raw_line":raw},
+            "selections":[{"expected_path":document["path"],"expected_binding":document["binding"],"line":1,"expected_raw_line":format!("DOMAIN-SET,{url}\n")}]}});
+        let mut input =
+            json!({"command":"cached_local_rule_resource","cache_dir":cache,"resource":resource});
+        let result = request(&input.to_string()).unwrap();
+        assert_eq!(result["document"]["read_only"], true);
+        assert_eq!(result["document"]["content"], ".example.test\r\n");
+        input["expected_binding"] = result["binding"].clone();
+        std::fs::write(&cached, ".changed.example.test\n").unwrap();
+        assert!(request(&input.to_string()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(
+            std::fs::read_to_string(&local).unwrap(),
+            format!("DOMAIN-SET,{url}\n")
+        );
+        assert!(!cache.join("remote-cache.lock").exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

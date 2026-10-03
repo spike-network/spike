@@ -83,6 +83,11 @@ char *spike_tun_prepare(const char *config_json);
  * reads retained remote RULE-SET / DOMAIN-SET text or built-in members, without I/O.
  * read_cached_profile_rule_resource {profile_path,expected_binding,declaration} and
  * static cached_rule_resource {path,cache_dir,installed_dir?,expected_binding,declaration}
+ * cached_local_rule_resource {cache_dir,installed_dir?,expected_binding?,resource:
+ * {navigation:{declaration,selections,refresh?},selections?}} validates a physical
+ * ancestor chain ending in a remote reference before entering cache-only navigation.
+ * Returns {document,binding,local_selections}; descendants are read-only. Subsequent
+ * reads must reuse binding and normalized local_selections. No download or write.
  * use only a pinned cache generation. Declaration is {section,arg?,source_id?,line,
  * expected_raw_line,source_path?,selections?}; source_path is only for cached physical selections.
  * selections contains at most 16 {expected_path,expected_binding,line,expected_raw_line}

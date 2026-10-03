@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::PathBuf;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DomainSetReadRequest {
     pub path: PathBuf,
@@ -55,7 +55,7 @@ pub struct RuleResourceSelection {
     pub source_path: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NestedRuleResourceReadRequest {
     pub declaration: DomainSetReadRequest,
@@ -117,6 +117,21 @@ pub struct RuleResourceViewRequest {
     pub selections: Vec<RuleResourceSelection>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRuleResourceSnapshotRequest {
+    pub navigation: NestedRuleResourceReadRequest,
+    #[serde(default)]
+    pub selections: Vec<RuleResourceSelection>,
+}
+
+#[derive(Serialize)]
+pub struct LocalRuleResourceSnapshotDocument {
+    pub document: RuleResourceDocument,
+    pub binding: String,
+    pub local_selections: Vec<RuleResourceSelection>,
+}
+
 pub(crate) fn retain_remote_rule_documents(
     documents: std::collections::HashMap<String, String>,
 ) -> Option<std::collections::HashMap<String, String>> {
@@ -136,6 +151,27 @@ pub(crate) fn retain_remote_rule_documents(
 pub(crate) async fn read_snapshot_rule_resource<F, Fut>(
     profile: &profile::Profile,
     request: &RuleResourceViewRequest,
+    remote: F,
+) -> Result<RuleResourceDocument>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    ensure!(
+        request.selections.len() <= 16,
+        "rule resource navigation requires between 1 and 16 selections"
+    );
+    let mut root = request.clone();
+    root.selections.clear();
+    let reference = rule_resource_view_reference(profile, &root)?;
+    follow_snapshot_rule_resource(profile, request, reference, None, remote).await
+}
+
+pub(crate) async fn follow_snapshot_rule_resource<F, Fut>(
+    profile: &profile::Profile,
+    request: &RuleResourceViewRequest,
+    reference: (&'static str, String),
+    initial_binding: Option<&str>,
     mut remote: F,
 ) -> Result<RuleResourceDocument>
 where
@@ -148,7 +184,7 @@ where
     );
     let mut root = request.clone();
     root.selections.clear();
-    let (mut kind, mut value) = rule_resource_view_reference(profile, &root)?;
+    let (mut kind, mut value) = reference;
     let mut visited = std::collections::BTreeSet::new();
     let mut parent_binding = None::<String>;
     let mut total = 0usize;
@@ -172,6 +208,14 @@ where
             total <= 64 * 1024 * 1024,
             "rule resource exceeds the size limit"
         );
+        if index == 0
+            && let Some(binding) = initial_binding
+        {
+            let mut digest = Sha256::new();
+            digest.update(binding.as_bytes());
+            digest.update(document.binding.as_bytes());
+            document.binding = hex::encode(digest.finalize());
+        }
         if let Some(parent) = &parent_binding {
             let mut digest = Sha256::new();
             digest.update(parent.as_bytes());
@@ -1126,6 +1170,98 @@ fn load(
             source_read_only: physical.read_only,
         },
     ))
+}
+
+pub(crate) struct BoundLocalRemoteReference {
+    pub view: RuleResourceViewRequest,
+    pub reference: (&'static str, String),
+    pub binding: String,
+    pub local_selections: Vec<RuleResourceSelection>,
+}
+
+pub(crate) fn bound_local_remote_reference(
+    request: &LocalRuleResourceSnapshotRequest,
+) -> Result<BoundLocalRemoteReference> {
+    ensure!(
+        !request.navigation.selections.is_empty()
+            && request.navigation.selections.len() + request.selections.len() <= 16,
+        "rule resource navigation requires between 1 and 16 selections"
+    );
+    ensure!(
+        !request.navigation.refresh || request.selections.is_empty(),
+        "parent rule resource changed; reopen the editor"
+    );
+    let mut prefix = request.navigation.clone();
+    let mut selected = prefix.selections.pop().expect("nonempty selection chain");
+    let (document, namespace, mut selections) = if prefix.selections.is_empty() {
+        let (document, _, namespace) = load(&prefix.declaration, None, None)?;
+        (document, namespace, Vec::new())
+    } else {
+        let (nested, _, namespace) = load_nested(&prefix, None)?;
+        (nested.document, namespace, nested.selections)
+    };
+    ensure!(
+        selected.source_path.is_none()
+            && document.path == selected.expected_path
+            && (prefix.refresh || document.binding == selected.expected_binding),
+        "parent rule resource changed; reopen the editor"
+    );
+    ensure!(
+        document.resource_type == "RULE-SET"
+            && !document.path.to_string_lossy().starts_with("builtin:"),
+        "selected resource has no nested rule declarations"
+    );
+    let entry = document
+        .entries
+        .iter()
+        .find(|entry| entry.line == selected.line)
+        .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
+    ensure!(
+        entry.raw_line == selected.expected_raw_line,
+        "nested rule resource declaration changed; reopen the editor"
+    );
+    let definition = entry
+        .definition
+        .as_ref()
+        .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
+    let kind = match definition.rule_type.as_str() {
+        "RULE-SET" => "RULE-SET",
+        "DOMAIN-SET" => "DOMAIN-SET",
+        _ => {
+            return Err(anyhow!(
+                "selected declaration does not reference a rule resource"
+            ));
+        }
+    };
+    let value = definition
+        .value
+        .as_ref()
+        .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+    ensure!(
+        super::provider::remote_cache::looks_like_url(value)
+            && profile::builtin_ruleset(value).is_none()
+            && named_ruleset_name(&namespace.profile, value)?.is_none(),
+        "selected declaration does not reference a remote rule resource"
+    );
+    selected.expected_binding.clone_from(&document.binding);
+    selections.push(selected);
+    let mut digest = Sha256::new();
+    digest.update(document.binding.as_bytes());
+    digest.update(serde_json::to_vec(&selections)?);
+    Ok(BoundLocalRemoteReference {
+        view: RuleResourceViewRequest {
+            section: prefix.declaration.section,
+            arg: prefix.declaration.arg,
+            source_id: None,
+            source_path: Some(prefix.declaration.source_path),
+            line: prefix.declaration.line,
+            expected_raw_line: prefix.declaration.expected_raw_line,
+            selections: request.selections.clone(),
+        },
+        reference: (kind, value.clone()),
+        binding: hex::encode(digest.finalize()),
+        local_selections: selections,
+    })
 }
 
 fn load_nested(

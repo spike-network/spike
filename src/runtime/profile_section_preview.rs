@@ -176,6 +176,16 @@ fn input_fingerprints(
     cache_root: &Path,
     installed_dir: Option<&Path>,
 ) -> Result<BTreeMap<PathBuf, String>> {
+    input_fingerprints_with_resources(profile, root, cache_root, installed_dir, BTreeSet::new())
+}
+
+fn input_fingerprints_with_resources(
+    profile: &Profile,
+    root: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    additional_resources: BTreeSet<String>,
+) -> Result<BTreeMap<PathBuf, String>> {
     let mut paths = BTreeSet::from([root.to_path_buf()]);
     paths.extend(profile.expanded_includes.iter().cloned());
     for section in &profile.sections {
@@ -239,6 +249,7 @@ fn input_fingerprints(
     .into_iter()
     .map(|resource| resource.url)
     .collect();
+    resources.extend(additional_resources);
     for section in profile.sections_named("Ruleset") {
         let Some(name) = section.arg.as_deref() else {
             continue;
@@ -325,34 +336,7 @@ pub async fn read_cached_rule_resource(
 ) -> Result<crate::runtime::RuleResourceDocument> {
     let cached =
         load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
-    let read = |value: String| {
-        let options = remote_cache::RemoteCacheOptions {
-            cache_dir: cached.lease.root.clone(),
-            cache_only: true,
-            cache_writes: false,
-            redact_resource_urls: true,
-            ..Default::default()
-        };
-        let mut policy = remote_cache::RemoteFetchPolicy::default();
-        policy.pinned_cache = true;
-        let base = cached.root.parent().unwrap_or(Path::new("."));
-        async move {
-            let (content, _) = remote_cache::load_text_with_policy(
-                &value,
-                base,
-                "ruleset",
-                "ruleset",
-                std::time::Duration::MAX,
-                &options,
-                &policy,
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Remote rule resource is unavailable; reload the sources")
-            })?;
-            Ok(content)
-        }
-    };
+    let read = |value: String| read_cached_rule_text(&cached, value);
     let document = super::domain_set_editor::read_snapshot_rule_resource(
         &cached.loaded.profile,
         request,
@@ -374,6 +358,108 @@ pub async fn read_cached_rule_resource(
     // Recheck all inputs and the published generation after the bounded read.
     load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
     Ok(document)
+}
+
+async fn read_cached_rule_text(cached: &CachedSources, value: String) -> Result<String> {
+    let options = remote_cache::RemoteCacheOptions {
+        cache_dir: cached.lease.root.clone(),
+        cache_only: true,
+        cache_writes: false,
+        redact_resource_urls: true,
+        ..Default::default()
+    };
+    let mut policy = remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let (content, _) = remote_cache::load_text_with_policy(
+        &value,
+        cached.root.parent().unwrap_or(Path::new(".")),
+        "ruleset",
+        "ruleset",
+        std::time::Duration::MAX,
+        &options,
+        &policy,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Remote rule resource is unavailable; reload the sources"))?;
+    Ok(content)
+}
+
+/// Cross from a revalidated physical resource chain into an owned cache view.
+/// Local ancestors remain editable; the returned descendant is always read-only.
+pub async fn read_cached_local_rule_resource(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+    request: &super::LocalRuleResourceSnapshotRequest,
+) -> Result<super::LocalRuleResourceSnapshotDocument> {
+    use super::domain_set_editor::{bound_local_remote_reference, follow_snapshot_rule_resource};
+    let mut navigation = request.navigation.clone();
+    navigation.declaration.installed_dir = installed_dir.map(Path::to_path_buf);
+    let request = super::LocalRuleResourceSnapshotRequest {
+        navigation,
+        selections: request.selections.clone(),
+    };
+    let local = bound_local_remote_reference(&request)?;
+    let path = &request.navigation.declaration.path;
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let inputs = input_fingerprints_with_resources(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+        BTreeSet::from([local.reference.1.clone()]),
+    )?;
+    let mut digest = Sha256::new();
+    digest.update(local.binding.as_bytes());
+    digest.update(cached.binding.as_bytes());
+    digest.update(serde_json::to_vec(&inputs)?);
+    let binding = hex::encode(digest.finalize());
+    ensure!(
+        expected_binding.is_none_or(|expected| expected == binding),
+        "Cached configuration sources changed; reload the sources"
+    );
+    let document = follow_snapshot_rule_resource(
+        &cached.loaded.profile,
+        &local.view,
+        local.reference.clone(),
+        Some(&binding),
+        |value| read_cached_rule_text(&cached, value),
+    )
+    .await?;
+    let verified = follow_snapshot_rule_resource(
+        &cached.loaded.profile,
+        &local.view,
+        local.reference,
+        Some(&binding),
+        |value| read_cached_rule_text(&cached, value),
+    )
+    .await?;
+    ensure!(
+        document.binding == verified.binding,
+        "parent rule resource changed; reopen the editor"
+    );
+    let current = bound_local_remote_reference(&request)?;
+    ensure!(
+        local.binding == current.binding,
+        "parent rule resource changed; reopen the editor"
+    );
+    let current_inputs = input_fingerprints_with_resources(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+        BTreeSet::from([current.reference.1]),
+    )?;
+    ensure!(
+        inputs == current_inputs,
+        "Cached configuration sources changed; reload the sources"
+    );
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(super::LocalRuleResourceSnapshotDocument {
+        document,
+        binding,
+        local_selections: local.local_selections,
+    })
 }
 
 fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
@@ -408,6 +494,123 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_resource_chains_cross_into_bound_cache_without_writes() {
+        use crate::runtime::{
+            DomainSetReadRequest, LocalRuleResourceSnapshotRequest, NestedRuleResourceReadRequest,
+            RuleResourceSelection, read_rule_resource,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Outer.list");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir_all(cache.join("ruleset")).unwrap();
+        let outer_url = "http://127.0.0.1:9/outer";
+        let leaf_url = "http://127.0.0.1:9/leaf";
+        let source = format!(
+            "[Rule]\nRULE-SET,Outer.list,DIRECT\nFINAL,DIRECT\n[Ruleset Named]\nDOMAIN-SET,{leaf_url}\n"
+        );
+        let local_source = format!("# retained\r\nRULE-SET,{outer_url}\r\n");
+        std::fs::write(&root, &source).unwrap();
+        std::fs::write(&local, &local_source).unwrap();
+        let outer_path = remote_cache::cache_file(&cache, "ruleset", outer_url);
+        let leaf_path = remote_cache::cache_file(&cache, "ruleset", leaf_url);
+        std::fs::write(&outer_path, "RULE-SET,Named\r\n").unwrap();
+        std::fs::write(&leaf_path, ".example.test\r\n").unwrap();
+        let declaration = DomainSetReadRequest {
+            path: root.clone(),
+            source_path: root.clone(),
+            section: "Rule".into(),
+            arg: None,
+            line: 2,
+            expected_raw_line: "RULE-SET,Outer.list,DIRECT\n".into(),
+            installed_dir: None,
+        };
+        let document = read_rule_resource(declaration.clone()).unwrap();
+        let entry = &document.entries[0];
+        let mut request = LocalRuleResourceSnapshotRequest {
+            navigation: NestedRuleResourceReadRequest {
+                declaration,
+                refresh: false,
+                selections: vec![RuleResourceSelection {
+                    expected_path: document.path,
+                    expected_binding: document.binding,
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line.clone(),
+                    source_path: None,
+                }],
+            },
+            selections: Vec::new(),
+        };
+        let outer = read_cached_local_rule_resource(&cache, None, None, &request)
+            .await
+            .unwrap();
+        assert!(outer.document.read_only);
+        assert_eq!(outer.document.content, "RULE-SET,Named\r\n");
+        let binding = outer.binding;
+        let entry = crate::profile::ruleset_resource_entries(&outer.document.content)
+            .unwrap()
+            .remove(0);
+        request.selections.push(RuleResourceSelection {
+            expected_path: outer.document.path,
+            expected_binding: outer.document.binding,
+            line: entry.line,
+            expected_raw_line: entry.raw_line,
+            source_path: None,
+        });
+        let named = read_cached_local_rule_resource(&cache, None, Some(&binding), &request)
+            .await
+            .unwrap();
+        assert_eq!(named.document.ruleset_name.as_deref(), Some("Named"));
+        let entry = &named.document.entries[0];
+        request.selections.push(RuleResourceSelection {
+            expected_path: named.document.path,
+            expected_binding: named.document.binding,
+            line: entry.line,
+            expected_raw_line: entry.raw_line.clone(),
+            source_path: None,
+        });
+        let leaf = read_cached_local_rule_resource(&cache, None, Some(&binding), &request)
+            .await
+            .unwrap();
+        assert!(leaf.document.read_only);
+        assert_eq!(leaf.document.content, ".example.test\r\n");
+        assert_eq!(leaf.document.resource_type, "DOMAIN-SET");
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), local_source);
+        let old = std::fs::read_to_string(&leaf_path).unwrap();
+        std::fs::write(&leaf_path, ".changed.example.test\n").unwrap();
+        assert!(
+            read_cached_local_rule_resource(&cache, None, Some(&binding), &request)
+                .await
+                .is_err()
+        );
+        std::fs::write(&leaf_path, old).unwrap();
+        std::fs::write(&local, format!("# changed\r\nRULE-SET,{outer_url}\r\n")).unwrap();
+        assert!(
+            read_cached_local_rule_resource(&cache, None, Some(&binding), &request)
+                .await
+                .is_err()
+        );
+        std::fs::write(&local, &local_source).unwrap();
+        request.selections.clear();
+        request.navigation.selections[0].expected_raw_line = format!("RULE-SET,{leaf_url}\r\n");
+        assert!(
+            read_cached_local_rule_resource(&cache, None, None, &request)
+                .await
+                .is_err()
+        );
+        request.navigation.selections[0].expected_raw_line = format!("RULE-SET,{outer_url}\r\n");
+        std::fs::remove_file(&outer_path).unwrap();
+        assert!(
+            read_cached_local_rule_resource(&cache, None, None, &request)
+                .await
+                .is_err()
+        );
+        assert!(!outer_path.exists());
+        assert!(!cache.join("remote-cache.lock").exists());
+    }
 
     #[tokio::test]
     async fn cached_nested_rule_resources_bind_the_complete_selected_namespace() {
