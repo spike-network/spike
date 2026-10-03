@@ -134,6 +134,15 @@ pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Preferred protocol-specific editor choices; parser acceptance is unchanged.
+pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static [&'static str]> {
+    let schema = lookup_proxy_type(name)?;
+    if schema.name == "vmess" && key.eq_ignore_ascii_case("encrypt-method") {
+        return Some(&["aes-128-gcm", "chacha20-ietf-poly1305"]);
+    }
+    proxy_parameter_choices(key)
+}
+
 /// Protocol-specific presentation fields based on the documented parameters.
 /// This does not narrow parser acceptance or runtime capabilities.
 pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
@@ -1457,6 +1466,28 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         let (fields, _) = proxy_editor_parameters("socks5-tls").unwrap();
         assert!(fields.contains(&"skip-cert-verify"));
         assert!(!fields.contains(&"skip-server-cert-verify"));
+    }
+
+    #[test]
+    fn editor_choices_scope_vmess_encryption_without_narrowing_parser_values() {
+        assert_eq!(
+            proxy_editor_parameter_choices("VMESS", "ENCRYPT-METHOD"),
+            Some(&["aes-128-gcm", "chacha20-ietf-poly1305"][..])
+        );
+        assert_eq!(
+            proxy_editor_parameter_choices("ss", "encrypt-method"),
+            proxy_parameter_choices("encrypt-method")
+        );
+        assert_eq!(
+            proxy_editor_parameter_choices("vmess", "ws"),
+            Some(&["true", "false"][..])
+        );
+        assert!(proxy_editor_parameter_choices("unknown", "encrypt-method").is_none());
+        assert!(
+            param_enum_values("encrypt-method")
+                .unwrap()
+                .contains(&"auto")
+        );
     }
 
     #[test]

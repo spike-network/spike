@@ -2374,6 +2374,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "supports_udp_flag": schema.supports_udp_flag,
                 "editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(fields, _)| fields),
                 "advanced_editor_parameters": spike_core::profile::proxy_editor_parameters(schema.name).map(|(_, fields)| fields),
+                "parameter_choices": schema.required_params.iter().chain(schema.optional_params.iter())
+                    .chain(COMMON_PROXY_PARAMS.iter())
+                    .filter_map(|key| spike_core::profile::proxy_editor_parameter_choices(schema.name, key).map(|choices| (*key, choices)))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
             })).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
             "credential_parameters": ["username", "password"],
@@ -4806,6 +4810,16 @@ mod tests {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         let types = schema["types"].as_array().unwrap();
         assert_eq!(types.len(), PROXY_TYPES.len());
+        let vmess = types.iter().find(|entry| entry["name"] == "vmess").unwrap();
+        assert_eq!(
+            vmess["parameter_choices"]["encrypt-method"],
+            json!(["aes-128-gcm", "chacha20-ietf-poly1305"])
+        );
+        let ss = types.iter().find(|entry| entry["name"] == "ss").unwrap();
+        assert_eq!(
+            ss["parameter_choices"]["encrypt-method"],
+            schema["parameter_choices"]["encrypt-method"]
+        );
         assert!(
             types
                 .iter()

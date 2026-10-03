@@ -148,11 +148,11 @@ pub use ponte_editor::{
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };
-pub use proxy_schema::proxy_editor_parameters;
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, proxy_parameter_choices, validate_proxies,
 };
+pub use proxy_schema::{proxy_editor_parameter_choices, proxy_editor_parameters};
 pub use rewrite_editor::{
     REWRITE_EDITOR_SECTIONS, RewriteProfileEntry, RewriteProfileMutation,
     edit_rewrite_profile_entry, rewrite_profile_entries,
