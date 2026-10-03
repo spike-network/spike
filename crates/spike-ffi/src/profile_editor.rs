@@ -448,6 +448,11 @@ enum Request {
         source: String,
         editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
     },
+    LinkedManagedDocumentCopy {
+        source: String,
+        sections: Vec<spike_core::profile::LinkedProfileSection>,
+        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
+    },
     ValidateDocumentEdit {
         original: String,
         source: String,
@@ -1550,6 +1555,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
             spike_core::profile::linked_profile_edit_plan(&source, &editable_sections)
                 .map_err(|error| anyhow!(error))?,
         )?),
+        Request::LinkedManagedDocumentCopy {
+            source,
+            sections,
+            editable_sections,
+        } => Ok(json!({
+            "source": spike_core::profile::linked_managed_profile_edit_copy(
+                &source, &sections, &editable_sections,
+            ).map_err(|error| anyhow!(error))?
+        })),
         Request::ValidateDocumentEdit { original, source } => {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
@@ -3946,6 +3960,31 @@ mod tests {
                 .contains("[Proxy]\nOne = direct\n")
         );
         assert!(request(&json!({"command":"linked_document_edit_plan", "source":"[Proxy]\nOne = direct\n", "editable_sections":editable}).to_string()).is_err());
+    }
+
+    #[test]
+    fn managed_upstream_copy_requests_derive_reference_and_protect_edit_target() {
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile?token=mock-secret\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n";
+        let input = json!({"command":"linked_managed_document_copy", "source":source,
+            "sections":[{"name":"Rule","arg":null}],
+            "editable_sections":[{"name":"Proxy","arg":null}]});
+        let copy = request(&input.to_string()).unwrap();
+        let text = copy["source"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "[Rule]\n#!include https://config.example.test/profile?token=mock-secret\n"
+            )
+        );
+        assert!(text.contains("[Proxy]\nOne = direct\n"));
+        assert!(!text.contains("MANAGED-CONFIG"));
+        let mut invalid = input.clone();
+        invalid["editable_sections"] = input["sections"].clone();
+        assert!(request(&invalid.to_string()).is_err());
+        invalid = input;
+        invalid["source"] = "#!MANAGED-CONFIG https://[invalid?token=mock-secret\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n".into();
+        let error = request(&invalid.to_string()).unwrap_err().to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("https://"));
     }
 
     #[test]

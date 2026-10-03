@@ -82,6 +82,32 @@ pub fn linked_profile_edit_copy(
     linked_profile_copy(source, reference, selected)
 }
 
+/// Generate a managed editing layer using its upstream URL as the source.
+/// The caller must validate and bind the expanded cached namespace before
+/// publishing this document; generation does not fetch or trust the upstream.
+pub fn linked_managed_profile_edit_copy(
+    source: &str,
+    selected: &[LinkedProfileSection],
+    editable: &[LinkedProfileSection],
+) -> Result<String, String> {
+    let plan = linked_profile_edit_plan(source, editable)?;
+    if selected
+        .iter()
+        .any(|section| plan.editable_sections.contains(section))
+    {
+        return Err("The section being edited must not remain synchronized".into());
+    }
+    let parsed = parse_str(source, &options())
+        .map_err(|_| "Cannot inspect sections for a linked configuration")?;
+    let managed = ManagedConfig::from_profile(&parsed)
+        .ok()
+        .flatten()
+        .ok_or("Linked editing requires a valid managed original configuration")?;
+    super::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| "Managed upstream cannot be represented as a section reference")?;
+    linked_profile_copy_source(source, &managed.url, selected)
+}
+
 fn options() -> ParseOptions {
     ParseOptions {
         expand_includes: false,
@@ -123,12 +149,21 @@ pub fn linked_profile_copy(
     {
         return Err("Linked configuration requires an original file in the same folder".into());
     }
-    let probe = parse_str(&format!("[Rule]\n#!include {reference}\n"), &options())
-        .map_err(|_| "Original configuration name cannot be represented as a section reference")?;
+    linked_profile_copy_source(source, reference, selected)
+}
+
+fn linked_profile_copy_source(
+    source: &str,
+    reference: &str,
+    selected: &[LinkedProfileSection],
+) -> Result<String, String> {
+    let probe = parse_str(&format!("[Rule]\n#!include {reference}\n"), &options()).map_err(
+        |_| "Original configuration reference cannot be represented as a section reference",
+    )?;
     if !matches!(probe.sections[0].entries.as_slice(), [Entry::Include { paths, .. }] if paths == &[reference])
     {
         return Err(
-            "Original configuration name cannot be represented as a section reference".into(),
+            "Original configuration reference cannot be represented as a section reference".into(),
         );
     }
     let local =
@@ -199,6 +234,82 @@ mod tests {
             name: name.into(),
             arg: arg.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn managed_upstream_layer_preserves_local_content_across_upstream_changes() {
+        let url = "https://config.example.test/profile?token=mock-secret";
+        let source = format!(
+            "#!MANAGED-CONFIG {url}\r\n[General]\r\nloglevel = debug # local\r\n[Proxy]\r\nOne = direct #!MACOS-ONLY\r\n[Rule]\r\nFINAL,One\r\n"
+        );
+        let copy = linked_managed_profile_edit_copy(
+            &source,
+            &[section("Rule", None)],
+            &[section("General", None)],
+        )
+        .unwrap();
+        assert!(copy.contains(&format!("[Rule]\r\n#!include {url}\r\n")));
+        assert!(copy.contains("loglevel = debug # local\r\n"));
+        assert!(copy.contains("One = direct #!MACOS-ONLY\r\n"));
+        assert!(!copy.contains("MANAGED-CONFIG"));
+        let root =
+            std::env::temp_dir().join(format!("spike-upstream-layer-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Linked.conf");
+        std::fs::write(&path, &copy).unwrap();
+        for policy in ["DIRECT", "REJECT"] {
+            let profile = super::super::parse_file_with_remote_includes(
+                &path, &ParseOptions::default(),
+                std::collections::HashMap::from([(url.into(), super::super::RemoteIncludeDocument {
+                    source: "upstream.conf".into(),
+                    text: format!("[General]\nloglevel = error\n[Proxy]\nDifferent = reject\n[Rule]\nFINAL,{policy}\n"),
+                })]),
+            ).unwrap();
+            let local = profile.sections_named("General").next().unwrap();
+            assert!(matches!(&local.entries[0], Entry::KeyValue { value, .. } if value == "debug"));
+            let rules = profile.sections_named("Rule").next().unwrap();
+            assert!(
+                matches!(&rules.entries[0], Entry::List { value, .. } if value == &format!("FINAL,{policy}"))
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), copy);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_upstream_layer_rejects_unsafe_references_and_selected_edit_targets() {
+        let target = [section("Proxy", None)];
+        for url in [
+            "https://[invalid?token=mock-secret",
+            "https://config.example.test/a,https://other.example.test/b",
+            "file:///tmp/source",
+            "http://config.example.test/profile",
+        ] {
+            let source =
+                format!("#!MANAGED-CONFIG {url}\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n");
+            let error =
+                linked_managed_profile_edit_copy(&source, &[section("Rule", None)], &target)
+                    .unwrap_err();
+            assert!(!error.contains(url));
+            assert!(!error.contains("mock-secret"));
+        }
+        let source = "#!MANAGED-CONFIG https://config.example.test/profile\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n";
+        assert!(linked_managed_profile_edit_copy(source, &target, &target).is_err());
+        assert!(
+            linked_managed_profile_edit_copy(source, &[section("Host", None)], &target).is_err()
+        );
+        assert!(
+            linked_managed_profile_edit_copy(
+                source,
+                &[section("Rule", None), section("Rule", None)],
+                &target
+            )
+            .is_err()
+        );
+        assert!(linked_managed_profile_edit_copy("[Proxy]\nOne = direct\n", &[], &target).is_err());
+        let copy = linked_managed_profile_edit_copy(source, &[], &target).unwrap();
+        assert!(!copy.contains("#!include"));
+        assert_eq!(copy, local_profile_copy(source).unwrap());
     }
 
     #[test]

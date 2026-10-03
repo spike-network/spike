@@ -107,8 +107,9 @@ pub use keystore_editor::{
     update_keystore_form_values,
 };
 pub use linked_editor::{
-    LinkedProfileEditPlan, LinkedProfileSection, linked_profile_copy, linked_profile_edit_copy,
-    linked_profile_edit_plan, linked_profile_sections,
+    LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
+    linked_profile_copy, linked_profile_edit_copy, linked_profile_edit_plan,
+    linked_profile_sections,
 };
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;
