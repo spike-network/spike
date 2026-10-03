@@ -190,6 +190,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 `plan_file_policy_delete` 本地编辑接口规划删除单个节点或分组声明，并同步当前配置实际使用的本地来源中的 Ponte 引用。只有完整本地配置不再有同名声明时才清理引用；客户端字段删除，服务端列表移除对应成员，空列表删除，保留普通注释、剩余成员的条件、行尾、未知字段和未使用的 section，不留下孤立条件指令。条件只保留、不求值。计划包含全部本地来源快照，不写文件；陈旧声明、托管来源、无法解析的引用列表及新产生的路由引用错误会拒绝计划。客户端以整批文件事务保存并重载，失败回滚。远程资源、模块、脚本及其他配置的引用不被修改，需单独检查。离线单文件节点与分组删除入口也清理本文件的 Ponte 引用，但不展开其他来源。
 
+本地编辑器提供 `[SSID Setting]` 的有序声明与结构化表单接口：`ssid_setting_schema`、`ssid_setting_entries`、`parse_ssid_setting`、`serialize_ssid_setting`、`ssid_setting_form_values`、`update_ssid_setting_form` 和 `edit_ssid_setting_entry`。表单覆盖网络表达式、暂停、Mac 计费网络、iOS cellular fallback、TFO 行为及两类 DNS 列表；仅保存配置，不应用网络变化 override。字段保留重复参数及未知参数，逐参数更新以原始索引及值绑定；参数注入、陈旧索引和语义不一致的序列化会拒绝。新增、编辑、复制、删除及段内排序保留条件、注释和行尾，不能跨 include 或重复 section 排序；旧的无效声明可显示及删除，不能通过表单新增无效声明。源码保存拒绝新产生的无效声明，不读取网络身份、访问 DNS 服务器或求值条件；兼容能力仍为仅解析。表达式复用已有子网形状检查，并保留文档中的裸 IP / MAC 旧格式；这些编辑器检查不改变现有 SUBNET 规则或分组的数据面匹配行为。
+
 ## `[Proxy]` 值级兼容边界
 
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。

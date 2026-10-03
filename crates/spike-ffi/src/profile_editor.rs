@@ -28,6 +28,27 @@ enum Request {
     DhcpSchema {},
     SnellServerSchema {},
     PonteSchema {},
+    SsidSettingSchema {},
+    SsidSettingEntries {
+        source: String,
+    },
+    ParseSsidSetting {
+        body: String,
+    },
+    SerializeSsidSetting {
+        definition: spike_core::profile::SsidSettingDefinition,
+    },
+    SsidSettingFormValues {
+        definition: spike_core::profile::SsidSettingDefinition,
+    },
+    UpdateSsidSettingForm {
+        definition: spike_core::profile::SsidSettingDefinition,
+        changes: Vec<spike_core::profile::SsidSettingFormChange>,
+    },
+    EditSsidSettingEntry {
+        source: String,
+        mutation: spike_core::profile::RewriteProfileMutation,
+    },
     PonteEntries {
         source: String,
     },
@@ -933,6 +954,33 @@ pub(super) fn request(source: &str) -> Result<Value> {
             json!({"fields": spike_core::profile::snell_server_editor_fields(),
             "notice": "Snell Server settings are saved, but Spike does not run a Snell server."}),
         ),
+        Request::SsidSettingSchema {} => Ok(
+            json!({"fields": spike_core::profile::ssid_setting_editor_fields(),
+            "notice":"Subnet settings are saved, but Spike does not apply per-network overrides."}),
+        ),
+        Request::SsidSettingEntries { source } => Ok(
+            json!({"entries": spike_core::profile::ssid_setting_profile_entries(&source).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::ParseSsidSetting { body } => Ok(serde_json::to_value(
+            spike_core::profile::parse_ssid_setting_definition(&body)
+                .map_err(|error| anyhow!(error))?,
+        )?),
+        Request::SerializeSsidSetting { definition } => Ok(
+            json!({"body":spike_core::profile::serialize_ssid_setting_definition(&definition).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::SsidSettingFormValues { definition } => {
+            Ok(json!({"values":spike_core::profile::ssid_setting_form_values(&definition)}))
+        }
+        Request::UpdateSsidSettingForm {
+            definition,
+            changes,
+        } => Ok(serde_json::to_value(
+            spike_core::profile::update_ssid_setting_form_values(&definition, &changes)
+                .map_err(|error| anyhow!(error))?,
+        )?),
+        Request::EditSsidSettingEntry { source, mutation } => Ok(
+            json!({"source":spike_core::profile::edit_ssid_setting_profile_entry(&source, &mutation).map_err(|error| anyhow!(error))?}),
+        ),
         Request::PonteSchema {} => Ok(json!({"fields": spike_core::profile::ponte_editor_fields(),
             "notice": "Ponte settings are saved, but Spike does not run Ponte or verify Full Cone UDP."})),
         Request::PonteEntries { source } => Ok(
@@ -1462,6 +1510,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "DHCP"
                         | "Snell Server"
                         | "Ponte"
+                        | "SSID Setting"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1570,6 +1619,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 spike_core::profile::update_ponte_editor_source(&source, &[], &[])
                     .map_err(|error| anyhow!(error))?;
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            } else if section == "SSID Setting" {
+                spike_core::profile::validate_ssid_setting_source_edit(&original, &source)
+                    .map_err(|error| anyhow!(error))?;
             } else {
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             }
@@ -2320,6 +2372,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn subnet_settings_form_and_source_requests_preserve_parse_only_behavior() {
+        let schema = request(r#"{"command":"ssid_setting_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 7);
+        assert!(
+            schema["notice"]
+                .as_str()
+                .unwrap()
+                .contains("does not apply")
+        );
+        let body = "SSID:Mock suspend=true,dns-server=192.0.2.53,system,future=retained";
+        let definition =
+            request(&json!({"command":"parse_ssid_setting", "body":body}).to_string()).unwrap();
+        let values = request(
+            &json!({"command":"ssid_setting_form_values", "definition":definition}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(values["values"].as_array().unwrap().len(), 7);
+        let changed = request(
+            &json!({"command":"update_ssid_setting_form", "definition":definition,
+            "changes":[{"key":"suspend","index":0,"expected_value":"true","value":"false"}]})
+            .to_string(),
+        )
+        .unwrap();
+        let serialized =
+            request(&json!({"command":"serialize_ssid_setting", "definition":changed}).to_string())
+                .unwrap();
+        let source = "[SSID Setting]\r\nSSID:Mock suspend=true #!MACOS-ONLY # keep\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        let edited = request(&json!({"command":"edit_ssid_setting_entry", "source":source,
+            "mutation":{"operation":"update","line":2,"expected_raw_line":"SSID:Mock suspend=true #!MACOS-ONLY # keep\r\n","body":serialized["body"]}}).to_string()).unwrap();
+        request(&json!({"command":"validate_section_edit", "section":"SSID Setting", "original":source,"source":edited["source"]}).to_string()).unwrap();
+        assert!(
+            edited["source"]
+                .as_str()
+                .unwrap()
+                .contains("#!MACOS-ONLY # keep\r\n")
+        );
+        assert!(request(&json!({"command":"validate_section_edit", "section":"SSID Setting", "original":source,
+            "source":source.replace("suspend=true", "suspend=invalid")}).to_string()).is_err());
+        let entries =
+            request(&json!({"command":"ssid_setting_entries", "source":source}).to_string())
+                .unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
     }
 
     #[test]

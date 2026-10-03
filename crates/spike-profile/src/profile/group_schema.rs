@@ -584,7 +584,7 @@ fn validate_one_group(
     }
 }
 
-fn valid_subnet_expression(value: &str) -> bool {
+pub(super) fn valid_subnet_expression(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() {
         return false;

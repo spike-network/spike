@@ -35,6 +35,7 @@ mod ruleset_resource_editor;
 mod script_editor;
 mod snell_server_editor;
 mod source_catalog;
+mod ssid_setting_editor;
 mod tailscale_editor;
 mod testing;
 mod testing_editor;
@@ -177,6 +178,12 @@ pub use snell_server_editor::{
 pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_named_section_names,
     profile_section_source_catalog, profile_section_view_source,
+};
+pub use ssid_setting_editor::{
+    SsidSettingDefinition, SsidSettingFormChange, edit_ssid_setting_profile_entry,
+    parse_ssid_setting_definition, serialize_ssid_setting_definition, ssid_setting_editor_fields,
+    ssid_setting_form_values, ssid_setting_profile_entries, update_ssid_setting_form_values,
+    validate_ssid_setting_source_edit,
 };
 pub use tailscale_editor::{TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec};
 pub use testing::{

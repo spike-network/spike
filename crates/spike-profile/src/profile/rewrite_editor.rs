@@ -56,6 +56,16 @@ pub fn rewrite_profile_entries(
     if !REWRITE_EDITOR_SECTIONS.contains(&section) {
         return Err("unsupported rewrite editor section".into());
     }
+    ordered_profile_entries(source, section)
+}
+
+pub(super) fn ordered_profile_entries(
+    source: &str,
+    section: &str,
+) -> Result<Vec<RewriteProfileEntry>, String> {
+    if !REWRITE_EDITOR_SECTIONS.contains(&section) && section != "SSID Setting" {
+        return Err("unsupported ordered editor section".into());
+    }
     let profile = parse_str(
         source,
         &ParseOptions {
@@ -95,7 +105,7 @@ fn check_body(section: &str, body: &str) -> Result<(), String> {
     if body.trim() != body || body.is_empty() || body.contains(['\r', '\n', '\0']) {
         return Err("rewrite body must be nonempty single-line text".into());
     }
-    let entries = rewrite_profile_entries(&format!("[{section}]\n{body}\n"), section)?;
+    let entries = ordered_profile_entries(&format!("[{section}]\n{body}\n"), section)?;
     if entries.len() != 1 || entries[0].body != body || entries[0].requirement.is_some() {
         return Err(
             "rewrite body cannot introduce comments, conditions or other declarations".into(),
@@ -128,8 +138,19 @@ pub fn edit_rewrite_profile_entry(
     section: &str,
     mutation: &RewriteProfileMutation,
 ) -> Result<String, String> {
+    if !REWRITE_EDITOR_SECTIONS.contains(&section) {
+        return Err("unsupported rewrite editor section".into());
+    }
+    edit_ordered_profile_entry(source, section, mutation)
+}
+
+pub(super) fn edit_ordered_profile_entry(
+    source: &str,
+    section: &str,
+    mutation: &RewriteProfileMutation,
+) -> Result<String, String> {
     super::validate_profile_source_edit(source, source)?;
-    let entries = rewrite_profile_entries(source, section)?;
+    let entries = ordered_profile_entries(source, section)?;
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -152,7 +173,7 @@ pub fn edit_rewrite_profile_entry(
                 let mut candidate = source.to_string();
                 let start = offset(source, *line) + start;
                 candidate.replace_range(start..start + entry.body.len(), body);
-                let Ok(updated) = rewrite_profile_entries(&candidate, section) else {
+                let Ok(updated) = ordered_profile_entries(&candidate, section) else {
                     continue;
                 };
                 if updated.len() == entries.len()
@@ -214,7 +235,7 @@ pub fn edit_rewrite_profile_entry(
         } => {
             let entry = selected(&entries, *line, expected_raw_line)?;
             let raw = if let Some(body) = body {
-                let updated = edit_rewrite_profile_entry(
+                let updated = edit_ordered_profile_entry(
                     source,
                     section,
                     &RewriteProfileMutation::Update {
@@ -223,7 +244,7 @@ pub fn edit_rewrite_profile_entry(
                         body: body.clone(),
                     },
                 )?;
-                rewrite_profile_entries(&updated, section)?
+                ordered_profile_entries(&updated, section)?
                     .into_iter()
                     .find(|entry| entry.line == *line)
                     .ok_or("duplicate rewrite source is missing")?
@@ -256,6 +277,31 @@ pub fn edit_rewrite_profile_entry(
                 .get(destination)
                 .filter(|target| target.section_line == entry.section_line)
                 .ok_or("rewrites cannot be moved across section boundaries")?;
+            let profile = parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let minimum = entry.line.min(target.line);
+            let maximum = entry.line.max(target.line);
+            if section == "SSID Setting"
+                && profile
+                    .sections
+                    .iter()
+                    .flat_map(|block| &block.entries)
+                    .any(|entry| {
+                        matches!(entry, Entry::Include { .. })
+                            && entry.line() > minimum
+                            && entry.line() < maximum
+                    })
+            {
+                return Err(
+                    "ordered declarations cannot be moved across include boundaries".into(),
+                );
+            }
             let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
             let content = |raw: &str| raw.trim_end_matches(['\r', '\n']).to_string();
             lines[entry.line - 1] = format!(
@@ -274,7 +320,7 @@ pub fn edit_rewrite_profile_entry(
     if result.len() > super::parse::MAX_PROFILE_DOCUMENT_BYTES {
         return Err("edited profile exceeds the document size limit".into());
     }
-    rewrite_profile_entries(&result, section)?;
+    ordered_profile_entries(&result, section)?;
     Ok(result)
 }
 
