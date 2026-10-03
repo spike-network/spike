@@ -4944,6 +4944,35 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_h2_connect_schema_scopes_udp_extension_and_stream_default() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let entry = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "h2-connect")
+            .unwrap();
+        let fields = entry["editor_parameters"].as_array().unwrap();
+        for key in [
+            "username",
+            "password",
+            "headers",
+            "max-streams",
+            "client-cert",
+        ] {
+            assert!(fields.contains(&json!(key)));
+        }
+        assert!(!fields.contains(&json!("udp-relay")));
+        assert!(
+            entry["advanced_editor_parameters"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("udp-relay"))
+        );
+        assert_eq!(entry["default_values"], json!({"max-streams":"3"}));
+    }
+
+    #[test]
     fn proxy_editor_hysteria2_schema_scopes_main_and_advanced_bandwidth_fields() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         let entry = schema["types"]

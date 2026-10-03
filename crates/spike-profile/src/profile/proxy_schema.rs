@@ -168,6 +168,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         schema.name,
         "http"
             | "https"
+            | "h2-connect"
             | "vmess"
             | "socks5"
             | "socks5-tls"
@@ -185,6 +186,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let mut fields = schema.required_params.to_vec();
     let mut advanced = Vec::new();
     fields.extend(schema.optional_params.iter().copied().filter(|key| {
+        if schema.name == "h2-connect" && *key == "udp-relay" {
+            advanced.push(*key);
+            return false;
+        }
         if schema.name == "hysteria2" && *key == "upload-bandwidth" {
             advanced.push(*key);
             return false;
@@ -195,7 +200,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         }
         !(schema.name == "trojan" && *key == "udp-relay")
     }));
-    if matches!(schema.name, "http" | "https" | "socks5" | "socks5-tls") {
+    if matches!(
+        schema.name,
+        "http" | "https" | "h2-connect" | "socks5" | "socks5-tls"
+    ) {
         fields.extend_from_slice(&["username", "password"]);
     }
     for &key in COMMON_PROXY_PARAMS {
@@ -261,6 +269,9 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         presentation
             .default_values
             .insert("port-hopping-interval", "30");
+    }
+    if schema.name == "h2-connect" {
+        presentation.default_values.insert("max-streams", "3");
     }
     if schema.name != "snell" {
         return Some(presentation);
@@ -1765,6 +1776,48 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
             assert_eq!(definition, before);
         }
+    }
+
+    #[test]
+    fn editor_h2_connect_fields_distinguish_optional_auth_and_udp_extension() {
+        let definition = ProxyDefinition {
+            protocol: "H2-CONNECT".into(),
+            server: None,
+            port: None,
+            positional: Vec::new(),
+            parameters: vec![("udp-relay".into(), "true".into())],
+        };
+        let before = definition.clone();
+        let presentation = proxy_editor_presentation(&definition).unwrap();
+        let fields = presentation.editor_parameters.unwrap();
+        for key in [
+            "username",
+            "password",
+            "headers",
+            "max-streams",
+            "sni",
+            "alpn",
+            "client-cert",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "tls",
+            "always-use-connect",
+            "udp-relay",
+            "shadow-tls-password",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        let advanced = presentation.advanced_editor_parameters.unwrap();
+        assert!(advanced.contains(&"udp-relay"));
+        assert!(advanced.contains(&"shadow-tls-password"));
+        assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+        assert_eq!(
+            presentation.default_values,
+            BTreeMap::from([("max-streams", "3")])
+        );
+        assert_eq!(definition, before);
     }
 
     #[test]
