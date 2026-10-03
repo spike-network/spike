@@ -176,6 +176,8 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "ss"
             | "snell"
             | "ssh"
+            | "tuic"
+            | "tuic-v5"
     ) {
         return None;
     }
@@ -192,8 +194,11 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         fields.extend_from_slice(&["username", "password"]);
     }
     for &key in COMMON_PROXY_PARAMS {
+        if fields.contains(&key) {
+            continue;
+        }
         if key.starts_with("shadow-tls-") {
-            if schema.name != "ssh" {
+            if !matches!(schema.name, "ssh" | "tuic" | "tuic-v5") {
                 advanced.push(key);
             }
         } else if matches!(
@@ -246,6 +251,12 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         default_values: BTreeMap::new(),
         refresh_parameters: Vec::new(),
     };
+    if matches!(schema.name, "tuic" | "tuic-v5") {
+        presentation.default_values.insert("alpn", "h3");
+        presentation
+            .default_values
+            .insert("port-hopping-interval", "30");
+    }
     if schema.name != "snell" {
         return Some(presentation);
     }
@@ -1707,6 +1718,48 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         }
         assert!(advanced.is_empty());
         assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+    }
+
+    #[test]
+    fn editor_tuic_fields_follow_versioned_auth_and_quic_defaults() {
+        for name in ["tuic", "tuic-v5"] {
+            let definition = ProxyDefinition {
+                protocol: name.into(),
+                server: None,
+                port: None,
+                positional: Vec::new(),
+                parameters: vec![
+                    ("alpn".into(), "custom".into()),
+                    ("token".into(), "mock-secret".into()),
+                ],
+            };
+            let before = definition.clone();
+            let presentation = proxy_editor_presentation(&definition).unwrap();
+            let fields = presentation.editor_parameters.unwrap();
+            assert_eq!(fields.contains(&"token"), name == "tuic");
+            assert_eq!(fields.contains(&"uuid"), name == "tuic-v5");
+            assert_eq!(fields.contains(&"password"), name == "tuic-v5");
+            for key in ["username", "tls", "udp-relay", "shadow-tls-password"] {
+                assert!(!fields.contains(&key));
+            }
+            for key in [
+                "alpn",
+                "sni",
+                "skip-cert-verify",
+                "client-cert",
+                "port-hopping",
+                "port-hopping-interval",
+                "underlying-proxy",
+                "ecn",
+            ] {
+                assert!(fields.contains(&key));
+            }
+            assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
+            assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+            assert_eq!(presentation.default_values["alpn"], "h3");
+            assert_eq!(presentation.default_values["port-hopping-interval"], "30");
+            assert_eq!(definition, before);
+        }
     }
 
     #[test]

@@ -2391,6 +2391,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "advanced_editor_parameters": presentation.advanced_editor_parameters,
                 "parameter_choices": presentation.parameter_choices,
                 "refresh_parameters": presentation.refresh_parameters,
+                "default_values": presentation.default_values,
             })}).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
             "credential_parameters": ["username", "password"],
@@ -4917,6 +4918,29 @@ mod tests {
                 .contains(&json!("mode"))
         );
         assert_eq!(snell["refresh_parameters"], json!(["version"]));
+    }
+
+    #[test]
+    fn proxy_editor_tuic_schema_exposes_auth_fields_and_display_defaults() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        for name in ["tuic", "tuic-v5"] {
+            let entry = schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            let fields = entry["editor_parameters"].as_array().unwrap();
+            assert_eq!(fields.contains(&json!("token")), name == "tuic");
+            assert_eq!(fields.contains(&json!("uuid")), name == "tuic-v5");
+            assert_eq!(fields.contains(&json!("password")), name == "tuic-v5");
+            assert!(!fields.contains(&json!("username")));
+            assert_eq!(
+                entry["default_values"],
+                json!({"alpn":"h3", "port-hopping-interval":"30"})
+            );
+            assert_eq!(entry["advanced_editor_parameters"], json!([]));
+        }
     }
 
     #[test]
