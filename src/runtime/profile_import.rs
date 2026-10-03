@@ -45,7 +45,14 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     paths.extend(module_sources);
     paths.insert(path.clone());
     let mut sets = Vec::new();
-    collect_resources(&module_profile, base, &mut paths, &mut sets, true)?;
+    collect_resources(
+        &module_profile,
+        &module_profile,
+        base,
+        &mut paths,
+        &mut sets,
+        true,
+    )?;
     let mut total = 0usize;
     let mut inspected_sets = BTreeSet::new();
     while let Some(set) = sets.pop() {
@@ -122,6 +129,7 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
 
 fn collect_resources(
     profile: &Profile,
+    namespace: &Profile,
     base: &Path,
     paths: &mut BTreeSet<PathBuf>,
     sets: &mut Vec<PathBuf>,
@@ -138,7 +146,7 @@ fn collect_resources(
                     ) && let Some(reference) = rule.value
                     {
                         add_set(
-                            profile,
+                            namespace,
                             base,
                             file.as_deref(),
                             &reference,
@@ -151,7 +159,7 @@ fn collect_resources(
                 ("Host", Entry::Named { name, file, .. }) => {
                     if let Some((kind, reference)) = profile::host_set_reference(name) {
                         add_set(
-                            profile,
+                            namespace,
                             base,
                             file.as_deref(),
                             reference,
@@ -258,26 +266,80 @@ pub(super) struct LocalProfileDependencies {
 /// Binary assets are referenced by path; only configuration and nested rulesets
 /// need content snapshots because changing them can change the dependency graph.
 pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencies> {
-    let base = path.parent().context("profile has no parent directory")?;
     let options = ParseOptions::default();
     let first = profile::parse_file(path, &options)?;
     let (merged, modules) = profile::profile_local_module_import(first.clone(), path, &options)?;
     let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
     paths.extend(modules.iter().cloned());
     paths.insert(path.to_path_buf());
-    let configurations = paths.clone();
+    let mut snapshots = BTreeMap::new();
+    let mut total = 0;
+    for path in paths {
+        let bytes = read_file(&path)?;
+        insert_snapshot(&mut snapshots, path, bytes, &mut total)?;
+    }
+    let dependencies = resolved_local_profile_dependencies(path, &merged, &merged, snapshots)?;
+    let second = profile::parse_file(path, &options)?;
+    let (second_merged, second_modules) =
+        profile::profile_local_module_import(second.clone(), path, &options)?;
+    ensure!(
+        serde_json::to_value(&first)? == serde_json::to_value(&second)?
+            && serde_json::to_value(&merged)? == serde_json::to_value(&second_merged)?
+            && modules == second_modules,
+        "profile dependencies changed during discovery"
+    );
+    for (document, bytes) in &dependencies.documents {
+        ensure!(
+            read_file(document)? == *bytes,
+            "profile dependencies changed during discovery"
+        );
+    }
+    Ok(dependencies)
+}
+
+/// Discover local resources using a caller-bound complete namespace. Only the
+/// supplied local projection contributes resources; remote entries must not be
+/// included in that projection. Named resources use the complete namespace.
+/// The caller must bind both profiles to the snapshots and recheck dependencies.
+pub(super) fn resolved_local_profile_dependencies(
+    path: &Path,
+    namespace: &Profile,
+    local_projection: &Profile,
+    snapshots: BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<LocalProfileDependencies> {
+    let base = path.parent().context("profile has no parent directory")?;
+    ensure!(
+        snapshots.len() <= MAX_FILES
+            && snapshots
+                .values()
+                .try_fold(0usize, |total, bytes| total.checked_add(bytes.len()))
+                .is_some_and(|total| total <= MAX_TOTAL_BYTES),
+        "profile dependencies exceed the snapshot limit"
+    );
+    ensure!(
+        snapshots.contains_key(path),
+        "profile source snapshot is missing"
+    );
+    let configurations: BTreeSet<_> = snapshots.keys().cloned().collect();
+    let mut paths = configurations.clone();
     let mut documents = BTreeMap::new();
     let mut total = 0;
-    for document in &paths {
-        insert_snapshot(
-            &mut documents,
-            document.clone(),
-            read_file(document)?,
-            &mut total,
-        )?;
+    for (document, bytes) in snapshots {
+        ensure!(
+            read_file(&document)? == bytes,
+            "profile dependencies changed during discovery"
+        );
+        insert_snapshot(&mut documents, document, bytes, &mut total)?;
     }
     let mut sets = Vec::new();
-    collect_resources(&merged, base, &mut paths, &mut sets, false)?;
+    collect_resources(
+        local_projection,
+        namespace,
+        base,
+        &mut paths,
+        &mut sets,
+        false,
+    )?;
     let mut inspected = BTreeSet::new();
     while let Some(set) = sets.pop() {
         if !inspected.insert(set.clone()) {
@@ -299,7 +361,7 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
                 && let Some(reference) = rule.value
             {
                 add_set(
-                    &merged,
+                    namespace,
                     base,
                     Some(&set),
                     &reference,
@@ -314,15 +376,6 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
     ensure!(
         paths.len() <= MAX_FILES,
         "profile dependencies exceed the file limit"
-    );
-    let second = profile::parse_file(path, &options)?;
-    let (second_merged, second_modules) =
-        profile::profile_local_module_import(second.clone(), path, &options)?;
-    ensure!(
-        serde_json::to_value(&first)? == serde_json::to_value(&second)?
-            && serde_json::to_value(&merged)? == serde_json::to_value(&second_merged)?
-            && modules == second_modules,
-        "profile dependencies changed during discovery"
     );
     for (document, bytes) in &documents {
         ensure!(
@@ -421,6 +474,111 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn resolved_dependencies_use_remote_names_without_collecting_remote_local_paths() {
+        let fixture = Fixture::new();
+        let url = "https://profiles.example.test/readonly";
+        let source = format!(
+            "[Rule]\r\nRULE-SET,Outer.list,DIRECT\r\n[Ruleset RemoteNamed]\r\n#!include {url}\r\n[Script]\r\n#!include {url}\r\n"
+        );
+        let root = fixture.write("Example.conf", source.as_bytes());
+        let outer = fixture.write("Outer.list", b"# keep\r\nRULE-SET,RemoteNamed\r\n");
+        let shadow = fixture.write("RemoteNamed", b"RULE-SET,missing.list\n");
+        let local = profile::parse_file(&root, &ParseOptions::default()).unwrap();
+        let namespace = profile::parse_file_with_remote_includes(&root, &ParseOptions::default(),
+            std::collections::HashMap::from([(url.into(), profile::RemoteIncludeDocument {
+                source: PathBuf::from(url),
+                text: "[Ruleset RemoteNamed]\nDOMAIN,example.test\n[Script]\nRemote = type=generic,script-path=missing.js\n".into(),
+            })])).unwrap();
+        let discovery = resolved_local_profile_dependencies(
+            &root,
+            &namespace,
+            &local,
+            BTreeMap::from([(root.clone(), source.as_bytes().to_vec())]),
+        )
+        .unwrap();
+        assert_eq!(discovery.configurations, BTreeSet::from([root.clone()]));
+        assert_eq!(
+            discovery.paths,
+            BTreeSet::from([root.clone(), outer.clone()])
+        );
+        assert_eq!(discovery.documents.len(), 2);
+        assert!(!discovery.documents.contains_key(&shadow));
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(
+            std::fs::read(&outer).unwrap(),
+            b"# keep\r\nRULE-SET,RemoteNamed\r\n"
+        );
+    }
+
+    #[test]
+    fn resolved_dependencies_preserve_local_parameterized_module_resources() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "Example.conf",
+            b"[Module]\nLocal = Feature.sgmodule,asset=chosen.js\n",
+        );
+        let module = fixture.write(
+            "Feature.sgmodule",
+            b"#!arguments=asset=default.js\n[Script]\nCheck = type=generic,script-path=%asset%\n",
+        );
+        let chosen = fixture.write("chosen.js", b"$done(true);\n");
+        let discovery = local_profile_dependencies(&root).unwrap();
+        assert!(discovery.paths.contains(&chosen));
+        assert!(discovery.documents.contains_key(&root));
+        assert!(discovery.documents.contains_key(&module));
+        assert!(!discovery.paths.contains(&fixture.0.join("default.js")));
+    }
+
+    #[test]
+    fn resolved_dependencies_reject_stale_missing_and_excessive_snapshots() {
+        let fixture = Fixture::new();
+        let source = b"[Rule]\nFINAL,DIRECT\n";
+        let root = fixture.write("Example.conf", source);
+        let namespace = profile::parse_file(&root, &ParseOptions::default()).unwrap();
+        assert!(
+            resolved_local_profile_dependencies(&root, &namespace, &namespace, BTreeMap::new())
+                .is_err()
+        );
+        assert!(
+            resolved_local_profile_dependencies(
+                &root,
+                &namespace,
+                &namespace,
+                BTreeMap::from([(root.clone(), b"stale".to_vec())])
+            )
+            .is_err()
+        );
+        let mut excessive = BTreeMap::from([(root.clone(), source.to_vec())]);
+        for index in 0..MAX_FILES {
+            excessive.insert(fixture.0.join(format!("Extra-{index}.conf")), Vec::new());
+        }
+        assert!(
+            resolved_local_profile_dependencies(&root, &namespace, &namespace, excessive)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("snapshot limit")
+        );
+        #[cfg(unix)]
+        {
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let discovery = resolved_local_profile_dependencies(
+                &root,
+                &namespace,
+                &namespace,
+                BTreeMap::from([
+                    (root.clone(), source.to_vec()),
+                    (alias.clone(), source.to_vec()),
+                ]),
+            )
+            .unwrap();
+            assert!(discovery.documents.contains_key(&alias));
+        }
+        assert_eq!(std::fs::read(&root).unwrap(), source);
     }
 
     #[test]
