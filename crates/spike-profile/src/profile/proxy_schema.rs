@@ -134,16 +134,25 @@ pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// Presentation fields for the protocols whose native forms have been reviewed.
+/// Protocol-specific presentation fields based on the documented parameters.
 /// This does not narrow parser acceptance or runtime capabilities.
 pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
     let schema = lookup_proxy_type(name)?;
-    if !matches!(schema.name, "http" | "https" | "vmess") {
+    if !matches!(
+        schema.name,
+        "http" | "https" | "vmess" | "socks5" | "socks5-tls" | "trojan" | "anytls"
+    ) {
         return None;
     }
     let mut fields = schema.required_params.to_vec();
-    fields.extend_from_slice(schema.optional_params);
-    if matches!(schema.name, "http" | "https") {
+    fields.extend(
+        schema
+            .optional_params
+            .iter()
+            .copied()
+            .filter(|key| !(schema.name == "trojan" && *key == "udp-relay")),
+    );
+    if matches!(schema.name, "http" | "https" | "socks5" | "socks5-tls") {
         fields.extend_from_slice(&["username", "password"]);
     }
     let mut advanced = Vec::new();
@@ -160,7 +169,9 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "alpn"
                 | "client-cert"
         ) {
-            if schema.name != "http" {
+            if !matches!(schema.name, "http" | "socks5")
+                && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
+            {
                 fields.push(key);
             }
         } else {
@@ -1425,6 +1436,27 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
         assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
         assert!(proxy_editor_parameters("snell").is_none());
+    }
+
+    #[test]
+    fn editor_fields_follow_socks5_and_password_protocol_semantics() {
+        for protocol in ["socks5", "socks5-tls", "trojan", "anytls"] {
+            let (fields, advanced) = proxy_editor_parameters(protocol).unwrap();
+            assert!(fields.contains(&"password"));
+            assert_eq!(fields.contains(&"username"), protocol.starts_with("socks5"));
+            assert_eq!(
+                fields.contains(&"udp-relay"),
+                protocol.starts_with("socks5")
+            );
+            assert_eq!(fields.contains(&"client-cert"), protocol != "socks5");
+            assert_eq!(fields.contains(&"ws-headers"), protocol == "trojan");
+            assert_eq!(fields.contains(&"reuse"), protocol == "anytls");
+            assert!(advanced.contains(&"shadow-tls-password"));
+            assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+        }
+        let (fields, _) = proxy_editor_parameters("socks5-tls").unwrap();
+        assert!(fields.contains(&"skip-cert-verify"));
+        assert!(!fields.contains(&"skip-server-cert-verify"));
     }
 
     #[test]

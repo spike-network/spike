@@ -238,6 +238,8 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
 
+SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。上述旧字段仍显示和保留，不修改数据面或旧配置。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |
