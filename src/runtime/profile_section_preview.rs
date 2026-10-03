@@ -110,6 +110,117 @@ pub async fn validate_cached_document(
         "environment_binding": cached.environment_binding}))
 }
 
+/// Initialize an upstream cache for a newly created, owned managed editing layer.
+/// Cache publication is separate from the caller's native file transaction.
+pub async fn initialize_managed_linked_document(
+    original_path: &Path,
+    original_source: &str,
+    candidate_path: &Path,
+    selected: &[crate::profile::LinkedProfileSection],
+    editable: &[crate::profile::LinkedProfileSection],
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<Value> {
+    let source =
+        crate::profile::linked_managed_profile_edit_copy(original_source, selected, editable)
+            .map_err(anyhow::Error::msg)?;
+    let original = original_path
+        .canonicalize()
+        .context("Original configuration is unavailable")?;
+    let candidate = candidate_path
+        .canonicalize()
+        .context("Linked configuration is unavailable")?;
+    ensure!(
+        original != candidate && original.parent() == candidate.parent(),
+        "Linked configuration requires a distinct file in the original folder"
+    );
+    let verify = || -> Result<()> {
+        for (path, expected) in [
+            (original_path, original_source),
+            (candidate_path, source.as_str()),
+        ] {
+            ensure!(
+                std::fs::symlink_metadata(path)?.is_file()
+                    && super::profile_import::read_file(path)? == expected.as_bytes(),
+                "Linked configuration sources changed; reopen the conversion"
+            );
+        }
+        ensure!(
+            original_path.canonicalize()? == original
+                && candidate_path.canonicalize()? == candidate,
+            "Linked configuration sources changed; reopen the conversion"
+        );
+        Ok(())
+    };
+    verify()?;
+    if selected.is_empty() {
+        let checked = validate_cached_document(&candidate, cache_root, installed_dir, None).await?;
+        verify()?;
+        return Ok(checked);
+    }
+    let profile = crate::profile::parse_str(
+        original_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow::anyhow!("Original configuration is invalid"))?;
+    let managed = crate::profile::ManagedConfig::from_profile(&profile)
+        .ok()
+        .flatten()
+        .context("Original configuration is not managed")?;
+    let upstream_url = crate::profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow::anyhow!("Original managed upstream is invalid"))?;
+    let current = CacheRead::open(cache_root).await?;
+    let existing = remote_cache::cache_file(&current.root, "include", &upstream_url);
+    match std::fs::symlink_metadata(&existing) {
+        Ok(_) => {
+            let checked =
+                validate_cached_document(&candidate, cache_root, installed_dir, None).await?;
+            verify()?;
+            return Ok(checked);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => anyhow::bail!("Linked upstream cache is unavailable"),
+    }
+    drop(current);
+    let generation =
+        crate::runtime::provider::cache_generation::CacheGeneration::begin(cache_root).await?;
+    verify()?;
+    let target = remote_cache::cache_file(generation.directory(), "include", &upstream_url);
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            let checked =
+                validate_cached_document(&candidate, cache_root, installed_dir, None).await?;
+            verify()?;
+            return Ok(checked);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(target.parent().context("Linked cache has no parent")?)?;
+            remote_cache::write_cache_atomic(&target, original_source.as_bytes())?;
+            let file = std::fs::File::options().write(true).open(&target)?;
+            file.set_modified(std::fs::metadata(original_path)?.modified()?)?;
+            file.sync_all()?;
+        }
+        Err(_) => anyhow::bail!("Linked upstream cache is unavailable"),
+    }
+    let checked =
+        validate_cached_document(&candidate, generation.directory(), installed_dir, None).await?;
+    verify()?;
+    generation.prepare_commit()?;
+    validate_cached_document(
+        &candidate,
+        generation.directory(),
+        installed_dir,
+        checked["binding"].as_str(),
+    )
+    .await?;
+    verify()?;
+    generation.commit()?;
+    Ok(checked)
+}
+
 /// Preview an arbitrary profile using only locally available documents. The
 /// binding identifies the projection's inputs, not a loaded runtime revision.
 pub async fn read_cached_section_view(
@@ -1631,6 +1742,143 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn managed_linked_initialization_seeds_missing_cache_and_preserves_existing_upstream() {
+        let fixture = Fixture::new();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let url = format!("http://{address}/folder/../managed?token=mock-secret");
+        let normalized_url = format!("http://{address}/managed?token=mock-secret");
+        let original = fixture.0.join("Original.conf");
+        let candidate = fixture.0.join("Linked.conf");
+        let cache = fixture.0.join("cache");
+        let source = format!(
+            "#!MANAGED-CONFIG {url}\n[General]\nloglevel = debug\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n"
+        );
+        let selected = [
+            crate::profile::LinkedProfileSection {
+                name: "Proxy".into(),
+                arg: None,
+            },
+            crate::profile::LinkedProfileSection {
+                name: "Rule".into(),
+                arg: None,
+            },
+        ];
+        let editable = [crate::profile::LinkedProfileSection {
+            name: "General".into(),
+            arg: None,
+        }];
+        let linked =
+            crate::profile::linked_managed_profile_edit_copy(&source, &selected, &editable)
+                .unwrap();
+        fs::write(&original, &source).unwrap();
+        fs::write(&candidate, &linked).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1800))
+            .unwrap();
+        let original_modified = fs::metadata(&original).unwrap().modified().unwrap();
+        let checked = initialize_managed_linked_document(
+            &original, &source, &candidate, &selected, &editable, &cache, None,
+        )
+        .await
+        .unwrap();
+        validate_cached_document(&candidate, &cache, None, checked["binding"].as_str())
+            .await
+            .unwrap();
+        let active = CacheRead::open(&cache).await.unwrap().root.clone();
+        let cached = remote_cache::cache_file(&active, "include", &normalized_url);
+        let initialized_generation = active.clone();
+        assert_eq!(fs::read_to_string(&cached).unwrap(), source);
+        assert_eq!(
+            fs::metadata(&cached).unwrap().modified().unwrap(),
+            original_modified
+        );
+        let upstream = "[Proxy]\nTwo = reject\n[Rule]\nFINAL,Two\n";
+        fs::write(&cached, upstream).unwrap();
+        initialize_managed_linked_document(
+            &original, &source, &candidate, &selected, &editable, &cache, None,
+        )
+        .await
+        .unwrap();
+        let active = CacheRead::open(&cache).await.unwrap().root.clone();
+        assert_eq!(active, initialized_generation);
+        assert_eq!(
+            fs::read_to_string(remote_cache::cache_file(
+                &active,
+                "include",
+                &normalized_url
+            ))
+            .unwrap(),
+            upstream
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), source);
+        assert_eq!(fs::read_to_string(&candidate).unwrap(), linked);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_linked_initialization_rejects_changed_files_and_does_not_publish_invalid_cache()
+     {
+        let fixture = Fixture::new();
+        let original = fixture.0.join("Original.conf");
+        let candidate = fixture.0.join("Linked.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://config.example.test/managed?token=mock-secret";
+        let source =
+            format!("#!MANAGED-CONFIG {url}\n[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n");
+        let selected = [crate::profile::LinkedProfileSection {
+            name: "Rule".into(),
+            arg: None,
+        }];
+        let editable = [crate::profile::LinkedProfileSection {
+            name: "General".into(),
+            arg: None,
+        }];
+        let linked =
+            crate::profile::linked_managed_profile_edit_copy(&source, &selected, &editable)
+                .unwrap();
+        fs::write(&original, &source).unwrap();
+        fs::write(&candidate, "keep").unwrap();
+        assert!(
+            initialize_managed_linked_document(
+                &original, &source, &candidate, &selected, &editable, &cache, None
+            )
+            .await
+            .is_err()
+        );
+        assert!(!cache.exists());
+        fs::write(&candidate, &linked).unwrap();
+        let cached = fixture.cache(&cache, url, "[Rule]\nFINAL,Missing\n");
+        let baseline = crate::runtime::provider::cache_generation::CacheGeneration::begin(&cache)
+            .await
+            .unwrap();
+        baseline.prepare_commit().unwrap();
+        baseline.commit().unwrap();
+        let before = CacheRead::open(&cache).await.unwrap().root.clone();
+        let error = initialize_managed_linked_document(
+            &original, &source, &candidate, &selected, &editable, &cache, None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert_eq!(CacheRead::open(&cache).await.unwrap().root.clone(), before);
+        assert_eq!(
+            fs::read_to_string(cached).unwrap(),
+            "[Rule]\nFINAL,Missing\n"
+        );
+        assert_eq!(fs::read_to_string(candidate).unwrap(), linked);
+        assert_eq!(fs::read_to_string(original).unwrap(), source);
     }
 
     #[tokio::test]

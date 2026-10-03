@@ -469,6 +469,15 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
     },
+    InitializeManagedLinkedDocument {
+        original_path: std::path::PathBuf,
+        original_source: String,
+        candidate_path: std::path::PathBuf,
+        sections: Vec<spike_core::profile::LinkedProfileSection>,
+        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+    },
     FilePolicyNames {
         path: std::path::PathBuf,
     },
@@ -1985,6 +1994,26 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
+        Request::InitializeManagedLinkedDocument {
+            original_path,
+            original_source,
+            candidate_path,
+            sections,
+            editable_sections,
+            cache_dir,
+            installed_dir,
+        } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::initialize_managed_linked_document(
+                &original_path,
+                &original_source,
+                &candidate_path,
+                &sections,
+                &editable_sections,
+                &cache_dir,
+                installed_dir.as_deref(),
+            )
+            .await
+        }),
         Request::ValidateCachedDocument {
             path,
             cache_dir,
@@ -3900,6 +3929,57 @@ mod tests {
                 .contains("[Proxy]\nOne = direct\n")
         );
         assert!(request(&json!({"command":"linked_document_edit_plan", "source":"[Proxy]\nOne = direct\n", "editable_sections":editable}).to_string()).is_err());
+    }
+
+    #[test]
+    fn managed_linked_initialization_request_publishes_a_bound_cache_without_fetching() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-linked-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let original = directory.join("Original.conf");
+        let candidate = directory.join("Linked.conf");
+        let cache = directory.join("cache");
+        let source = "#!MANAGED-CONFIG https://config.example.test/managed\n[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n";
+        let selected = json!([{"name":"Rule","arg":null}]);
+        let editable = json!([{"name":"General","arg":null}]);
+        let copy = request(
+            &json!({"command":"linked_managed_document_copy", "source":source,
+            "sections":selected,"editable_sections":editable})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&original, source).unwrap();
+        std::fs::write(&candidate, copy["source"].as_str().unwrap()).unwrap();
+        let input = json!({"command":"initialize_managed_linked_document", "original_path":original,
+            "original_source":source,"candidate_path":candidate,"cache_dir":cache,
+            "sections":selected,"editable_sections":editable});
+        let initialized = request(&input.to_string()).unwrap();
+        let checked = request(
+            &json!({"command":"validate_cached_document", "path":candidate,
+            "cache_dir":cache,"expected_binding":initialized["binding"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(checked["valid"], true);
+        std::fs::write(&original, source.replace("info", "debug")).unwrap();
+        assert!(request(&input.to_string()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(candidate).unwrap(),
+            copy["source"].as_str().unwrap()
+        );
     }
 
     #[test]
