@@ -125,6 +125,14 @@ pub struct LocalRuleResourceSnapshotRequest {
     pub selections: Vec<RuleResourceSelection>,
 }
 
+impl std::fmt::Debug for LocalRuleResourceSnapshotRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalRuleResourceSnapshotRequest")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Serialize)]
 pub struct LocalRuleResourceSnapshotDocument {
     pub document: RuleResourceDocument,

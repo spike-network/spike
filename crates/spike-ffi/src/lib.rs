@@ -317,6 +317,12 @@ enum RuntimeRequest {
         expected_revision: u64,
         declaration: spike_core::runtime::RuleResourceViewRequest,
     },
+    ReadProfileLocalRuleResource {
+        profile_path: PathBuf,
+        expected_revision: u64,
+        expected_binding: Option<String>,
+        resource: spike_core::runtime::LocalRuleResourceSnapshotRequest,
+    },
     ReadCachedProfileRuleResource {
         profile_path: PathBuf,
         expected_binding: String,
@@ -805,6 +811,22 @@ impl SpikeRuntime {
                 } => serde_json::to_value(
                     plane
                         .read_profile_rule_resource(&profile_path, expected_revision, &declaration)
+                        .await?,
+                )
+                .context("serialize rule resource"),
+                RuntimeRequest::ReadProfileLocalRuleResource {
+                    profile_path,
+                    expected_revision,
+                    expected_binding,
+                    resource,
+                } => serde_json::to_value(
+                    plane
+                        .read_profile_local_rule_resource(
+                            &profile_path,
+                            expected_revision,
+                            expected_binding.as_deref(),
+                            &resource,
+                        )
                         .await?,
                 )
                 .context("serialize rule resource"),
@@ -2215,6 +2237,37 @@ mod tests {
                 retest_active: true,
             } if group == "Proxy" && member == "Direct"
         ));
+    }
+
+    #[test]
+    fn request_contract_binds_local_resource_navigation_to_loaded_revision() {
+        let value = serde_json::json!({
+            "command": "read_profile_local_rule_resource",
+            "profile_path": "/tmp/Example.conf",
+            "expected_revision": 7,
+            "resource": {
+                "navigation": {
+                    "declaration": {"path": "/tmp/Example.conf", "source_path": "/tmp/Example.conf",
+                        "section": "Rule", "line": 2, "expected_raw_line": "RULE-SET,local.rules,DIRECT"},
+                    "selections": [], "refresh": false
+                }, "selections": []
+            }
+        });
+        let request: RuntimeRequest = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            request,
+            RuntimeRequest::ReadProfileLocalRuleResource {
+                expected_revision: 7,
+                expected_binding: None,
+                ..
+            }
+        ));
+        let mut missing_revision = value;
+        missing_revision
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_revision");
+        assert!(serde_json::from_value::<RuntimeRequest>(missing_revision).is_err());
     }
 
     #[test]

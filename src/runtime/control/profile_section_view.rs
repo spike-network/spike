@@ -8,6 +8,77 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
+    pub async fn read_profile_local_rule_resource(
+        &self,
+        expected_profile: &Path,
+        expected_revision: u64,
+        expected_binding: Option<&str>,
+        request: &crate::runtime::LocalRuleResourceSnapshotRequest,
+    ) -> Result<crate::runtime::LocalRuleResourceSnapshotDocument> {
+        use crate::runtime::domain_set_editor::{
+            bound_local_remote_reference, follow_snapshot_rule_resource,
+        };
+        let _guard = self.reload_lock.lock().await;
+        let snapshot = self.state.load_full();
+        let expected_profile = expected_profile.canonicalize()?;
+        ensure!(
+            self.active_profile_path().canonicalize()? == expected_profile
+                && snapshot.profile_path.canonicalize()? == expected_profile
+                && request.navigation.declaration.path.canonicalize()? == expected_profile,
+            "Active configuration changed; retry the operation"
+        );
+        ensure!(
+            snapshot.revision == expected_revision,
+            "Loaded configuration changed; reload the sources"
+        );
+        let mut navigation = request.navigation.clone();
+        navigation.declaration.installed_dir = Some(self.directories.state_dir.join("modules"));
+        let request = crate::runtime::LocalRuleResourceSnapshotRequest {
+            navigation,
+            selections: request.selections.clone(),
+        };
+        let local = bound_local_remote_reference(&request)?;
+        let mut digest = Sha256::new();
+        digest.update(local.binding.as_bytes());
+        digest.update(expected_profile.as_os_str().as_encoded_bytes());
+        digest.update(snapshot.revision.to_le_bytes());
+        let binding = hex::encode(digest.finalize());
+        ensure!(
+            expected_binding.is_none_or(|expected| expected == binding),
+            "parent rule resource changed; reopen the editor"
+        );
+        let document = follow_snapshot_rule_resource(
+            &snapshot.profile,
+            &local.view,
+            local.reference,
+            Some(&binding),
+            |value| {
+                std::future::ready(
+                    snapshot
+                        .remote_rule_documents
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"))
+                        .and_then(|documents| {
+                            documents.get(&value).cloned().ok_or_else(|| {
+                                anyhow!("Remote rule resource is unavailable; reload the sources")
+                            })
+                        }),
+                )
+            },
+        )
+        .await?;
+        ensure!(
+            request.navigation.declaration.path.canonicalize()? == expected_profile
+                && bound_local_remote_reference(&request)?.binding == local.binding,
+            "parent rule resource changed; reopen the editor"
+        );
+        Ok(crate::runtime::LocalRuleResourceSnapshotDocument {
+            document,
+            binding,
+            local_selections: local.local_selections,
+        })
+    }
+
     pub async fn read_profile_rule_resource(
         &self,
         expected_profile: &Path,
