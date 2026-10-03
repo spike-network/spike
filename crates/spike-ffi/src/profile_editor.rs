@@ -499,6 +499,12 @@ enum Request {
         expected_raw_line: String,
         name: String,
     },
+    PlanFilePolicyDelete {
+        path: String,
+        source_path: String,
+        line: usize,
+        expected_raw_line: String,
+    },
     PlanFileKeystoreRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -1569,6 +1575,20 @@ pub(super) fn request(source: &str) -> Result<Value> {
             }
             Ok(json!({ "valid": true }))
         }
+        Request::PlanFilePolicyDelete {
+            path,
+            source_path,
+            line,
+            expected_raw_line,
+        } => Ok(serde_json::to_value(
+            spike_core::profile::plan_file_policy_delete(
+                std::path::Path::new(&path),
+                std::path::Path::new(&source_path),
+                line,
+                &expected_raw_line,
+            )
+            .map_err(|error| anyhow!(error))?,
+        )?),
         Request::PlanFilePolicyRename {
             path,
             source_path,
@@ -3025,6 +3045,21 @@ mod tests {
         assert_eq!(rename["declarations_changed"], 1);
         assert_eq!(rename["references_changed"], 1);
         assert_eq!(rename["external_references"], false);
+        let deletion_profile = directory.join("Deletion.conf");
+        std::fs::write(&deletion_profile, "[Proxy]\n#!include Nodes.dconf\n[Ponte]\nclient-proxy-name = Example # keep\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        let deletion = request(
+            &json!({"command":"plan_file_policy_delete", "path":deletion_profile,
+            "source_path":nodes, "line":2, "expected_raw_line":"Example = direct\n"})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(deletion["declarations_changed"], 1);
+        assert_eq!(deletion["references_changed"], 1);
+        assert_eq!(deletion["documents"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&nodes).unwrap(),
+            "[Proxy]\nExample = direct\n"
+        );
         let keys = directory.join("Keys.dconf");
         let key_raw = "Mock = type=p12,base64=bW9jaw==,password=mock-secret\n";
         std::fs::write(&keys, format!("[Keystore]\n{key_raw}")).unwrap();

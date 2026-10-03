@@ -304,7 +304,6 @@ pub fn delete_group_profile_entry(
         .sum();
     let mut result = source.to_string();
     result.replace_range(offset..offset + selected.raw_line.len(), "");
-    validate_group_edit(source, &result)?;
     let profile = parse_str(
         &result,
         &ParseOptions {
@@ -318,6 +317,7 @@ pub fn delete_group_profile_entry(
         .iter()
         .any(|name| name.eq_ignore_ascii_case(&selected.name))
     {
+        result = super::ponte_editor::remove_policy_references(&result, &selected.name, None)?.0;
         for entry in super::proxy_profile_entries(&result)? {
             if let Some(definition) = entry.definition
                 && definition.parameters.iter().any(|(key, value)| {
@@ -329,6 +329,7 @@ pub fn delete_group_profile_entry(
             }
         }
     }
+    validate_group_edit(source, &result)?;
     Ok(result)
 }
 

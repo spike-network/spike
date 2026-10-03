@@ -104,9 +104,84 @@ pub fn update_ponte_editor_source(
     Ok(updated)
 }
 
+pub(super) fn remove_policy_references(
+    source: &str,
+    old: &str,
+    selected_lines: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<(String, usize), String> {
+    let entries =
+        super::ponte_profile_entries(source).map_err(|_| "Invalid Ponte source declarations")?;
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    let mut changed = 0;
+    for entry in entries {
+        if selected_lines.is_some_and(|selected| !selected.contains(&entry.line))
+            || !PONTE_EDITOR_KEYS
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(&entry.key))
+        {
+            continue;
+        }
+        let names = policies(&entry.key, &entry.value)?;
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(old)) {
+            continue;
+        }
+        let tokens = super::rule_schema::split_rule_csv(&entry.value)
+            .map_err(|_| "Invalid Ponte policy field")?;
+        let remaining: Vec<_> = tokens
+            .into_iter()
+            .filter(|token| !super::rule_schema::unquote_token(token).eq_ignore_ascii_case(old))
+            .collect();
+        let raw = &lines[entry.line - 1];
+        let updated = if remaining.is_empty() {
+            let comment = super::general_editor::retained_comment(raw);
+            if comment.is_empty() {
+                raw[raw.trim_end_matches(['\r', '\n']).len()..].to_string()
+            } else {
+                comment
+            }
+        } else {
+            super::policy_rename::replace_line_value(
+                "Ponte",
+                raw,
+                &entry.value,
+                &remaining.join(", "),
+                Some(&entry.key),
+                entry.requirement.as_deref(),
+            )?
+        };
+        lines[entry.line - 1] = updated;
+        changed += 1;
+    }
+    let updated = lines.concat();
+    if updated.len() > super::parse::MAX_PROFILE_DOCUMENT_BYTES {
+        return Err("Ponte cleanup exceeds the document size limit".into());
+    }
+    Ok((updated, changed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_node_and_group_deletion_remove_empty_fields_and_preserve_comments() {
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY # retained\nserver-proxy-name = Old, old // retained server\nfuture = Old\n[Rule]\nFINAL,DIRECT\n";
+        let node = super::super::delete_proxy_profile_entry(source, 2, "Old = direct\n").unwrap();
+        assert!(!node.contains("client-proxy-name"));
+        assert!(!node.contains("server-proxy-name"));
+        assert!(node.contains("# retained\n// retained server\nfuture = Old\n"));
+        assert!(!node.contains("#!MACOS-ONLY"));
+        let group_source = source.replacen(
+            "[Proxy]\nOld = direct",
+            "[Proxy Group]\nOld = select,DIRECT",
+            1,
+        );
+        let group =
+            super::super::delete_group_profile_entry(&group_source, 2, "Old = select,DIRECT\n")
+                .unwrap();
+        assert!(!group.contains("client-proxy-name"));
+        assert!(!group.contains("server-proxy-name"));
+    }
 
     #[test]
     fn edits_preserve_source_and_do_not_evaluate_conditions() {

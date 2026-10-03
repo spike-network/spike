@@ -597,7 +597,7 @@ fn replace_value(
     Ok(result)
 }
 
-fn retained_comment(raw: &str) -> String {
+pub(super) fn retained_comment(raw: &str) -> String {
     let content = raw.trim_end_matches(['\r', '\n']);
     let Some(comment) = super::strip_inline_comment(content).1 else {
         return String::new();

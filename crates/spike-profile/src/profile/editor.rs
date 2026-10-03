@@ -403,12 +403,14 @@ pub fn delete_proxy_profile_entry(
         ..Default::default()
     };
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-    let candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
+    let mut candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
     if !candidate
         .all_policy_names()
         .iter()
         .any(|name| name.eq_ignore_ascii_case(&selected.name))
     {
+        result = super::ponte_editor::remove_policy_references(&result, &selected.name, None)?.0;
+        candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
         for entry in proxy_profile_entries(&result)? {
             if let Some(definition) = entry.definition
                 && definition.parameters.iter().any(|(key, value)| {

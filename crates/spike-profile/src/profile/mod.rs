@@ -123,7 +123,8 @@ pub use parse::{
     resolve_include_path, resolve_remote_include_url,
 };
 pub use policy_file_rename::{
-    PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_rename,
+    PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_delete,
+    plan_file_policy_rename,
 };
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
 pub use ponte_editor::{

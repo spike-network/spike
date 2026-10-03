@@ -74,6 +74,162 @@ pub fn plan_file_keystore_rename(
     )
 }
 
+/// Remove one declaration and its Ponte references only when no declaration of
+/// the same policy remains. The plan contains all local snapshots and never writes.
+pub fn plan_file_policy_delete(
+    profile_path: &Path,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+) -> Result<PolicyFileRenamePlan, String> {
+    let local_source =
+        super::parse::read_bounded_text(selected_path, super::parse::MAX_PROFILE_DOCUMENT_BYTES)
+            .map_err(|error| error.to_string())?;
+    let local = parse_str(
+        &local_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let name = local
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
+        .flat_map(|section| &section.entries)
+        .find_map(|entry| match entry {
+            Entry::Named {
+                name,
+                line: entry_line,
+                ..
+            } if *entry_line == line => Some(name.as_str()),
+            _ => None,
+        })
+        .ok_or("policy declaration moved or was removed; reopen the editor")?;
+    if local
+        .meta
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+    {
+        return Err("managed profiles are read-only; create a local copy first".into());
+    }
+    // A no-op rename uses the same bounded source discovery and declaration
+    // binding checks as rename, without rewriting any source bytes.
+    let mut plan =
+        plan_file_policy_rename(profile_path, selected_path, line, expected_raw_line, name)?;
+    let selected_path = selected_path
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let sources = |documents: &[PolicyFileEdit]| {
+        documents
+            .iter()
+            .map(|document| (document.path.clone(), document.source.clone()))
+            .collect()
+    };
+    let original = super::parse_file_with_local_sources(
+        profile_path,
+        &ParseOptions::default(),
+        sources(&plan.documents),
+    )
+    .map_err(|error| error.to_string())?;
+    let document = plan
+        .documents
+        .iter_mut()
+        .find(|document| document.path == selected_path)
+        .ok_or("selected declaration is not part of this profile")?;
+    let mut lines: Vec<_> = document
+        .source
+        .split_inclusive('\n')
+        .map(str::to_string)
+        .collect();
+    let selected = lines
+        .get_mut(line.saturating_sub(1))
+        .ok_or("policy source line is missing")?;
+    if selected != expected_raw_line {
+        return Err("policy declaration changed outside the editor; reopen the editor".into());
+    }
+    // Keep a blank line so the used-source line bindings stay stable during cleanup.
+    *selected = selected[selected.trim_end_matches(['\r', '\n']).len()..].to_string();
+    document.source = lines.concat();
+    let candidate = super::parse_file_with_local_sources(
+        profile_path,
+        &ParseOptions::default(),
+        sources(&plan.documents),
+    )
+    .map_err(|error| error.to_string())?;
+    if !candidate
+        .all_policy_names()
+        .iter()
+        .any(|remaining| remaining.eq_ignore_ascii_case(name))
+    {
+        let mut used_lines: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
+        for section in original.sections_named("Ponte") {
+            for entry in &section.entries {
+                let path = entry
+                    .file()
+                    .ok_or("profile entry has no source file")?
+                    .canonicalize()
+                    .map_err(|error| error.to_string())?;
+                used_lines.entry(path).or_default().insert(entry.line());
+            }
+        }
+        for document in &mut plan.documents {
+            if let Some(lines) = used_lines.get(&document.path) {
+                let (source, changed) = super::ponte_editor::remove_policy_references(
+                    &document.source,
+                    name,
+                    Some(lines),
+                )?;
+                if changed > 0 {
+                    let profile = parse_str(
+                        &document.original,
+                        &ParseOptions {
+                            expand_includes: false,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if profile
+                        .meta
+                        .iter()
+                        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+                    {
+                        return Err(
+                            "deleting would modify a managed profile; create a local copy first"
+                                .into(),
+                        );
+                    }
+                }
+                document.source = source;
+                plan.references_changed += changed;
+            }
+        }
+    }
+    let candidate = super::parse_file_with_local_sources(
+        profile_path,
+        &ParseOptions::default(),
+        sources(&plan.documents),
+    )
+    .map_err(|error| error.to_string())?;
+    super::editor::validate_local_edit(&original, &candidate)?;
+    if super::parse_port_forwarding(&original).is_ok() {
+        super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
+    }
+    plan.declarations_changed = 1;
+    if plan
+        .documents
+        .iter()
+        .try_fold(0usize, |total, document| {
+            total.checked_add(document.source.len())
+        })
+        .is_none_or(|bytes| bytes > MAX_RENAME_BYTES)
+    {
+        return Err("deleted profile sources exceed the size limit".into());
+    }
+    Ok(plan)
+}
+
 fn plan_file_rename(
     profile_path: &Path,
     selected_path: &Path,
@@ -403,6 +559,75 @@ mod tests {
                 .unwrap_err()
                 .contains("read-only")
         );
+    }
+
+    #[test]
+    fn deletion_cleans_only_used_ponte_references_across_sources_without_writes() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Example.conf", "[Proxy]\n#!include Nodes.dconf\n[Ponte]\n#!include Ponte.dconf\n[Rule]\nFINAL,DIRECT\n");
+        let node_source =
+            "[Proxy]\r\nOld = direct # keep\r\n[Ponte]\r\nclient-proxy-name = Old\r\n";
+        let node = fixture.write("Nodes.dconf", node_source);
+        let ponte_source = "[Ponte]\r\nclient-proxy-name = old #!MACOS-ONLY # client note\r\nserver-proxy-name = Old, DIRECT, \"old\" #!IOS-ONLY // server note\r\nfuture = Old\r\n";
+        fixture.write("Ponte.dconf", ponte_source);
+        let plan = plan_file_policy_delete(&root, &node, 2, "Old = direct # keep\r\n").unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 2);
+        let nodes = plan
+            .documents
+            .iter()
+            .find(|document| document.path.ends_with("Nodes.dconf"))
+            .unwrap();
+        assert_eq!(
+            nodes.source,
+            "[Proxy]\r\n\r\n[Ponte]\r\nclient-proxy-name = Old\r\n"
+        );
+        let ponte = plan
+            .documents
+            .iter()
+            .find(|document| document.path.ends_with("Ponte.dconf"))
+            .unwrap();
+        assert_eq!(
+            ponte.source,
+            "[Ponte]\r\n# client note\r\nserver-proxy-name = DIRECT #!IOS-ONLY // server note\r\nfuture = Old\r\n"
+        );
+        for document in &plan.documents {
+            assert_eq!(
+                std::fs::read_to_string(&document.path).unwrap(),
+                document.original
+            );
+        }
+    }
+
+    #[test]
+    fn deletion_preserves_references_while_another_conditional_declaration_remains() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Example.conf", "[Proxy]\nOld = direct #!MACOS-ONLY\n#!include Nodes.dconf\n[Ponte]\nclient-proxy-name = Old\n[Rule]\nFINAL,DIRECT\n");
+        fixture.write("Nodes.dconf", "[Proxy]\nOld = reject #!IOS-ONLY\n");
+        let plan = plan_file_policy_delete(&root, &root, 2, "Old = direct #!MACOS-ONLY\n").unwrap();
+        assert_eq!(plan.references_changed, 0);
+        assert!(
+            plan.documents
+                .iter()
+                .find(|document| document.path == root.canonicalize().unwrap())
+                .unwrap()
+                .source
+                .contains("client-proxy-name = Old\n")
+        );
+    }
+
+    #[test]
+    fn deletion_rejects_remaining_routing_references_stale_lines_and_managed_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Example.conf", "[Proxy Group]\nOld = select,DIRECT\n[Ponte]\nserver-proxy-name = Old\n[Rule]\nFINAL,Old\n");
+        assert!(plan_file_policy_delete(&root, &root, 2, "Old = select,DIRECT\n").is_err());
+        assert!(plan_file_policy_delete(&root, &root, 2, "stale\n").is_err());
+        fixture.write(
+            "Example.conf",
+            "[Proxy]\nOld = direct\n[Ponte]\n#!include Ponte.dconf\n[Rule]\nFINAL,DIRECT\n",
+        );
+        fixture.write("Ponte.dconf", "#!MANAGED-CONFIG https://profiles.example.test/relay.conf\n[Ponte]\nclient-proxy-name = Old\n");
+        assert!(plan_file_policy_delete(&root, &root, 2, "Old = direct\n").is_err());
     }
 
     #[test]
