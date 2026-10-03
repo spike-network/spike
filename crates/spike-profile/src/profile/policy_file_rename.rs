@@ -317,6 +317,174 @@ pub fn plan_resolved_file_entry_rename(
     )
 }
 
+/// Remove one physical declaration from a bound namespace. Read-only declarations
+/// participate in reference checks but only supplied snapshots may be changed.
+pub fn plan_resolved_file_policy_delete(
+    original: &Profile,
+    snapshots: BTreeMap<PathBuf, String>,
+    selected_path: &Path,
+    line: usize,
+    expected_raw_line: &str,
+) -> Result<PolicyFileRenamePlan, String> {
+    let selected_path = selected_path
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let origin = |entry: &Entry| -> Result<PathBuf, String> {
+        let path = entry.file().ok_or("profile entry has no source file")?;
+        Ok(path.canonicalize().unwrap_or_else(|_| path.clone()))
+    };
+    let name = original
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
+        .flat_map(|section| &section.entries)
+        .find_map(|entry| match entry {
+            Entry::Named { name, .. }
+                if entry.line() == line
+                    && origin(entry).is_ok_and(|path| path == selected_path) =>
+            {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .ok_or("policy declaration moved or was removed; reopen the editor")?;
+    let mut plan = plan_resolved_file_entry_rename(
+        original,
+        snapshots,
+        &selected_path,
+        line,
+        expected_raw_line,
+        name,
+        false,
+    )?;
+    let document = plan
+        .documents
+        .iter_mut()
+        .find(|document| document.path == selected_path)
+        .ok_or("selected declaration is not part of this profile")?;
+    let local_options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let local = parse_str(&document.original, &local_options).map_err(|error| error.to_string())?;
+    if local
+        .meta
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+    {
+        return Err("managed profiles are read-only; create a local copy first".into());
+    }
+    let mut lines: Vec<_> = document
+        .source
+        .split_inclusive('\n')
+        .map(str::to_string)
+        .collect();
+    let selected = lines
+        .get_mut(line.checked_sub(1).ok_or("policy source line is missing")?)
+        .ok_or("policy source line is missing")?;
+    *selected = selected[selected.trim_end_matches(['\r', '\n']).len()..].to_string();
+    document.source = lines.concat();
+    let mut candidate = original.clone();
+    for section in &mut candidate.sections {
+        let mut entries = Vec::new();
+        for entry in std::mem::take(&mut section.entries) {
+            if origin(&entry)? != selected_path || entry.line() != line {
+                entries.push(entry);
+            }
+        }
+        section.entries = entries;
+    }
+    if !candidate
+        .all_policy_names()
+        .iter()
+        .any(|remaining| remaining.eq_ignore_ascii_case(name))
+    {
+        let mut used_lines: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
+        for section in original.sections_named("Ponte") {
+            for entry in &section.entries {
+                used_lines
+                    .entry(origin(entry)?)
+                    .or_default()
+                    .insert(entry.line());
+            }
+        }
+        for document in &mut plan.documents {
+            if let Some(lines) = used_lines.get(&document.path) {
+                let (source, changed) = super::ponte_editor::remove_policy_references(
+                    &document.source,
+                    name,
+                    Some(lines),
+                )?;
+                if changed == 0 {
+                    continue;
+                }
+                let local = parse_str(&document.original, &local_options)
+                    .map_err(|error| error.to_string())?;
+                if local
+                    .meta
+                    .iter()
+                    .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+                {
+                    return Err(
+                        "deleting would modify a managed profile; create a local copy first".into(),
+                    );
+                }
+                let updated =
+                    parse_str(&source, &local_options).map_err(|error| error.to_string())?;
+                let replacements: BTreeMap<_, _> = updated
+                    .sections_named("Ponte")
+                    .flat_map(|section| &section.entries)
+                    .map(|entry| (entry.line(), entry))
+                    .collect();
+                for section in candidate
+                    .sections
+                    .iter_mut()
+                    .filter(|section| section.name == "Ponte")
+                {
+                    let mut entries = Vec::new();
+                    for mut entry in std::mem::take(&mut section.entries) {
+                        if origin(&entry)? == document.path {
+                            let Some(replacement) = replacements.get(&entry.line()) else {
+                                continue;
+                            };
+                            let file = entry.file().cloned();
+                            entry = (*replacement).clone();
+                            match &mut entry {
+                                Entry::KeyValue { file: target, .. }
+                                | Entry::Named { file: target, .. }
+                                | Entry::List { file: target, .. }
+                                | Entry::Include { file: target, .. }
+                                | Entry::Comment { file: target, .. } => *target = file,
+                            }
+                        }
+                        entries.push(entry);
+                    }
+                    section.entries = entries;
+                }
+                document.source = source;
+                plan.references_changed += changed;
+            }
+        }
+    }
+    super::editor::validate_local_edit(original, &candidate)?;
+    validate_ponte_references_after_removal(&candidate, name)?;
+    if super::parse_port_forwarding(original).is_ok() {
+        super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
+    }
+    if plan
+        .documents
+        .iter()
+        .try_fold(0usize, |total, document| {
+            total.checked_add(document.source.len())
+        })
+        .is_none_or(|bytes| bytes > MAX_RENAME_BYTES)
+    {
+        return Err("deleted profile sources exceed the size limit".into());
+    }
+    plan.declarations_changed = 1;
+    Ok(plan)
+}
+
 fn plan_resolved_rename(
     original: &Profile,
     snapshots: BTreeMap<PathBuf, String>,
@@ -546,6 +714,110 @@ mod tests {
             )]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn resolved_delete_preserves_references_to_readonly_same_name_declarations() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\r\nOld = direct #!MACOS-ONLY\r\n#!include https://profiles.example.test/readonly.conf\r\n[Ponte]\r\nclient-proxy-name = Old\r\n";
+        let root = fixture.write("Example.conf", source);
+        let profile = with_readonly_source(&root, "[Proxy]\nOld = reject #!IOS-ONLY\n");
+        let plan = plan_resolved_file_policy_delete(
+            &profile,
+            BTreeMap::from([(root.clone(), source.into())]),
+            &root,
+            2,
+            "Old = direct #!MACOS-ONLY\r\n",
+        )
+        .unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 0);
+        assert!(plan.documents[0].source.starts_with("[Proxy]\r\n\r\n"));
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("client-proxy-name = Old\r\n")
+        );
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[test]
+    fn resolved_delete_cleans_only_writable_relay_references() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct\n#!include https://profiles.example.test/readonly.conf\n[Proxy Group]\n#!include https://profiles.example.test/readonly.conf\n[Ponte]\nclient-proxy-name = Old\nserver-proxy-name = DIRECT,Old\n#!include https://profiles.example.test/readonly.conf\n";
+        let root = fixture.write("Example.conf", source);
+        let profile = with_readonly_source(&root, "[Proxy]\nRemote = reject\n");
+        let plan = plan_resolved_file_policy_delete(
+            &profile,
+            BTreeMap::from([(root.clone(), source.into())]),
+            &root,
+            2,
+            "Old = direct\n",
+        )
+        .unwrap();
+        assert_eq!(plan.references_changed, 2);
+        assert!(!plan.documents[0].source.contains("= Old"));
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("server-proxy-name = DIRECT")
+        );
+        for remote in [
+            "[Ponte]\nclient-proxy-name = Old\n",
+            "[Ponte]\nserver-proxy-name = DIRECT,Old\n",
+            "[Proxy Group]\nRemote = select,Old\n",
+        ] {
+            let profile = with_readonly_source(&root, remote);
+            assert!(
+                plan_resolved_file_policy_delete(
+                    &profile,
+                    BTreeMap::from([(root.clone(), source.into())]),
+                    &root,
+                    2,
+                    "Old = direct\n"
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[test]
+    fn resolved_delete_rejects_unbound_or_managed_sources() {
+        let fixture = Fixture::new();
+        let source =
+            "#!MANAGED-CONFIG https://profiles.example.test/managed.conf\n[Proxy]\nOld = direct\n";
+        let root = fixture.write("Example.conf", source);
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        assert!(
+            plan_resolved_file_policy_delete(
+                &profile,
+                BTreeMap::from([(root.clone(), source.into())]),
+                &root,
+                3,
+                "Old = direct\n"
+            )
+            .is_err()
+        );
+        let source = "[Proxy]\nOld = direct\n";
+        std::fs::write(&root, source).unwrap();
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        for (line, raw) in [(0, "Old = direct\n"), (2, "stale\n")] {
+            assert!(
+                plan_resolved_file_policy_delete(
+                    &profile,
+                    BTreeMap::from([(root.clone(), source.into())]),
+                    &root,
+                    line,
+                    raw
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            plan_resolved_file_policy_delete(&profile, BTreeMap::new(), &root, 2, "Old = direct\n")
+                .is_err()
+        );
     }
 
     #[test]

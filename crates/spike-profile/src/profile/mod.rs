@@ -137,7 +137,7 @@ pub use parse::{
 };
 pub use policy_file_rename::{
     PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_delete,
-    plan_file_policy_rename, plan_resolved_file_entry_rename,
+    plan_file_policy_rename, plan_resolved_file_entry_rename, plan_resolved_file_policy_delete,
 };
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
 pub use ponte_editor::{
