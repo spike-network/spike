@@ -42,6 +42,7 @@ enum EditableSection<'a> {
     Mtproto,
     Testing,
     Dhcp,
+    SnellServer,
     WireGuard(&'a str),
     Tailscale(&'a str),
 }
@@ -54,6 +55,7 @@ impl<'a> EditableSection<'a> {
             Self::Mtproto => "MTProto",
             Self::Testing => "Testing",
             Self::Dhcp => "DHCP",
+            Self::SnellServer => "Snell Server",
             Self::WireGuard(_) => "WireGuard",
             Self::Tailscale(_) => "Tailscale",
         }
@@ -91,6 +93,7 @@ impl<'a> EditableSection<'a> {
             Self::Tailscale(_) => self.check_key(key)?,
             Self::Testing => self.check_key(key)?,
             Self::Dhcp => self.check_key(key)?,
+            Self::SnellServer => self.check_key(key)?,
         }
         Ok(())
     }
@@ -114,6 +117,9 @@ impl<'a> EditableSection<'a> {
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
             Self::Dhcp => super::dhcp_editor::DHCP_EDITOR_KEYS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(key)),
+            Self::SnellServer => super::snell_server_editor::SNELL_SERVER_EDITOR_KEYS
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(key)),
         };
@@ -206,6 +212,24 @@ pub fn testing_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>
 
 pub fn dhcp_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
     key_value_entries(source, EditableSection::Dhcp)
+}
+
+pub fn snell_server_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    key_value_entries(source, EditableSection::SnellServer)
+}
+
+pub(super) fn update_snell_server_profile_values(
+    source: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    update_values(source, changes, EditableSection::SnellServer)
+}
+
+pub(super) fn update_snell_server_profile_entry_values(
+    source: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    update_entry_values(source, changes, EditableSection::SnellServer)
 }
 
 pub fn update_dhcp_profile_values(
@@ -336,7 +360,7 @@ fn key_value_entries(
                     line,
                     requirement,
                     ..
-                } if matches!(target, EditableSection::Dhcp) => {
+                } if matches!(target, EditableSection::Dhcp | EditableSection::SnellServer) => {
                     Some((name, body, line, requirement))
                 }
                 _ => None,

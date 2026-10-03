@@ -152,6 +152,8 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 
 私有配置编辑接口提供 DHCP 的三个租期秒数字段和两个布尔字段。`dhcp_schema` 返回仅用于源码编辑的字段与能力提示，不从文档示例推测缺省值；`dhcp_entries` / `update_dhcp_source` 保留物理行号、条件、注释、CRLF、未知字段及其他 section。租期必须为正整数秒数，布尔值为 `true` / `false`；只有明确、唯一且不带条件的字段参与最短 / 默认 / 最长租期顺序校验，不求值平台或 Requirement 条件，也不推测重复声明的有效值。`validate_dhcp_file` 展开本地来源复核，缺失 include 或无效字段明确失败；原生来源事务在保存后失败时回滚。DHCP 仍按 unknown section 保留，能力状态仍是仅解析，该编辑入口不创建监听、分配租约或提供 DHCP 服务。
 
+私有源码编辑接口 `snell_server_schema` / `snell_server_entries` / `update_snell_server_source` 提供 `[Snell Server]` 的监听 IP、端口、PSK、版本和模式；PSK 标为敏感字段，版本与模式的可选值由 Core schema 给出。仅支持文档定义的版本 `1` / `6`、模式 `default` / `unshaped` / `unsafe-raw`；版本省略的默认值为 `1`，不将缺省值自动写入文件。片段编辑保留未知字段、条件、注释和行尾；显式且无条件的版本 / 模式组合必须兼容，带条件或重复的版本不被求值。`validate_snell_server_file` 展开本地来源后检查跨来源组合，完整配置没有版本声明时才使用 v1 默认值检查 mode 的 v6 要求，缺失来源明确失败。该入口只检查已声明字段及其组合，不宣称未完整配置的片段可运行；能力保持 unknown section / 仅解析，不创建入站监听或运行 Snell server。
+
 FFI 的 `script_editor_environment` 提供七种脚本类型的模拟 JSON 环境。运行时 `script_editor_evaluate` 用现有执行引擎运行未保存草稿，设置 `$trigger=editor`，可传 request/response/domain/event/cronexp/intent/input、argument、超时、声明与名称；声明只用于保留 body-mode flags，不读取脚本文件。源码与模拟 JSON 各限 256 KiB，超时 0.1–30 秒，结果限 1 MiB；控制台输出按本次运行收集，不写全局日志，限 128 条/64 KiB/单条 4 KiB，超限显式标记。不会保存源码，但脚本仍可使用正常 host API 及其副作用。此接口不增加脚本引擎种类或解除条件求值冻结。
 
 源码编辑接口的 `kind` 区分 `local` 文件和 Spike 扩展的 `inline` 源码。内联编辑保留声明名称、条件、注释、顺序及换行，只更新当前物理行的代码；保存的代码必须仍是单行且保留原脚本类型，不能借源码编辑切换成文件引用。内联常量使用 rule 类型，普通内联 JavaScript 使用 generic 类型；错误的参数声明不会因为 argument 中出现 JavaScript 标记而回退成可执行代码。计划不写文件，客户端仍须完整展开校验和事务重载，失败回滚。源码可能包含敏感数据，仅供本地编辑器使用，不公开到 Control API 或日志。

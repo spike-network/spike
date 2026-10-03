@@ -26,6 +26,18 @@ enum Request {
     },
     TestingSchema {},
     DhcpSchema {},
+    SnellServerSchema {},
+    SnellServerEntries {
+        source: String,
+    },
+    UpdateSnellServerSource {
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+    },
+    ValidateSnellServerFile {
+        path: String,
+    },
     DhcpEntries {
         source: String,
     },
@@ -899,6 +911,25 @@ pub(super) fn request(source: &str) -> Result<Value> {
         }
         Request::DhcpSchema {} => Ok(json!({"fields": spike_core::profile::dhcp_editor_fields(),
             "notice": "DHCP settings are saved, but Spike does not run a DHCP service."})),
+        Request::SnellServerSchema {} => Ok(
+            json!({"fields": spike_core::profile::snell_server_editor_fields(),
+            "notice": "Snell Server settings are saved, but Spike does not run a Snell server."}),
+        ),
+        Request::SnellServerEntries { source } => Ok(
+            json!({"entries": spike_core::profile::snell_server_profile_entries(&source)
+            .map_err(|_| anyhow!("Invalid Snell Server source declarations"))?}),
+        ),
+        Request::UpdateSnellServerSource {
+            source,
+            changes,
+            declarations,
+        } => Ok(json!({"source":
+            spike_core::profile::update_snell_server_editor_source(&source, &changes, &declarations).map_err(|error| anyhow!(error))?})),
+        Request::ValidateSnellServerFile { path } => {
+            spike_core::profile::validate_snell_server_editor_file(std::path::Path::new(&path))
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({"valid":true}))
+        }
         Request::DhcpEntries { source } => Ok(
             json!({"entries": spike_core::profile::dhcp_profile_entries(&source)
             .map_err(|_| anyhow!("Invalid DHCP source declarations"))?}),
@@ -1394,6 +1425,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "MTProto"
                         | "Testing"
                         | "DHCP"
+                        | "Snell Server"
                         | "Keystore"
                         | "URL Rewrite"
                         | "Header Rewrite"
@@ -1492,6 +1524,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     .map_err(|_| anyhow!("Invalid Testing section edit"))?;
             } else if section == "DHCP" {
                 spike_core::profile::update_dhcp_editor_source(&source, &[], &[])
+                    .map_err(|error| anyhow!(error))?;
+                validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
+            } else if section == "Snell Server" {
+                spike_core::profile::update_snell_server_editor_source(&source, &[], &[])
                     .map_err(|error| anyhow!(error))?;
                 validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             } else {
@@ -2230,6 +2266,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn snell_server_form_requests_preserve_source_only_status_and_boundaries() {
+        let schema = request(r#"{"command":"snell_server_schema"}"#).unwrap();
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 5);
+        assert!(schema["notice"].as_str().unwrap().contains("does not run"));
+        assert!(
+            schema["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["key"] == "psk" && field["sensitive"] == true)
+        );
+        let source = "[Snell Server]\nversion = 6\nport = 6160 // retained\npsk = mock-secret\nfuture-field = retained\n[Rule]\nFINAL,DIRECT\n";
+        let entries =
+            request(&json!({"command":"snell_server_entries","source":source}).to_string())
+                .unwrap();
+        assert_eq!(entries["entries"].as_array().unwrap().len(), 4);
+        let updated = request(&json!({"command":"update_snell_server_source","source":source,"changes":[{"key":"port","expected_value":"6160","value":"6161"}],"declarations":[]}).to_string()).unwrap();
+        assert_eq!(updated["source"], source.replace("6160", "6161"));
+        request(&json!({"command":"validate_section_edit","section":"Snell Server","original":source,"source":updated["source"]}).to_string()).unwrap();
+        for candidate in [
+            source.replace("6160", "0"),
+            source.replace("FINAL,DIRECT", "FINAL,REJECT"),
+        ] {
+            assert!(request(&json!({"command":"validate_section_edit","section":"Snell Server","original":source,"source":candidate}).to_string()).is_err());
+        }
     }
 
     #[test]

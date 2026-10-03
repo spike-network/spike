@@ -32,6 +32,7 @@ mod ruleset;
 mod ruleset_editor;
 mod ruleset_resource_editor;
 mod script_editor;
+mod snell_server_editor;
 mod source_catalog;
 mod tailscale_editor;
 mod testing;
@@ -66,6 +67,7 @@ pub use general::{
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
 pub use general_editor::dhcp_profile_entries;
+pub use general_editor::snell_server_profile_entries;
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
     ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
@@ -161,6 +163,10 @@ pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,
     serialize_script_source_definition, update_script_profile_entry,
+};
+pub use snell_server_editor::{
+    snell_server_editor_fields, update_snell_server_editor_source,
+    validate_snell_server_editor_file,
 };
 pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_named_section_names,
