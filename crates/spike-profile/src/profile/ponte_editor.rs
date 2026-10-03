@@ -42,6 +42,25 @@ fn policies(key: &str, value: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+pub(super) fn references_policy(profile: &super::Profile, policy: &str) -> bool {
+    profile.sections_named("Ponte").any(|section| {
+        section.entries.iter().any(|entry| {
+            let (key, value) = match entry {
+                super::Entry::Named { name, body, .. } => (name, body),
+                super::Entry::KeyValue { key, value, .. } => (key, value),
+                _ => return false,
+            };
+            // Malformed fields retain their existing syntax error; only valid
+            // fields can gain a missing-policy error after this edit.
+            PONTE_EDITOR_KEYS
+                .iter()
+                .any(|known| key.eq_ignore_ascii_case(known))
+                && policies(key, value)
+                    .is_ok_and(|names| names.iter().any(|name| name.eq_ignore_ascii_case(policy)))
+        })
+    })
+}
+
 fn validate_source(source: &str) -> Result<(), String> {
     for entry in
         super::ponte_profile_entries(source).map_err(|_| "Invalid Ponte source declarations")?

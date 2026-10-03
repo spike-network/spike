@@ -1444,13 +1444,15 @@ mod tests {
         let cache = fixture.0.join("cache");
         let url = "https://profiles.example.test/readonly?token=mock-secret";
         let source = format!(
-            "[Proxy]\r\nOld = direct # keep\r\n#!include {url}\r\n[Proxy Group]\r\n#!include {url}\r\n"
+            "[Proxy]\r\nOld = direct # keep\r\n#!include {url}\r\n[Proxy Group]\r\n#!include {url}\r\n[Ponte]\r\n#!include {url}\r\n"
         );
         fs::write(&root, &source).unwrap();
         let request = rename_request(&root, &root);
         for body in [
             "[Proxy]\nNew = reject\n",
             "[Proxy Group]\nRemote = select,Old\n",
+            "[Ponte]\nclient-proxy-name = Old\n",
+            "[Ponte]\nserver-proxy-name = DIRECT,Old\n",
         ] {
             fixture.cache(&cache, url, body);
             let error = plan_cached_file_entry_rename(&cache, None, &request)
@@ -1463,21 +1465,19 @@ mod tests {
         }
         fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
         let module = fixture.0.join("Mock.sgmodule");
-        fs::write(
-            &module,
-            "#!name=Mock\n[Proxy Group]\nModule Group = select,Old\n",
-        )
-        .unwrap();
         fs::write(&root, format!("{source}[Module]\r\nMock.sgmodule\r\n")).unwrap();
-        assert!(
-            plan_cached_file_entry_rename(&cache, None, &request)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(&module).unwrap(),
-            "#!name=Mock\n[Proxy Group]\nModule Group = select,Old\n"
-        );
+        for body in [
+            "#!name=Mock\n[Proxy Group]\nModule Group = select,Old\n",
+            "#!name=Mock\n[Ponte]\nserver-proxy-name = DIRECT,Old\n",
+        ] {
+            fs::write(&module, body).unwrap();
+            assert!(
+                plan_cached_file_entry_rename(&cache, None, &request)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&module).unwrap(), body);
+        }
     }
 
     #[tokio::test]

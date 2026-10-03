@@ -214,6 +214,7 @@ pub fn plan_file_policy_delete(
     )
     .map_err(|error| error.to_string())?;
     super::editor::validate_local_edit(&original, &candidate)?;
+    validate_ponte_references_after_removal(&candidate, name)?;
     if super::parse_port_forwarding(&original).is_ok() {
         super::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
     }
@@ -477,6 +478,9 @@ fn plan_resolved_rename(
         }
     }
     super::editor::validate_local_edit(original, &candidate)?;
+    if matches!(kind, RenameKind::Policy) {
+        validate_ponte_references_after_removal(&candidate, old)?;
+    }
     if matches!(kind, RenameKind::Keystore) {
         let previous = super::keystore_reference_errors(original);
         if super::keystore_reference_errors(&candidate)
@@ -496,6 +500,21 @@ fn plan_resolved_rename(
         return Err("renamed profile sources exceed the size limit".into());
     }
     Ok(plan)
+}
+
+fn validate_ponte_references_after_removal(
+    candidate: &Profile,
+    removed: &str,
+) -> Result<(), String> {
+    if !candidate
+        .all_policy_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(removed))
+        && super::ponte_editor::references_policy(candidate, removed)
+    {
+        return Err("policy edit would leave invalid Ponte references".into());
+    }
+    Ok(())
 }
 
 fn source_paths(root: &Path, profile: &Profile) -> Result<BTreeSet<PathBuf>, String> {
@@ -559,6 +578,34 @@ mod tests {
     }
 
     #[test]
+    fn resolved_rename_keeps_ponte_references_when_a_readonly_policy_remains() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct #!MACOS-ONLY\n#!include https://profiles.example.test/readonly.conf\n[Ponte]\n#!include https://profiles.example.test/readonly.conf\n";
+        let root = fixture.write("Example.conf", source);
+        let profile = with_readonly_source(
+            &root,
+            "[Proxy]\nOld = reject #!IOS-ONLY\n[Ponte]\nclient-proxy-name = Old\n",
+        );
+        let plan = plan_resolved_file_entry_rename(
+            &profile,
+            BTreeMap::from([(root.clone(), source.into())]),
+            &root,
+            2,
+            "Old = direct #!MACOS-ONLY\n",
+            "New",
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert!(
+            plan.documents[0]
+                .source
+                .contains("New = direct #!MACOS-ONLY\n")
+        );
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+    }
+
+    #[test]
     fn resolved_rename_rejects_readonly_collisions_and_dangling_references() {
         let fixture = Fixture::new();
         let source = "[Proxy]\nOld = direct\n#!include https://profiles.example.test/readonly.conf\n[Proxy Group]\n#!include https://profiles.example.test/readonly.conf\n[Rule]\n#!include https://profiles.example.test/readonly.conf\n";
@@ -583,6 +630,48 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
         }
+    }
+
+    #[test]
+    fn resolved_rename_guards_readonly_ponte_fields_without_rejecting_old_errors() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\nOld = direct\n[Ponte]\n#!include https://profiles.example.test/readonly.conf\n";
+        let root = fixture.write("Example.conf", source);
+        for remote in [
+            "[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY\n",
+            "[Ponte]\nserver-proxy-name = DIRECT, \"old\"\n",
+            "[Ponte]\nclient-proxy-name = Missing\nserver-proxy-name = Old\n",
+        ] {
+            let profile = with_readonly_source(&root, remote);
+            let error = plan_resolved_file_entry_rename(
+                &profile,
+                BTreeMap::from([(root.clone(), source.into())]),
+                &root,
+                2,
+                "Old = direct\n",
+                "New",
+                false,
+            )
+            .unwrap_err();
+            assert!(error.contains("Ponte references"));
+        }
+        let profile = with_readonly_source(
+            &root,
+            "[Ponte]\nclient-proxy-name = Missing\nfuture = Old\n",
+        );
+        let plan = plan_resolved_file_entry_rename(
+            &profile,
+            BTreeMap::from([(root.clone(), source.into())]),
+            &root,
+            2,
+            "Old = direct\n",
+            "New",
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 0);
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
     }
 
     #[test]
