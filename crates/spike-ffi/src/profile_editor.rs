@@ -405,6 +405,13 @@ enum Request {
         source_id: String,
         expected_binding: String,
     },
+    CachedRuleResource {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        declaration: spike_core::runtime::RuleResourceViewRequest,
+    },
     PlanProfileImport {
         path: std::path::PathBuf,
     },
@@ -1542,6 +1549,25 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 expected_binding.as_deref(),
             )
             .await
+        }),
+        Request::CachedRuleResource {
+            path,
+            cache_dir,
+            installed_dir,
+            expected_binding,
+            declaration,
+        } => cached_editor_request(move || async move {
+            serde_json::to_value(
+                spike_core::runtime::profile_section_preview::read_cached_rule_resource(
+                    &path,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &expected_binding,
+                    &declaration,
+                )
+                .await?,
+            )
+            .context("serialize rule resource")
         }),
         Request::CachedSourceDocument {
             path,

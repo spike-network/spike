@@ -42,6 +42,199 @@ pub type DomainSetDocument = RuleResourceDocument;
 pub type RuleResourceReadRequest = DomainSetReadRequest;
 pub type RuleResourceEditRequest = DomainSetEditRequest;
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleResourceViewRequest {
+    pub section: String,
+    pub arg: Option<String>,
+    pub source_id: Option<String>,
+    pub source_path: Option<PathBuf>,
+    pub line: usize,
+    pub expected_raw_line: String,
+}
+
+pub(crate) fn retain_remote_rule_documents(
+    documents: std::collections::HashMap<String, String>,
+) -> Option<std::collections::HashMap<String, String>> {
+    let total = documents.values().try_fold(0usize, |total, text| {
+        if text.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        total
+            .checked_add(text.len())
+            .filter(|total| *total <= 64 * 1024 * 1024)
+    });
+    total.map(|_| documents)
+}
+
+pub(crate) fn rule_resource_view_reference(
+    profile: &profile::Profile,
+    request: &RuleResourceViewRequest,
+) -> Result<(&'static str, String)> {
+    ensure!(
+        matches!(request.section.as_str(), "Rule" | "Ruleset" | "Host"),
+        "rule resource declaration must be in Rule, Ruleset, or Host"
+    );
+    let origin = if let Some(id) = &request.source_id {
+        profile
+            .sections_named(&request.section)
+            .filter(|section| section.arg == request.arg)
+            .flat_map(|section| section.entries.iter().filter_map(|entry| entry.file()))
+            .find(|path| {
+                let origin = path.to_string_lossy();
+                super::provider::remote_cache::looks_like_url(&origin)
+                    && hex::encode(Sha256::digest(origin.as_bytes())) == *id
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("Remote source document is unavailable; reload the sources"))?
+            .into()
+    } else {
+        None
+    };
+    let source = if let Some(path) = &request.source_path {
+        ensure!(
+            request.source_id.is_none(),
+            "invalid rule resource declaration"
+        );
+        let path = path.canonicalize()?;
+        let root = profile
+            .path
+            .as_deref()
+            .and_then(|root| root.canonicalize().ok());
+        ensure!(
+            root.as_ref() == Some(&path)
+                || profile
+                    .sections_named(&request.section)
+                    .filter(|section| section.arg == request.arg)
+                    .flat_map(|section| section.entries.iter().filter_map(|entry| entry.file()))
+                    .any(|source| source.canonicalize().is_ok_and(|source| source == path)),
+            "rule resource declaration is not part of this profile"
+        );
+        read_text(&path)?
+    } else {
+        profile::profile_section_view_source(
+            profile,
+            &request.section,
+            request.arg.as_deref(),
+            origin.as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?
+    };
+    let (raw, resource_type, value) = if request.section == "Host" {
+        let entry = profile::host_profile_entries(&source)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|entry| entry.line == request.line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let (kind, value) = profile::host_set_reference(&entry.definition.name)
+            .ok_or_else(|| anyhow!("selected declaration does not reference a rule resource"))?;
+        (entry.raw_line, kind.to_owned(), value.to_owned())
+    } else if request.section == "Ruleset" {
+        let entry = profile::ruleset_profile_entries(
+            &source,
+            request
+                .arg
+                .as_deref()
+                .ok_or_else(|| anyhow!("ruleset name is required"))?,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let entry = entry
+            .into_iter()
+            .find(|entry| entry.line == request.line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let definition = entry
+            .definition
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
+        (
+            entry.raw_line,
+            definition.rule_type,
+            definition
+                .value
+                .ok_or_else(|| anyhow!("rule resource path is missing"))?,
+        )
+    } else {
+        let entry = profile::rule_profile_entries(&source)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|entry| entry.line == request.line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let definition = entry
+            .definition
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
+        (
+            entry.raw_line,
+            definition.rule_type,
+            definition
+                .value
+                .ok_or_else(|| anyhow!("rule resource path is missing"))?,
+        )
+    };
+    ensure!(
+        raw == request.expected_raw_line,
+        "rule resource declaration changed; reopen the editor"
+    );
+    let resource_type = match resource_type.to_ascii_uppercase().as_str() {
+        "RULE-SET" => "RULE-SET",
+        "DOMAIN-SET" => "DOMAIN-SET",
+        _ => {
+            return Err(anyhow!(
+                "selected declaration does not reference the requested rule resource type"
+            ));
+        }
+    };
+    if profile::builtin_ruleset(&value).is_none() {
+        ensure!(
+            !profile.sections_named("Ruleset").any(|section| section
+                .arg
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&value))),
+            "this reference resolves to a named ruleset; use the ruleset editor"
+        );
+        ensure!(
+            super::provider::remote_cache::looks_like_url(&value),
+            "Local rule resources require a physical source selection"
+        );
+    }
+    Ok((resource_type, value))
+}
+
+pub(crate) fn read_only_rule_resource_document(
+    request: &RuleResourceViewRequest,
+    resource_type: &'static str,
+    value: &str,
+    content: String,
+) -> Result<RuleResourceDocument> {
+    ensure!(
+        content.len() <= 8 * 1024 * 1024,
+        "rule resource exceeds the size limit"
+    );
+    let path = PathBuf::from(if let Some((name, _)) = profile::builtin_ruleset(value) {
+        format!("builtin:{name}")
+    } else {
+        format!("remote:{}", hex::encode(Sha256::digest(value.as_bytes())))
+    });
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(request)?);
+    digest.update(path.as_os_str().as_encoded_bytes());
+    digest.update(content.as_bytes());
+    Ok(RuleResourceDocument {
+        path,
+        entries: if profile::builtin_ruleset(value).is_some() {
+            resource_entries(&content, resource_type)?
+        } else {
+            Vec::new()
+        },
+        content,
+        binding: hex::encode(digest.finalize()),
+        read_only: true,
+        resource_type,
+    })
+}
+
+pub(crate) fn builtin_resource_content(value: &str) -> Option<String> {
+    profile::builtin_ruleset(value).map(|(_, members)| format!("{}\n", members.join("\n")))
+}
+
 #[derive(Serialize)]
 pub struct DomainSetEditPlan {
     pub documents: Vec<PolicyFileEdit>,
@@ -533,6 +726,24 @@ fn plan_resource_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_remote_rule_documents_are_bounded_without_changing_routing() {
+        assert!(
+            retain_remote_rule_documents(std::collections::HashMap::from([(
+                "https://resource.example.test/rules".into(),
+                "DOMAIN,example.test\n".into()
+            )]))
+            .is_some()
+        );
+        assert!(
+            retain_remote_rule_documents(std::collections::HashMap::from([(
+                "https://resource.example.test/rules".into(),
+                "x".repeat(8 * 1024 * 1024 + 1)
+            )]))
+            .is_none()
+        );
+    }
 
     #[test]
     fn builtin_resources_show_runtime_members_and_cannot_be_saved() {

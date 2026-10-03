@@ -8,6 +8,65 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
+    pub async fn read_profile_rule_resource(
+        &self,
+        expected_profile: &Path,
+        expected_revision: u64,
+        request: &crate::runtime::RuleResourceViewRequest,
+    ) -> Result<crate::runtime::RuleResourceDocument> {
+        let _guard = self.reload_lock.lock().await;
+        let snapshot = self.state.load_full();
+        ensure!(
+            request.source_path.is_none(),
+            "Loaded rule resources require a snapshot source selection"
+        );
+        ensure!(
+            self.active_profile_path() == expected_profile
+                && snapshot.profile_path == expected_profile,
+            "Active configuration changed; retry the operation"
+        );
+        ensure!(
+            snapshot.revision == expected_revision,
+            "Loaded configuration changed; reload the sources"
+        );
+        let (kind, value) = crate::runtime::domain_set_editor::rule_resource_view_reference(
+            &snapshot.profile,
+            request,
+        )?;
+        let (kind, content) = if let Some(content) =
+            crate::runtime::domain_set_editor::builtin_resource_content(&value)
+        {
+            ("RULE-SET", content)
+        } else {
+            let documents = snapshot
+                .remote_rule_documents
+                .as_ref()
+                .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"))?;
+            let content = documents.get(&value).ok_or_else(|| {
+                anyhow!("Remote rule resource is unavailable; reload the sources")
+            })?;
+            (kind, content.clone())
+        };
+        crate::runtime::domain_set_editor::read_only_rule_resource_document(
+            request, kind, &value, content,
+        )
+    }
+
+    pub async fn read_cached_profile_rule_resource(
+        &self,
+        profile_path: &Path,
+        expected_binding: &str,
+        request: &crate::runtime::RuleResourceViewRequest,
+    ) -> Result<crate::runtime::RuleResourceDocument> {
+        crate::runtime::profile_section_preview::read_cached_rule_resource(
+            profile_path,
+            &self.directories.cache_dir,
+            Some(&self.directories.state_dir.join("modules")),
+            expected_binding,
+            request,
+        )
+        .await
+    }
     /// Read names from the loaded snapshot, never from mutable source files.
     pub async fn read_profile_named_section_names(
         &self,

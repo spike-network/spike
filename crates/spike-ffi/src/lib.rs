@@ -312,6 +312,16 @@ enum RuntimeRequest {
         arg: Option<String>,
         source_id: String,
     },
+    ReadProfileRuleResource {
+        profile_path: PathBuf,
+        expected_revision: u64,
+        declaration: spike_core::runtime::RuleResourceViewRequest,
+    },
+    ReadCachedProfileRuleResource {
+        profile_path: PathBuf,
+        expected_binding: String,
+        declaration: spike_core::runtime::RuleResourceViewRequest,
+    },
     ReadCachedProfileSourceDocument {
         profile_path: PathBuf,
         section: String,
@@ -788,6 +798,30 @@ impl SpikeRuntime {
                         )
                         .await
                 }
+                RuntimeRequest::ReadProfileRuleResource {
+                    profile_path,
+                    expected_revision,
+                    declaration,
+                } => serde_json::to_value(
+                    plane
+                        .read_profile_rule_resource(&profile_path, expected_revision, &declaration)
+                        .await?,
+                )
+                .context("serialize rule resource"),
+                RuntimeRequest::ReadCachedProfileRuleResource {
+                    profile_path,
+                    expected_binding,
+                    declaration,
+                } => serde_json::to_value(
+                    plane
+                        .read_cached_profile_rule_resource(
+                            &profile_path,
+                            &expected_binding,
+                            &declaration,
+                        )
+                        .await?,
+                )
+                .context("serialize rule resource"),
                 RuntimeRequest::ReadCachedProfileSourceDocument {
                     profile_path,
                     section,

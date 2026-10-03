@@ -478,6 +478,9 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         revision,
         profile: Arc::new(profile),
         remote_profile_documents: loaded.remote_documents,
+        remote_rule_documents: super::super::domain_set_editor::retain_remote_rule_documents(
+            ruleset_texts,
+        ),
         general: Arc::new(general),
         router,
         engine,

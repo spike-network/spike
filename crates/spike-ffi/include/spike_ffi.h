@@ -79,6 +79,14 @@ char *spike_tun_prepare(const char *config_json);
  * revision, binding (cached only), profile_path, section, arg, id, read_only and source.
  * Source ids must belong to the requested section; no arbitrary URL is accepted.
  * Section source rows advertise document_available, including empty origins.
+ * Runtime read_profile_rule_resource {profile_path,expected_revision,declaration}
+ * reads retained remote RULE-SET / DOMAIN-SET text or built-in members, without I/O.
+ * read_cached_profile_rule_resource {profile_path,expected_binding,declaration} and
+ * static cached_rule_resource {path,cache_dir,installed_dir?,expected_binding,declaration}
+ * use only a pinned cache generation. Declaration is {section,arg?,source_id?,line,
+ * expected_raw_line,source_path?}; source_path is only for cached physical selections.
+ * No arbitrary resource URL is accepted. Replies use the rule resource document
+ * shape, are always read-only, and identify remote resources by an opaque path.
  * Raw documents are private editor data and must never be logged or published.
  * file_section_sources {path,section,arg?} returns {sources,has_remote_sources,documents}.
  * Each source has {path,display_path,read_only,local_declarations}; documents contain

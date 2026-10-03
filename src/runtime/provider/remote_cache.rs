@@ -1414,7 +1414,11 @@ fn regular_file_age(path: &Path) -> Option<Duration> {
         .ok()
 }
 
-fn read_bounded_bytes(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded_bytes(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> Result<Vec<u8>> {
     if reject_symlink {
         let metadata =
             fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;

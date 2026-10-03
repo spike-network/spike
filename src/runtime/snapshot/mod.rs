@@ -26,6 +26,7 @@ pub struct RuntimeSnapshot {
     pub profile: Arc<crate::profile::Profile>,
     pub(crate) remote_profile_documents:
         crate::runtime::provider::remote_include::RemoteProfileDocuments,
+    pub(crate) remote_rule_documents: Option<std::collections::HashMap<String, String>>,
     pub general: Arc<GeneralSettings>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,
