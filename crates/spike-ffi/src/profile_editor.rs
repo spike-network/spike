@@ -3689,6 +3689,21 @@ mod tests {
     }
 
     #[test]
+    fn policy_rename_preview_includes_ponte_references() {
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old\nserver-proxy-name = Old, DIRECT\n";
+        let input = json!({ "command": "preview_policy_rename", "source": source, "line": 2,
+            "expected_raw_line": "Old = direct\n", "name": "New" });
+        let preview = request(&input.to_string()).unwrap();
+        assert_eq!(preview["references_changed"], 2);
+        assert!(
+            preview["source"]
+                .as_str()
+                .unwrap()
+                .contains("client-proxy-name = New\nserver-proxy-name = New, DIRECT\n")
+        );
+    }
+
+    #[test]
     fn policy_rename_preview_and_external_acknowledgement_are_separate() {
         let source = "[Proxy]\nOld = direct\n[Rule]\n#!include missing.example.test\nFINAL,Old\n";
         let mut input = json!({ "command": "preview_policy_rename", "source": source, "line": 2,

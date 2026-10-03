@@ -143,6 +143,26 @@ pub(super) fn rename_policy_source(
                         renamed
                     }
                 }
+                Entry::Named {
+                    name: key,
+                    body,
+                    requirement,
+                    ..
+                } if section.name.eq_ignore_ascii_case("Ponte") => {
+                    if let Some(value_update) = rename_ponte_reference(key, body, old, name)? {
+                        result.references_changed += 1;
+                        replace_line_value(
+                            &section.name,
+                            &raw,
+                            body,
+                            &value_update,
+                            Some(key),
+                            requirement.as_deref(),
+                        )?
+                    } else {
+                        raw.clone()
+                    }
+                }
                 Entry::List {
                     value, requirement, ..
                 } if section.name == "Rule" => {
@@ -431,6 +451,39 @@ fn rename_rule_reference(value: &str, old: &str, name: &str) -> Result<Option<St
     Err("rule policy cannot be renamed without changing the rule expression".into())
 }
 
+fn rename_ponte_reference(
+    key: &str,
+    value: &str,
+    old: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if key.eq_ignore_ascii_case("client-proxy-name") {
+        if super::rule_schema::unquote_token(value).eq_ignore_ascii_case(old) {
+            return Ok(Some(super::editor::encode_token(name)?));
+        }
+        return Ok(None);
+    }
+    if !key.eq_ignore_ascii_case("server-proxy-name") {
+        return Ok(None);
+    }
+    let tokens = super::rule_schema::split_rule_csv(value)
+        .map_err(|_| "Ponte server policy list cannot be parsed safely")?;
+    let encoded = super::editor::encode_token(name)?;
+    let mut candidate = value.to_string();
+    let mut bytes = value.len();
+    let mut changed = false;
+    // Replace from the end so earlier token offsets remain valid.
+    for token in tokens.into_iter().rev() {
+        if super::rule_schema::unquote_token(token).eq_ignore_ascii_case(old) {
+            reserve_replacement(&mut bytes, token.len(), encoded.len())?;
+            let start = token.as_ptr() as usize - value.as_ptr() as usize;
+            candidate.replace_range(start..start + token.len(), &encoded);
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(candidate))
+}
+
 fn rename_forwarding_reference(
     value: &str,
     old: &str,
@@ -468,6 +521,47 @@ fn rename_forwarding_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_updates_ponte_policy_references_without_touching_other_fields() {
+        let source = "[Proxy]\r\nOld = direct\r\n[PONTE]\r\nclient-proxy-name = old #!MACOS-ONLY # keep Old\r\nserver-proxy-name = DIRECT, Old, \"old\" # keep\r\nunknown = Old\r\n";
+        let result =
+            rename_policy_profile_entries(source, 2, "Old = direct\r\n", "New, Name").unwrap();
+        assert_eq!(result.references_changed, 2);
+        assert!(
+            result
+                .source
+                .contains("client-proxy-name = \"New, Name\" #!MACOS-ONLY # keep Old\r\n")
+        );
+        assert!(
+            result
+                .source
+                .contains("server-proxy-name = DIRECT, \"New, Name\", \"New, Name\" # keep\r\n")
+        );
+        assert!(result.source.contains("unknown = Old\r\n"));
+    }
+
+    #[test]
+    fn ponte_client_policy_is_not_split_at_commas() {
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old, Other\nserver-proxy-name = Old, DIRECT\n";
+        let result = rename_policy_profile_entries(source, 2, "Old = direct\n", "New").unwrap();
+        assert_eq!(result.references_changed, 1);
+        assert!(result.source.contains("client-proxy-name = Old, Other\n"));
+        assert!(result.source.contains("server-proxy-name = New, DIRECT\n"));
+    }
+
+    #[test]
+    fn malformed_ponte_list_prevents_partial_rename() {
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nserver-proxy-name = \"Old\n";
+        assert!(rename_policy_profile_entries(source, 2, "Old = direct\n", "New").is_err());
+    }
+
+    #[test]
+    fn ponte_list_rename_checks_expansion_before_allocating_replacements() {
+        let value = vec!["Old"; 16].join(", ");
+        let name = "N".repeat(1024 * 1024);
+        assert!(rename_ponte_reference("server-proxy-name", &value, "Old", &name).is_err());
+    }
 
     #[test]
     fn node_rename_updates_conditional_declarations_and_only_structured_references() {

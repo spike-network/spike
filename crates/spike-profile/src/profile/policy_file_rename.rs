@@ -406,6 +406,31 @@ mod tests {
     }
 
     #[test]
+    fn plans_ponte_references_across_local_sources_without_writing() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "Example.conf",
+            "[Proxy]\n#!include Nodes.dconf\n[Ponte]\n#!include Ponte.dconf\n",
+        );
+        let node = fixture.write("Nodes.dconf", "[Proxy]\nOld = direct\n");
+        let ponte_source = "[Ponte]\nclient-proxy-name = Old # keep\nserver-proxy-name = DIRECT, Old #!MACOS-ONLY\n[Proxy]\nUnused = direct\n";
+        fixture.write("Ponte.dconf", ponte_source);
+        let plan = plan_file_policy_rename(&root, &node, 2, "Old = direct\n", "New").unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 2);
+        let ponte = plan
+            .documents
+            .iter()
+            .find(|document| document.path.ends_with("Ponte.dconf"))
+            .unwrap();
+        assert_eq!(
+            ponte.source,
+            "[Ponte]\nclient-proxy-name = New # keep\nserver-proxy-name = DIRECT, New #!MACOS-ONLY\n[Proxy]\nUnused = direct\n"
+        );
+        assert_eq!(std::fs::read_to_string(&ponte.path).unwrap(), ponte_source);
+    }
+
+    #[test]
     fn plans_used_local_sections_and_preserves_unused_sections_and_source_bytes() {
         let fixture = Fixture::new();
         let root_source = "# keep\r\n[General]\r\nipv6 = false\r\n[Proxy]\r\n#!include Nodes.dconf\r\n[Proxy Group]\r\n#!include Groups.dconf\r\n[Rule]\r\n#!include Rules.dconf";
