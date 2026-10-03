@@ -237,4 +237,8 @@ pub use spike_control_types::{
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
     ControlModuleUpdateTasks,
 };
+pub use spike_quic::proxy_headers::{
+    ProxyHeader, parse_for_editor as parse_proxy_headers,
+    serialize_for_editor as serialize_proxy_headers,
+};
 pub use tailscale_editor::{update_tailscale_editor_source, validate_tailscale_editor_file};

@@ -697,6 +697,12 @@ enum Request {
         definition: GroupDefinition,
     },
     ProxySchema {},
+    ParseProxyHeaders {
+        value: String,
+    },
+    SerializeProxyHeaders {
+        headers: Vec<[String; 2]>,
+    },
     ParseProxy {
         body: String,
     },
@@ -2343,6 +2349,19 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .filter_map(|key| proxy_parameter_choices(key).map(|choices| (*key, choices)))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         })),
+        Request::ParseProxyHeaders { value } => {
+            let headers = spike_core::runtime::parse_proxy_headers(&value)?;
+            Ok(
+                json!({"headers": headers.into_iter().map(|header| [header.name, header.value]).collect::<Vec<_>>()}),
+            )
+        }
+        Request::SerializeProxyHeaders { headers } => {
+            let headers = headers
+                .into_iter()
+                .map(|[name, value]| spike_core::runtime::ProxyHeader { name, value })
+                .collect::<Vec<_>>();
+            Ok(json!({"value": spike_core::runtime::serialize_proxy_headers(&headers)?}))
+        }
         Request::ParseProxy { body } => {
             let definition = parse_proxy_definition(&body).map_err(|error| anyhow!(error))?;
             Ok(serde_json::to_value(definition)?)
@@ -2405,6 +2424,34 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_header_editor_roundtrip_preserves_templates_and_rejects_injection() {
+        let headers = super::request(r#"{"command":"parse_proxy_headers","value":"X-Token:mock:first;X-Token:mock:second;X-Padding:<random-string(4-8)>"}"#).unwrap();
+        let serialized = super::request(
+            &serde_json::json!({"command":"serialize_proxy_headers","headers":headers["headers"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(
+            serialized["value"]
+                .as_str()
+                .unwrap()
+                .contains("<random-string(4-8)>")
+        );
+        assert_eq!(
+            super::request(
+                &serde_json::json!({"command":"parse_proxy_headers","value":serialized["value"]})
+                    .to_string()
+            )
+            .unwrap(),
+            headers
+        );
+        assert!(super::request(&serde_json::json!({"command":"serialize_proxy_headers","headers":[["X-Test","mock\r\nInjected: bad"]]}).to_string()).is_err());
+        assert!(
+            super::request(r#"{"command":"serialize_proxy_headers","headers":[["X-Test"]]}"#)
+                .is_err()
+        );
+    }
     use super::*;
 
     #[test]
