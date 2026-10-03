@@ -259,9 +259,15 @@ mod tests {
 
     #[test]
     fn resource_url_queries_preserve_assignment_and_lossless_updates() {
-        for kind in ["RULE-SET", "DOMAIN-SET"] {
-            let name =
-                format!("{kind}:https://resource.example.test/list?token=mock-secret&format=plain");
+        for (kind, space) in [
+            ("RULE-SET", ""),
+            ("DOMAIN-SET", ""),
+            ("RULE-SET", " "),
+            ("DOMAIN-SET", " "),
+        ] {
+            let name = format!(
+                "{kind}:{space}https://resource.example.test/list?token=mock-secret&format=plain"
+            );
             let source = format!("[Host]\r\n  {name}\t= server:system #!MACOS-ONLY # retained\r\n");
             let entry = host_profile_entries(&source).unwrap().remove(0);
             assert_eq!(entry.definition.name, name);

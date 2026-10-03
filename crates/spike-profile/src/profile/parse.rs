@@ -769,12 +769,9 @@ fn split_kv(code: &str) -> Option<(String, String)> {
 }
 
 pub(super) fn host_mapping_equals(code: &str) -> Option<usize> {
-    // An unquoted resource URL may contain '=' in its query. The spaced
+    // An unquoted resource reference may contain '='. The spaced
     // assignment delimiter separates it from the DNS mapping value.
-    if let Some((kind, value)) = code.split_once(':')
-        && (kind.eq_ignore_ascii_case("RULE-SET") || kind.eq_ignore_ascii_case("DOMAIN-SET"))
-        && (value.to_ascii_lowercase().starts_with("https://")
-            || value.to_ascii_lowercase().starts_with("http://"))
+    if super::host_set_reference(code).is_some()
         && let Some((equals, _)) = code.char_indices().find(|(index, character)| {
             *character == '='
                 && (code[..*index].ends_with(char::is_whitespace)
