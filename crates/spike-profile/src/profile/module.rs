@@ -32,6 +32,11 @@ pub struct ModuleResolvedSource {
     pub path: PathBuf,
 }
 
+pub struct ModuleResolvedDeclaration {
+    pub source: ModuleResolvedSource,
+    pub arguments: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModuleSourceInfo {
     pub name: Option<String>,
@@ -306,6 +311,27 @@ pub fn parse_module_source_with_arguments(
     options: &ParseOptions,
     overrides: &BTreeMap<String, String>,
 ) -> Result<Profile, ParseError> {
+    let expanded = expand_module_source_arguments(text, path, options, overrides)?;
+    let module = parse_str(
+        &expanded,
+        &ParseOptions {
+            base_dir: path.parent().map(Path::to_path_buf),
+            ..options.clone()
+        },
+    )
+    .map_err(|error| module_parse_error(path, error))?;
+    validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
+    Ok(module)
+}
+
+/// Expand metadata defaults and explicit overrides without loading includes.
+/// Editors can inspect physical fields using the runtime's substitution rules.
+pub fn expand_module_source_arguments(
+    text: &str,
+    path: &Path,
+    options: &ParseOptions,
+    overrides: &BTreeMap<String, String>,
+) -> Result<String, ParseError> {
     if text.len() > MAX_MODULE_BYTES {
         return Err(ParseError::Message(
             "module source exceeds the size limit".into(),
@@ -322,17 +348,7 @@ pub fn parse_module_source_with_arguments(
     .map_err(|error| module_parse_error(path, error))?;
     let mut arguments = module_default_arguments(&discovery.meta)?;
     arguments.extend(overrides.clone());
-    let expanded = substitute_module_arguments(text, &arguments)?;
-    let module = parse_str(
-        &expanded,
-        &ParseOptions {
-            base_dir: path.parent().map(Path::to_path_buf),
-            ..options.clone()
-        },
-    )
-    .map_err(|error| module_parse_error(path, error))?;
-    validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
-    Ok(module)
+    substitute_module_arguments(text, &arguments)
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +520,25 @@ pub fn resolve_profile_module_sources(
     options: &ParseOptions,
     installed_dir: Option<&Path>,
 ) -> Result<Vec<ModuleResolvedSource>, ParseError> {
+    Ok(resolve_profile_module_sources_with_arguments(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+    )?
+    .into_iter()
+    .map(|declaration| declaration.source)
+    .collect())
+}
+
+/// Resolve declarations and their explicit overrides. Catalog overrides are
+/// separate inputs; callers must apply those before declaration overrides.
+pub fn resolve_profile_module_sources_with_arguments(
+    profile: &Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+) -> Result<Vec<ModuleResolvedDeclaration>, ParseError> {
     let references = module_references(profile)?;
     if references.len() > MAX_MODULES_PER_PROFILE {
         return Err(ParseError::Message("module source limit exceeded".into()));
@@ -518,9 +553,12 @@ pub fn resolve_profile_module_sources(
         .into_iter()
         .map(|reference| {
             let path = resolve_module_path(&base, &canonical, installed_dir, &reference)?;
-            Ok(ModuleResolvedSource {
-                name: reference.name,
-                path,
+            Ok(ModuleResolvedDeclaration {
+                source: ModuleResolvedSource {
+                    name: reference.name,
+                    path,
+                },
+                arguments: reference.arguments,
             })
         })
         .collect()
