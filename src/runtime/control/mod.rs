@@ -10,9 +10,9 @@ pub(crate) mod doctor;
 pub(crate) mod editor;
 mod editor_test;
 pub(crate) mod effective;
-#[cfg(unix)]
-pub use editor_test::EditorDraftConfiguration;
 pub use editor_test::EditorTestInputs;
+#[cfg(unix)]
+pub use editor_test::{EditorDraftConfiguration, EditorDraftTestSession, EditorHttpProbeResult};
 mod encryption_benchmark;
 pub(crate) mod events;
 mod module_source;

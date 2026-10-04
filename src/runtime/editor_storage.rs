@@ -174,6 +174,16 @@ impl ProxyEditorStorage {
         Ok(ProxyEditorStorageLease(Arc::clone(storage)))
     }
 
+    pub(crate) fn verify_lease(&self, lease: &ProxyEditorStorageLease) -> Result<()> {
+        let current = self.lease()?;
+        lease.verify()?;
+        ensure!(
+            Arc::ptr_eq(&current.0, &lease.0),
+            "Editor storage belongs to another session"
+        );
+        Ok(())
+    }
+
     /// Explicitly remove storage only after every lease has been released.
     /// Failed teardown permanently preserves it; partial filesystem failure
     /// retains cleanup authority and permits a later cleanup retry.
@@ -255,6 +265,19 @@ pub(super) mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.parent).unwrap();
         }
+    }
+
+    #[test]
+    fn editor_storage_verifies_the_owner_identity_of_a_lease() {
+        let fixture = Fixture::new();
+        let mut first = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let mut second = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = first.lease().unwrap();
+        first.verify_lease(&lease).unwrap();
+        assert!(second.verify_lease(&lease).is_err());
+        drop(lease);
+        first.cleanup().unwrap();
+        second.cleanup().unwrap();
     }
 
     #[test]

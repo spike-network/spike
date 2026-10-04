@@ -10,6 +10,11 @@ use arc_swap::ArcSwap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
+#[cfg(unix)]
+mod session;
+#[cfg(unix)]
+pub use session::{EditorDraftTestSession, EditorHttpProbeResult};
+
 /// Process-local inputs, not a running test session or permission to publish.
 /// The profile may be an inactive configuration being edited. Runtime and
 /// network inputs always belong to the control plane that captured this object.
@@ -42,6 +47,15 @@ pub struct EditorDraftConfiguration {
 
 #[cfg(unix)]
 impl EditorDraftConfiguration {
+    /// Transfer the complete graph and its sole cleanup authority together.
+    /// This is a low-level session, not the native editor's test API.
+    pub fn into_test_session(
+        self,
+        storage: crate::runtime::ProxyEditorStorage,
+    ) -> Result<EditorDraftTestSession> {
+        EditorDraftTestSession::new(self, storage)
+    }
+
     pub fn target_policy(&self) -> &str {
         &self.target
     }
@@ -596,6 +610,451 @@ mod tests {
         let parent = fixture.root.join("drafts");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         crate::runtime::ProxyEditorStorage::create(&parent, &fixture.directories).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn owned_session(
+        fixture: &Fixture,
+        plane: &ControlPlane,
+    ) -> (EditorDraftTestSession, PathBuf, Weak<RuntimeSnapshot>) {
+        let storage = draft_storage(fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .cache_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                lease,
+            )
+            .await
+            .unwrap();
+        let graph = Arc::downgrade(&draft.snapshot);
+        (draft.into_test_session(storage).unwrap(), root, graph)
+    }
+
+    #[cfg(unix)]
+    async fn session_request(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut bytes = [0; 1024];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert!(count > 0 && request.len() + count <= 8192);
+            request.extend_from_slice(&bytes[..count]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_returns_http_result_only_after_graph_and_storage_cleanup() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let (mut session, root, graph) = owned_session(&fixture, &plane).await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nSet-Cookie: mock-secret\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        for invalid in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(61),
+        ] {
+            assert!(
+                session
+                    .run_http(&plane, &url, invalid, &cancellation)
+                    .await
+                    .is_err()
+            );
+            assert!(root.is_dir());
+        }
+        let result = session
+            .run_http(
+                &plane,
+                &url,
+                std::time::Duration::from_secs(3),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, 204);
+        assert!(result.latency_ms > 0);
+        assert!(!format!("{result:?}").contains("mock-secret"));
+        assert!(!root.exists());
+        assert!(graph.upgrade().is_none());
+        assert!(
+            session
+                .run_http(
+                    &plane,
+                    &url,
+                    std::time::Duration::from_secs(3),
+                    &cancellation
+                )
+                .await
+                .is_err()
+        );
+        session
+            .retire(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        workers.join_next().await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_cancellation_and_deadline_close_the_root_connection_before_cleanup() {
+        use tokio::io::AsyncReadExt;
+        for mode in 0..3 {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let (mut session, root, graph) = owned_session(&fixture, &plane).await;
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/check?token=mock-secret",
+                endpoint.local_addr().unwrap()
+            );
+            let (started, receiving) = tokio::sync::oneshot::channel();
+            let mut workers = tokio::task::JoinSet::new();
+            workers.spawn(async move {
+                let (mut stream, _) = endpoint.accept().await.unwrap();
+                session_request(&mut stream).await;
+                started.send(()).unwrap();
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            });
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let cancelling = async {
+                receiving.await.unwrap();
+                match mode {
+                    0 => cancellation.cancel(),
+                    2 => plane.stop_token.cancel(),
+                    _ => {}
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tokio::join!(
+                    session.run_http(
+                        &plane,
+                        &url,
+                        std::time::Duration::from_secs(1),
+                        &cancellation
+                    ),
+                    cancelling
+                )
+            })
+            .await
+            .unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(match mode {
+                0 => "cancelled",
+                2 => "stopping",
+                _ => "timed out",
+            }));
+            assert!(!error.contains("mock-secret"));
+            assert!(!error.contains(&url));
+            assert!(!root.exists());
+            assert!(graph.upgrade().is_none());
+            tokio::time::timeout(std::time::Duration::from_secs(2), workers.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_dropped_root_future_can_be_explicitly_retired() {
+        use tokio::io::AsyncReadExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let (mut session, root, graph) = owned_session(&fixture, &plane).await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+        let (started, receiving) = tokio::sync::oneshot::channel();
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            started.send(()).unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        });
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        {
+            let operation = session.run_http(
+                &plane,
+                &url,
+                std::time::Duration::from_secs(3),
+                &cancellation,
+            );
+            tokio::pin!(operation);
+            tokio::select! {
+                _ = receiving => {},
+                result = &mut operation => panic!("root finished before cancellation: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("root did not start"),
+            }
+        }
+        assert!(root.is_dir());
+        assert!(graph.upgrade().is_some());
+        assert!(
+            session
+                .run_http(
+                    &plane,
+                    &url,
+                    std::time::Duration::from_secs(3),
+                    &cancellation
+                )
+                .await
+                .is_err()
+        );
+        session
+            .retire(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!root.exists());
+        assert!(graph.upgrade().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_rejects_results_after_sources_change_during_the_exchange() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let (mut session, root, graph) = owned_session(&fixture, &plane).await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+        let (started, receiving) = tokio::sync::oneshot::channel();
+        let (release, response) = tokio::sync::oneshot::channel();
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            started.send(()).unwrap();
+            response.await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let changing = async {
+            receiving.await.unwrap();
+            std::fs::write(&fixture.edited, "[Rule]\nFINAL,DIRECT\n").unwrap();
+            release.send(()).unwrap();
+        };
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            tokio::join!(
+                session.run_http(
+                    &plane,
+                    &url,
+                    std::time::Duration::from_secs(3),
+                    &cancellation
+                ),
+                changing
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(graph.upgrade().is_none());
+        assert!(!root.exists());
+        workers.join_next().await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_withholds_results_while_an_output_reference_still_leases_storage() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let storage = draft_storage(&fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .cache_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                lease,
+            )
+            .await
+            .unwrap();
+        let held = Arc::clone(&draft.snapshot);
+        let graph = Arc::downgrade(&held);
+        let mut session = draft.into_test_session(storage).unwrap();
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let error = session
+            .run_http(
+                &plane,
+                &url,
+                std::time::Duration::from_secs(3),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("still leased"));
+        assert!(root.is_dir());
+        assert!(graph.upgrade().is_some());
+        drop(held);
+        session
+            .retire(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!root.exists());
+        assert!(graph.upgrade().is_none());
+        workers.join_next().await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_retirement_timeout_retains_the_graph_and_allows_acknowledged_retry() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let storage = draft_storage(&fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .cache_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                lease,
+            )
+            .await
+            .unwrap();
+        let graph = Arc::downgrade(&draft.snapshot);
+        let (started, receiving) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let worker = draft
+            .snapshot
+            .dns
+            .scope_proxy_editor_connectors(async {
+                crate::runtime::dns::spawn_connector_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        receiving.await.unwrap();
+        let mut session = draft.into_test_session(storage).unwrap();
+        assert!(
+            session
+                .retire(std::time::Duration::from_millis(1))
+                .await
+                .is_err()
+        );
+        assert!(graph.upgrade().is_some());
+        assert!(root.is_dir());
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        session
+            .retire(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(graph.upgrade().is_none());
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_session_abandonment_closes_workers_but_preserves_storage() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let storage = draft_storage(&fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .cache_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                lease,
+            )
+            .await
+            .unwrap();
+        let dns = Arc::clone(&draft.snapshot.dns);
+        let mut workers = tokio::task::JoinSet::new();
+        dns.scope_proxy_editor_connectors(async {
+            crate::runtime::dns::spawn_connector_task_in(
+                &mut workers,
+                std::future::pending::<()>(),
+            );
+        })
+        .await
+        .unwrap();
+        let session = draft.into_test_session(storage).unwrap();
+        drop(session);
+        assert!(
+            workers
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(dns.scope_proxy_editor_connectors(async {}).await.is_err());
+        assert!(root.is_dir());
+        drop(dns);
+        assert!(root.is_dir());
     }
 
     #[cfg(unix)]

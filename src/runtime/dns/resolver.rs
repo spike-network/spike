@@ -239,6 +239,19 @@ impl DnsResolver {
             .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))
     }
 
+    /// Stop admission synchronously when a root owner is abandoned. This does
+    /// not acknowledge worker exit or authorize storage cleanup.
+    #[cfg(unix)]
+    pub(crate) fn close_proxy_editor_admission(&self) -> Result<()> {
+        let context = self
+            .editor_connector_dns
+            .get()
+            .context("Closing admission requires an editor DNS context")?;
+        context.children.close();
+        context.tasks.close();
+        Ok(())
+    }
+
     /// Stop admission, release this editor engine's pooled transports and await
     /// task / child acknowledgement. Owners must first stop root operations and
     /// must release returned references before cleaning private storage.
