@@ -64,6 +64,7 @@ struct State {
 
 pub(in crate::runtime::control) struct EditorDraftTestTasks {
     state: Arc<Mutex<State>>,
+    temporary_storage: Mutex<Option<ProxyEditorStorage>>,
     active: Arc<Semaphore>,
     max_recent: usize,
 }
@@ -129,6 +130,7 @@ impl EditorDraftTestTasks {
     pub(super) fn new(max_active: usize, max_recent: usize) -> Self {
         Self {
             state: Default::default(),
+            temporary_storage: Default::default(),
             active: Arc::new(Semaphore::new(max_active.max(1))),
             max_recent: max_recent.max(max_active).max(1),
         }
@@ -139,6 +141,37 @@ impl EditorDraftTestTasks {
         control: Arc<ControlPlane>,
         parent: &Path,
         request: EditorDraftTestRequest,
+    ) -> Result<EditorDraftTestTask> {
+        let directories = control.directories.clone();
+        self.start_with_storage(control, request, || {
+            ProxyEditorStorage::create(parent, &directories)
+        })
+    }
+
+    fn start_in_temporary_storage(
+        &self,
+        control: Arc<ControlPlane>,
+        request: EditorDraftTestRequest,
+    ) -> Result<EditorDraftTestTask> {
+        let directories = control.directories.clone();
+        self.start_with_storage(control, request, || {
+            let mut storage = self
+                .temporary_storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if storage.is_none() {
+                *storage = Some(ProxyEditorStorage::create_temporary(&directories)?);
+            }
+            let lease = storage.as_ref().expect("owned editor namespace").lease()?;
+            ProxyEditorStorage::create_child(lease, &directories)
+        })
+    }
+
+    fn start_with_storage(
+        &self,
+        control: Arc<ControlPlane>,
+        request: EditorDraftTestRequest,
+        create_storage: impl FnOnce() -> Result<ProxyEditorStorage>,
     ) -> Result<EditorDraftTestTask> {
         ensure!(
             !request.timeout.is_zero() && request.timeout <= Duration::from_secs(60),
@@ -180,7 +213,7 @@ impl EditorDraftTestTasks {
                 .context("Editor test records still own unfinished resources")?;
             state.entries.remove(retired);
         }
-        let storage = ProxyEditorStorage::create(parent, &control.directories)?;
+        let storage = create_storage()?;
         let session = Arc::new(tokio::sync::Mutex::new(EditorDraftTestSession::unprepared(
             storage,
         )));
@@ -370,7 +403,31 @@ impl EditorDraftTestTasks {
                 .all(|entry| !entry.joining && entry.permit.is_none()),
             "Editor test cleanup is still required"
         );
+        drop(state);
+        let mut storage = self
+            .temporary_storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(namespace) = storage.as_mut() {
+            namespace.cleanup()?;
+        }
+        storage.take();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn temporary_storage_root(&self) -> Option<PathBuf> {
+        let storage = self.temporary_storage.lock().unwrap();
+        storage.as_ref().map(|namespace| {
+            namespace
+                .lease()
+                .unwrap()
+                .directories()
+                .runtime_dir
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        })
     }
 
     #[cfg(test)]
@@ -411,6 +468,15 @@ impl Drop for EditorDraftTestTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub fn start_editor_protocol_test_in_temporary_storage(
+        self: &Arc<Self>,
+        request: EditorDraftTestRequest,
+    ) -> Result<EditorDraftTestTask> {
+        self.editor_tests
+            .start_in_temporary_storage(Arc::clone(self), request)
+    }
+
     #[doc(hidden)]
     pub fn start_editor_protocol_test(
         self: &Arc<Self>,

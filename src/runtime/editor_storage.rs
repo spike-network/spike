@@ -12,10 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 struct PinnedDirectory {
     path: PathBuf,
     handle: Dir,
+    require_private: bool,
 }
 
 impl PinnedDirectory {
     fn open(path: PathBuf) -> Result<Self> {
+        Self::open_with_privacy(path, true)
+    }
+
+    fn open_with_privacy(path: PathBuf, require_private: bool) -> Result<Self> {
         let handle = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -24,6 +29,7 @@ impl PinnedDirectory {
         let pinned = Self {
             path,
             handle: Dir::from_std_file(handle),
+            require_private,
         };
         pinned.verify(false)?;
         Ok(pinned)
@@ -46,16 +52,19 @@ impl PinnedDirectory {
             actual.is_dir() && actual.dev() == held.dev() && actual.ino() == held.ino(),
             "Editor storage directory identity changed"
         );
-        ensure!(
-            actual.mode() & 0o077 == 0 && actual.uid() == unsafe { libc::geteuid() },
-            "Editor storage directories must be private and owned by the current user"
-        );
+        if self.require_private {
+            ensure!(
+                actual.mode() & 0o077 == 0 && actual.uid() == unsafe { libc::geteuid() },
+                "Editor storage directories must be private and owned by the current user"
+            );
+        }
         Ok(())
     }
 }
 
 struct Storage {
     parent: PinnedDirectory,
+    parent_lease: Option<ProxyEditorStorageLease>,
     root: PinnedDirectory,
     children: Vec<PinnedDirectory>,
     directories: RuntimeDirectories,
@@ -64,6 +73,9 @@ struct Storage {
 
 impl Storage {
     fn verify(&self, cleaning: bool) -> Result<()> {
+        if let Some(parent) = &self.parent_lease {
+            parent.verify()?;
+        }
         self.parent.verify(false)?;
         self.root.verify(false)?;
         for child in &self.children {
@@ -97,6 +109,39 @@ impl ProxyEditorStorage {
                 .canonicalize()
                 .context("Resolve editor storage parent")?,
         )?;
+        Self::create_at(parent, active, None)
+    }
+
+    pub(crate) fn create_temporary(active: &RuntimeDirectories) -> Result<Self> {
+        Self::create_in_temporary_parent(&std::env::temp_dir(), active)
+    }
+
+    fn create_in_temporary_parent(parent: &Path, active: &RuntimeDirectories) -> Result<Self> {
+        // The OS temporary base may be shared (e.g. /tmp). Only this base is
+        // exempt from private permissions; every newly created directory is 0700.
+        let parent = PinnedDirectory::open_with_privacy(
+            parent
+                .canonicalize()
+                .context("Resolve temporary editor storage base")?,
+            false,
+        )?;
+        Self::create_at(parent, active, None)
+    }
+
+    pub(crate) fn create_child(
+        parent_lease: ProxyEditorStorageLease,
+        active: &RuntimeDirectories,
+    ) -> Result<Self> {
+        parent_lease.verify()?;
+        let parent = PinnedDirectory::open(parent_lease.directories().runtime_dir.clone())?;
+        Self::create_at(parent, active, Some(parent_lease))
+    }
+
+    fn create_at(
+        parent: PinnedDirectory,
+        active: &RuntimeDirectories,
+        parent_lease: Option<ProxyEditorStorageLease>,
+    ) -> Result<Self> {
         let name = format!("spike-editor-{:032x}", rand::random::<u128>());
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
@@ -112,6 +157,7 @@ impl ProxyEditorStorage {
         let root = PinnedDirectory {
             path: root_path.clone(),
             handle: root_handle,
+            require_private: true,
         };
         parent.verify(false)?;
         root.verify(false)?;
@@ -126,6 +172,7 @@ impl ProxyEditorStorage {
                 children.push(PinnedDirectory {
                     path: root_path.join(name),
                     handle: root.handle.open_dir(name)?,
+                    require_private: true,
                 });
             }
             let directories = RuntimeDirectories {
@@ -154,6 +201,7 @@ impl ProxyEditorStorage {
         Ok(Self {
             storage: Some(Arc::new(Storage {
                 parent,
+                parent_lease,
                 root,
                 children,
                 directories,
@@ -265,6 +313,81 @@ pub(super) mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.parent).unwrap();
         }
+    }
+
+    #[test]
+    fn editor_temporary_namespace_keeps_children_private_and_retains_parent_ownership() {
+        let fixture = Fixture::new();
+        let base = fixture.parent.join("shared-base");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let foreign = base.join("unrelated.txt");
+        std::fs::write(&foreign, "mock unrelated content").unwrap();
+        assert!(ProxyEditorStorage::create(&base, &fixture.active).is_err());
+        let mut namespace =
+            ProxyEditorStorage::create_in_temporary_parent(&base, &fixture.active).unwrap();
+        let parent = namespace.lease().unwrap();
+        let root = parent
+            .directories()
+            .runtime_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut child = ProxyEditorStorage::create_child(parent, &fixture.active).unwrap();
+        let held = child.lease().unwrap();
+        for directory in [
+            &held.directories().cache_dir,
+            &held.directories().state_dir,
+            &held.directories().runtime_dir,
+        ] {
+            assert_eq!(
+                std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert!(
+            namespace
+                .cleanup()
+                .unwrap_err()
+                .to_string()
+                .contains("still leased")
+        );
+        assert!(child.cleanup().is_err());
+        drop(held);
+        child.cleanup().unwrap();
+        namespace.cleanup().unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read_to_string(foreign).unwrap(),
+            "mock unrelated content"
+        );
+        assert!(base.is_dir());
+    }
+
+    #[test]
+    fn editor_temporary_namespace_rejects_replaced_shared_base() {
+        let fixture = Fixture::new();
+        let base = fixture.parent.join("shared-base");
+        std::fs::create_dir(&base).unwrap();
+        let mut namespace =
+            ProxyEditorStorage::create_in_temporary_parent(&base, &fixture.active).unwrap();
+        let lease = namespace.lease().unwrap();
+        let original = fixture.parent.join("original-base");
+        std::fs::rename(&base, &original).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::write(base.join("unrelated.txt"), "mock replacement").unwrap();
+        assert!(lease.verify().is_err());
+        drop(lease);
+        assert!(namespace.cleanup().is_err());
+        assert_eq!(
+            std::fs::read_to_string(base.join("unrelated.txt")).unwrap(),
+            "mock replacement"
+        );
+        assert!(std::fs::read_dir(original).unwrap().next().is_some());
     }
 
     #[test]

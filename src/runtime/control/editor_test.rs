@@ -838,6 +838,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_tasks_manage_one_temporary_namespace_and_clean_it_on_shutdown() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        let first = plane
+            .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
+            .unwrap();
+        let root = plane.editor_tests.temporary_storage_root().unwrap();
+        wait_editor_task(
+            &plane.editor_tests,
+            &first.id,
+            EditorDraftTestTaskStatus::Succeeded,
+        )
+        .await;
+        assert!(root.is_dir());
+        assert_eq!(std::fs::read_dir(root.join("runtime")).unwrap().count(), 0);
+        let second = plane
+            .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
+            .unwrap();
+        assert_eq!(plane.editor_tests.temporary_storage_root().unwrap(), root);
+        plane.cancel_editor_protocol_test(&second.id).unwrap();
+        wait_editor_task(
+            &plane.editor_tests,
+            &second.id,
+            EditorDraftTestTaskStatus::Cancelled,
+        )
+        .await;
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!root.exists());
+        assert!(plane.editor_tests.temporary_storage_root().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_tasks_bound_admission_and_shutdown_actual_connections() {
         use tokio::io::AsyncReadExt;
         let fixture = Fixture::new();
