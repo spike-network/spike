@@ -65,6 +65,7 @@ impl ControlPlane {
             log_filter,
             profile_log_reload,
             network_change_events: AtomicU64::new(0),
+            editor_network: Default::default(),
             last_network_change: StdMutex::new(None),
             script_control_plane: StdMutex::new(None),
             managed_notify: tokio::sync::Notify::new(),
@@ -187,6 +188,7 @@ impl ControlPlane {
 
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
+        let _editor_network_change = self.editor_network.begin_change();
         #[cfg(target_os = "macos")]
         let capture_refresh = match self.refresh_capture_network().await {
             Ok(refresh) => refresh,
@@ -331,6 +333,25 @@ impl ControlPlane {
             );
         }
         Ok(Some((previous_name, next_name, changed)))
+    }
+
+    /// Capture a process-local network binding for an editor test. Source and
+    /// runtime snapshot bindings must be verified independently.
+    #[doc(hidden)]
+    pub fn read_editor_network_revision(&self) -> Result<crate::runtime::EditorNetworkRevision> {
+        anyhow::ensure!(
+            cfg!(any(target_os = "linux", target_os = "macos")),
+            "Editor network revisions are unsupported on this platform"
+        );
+        self.editor_network.capture()
+    }
+
+    #[doc(hidden)]
+    pub fn verify_editor_network_revision(
+        &self,
+        expected: &crate::runtime::EditorNetworkRevision,
+    ) -> Result<()> {
+        self.editor_network.verify(expected)
     }
 
     pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
