@@ -17,6 +17,25 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CachedNamedTunnelProxySources {
+        path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: ProxyDefinition,
+        expected_binding: Option<String>,
+    },
+    PlanCachedNamedTunnelProxyEdit {
+        cache_dir: std::path::PathBuf,
+        expected_namespace_binding: String,
+        request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    },
+    VerifyCachedNamedTunnelProxyEdit {
+        envelope: spike_core::runtime::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        published: Option<
+            Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        >,
+    },
     CachedNamedTunnelProxyContext {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -2046,6 +2065,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
             )?,
         )?),
+        Request::CachedNamedTunnelProxySources { path, proxy_path, cache_dir, installed_dir, definition, expected_binding } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::read_cached_named_tunnel_proxy_sources(
+                    &path, &proxy_path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
+                ).await?)?)
+            }),
+        Request::PlanCachedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, request } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
+                    &cache_dir, &expected_namespace_binding, request,
+                ).await?)?)
+            }),
+        Request::VerifyCachedNamedTunnelProxyEdit { envelope, published } =>
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_section_preview::verify_cached_named_tunnel_proxy_edit(
+                    &envelope, published.as_deref(),
+                ).await
+            }),
         Request::CachedNamedTunnelProxyContext { path, cache_dir, installed_dir, definition, expected_binding } =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_section_preview::read_cached_named_tunnel_proxy_context(
@@ -2642,6 +2679,27 @@ mod tests {
             "path":path,"cache_dir":cache,"definition":entry.definition,
             "expected_binding":context["namespace_binding"]});
         super::request(&cached_request.to_string()).unwrap();
+        let cached_sources = super::request(
+            &serde_json::json!({
+                "command":"cached_named_tunnel_proxy_sources", "path":path, "proxy_path":path,
+                "cache_dir":cache, "definition":entry.definition,
+                "expected_binding":context["namespace_binding"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cached_draft = input.clone();
+        cached_draft.as_object_mut().unwrap().remove("command");
+        cached_draft["expected_binding"] = cached_sources["sources"]["binding"].clone();
+        let cached_plan_request = serde_json::json!({"command":"plan_cached_named_tunnel_proxy_edit",
+            "cache_dir":cache, "expected_namespace_binding":cached_sources["namespace_binding"],
+            "request":cached_draft});
+        let cached_plan = super::request(&cached_plan_request.to_string()).unwrap();
+        assert_eq!(cached_plan["plan"]["documents"], plan["documents"]);
+        let cached_verify = serde_json::json!({"command":"verify_cached_named_tunnel_proxy_edit",
+            "envelope":cached_plan});
+        let checked = super::request(&cached_verify.to_string()).unwrap();
+        assert_eq!(checked["binding"], context["namespace_binding"]);
         let replacement = cleanup.0.join("rollback.conf");
         std::fs::write(&replacement, source).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
@@ -2661,6 +2719,8 @@ mod tests {
         .unwrap();
         assert_eq!(rebound["binding"], fresh["binding"]);
         assert!(super::request(&cached_request.to_string()).is_err());
+        assert!(super::request(&cached_plan_request.to_string()).is_err());
+        assert!(super::request(&cached_verify.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
         std::fs::write(&path, format!("{source}# changed\n")).unwrap();
         assert!(super::request(&verify.to_string()).is_err());

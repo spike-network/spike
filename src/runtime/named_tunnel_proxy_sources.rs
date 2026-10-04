@@ -20,7 +20,7 @@ pub struct NamedTunnelPhysicalSource {
     pub local_declarations: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct NamedTunnelSharedNode {
     pub path: PathBuf,
     pub line: usize,
@@ -449,6 +449,13 @@ pub fn plan_bound_named_tunnel_proxy_edit(
         draft.mutation.definition(),
         draft.installed_dir.as_deref(),
     )?;
+    plan_named_tunnel_proxy_edit_from_sources(draft, snapshot)
+}
+
+pub(super) fn plan_named_tunnel_proxy_edit_from_sources(
+    draft: BoundNamedTunnelProxyDraft,
+    snapshot: NamedTunnelProxySources,
+) -> Result<BoundNamedTunnelProxyEditPlan> {
     ensure!(
         snapshot.binding == draft.expected_binding,
         "Configuration sources changed; reopen the editor"

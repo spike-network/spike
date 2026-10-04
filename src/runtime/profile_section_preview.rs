@@ -701,6 +701,196 @@ pub async fn read_cached_named_section_names(
     )
 }
 
+#[derive(serde::Serialize)]
+pub struct CachedNamedTunnelProxySources {
+    pub sources: super::named_tunnel_proxy_sources::NamedTunnelProxySources,
+    pub namespace_binding: String,
+    pub tunnel_view: Value,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedNamedTunnelProxyEditPlan {
+    pub profile_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub installed_dir: Option<PathBuf>,
+    pub namespace_binding: String,
+    pub plan: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
+    pub validation: CachedNamedTunnelEditValidation,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedNamedTunnelEditValidation {
+    pub binding: String,
+    pub guard_binding: String,
+    pub error_ids: Vec<String>,
+}
+
+/// Bind locally editable documents to references in the complete cached profile.
+/// Remote and installed module declarations remain outside the writable catalog.
+pub async fn read_cached_named_tunnel_proxy_sources(
+    path: &Path,
+    proxy_path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: Option<&str>,
+) -> Result<CachedNamedTunnelProxySources> {
+    let context = read_cached_named_tunnel_proxy_context(
+        path,
+        cache_root,
+        installed_dir,
+        definition,
+        expected_binding,
+    )
+    .await?;
+    let namespace_binding = context["namespace_binding"]
+        .as_str()
+        .context("Cached tunnel namespace binding is missing")?
+        .to_owned();
+    let mut sources = super::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
+        path,
+        proxy_path,
+        definition,
+        installed_dir,
+    )?;
+    sources.references_complete = context["references_complete"] == true;
+    sources.shared_nodes = serde_json::from_value(context["shared_nodes"].clone())?;
+    for node in &mut sources.shared_nodes {
+        if !remote_cache::looks_like_url(&node.path.to_string_lossy()) {
+            node.path = node
+                .path
+                .canonicalize()
+                .context("Shared node source is unavailable")?;
+        }
+    }
+    sources.binding.clear();
+    let mut digest = Sha256::new();
+    digest.update(b"cached-named-tunnel-sources-v1");
+    digest.update(namespace_binding.as_bytes());
+    digest.update(serde_json::to_vec(&sources)?);
+    sources.binding = hex::encode(digest.finalize());
+    load_cached_sources(path, cache_root, installed_dir, Some(&namespace_binding)).await?;
+    let result = CachedNamedTunnelProxySources {
+        sources,
+        namespace_binding,
+        tunnel_view: context["tunnel_view"].clone(),
+    };
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+        "Cached named tunnel sources exceed the size limit"
+    );
+    Ok(result)
+}
+
+pub async fn plan_cached_named_tunnel_proxy_edit(
+    cache_root: &Path,
+    expected_namespace_binding: &str,
+    draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+) -> Result<CachedNamedTunnelProxyEditPlan> {
+    let snapshot = read_cached_named_tunnel_proxy_sources(
+        &draft.profile_path,
+        &draft.proxy_path,
+        cache_root,
+        draft.installed_dir.as_deref(),
+        draft.mutation.definition(),
+        Some(expected_namespace_binding),
+    )
+    .await?;
+    let profile_path = draft.profile_path.clone();
+    let installed_dir = draft.installed_dir.clone();
+    let plan = super::named_tunnel_proxy_sources::plan_named_tunnel_proxy_edit_from_sources(
+        draft,
+        snapshot.sources,
+    )?;
+    let edited: Vec<_> = plan
+        .documents
+        .iter()
+        .filter(|doc| doc.original != doc.source)
+        .map(|doc| doc.path.clone())
+        .collect();
+    let validation = serde_json::from_value(
+        validate_cached_document_edit(
+            &profile_path,
+            cache_root,
+            installed_dir.as_deref(),
+            &edited,
+            None,
+            None,
+        )
+        .await?,
+    )?;
+    load_cached_sources(
+        &profile_path,
+        cache_root,
+        installed_dir.as_deref(),
+        Some(&snapshot.namespace_binding),
+    )
+    .await?;
+    Ok(CachedNamedTunnelProxyEditPlan {
+        profile_path,
+        cache_dir: cache_root.into(),
+        installed_dir,
+        namespace_binding: snapshot.namespace_binding,
+        plan,
+        validation,
+    })
+}
+
+/// Check file identities and full cached dependencies around a native transaction.
+/// Published text also passes section-specific validation against the same binding.
+pub async fn verify_cached_named_tunnel_proxy_edit(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    published: Option<&[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource]>,
+) -> Result<Value> {
+    super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
+        &envelope.plan,
+        published,
+    )?;
+    if published.is_none() {
+        load_cached_sources(
+            &envelope.profile_path,
+            &envelope.cache_dir,
+            envelope.installed_dir.as_deref(),
+            Some(&envelope.namespace_binding),
+        )
+        .await?;
+    }
+    let edited: Vec<_> = envelope
+        .plan
+        .documents
+        .iter()
+        .filter(|doc| doc.original != doc.source)
+        .map(|doc| doc.path.clone())
+        .collect();
+    let validation = validate_cached_document_edit(
+        &envelope.profile_path,
+        &envelope.cache_dir,
+        envelope.installed_dir.as_deref(),
+        &edited,
+        Some(&envelope.validation.guard_binding),
+        Some(&envelope.validation.error_ids),
+    )
+    .await?;
+    if published.is_some() {
+        validate_cached_section(
+            &envelope.profile_path,
+            &envelope.cache_dir,
+            envelope.installed_dir.as_deref(),
+            &envelope.plan.section,
+            Some(&envelope.plan.name),
+            validation["binding"].as_str(),
+        )
+        .await?;
+    }
+    super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
+        &envelope.plan,
+        published,
+    )?;
+    Ok(validation)
+}
+
 /// Complete named-tunnel context from one bound cache namespace. This is a
 /// read projection; it does not authorize physical writes or publish a draft.
 pub async fn read_cached_named_tunnel_proxy_context(
@@ -3553,7 +3743,7 @@ mod tests {
         fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = true\n").unwrap();
         let key = "01".repeat(32);
         let source = format!(
-            "[Proxy]\nLocal = wireguard, section-name=shared\n#!include {url}\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\n#!include Tunnel.dconf\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n"
+            "[Proxy]\nLocal = wireguard, section-name=shared\n#!include {url}\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n#!include Tunnel.dconf\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n"
         );
         fs::write(&root, &source).unwrap();
         fs::write(&local, "[WireGuard shared]\nmtu = 1280\n").unwrap();
@@ -3596,6 +3786,141 @@ mod tests {
         );
         assert!(context["tunnel_view"]["revision"].is_null());
         let binding = context["namespace_binding"].as_str().unwrap();
+        let snapshot = read_cached_named_tunnel_proxy_sources(
+            &root,
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            Some(binding),
+        )
+        .await
+        .unwrap();
+        assert!(snapshot.sources.references_complete);
+        assert_eq!(snapshot.sources.shared_nodes.len(), 2);
+        assert!(
+            snapshot
+                .sources
+                .documents
+                .iter()
+                .all(|document| !document.path.starts_with(&cache)
+                    && !document.path.starts_with(&modules))
+        );
+        let make_draft = |acknowledge| {
+            let entry = crate::profile::proxy_profile_entries(&source)
+                .unwrap()
+                .remove(0);
+            super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: root.clone(),
+                installed_dir: Some(modules.clone()),
+                expected_binding: snapshot.sources.binding.clone(),
+                mutation: super::super::named_tunnel_proxy_editor::ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: definition.clone(),
+                },
+                tunnel_sources: vec![
+                    super::super::named_tunnel_proxy_editor::NamedTunnelSourceDraft {
+                        path: local.canonicalize().unwrap(),
+                        section: "WireGuard".into(),
+                        name: "shared".into(),
+                        changes: vec![crate::profile::ProfileValueChange {
+                            key: "mtu".into(),
+                            expected_value: "1280".into(),
+                            value: Some("1300".into()),
+                        }],
+                        declarations: vec![],
+                    },
+                ],
+                acknowledge_shared_references: acknowledge,
+            }
+        };
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(&cache, binding, make_draft(false))
+                .await
+                .is_err()
+        );
+        let plan = plan_cached_named_tunnel_proxy_edit(&cache, binding, make_draft(true))
+            .await
+            .unwrap();
+        verify_cached_named_tunnel_proxy_edit(&plan, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&local).unwrap(),
+            "[WireGuard shared]\nmtu = 1280\n"
+        );
+        let edited: Vec<_> = plan
+            .plan
+            .documents
+            .iter()
+            .filter(|document| document.original != document.source)
+            .collect();
+        assert_eq!(edited.len(), 1);
+        assert_eq!(
+            fs::metadata(&cached_path).unwrap().modified().unwrap(),
+            modified
+        );
+        let replacement = fixture.0.join("published.dconf");
+        fs::write(&replacement, &edited[0].source).unwrap();
+        fs::rename(&replacement, &local).unwrap();
+        let published = vec![
+            super::super::named_tunnel_proxy_sources::PublishedNamedTunnelSource {
+                path: local.canonicalize().unwrap(),
+                identity: super::super::profile_file_management::fingerprint(&local, None)
+                    .unwrap()
+                    .identity
+                    .unwrap(),
+            },
+        ];
+        assert!(
+            verify_cached_named_tunnel_proxy_edit(&plan, None)
+                .await
+                .is_err()
+        );
+        verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+            .await
+            .unwrap();
+        let remote_original = fs::read_to_string(&cached_path).unwrap();
+        fs::write(
+            &cached_path,
+            format!("{remote_original}Added = wireguard, section-name=shared\n"),
+        )
+        .unwrap();
+        assert!(
+            verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+                .await
+                .is_err()
+        );
+        fs::write(&cached_path, &remote_original).unwrap();
+        verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+            .await
+            .unwrap();
+        fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = false\n").unwrap();
+        assert!(
+            verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+                .await
+                .is_err()
+        );
+        fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = true\n").unwrap();
+        fs::write(&local, "[WireGuard shared]\nmtu = 1280\n").unwrap();
+        // Publication acquired a new inode, so the original namespace is stale.
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(&cache, binding, make_draft(true))
+                .await
+                .is_err()
+        );
+        let binding_context = read_cached_named_tunnel_proxy_context(
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            None,
+        )
+        .await
+        .unwrap();
+        let binding = binding_context["namespace_binding"].as_str().unwrap();
         read_cached_named_tunnel_proxy_context(
             &root,
             &cache,
@@ -3642,10 +3967,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&root).unwrap(), source);
-        assert_eq!(
-            fs::metadata(&cached_path).unwrap().modified().unwrap(),
-            modified
-        );
         assert!(!cache.join("remote-cache.lock").exists());
         fs::remove_file(&cached_path).unwrap();
         let error = read_cached_named_tunnel_proxy_context(
@@ -3664,6 +3985,114 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cached_tunnel_plans_preserve_incomplete_reference_and_managed_source_protection() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let tunnel = fixture.0.join("Tunnel.dconf");
+        let url = "https://nodes.example.test/list?token=mock-secret";
+        let source = format!(
+            "[Proxy]\nLocal = tailscale, section-name=shared\n#!include {url}\n[Tailscale shared]\n#!include Tunnel.dconf\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &source).unwrap();
+        fs::write(
+            &tunnel,
+            "[Tailscale shared]\nauth-key = mock-secret\nmtu = 1280\n",
+        )
+        .unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nUnknown = tailscale, section-name=\"unterminated\n",
+        );
+        let definition =
+            crate::profile::parse_proxy_definition("tailscale,section-name=shared").unwrap();
+        let snapshot =
+            read_cached_named_tunnel_proxy_sources(&root, &root, &cache, None, &definition, None)
+                .await
+                .unwrap();
+        assert!(!snapshot.sources.references_complete);
+        let make_draft = |snapshot: &CachedNamedTunnelProxySources, path: PathBuf| {
+            let entry = crate::profile::proxy_profile_entries(&source)
+                .unwrap()
+                .remove(0);
+            super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: root.clone(),
+                installed_dir: None,
+                expected_binding: snapshot.sources.binding.clone(),
+                mutation: super::super::named_tunnel_proxy_editor::ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: definition.clone(),
+                },
+                tunnel_sources: vec![
+                    super::super::named_tunnel_proxy_editor::NamedTunnelSourceDraft {
+                        path,
+                        section: "Tailscale".into(),
+                        name: "shared".into(),
+                        changes: vec![crate::profile::ProfileValueChange {
+                            key: "mtu".into(),
+                            expected_value: "1280".into(),
+                            value: Some("1300".into()),
+                        }],
+                        declarations: vec![],
+                    },
+                ],
+                acknowledge_shared_references: true,
+            }
+        };
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(
+                &cache,
+                &snapshot.namespace_binding,
+                make_draft(&snapshot, tunnel.canonicalize().unwrap())
+            )
+            .await
+            .is_err()
+        );
+        fs::write(
+            &remote,
+            "[Proxy]\nRemote = tailscale, section-name=shared\n",
+        )
+        .unwrap();
+        fs::write(&tunnel, "#!MANAGED-CONFIG https://profiles.example.test/tunnel\n[Tailscale shared]\nauth-key = mock-secret\nmtu = 1280\n").unwrap();
+        let managed =
+            read_cached_named_tunnel_proxy_sources(&root, &root, &cache, None, &definition, None)
+                .await
+                .unwrap();
+        assert!(managed.sources.references_complete);
+        assert!(
+            managed
+                .sources
+                .tunnel_sources
+                .iter()
+                .any(|physical| physical.path == tunnel.canonicalize().unwrap()
+                    && physical.read_only)
+        );
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(
+                &cache,
+                &managed.namespace_binding,
+                make_draft(&managed, tunnel.canonicalize().unwrap())
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(
+                &cache,
+                &managed.namespace_binding,
+                make_draft(&managed, remote.canonicalize().unwrap())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert!(!cache.join("remote-cache.lock").exists());
     }
 
     #[tokio::test]
