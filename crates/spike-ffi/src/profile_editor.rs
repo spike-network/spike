@@ -27,6 +27,12 @@ enum Request {
         #[serde(flatten)]
         request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
+    VerifyNamedTunnelProxyEditSources {
+        plan: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
+        published: Option<
+            Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        >,
+    },
     PlanNamedTunnelProxyEdit {
         #[serde(flatten)]
         request: spike_core::runtime::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
@@ -794,6 +800,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
         Request::PlanBoundNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
+        Request::VerifyNamedTunnelProxyEditSources { .. } => 64 * 1024 * 1024,
         Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::DomainSetEntries { .. }
         | Request::EditDomainSetEntry { .. }
@@ -2030,6 +2037,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::PlanNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
         )?),
+        Request::VerifyNamedTunnelProxyEditSources { plan, published } => {
+            spike_core::runtime::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
+                &plan, published.as_deref(),
+            )?;
+            Ok(json!({"valid": true}))
+        }
         Request::FileSectionSources { path, section, arg } => Ok(serde_json::to_value(
             spike_core::profile::profile_section_source_catalog(&path, &section, arg.as_deref())
                 .map_err(|error| anyhow!(error))?,
@@ -2575,7 +2588,11 @@ mod tests {
         );
         assert!(!plan["fingerprints"].as_array().unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        let verify =
+            serde_json::json!({"command":"verify_named_tunnel_proxy_edit_sources", "plan":plan});
+        assert_eq!(super::request(&verify.to_string()).unwrap()["valid"], true);
         std::fs::write(&path, format!("{source}# changed\n")).unwrap();
+        assert!(super::request(&verify.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
     }
     #[test]

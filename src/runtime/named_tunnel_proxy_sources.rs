@@ -9,7 +9,7 @@ use crate::profile::{self, PolicyFileEdit, ProxyDefinition};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
@@ -38,6 +38,7 @@ pub struct NamedTunnelProxySources {
     pub tunnel_sources: Vec<NamedTunnelPhysicalSource>,
     pub documents: Vec<PolicyFileEdit>,
     pub fingerprints: Vec<ProfileFileFingerprint>,
+    pub source_targets: Vec<NamedTunnelSourceTarget>,
     pub shared_nodes: Vec<NamedTunnelSharedNode>,
     pub references_complete: bool,
     pub binding: String,
@@ -56,13 +57,29 @@ pub struct BoundNamedTunnelProxyDraft {
     pub acknowledge_shared_references: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedTunnelSourceTarget {
+    pub path: PathBuf,
+    pub target: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoundNamedTunnelProxyEditPlan {
     pub documents: Vec<PolicyFileEdit>,
     pub fingerprints: Vec<ProfileFileFingerprint>,
+    pub source_targets: Vec<NamedTunnelSourceTarget>,
     pub section: String,
     pub name: String,
     pub binding: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedNamedTunnelSource {
+    pub path: PathBuf,
+    pub identity: [u64; 2],
 }
 
 /// Reads only physical configuration text and metadata. It neither downloads
@@ -89,6 +106,10 @@ pub fn read_named_tunnel_proxy_sources(
         .map_err(|_| anyhow!("Node sources are unavailable; reopen the editor"))?;
     let tunnel = profile::profile_section_source_catalog(profile_path, section, Some(&name))
         .map_err(|_| anyhow!("Named tunnel sources are unavailable; reopen the editor"))?;
+    let catalogs = (
+        serde_json::to_value(&proxy)?,
+        serde_json::to_value(&tunnel)?,
+    );
     let canonical_proxy = proxy_path
         .canonicalize()
         .map_err(|_| anyhow!("Node source is unavailable"))?;
@@ -167,6 +188,18 @@ pub fn read_named_tunnel_proxy_sources(
         );
     }
     fingerprints.dedup_by(|a, b| a.path == b.path);
+    let source_targets = fingerprints
+        .iter()
+        .map(|file| {
+            Ok(NamedTunnelSourceTarget {
+                path: file.path.clone(),
+                target: file
+                    .path
+                    .canonicalize()
+                    .map_err(|_| anyhow!("Configuration source path is unavailable"))?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut shared_nodes = Vec::new();
     for source in &proxy.sources {
         let document = documents
@@ -214,12 +247,29 @@ pub fn read_named_tunnel_proxy_sources(
         tunnel_sources,
         documents,
         fingerprints,
+        source_targets,
         shared_nodes,
         references_complete,
         binding: String::new(),
     };
     snapshot.binding = hex::encode(Sha256::digest(serde_json::to_vec(&snapshot)?));
     recheck_fingerprints(&snapshot.fingerprints)?;
+    recheck_targets(&snapshot.source_targets)?;
+    ensure!(
+        serde_json::to_value(
+            profile::profile_section_source_catalog(profile_path, "Proxy", None)
+                .map_err(|_| anyhow!("Node sources changed during discovery"))?
+        )? == catalogs.0
+            && serde_json::to_value(
+                profile::profile_section_source_catalog(
+                    profile_path,
+                    section,
+                    Some(&snapshot.name)
+                )
+                .map_err(|_| anyhow!("Named tunnel sources changed during discovery"))?
+            )? == catalogs.1,
+        "Configuration source paths changed during discovery"
+    );
     ensure!(
         proxy_path.canonicalize().ok().as_ref() == Some(&snapshot.proxy_path),
         "Node source path changed; reopen the editor"
@@ -236,6 +286,115 @@ fn recheck_fingerprints(fingerprints: &[ProfileFileFingerprint]) -> Result<()> {
             "Configuration source identity or contents changed; reopen the editor"
         );
     }
+    Ok(())
+}
+
+fn recheck_targets(targets: &[NamedTunnelSourceTarget]) -> Result<()> {
+    for source in targets {
+        ensure!(
+            source.path.canonicalize().ok().as_ref() == Some(&source.target),
+            "Configuration source path changed; reopen the editor"
+        );
+    }
+    Ok(())
+}
+
+/// Recheck a Core-generated plan immediately before writing and after complete
+/// candidate validation. This is an I/O precondition, not publication authority:
+/// the caller still owns full namespace validation and all-document rollback.
+/// Only changed documents may acquire the transaction's new file identities.
+pub fn verify_named_tunnel_proxy_edit_sources(
+    plan: &BoundNamedTunnelProxyEditPlan,
+    published: Option<&[PublishedNamedTunnelSource]>,
+) -> Result<()> {
+    ensure!(
+        !plan.documents.is_empty()
+            && plan.documents.len() <= 128
+            && plan.fingerprints.len() <= 1024
+            && plan.source_targets.len() == plan.fingerprints.len()
+            && plan
+                .documents
+                .iter()
+                .try_fold(0usize, |total, document| {
+                    total
+                        .checked_add(document.original.len())?
+                        .checked_add(document.source.len())
+                })
+                .is_some_and(|total| total <= 64 * 1024 * 1024),
+        "Configuration publication plan exceeds the limit"
+    );
+    let documents: BTreeMap<_, _> = plan.documents.iter().map(|doc| (&doc.path, doc)).collect();
+    let targets: BTreeMap<_, _> = plan
+        .source_targets
+        .iter()
+        .map(|source| (&source.path, &source.target))
+        .collect();
+    let fingerprints: BTreeMap<_, _> = plan
+        .fingerprints
+        .iter()
+        .map(|file| (&file.path, file))
+        .collect();
+    ensure!(
+        documents.len() == plan.documents.len()
+            && targets.len() == plan.source_targets.len()
+            && fingerprints.len() == plan.fingerprints.len()
+            && targets.keys().eq(fingerprints.keys()),
+        "Configuration publication plan has duplicate or missing sources"
+    );
+    ensure!(
+        plan.source_targets
+            .iter()
+            .all(|source| source.path.is_absolute() && source.target.is_absolute()),
+        "Configuration publication paths must be absolute"
+    );
+    for document in &plan.documents {
+        let original = fingerprints
+            .get(&document.path)
+            .ok_or_else(|| anyhow!("Configuration document fingerprint is missing"))?;
+        ensure!(
+            document.path.is_absolute()
+                && targets.get(&document.path) == Some(&&document.path)
+                && original.sha256 == hex::encode(Sha256::digest(document.original.as_bytes())),
+            "Configuration document precondition does not match its source"
+        );
+    }
+    let changed: BTreeSet<_> = plan
+        .documents
+        .iter()
+        .filter(|document| document.original != document.source)
+        .map(|document| &document.path)
+        .collect();
+    let identities: BTreeMap<_, _> = published
+        .unwrap_or_default()
+        .iter()
+        .map(|source| (&source.path, source.identity))
+        .collect();
+    if let Some(published) = published {
+        ensure!(
+            identities.len() == published.len()
+                && identities.keys().copied().eq(changed.iter().copied()),
+            "Published configuration identities do not match the changed documents"
+        );
+    }
+    recheck_targets(&plan.source_targets)?;
+    for original in &plan.fingerprints {
+        let mut expected = original.clone();
+        let target = targets[&original.path];
+        if published.is_some()
+            && let Some(document) = documents.get(target)
+            && document.original != document.source
+        {
+            expected.sha256 = hex::encode(Sha256::digest(document.source.as_bytes()));
+            expected.identity = Some(identities[target]);
+        }
+        ensure!(
+            fingerprint(&expected.path, None)
+                .map_err(|_| anyhow!("Configuration source is unavailable"))?
+                == expected,
+            "Configuration source identity or contents changed during publication"
+        );
+    }
+    recheck_targets(&plan.source_targets)?;
     Ok(())
 }
 
@@ -295,9 +454,11 @@ pub fn plan_bound_named_tunnel_proxy_edit(
         tunnel_sources: draft.tunnel_sources,
     })?;
     recheck_fingerprints(&snapshot.fingerprints)?;
+    recheck_targets(&snapshot.source_targets)?;
     Ok(BoundNamedTunnelProxyEditPlan {
         documents: plan.documents,
         fingerprints: snapshot.fingerprints,
+        source_targets: snapshot.source_targets,
         section: plan.section,
         name: plan.name,
         binding: snapshot.binding,
@@ -308,6 +469,97 @@ pub fn plan_bound_named_tunnel_proxy_edit(
 mod tests {
     use super::*;
     use crate::profile::ProfileValueChange;
+
+    fn publish(plan: &BoundNamedTunnelProxyEditPlan) -> Vec<PublishedNamedTunnelSource> {
+        plan.documents
+            .iter()
+            .filter(|doc| doc.original != doc.source)
+            .map(|doc| {
+                let temporary = doc.path.with_extension("publication");
+                std::fs::write(&temporary, &doc.source).unwrap();
+                std::fs::rename(temporary, &doc.path).unwrap();
+                PublishedNamedTunnelSource {
+                    path: doc.path.clone(),
+                    identity: fingerprint(&doc.path, None).unwrap().identity.unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn publication_rechecks_candidate_bodies_identities_and_untouched_dependencies() {
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        verify_named_tunnel_proxy_edit_sources(&plan, None).unwrap();
+        let identities = publish(&plan);
+        verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).unwrap();
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, None).is_err());
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&[])).is_err());
+        fixture.write("rules.conf", "[Rule]\nFINAL,REJECT\n");
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).is_err());
+        fixture.write("rules.conf", "[Rule]\nFINAL,DIRECT\n");
+        verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).unwrap();
+        let contents = std::fs::read(&tunnel).unwrap();
+        let other = fixture.0.join("replacement.conf");
+        std::fs::write(&other, contents).unwrap();
+        std::fs::rename(other, tunnel).unwrap();
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn publication_rechecks_raw_ruleset_resource_after_async_validation() {
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        fixture.write(
+            "rules.conf",
+            "[Rule]\nRULE-SET,domains.list,DIRECT\nFINAL,DIRECT\n",
+        );
+        let resource = fixture.write("domains.list", "DOMAIN,example.test\n");
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        assert!(!plan.documents.iter().any(|doc| doc.path == resource));
+        let identities = publish(&plan);
+        verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).unwrap();
+        fixture.write("domains.list", "DOMAIN,changed.example.test\n");
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn logical_include_retarget_is_rejected_even_for_same_inode_and_contents() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        let alias = fixture.0.join("tunnel-link.conf");
+        symlink(&tunnel, &alias).unwrap();
+        let original = std::fs::read_to_string(&root).unwrap();
+        std::fs::write(
+            &root,
+            original.replace("include tunnel.conf", "include tunnel-link.conf"),
+        )
+        .unwrap();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        verify_named_tunnel_proxy_edit_sources(&plan, None).unwrap();
+        let hardlink = fixture.0.join("same-inode.conf");
+        std::fs::hard_link(&tunnel, &hardlink).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&hardlink, &alias).unwrap();
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, None).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&tunnel, &alias).unwrap();
+        let identities = publish(&plan);
+        verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).unwrap();
+        std::fs::remove_file(&hardlink).unwrap();
+        std::fs::hard_link(&tunnel, &hardlink).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&hardlink, &alias).unwrap();
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).is_err());
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
