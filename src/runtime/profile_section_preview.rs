@@ -2,7 +2,7 @@
 
 use crate::profile::{ParseOptions, Profile};
 use crate::runtime::provider::{cache_generation::CacheRead, remote_cache, remote_include};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -763,6 +763,84 @@ pub struct CachedNamedTunnelProxySources {
     pub namespace_binding: String,
     pub tunnel_view: Value,
     pub read_only_tunnel_sources: Vec<ReadOnlyNamedTunnelProjection>,
+}
+
+#[derive(serde::Serialize)]
+pub struct NewNamedTunnelProxyDraft {
+    pub definition: crate::profile::ProxyDefinition,
+    pub sources: CachedNamedTunnelProxySources,
+}
+
+/// Allocate only in a draft; publication remains guarded by the full namespace.
+pub async fn prepare_new_named_tunnel_proxy(
+    path: &Path,
+    proxy_path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    mut definition: crate::profile::ProxyDefinition,
+) -> Result<NewNamedTunnelProxyDraft> {
+    let section = match definition.protocol.to_ascii_lowercase().as_str() {
+        "wireguard" => "WireGuard",
+        "tailscale" => "Tailscale",
+        _ => return Err(anyhow!("Node does not reference a named tunnel")),
+    };
+    ensure!(
+        !definition
+            .parameters
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("section-name")),
+        "New tunnel draft already has a section reference"
+    );
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let mut names = crate::profile::profile_named_section_names(&cached.loaded.profile, section)
+        .map_err(anyhow::Error::msg)?;
+    for block in cached.loaded.profile.sections_named("Proxy") {
+        for entry in &block.entries {
+            let crate::profile::Entry::Named { body, .. } = entry else {
+                continue;
+            };
+            let node = crate::profile::parse_proxy_definition(body).map_err(|_| {
+                anyhow!("Node reference inventory is incomplete; repair the configuration first")
+            })?;
+            if node.protocol.eq_ignore_ascii_case(section)
+                && let Some(reference) = crate::profile::proxy_editor_presentation(&node)
+                    .and_then(|presentation| presentation.effective_section_name)
+            {
+                names.push(reference);
+            }
+        }
+    }
+    let reserved: BTreeSet<_> = names
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let name = (1..=reserved.len() + 1)
+        .map(|index| {
+            if index == 1 {
+                section.to_owned()
+            } else {
+                format!("{section} {index}")
+            }
+        })
+        .find(|candidate| !reserved.contains(&candidate.to_ascii_lowercase()))
+        .ok_or_else(|| anyhow!("Named tunnel namespace is exhausted"))?;
+    definition
+        .parameters
+        .push(("section-name".to_owned(), name));
+    let sources = read_cached_named_tunnel_proxy_sources(
+        path,
+        proxy_path,
+        cache_root,
+        installed_dir,
+        &definition,
+        Some(&cached.binding),
+    )
+    .await?;
+    ensure!(!sources.sources.proxy_read_only, "Node source is read-only");
+    Ok(NewNamedTunnelProxyDraft {
+        definition,
+        sources,
+    })
 }
 
 #[derive(serde::Serialize)]

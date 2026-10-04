@@ -17,6 +17,13 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PrepareNewNamedTunnelProxy {
+        path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: ProxyDefinition,
+    },
     RebindCachedNamedTunnelProxySourcesAfterRollback {
         envelope: spike_core::runtime::profile_section_preview::CachedNamedTunnelProxyEditPlan,
         restored: Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
@@ -2294,6 +2301,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )
             .await
         }),
+        Request::PrepareNewNamedTunnelProxy { path, proxy_path, cache_dir, installed_dir, definition } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::prepare_new_named_tunnel_proxy(
+                    &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
+                ).await?)?)
+            }),
         Request::CachedNamedSectionNames {
             path,
             cache_dir,
@@ -2651,6 +2664,103 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_named_tunnel_drafts_allocate_without_writes_and_bind_all_sources() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-new-tunnel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(directory.join("modules")).unwrap();
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Example.conf");
+        let cache = directory.join("cache");
+        let modules = directory.join("modules");
+        let source = "[Proxy]\n[Tailscale tailscale]\nauth-key = mock-secret\n[Tailscale Tailscale 2]\nauth-key = mock-secret\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(
+            modules.join("Feature.sgmodule"),
+            "[WireGuard wireguard]\nprivate-key = mock-secret\n",
+        )
+        .unwrap();
+        let input = |protocol: &str, parameters: serde_json::Value| {
+            serde_json::json!({
+            "command":"prepare_new_named_tunnel_proxy", "path":path, "proxy_path":path,
+            "cache_dir":cache, "installed_dir":modules,
+            "definition":{"protocol":protocol,"server":null,"port":null,"positional":[],"parameters":parameters}
+        }).to_string()
+        };
+        let prepared = super::request(&input(
+            "Tailscale",
+            serde_json::json!([["test-url", "https://example.test/"]]),
+        ))
+        .unwrap();
+        assert_eq!(
+            prepared["definition"]["parameters"],
+            serde_json::json!([
+                ["test-url", "https://example.test/"],
+                ["section-name", "Tailscale 3"]
+            ])
+        );
+        assert_eq!(prepared["sources"]["sources"]["name"], "Tailscale 3");
+        assert!(
+            !prepared["sources"]["namespace_binding"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        let wireguard = super::request(&input("WireGuard", serde_json::json!([]))).unwrap();
+        assert_eq!(
+            wireguard["definition"]["parameters"],
+            serde_json::json!([["section-name", "WireGuard 2"]])
+        );
+        assert!(
+            super::request(&input(
+                "Tailscale",
+                serde_json::json!([["SECTION-NAME", ""]])
+            ))
+            .is_err()
+        );
+        assert!(super::request(&input("http", serde_json::json!([]))).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+        std::fs::write(
+            &path,
+            source.replacen(
+                "[Proxy]\n",
+                "[Proxy]\nExisting = Tailscale,section-name=Tailscale 3\n",
+                1,
+            ),
+        )
+        .unwrap();
+        let missing_reference = super::request(&input("Tailscale", serde_json::json!([]))).unwrap();
+        assert_eq!(
+            missing_reference["definition"]["parameters"],
+            serde_json::json!([["section-name", "Tailscale 4"]])
+        );
+        assert_eq!(
+            missing_reference["sources"]["sources"]["shared_nodes"],
+            serde_json::json!([])
+        );
+        std::fs::write(
+            &path,
+            "[Proxy]\n#!include https://nodes.example.test/list\n",
+        )
+        .unwrap();
+        assert!(super::request(&input("Tailscale", serde_json::json!([]))).is_err());
+        assert!(!cache.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn named_tunnel_proxy_source_requests_bind_disk_and_reject_old_snapshots() {
         struct Cleanup(std::path::PathBuf);
