@@ -1,8 +1,9 @@
-//! Single-use ownership and retirement for a completed private draft graph.
+//! Single-use construction, ownership and retirement for a private draft graph.
 
 use super::{ControlPlane, EditorDraftConfiguration};
 use crate::runtime::ProxyEditorStorage;
 use anyhow::{Result, ensure};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -11,12 +12,23 @@ const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Unprepared,
+    Building,
     Ready,
     Running,
     Finished,
     Retiring,
     Drained,
     Cleaned,
+}
+
+/// Physical editor source and its expected immutable binding. No secret
+/// definition or runtime graph is exposed by source discovery.
+#[doc(hidden)]
+pub struct EditorDraftTestSource<'a> {
+    pub path: &'a Path,
+    pub expected_binding: Option<&'a str>,
+    pub expected_revision: u64,
 }
 
 /// Only response status and timing leave the graph; headers and runtime
@@ -28,8 +40,9 @@ pub struct EditorHttpProbeResult {
     pub latency_ms: u64,
 }
 
-/// Owns a completed draft and its storage. Does not build sources or implement
-/// the native editor's full protocol test semantics. Each session runs once.
+/// Owns private storage before construction and the completed draft afterward.
+/// Does not implement the native editor's full protocol test semantics.
+/// Each session prepares and runs once.
 /// Dropping an operation stops its root future synchronously; dropping the
 /// owner closes admission and preserves storage without claiming retirement.
 #[doc(hidden)]
@@ -40,6 +53,14 @@ pub struct EditorDraftTestSession {
 }
 
 impl EditorDraftTestSession {
+    pub fn unprepared(storage: ProxyEditorStorage) -> Self {
+        Self {
+            draft: None,
+            storage,
+            phase: Phase::Unprepared,
+        }
+    }
+
     pub(super) fn new(
         draft: EditorDraftConfiguration,
         storage: ProxyEditorStorage,
@@ -50,6 +71,65 @@ impl EditorDraftTestSession {
             storage,
             phase: Phase::Ready,
         })
+    }
+
+    /// One deadline includes initial source discovery and complete cache-only
+    /// construction. Construction starts no data-plane roots or private writers;
+    /// pending filesystem reads may finish after cancellation but cannot write.
+    /// Dropping this call preserves the owner for explicit retirement. Cleanup
+    /// failure also retains the owner and can be retried with `retire`.
+    pub async fn prepare_from_source(
+        &mut self,
+        control: &ControlPlane,
+        source: EditorDraftTestSource<'_>,
+        definition: &crate::profile::ProxyDefinition,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Unprepared,
+            "Editor test session already prepared"
+        );
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(60),
+            "Editor preparation timeout must be in (0, 60s]"
+        );
+        let storage = self.storage.lease()?;
+        self.phase = Phase::Building;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let outcome = {
+            let operation = async {
+                let inputs = control
+                    .read_editor_test_inputs(
+                        source.path,
+                        source.expected_binding,
+                        source.expected_revision,
+                    )
+                    .await?;
+                control
+                    .build_editor_draft_configuration(inputs, definition, storage)
+                    .await
+            };
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(anyhow::anyhow!("Editor preparation cancelled")),
+                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Editor preparation timed out")),
+                result = operation => result,
+            }
+        };
+        // Release the root before attempting cleanup, including on error.
+        match outcome {
+            Ok(draft) => {
+                self.draft = Some(draft);
+                self.phase = Phase::Ready;
+                Ok(())
+            }
+            Err(error) => {
+                self.retire(RETIREMENT_TIMEOUT).await?;
+                Err(error)
+            }
+        }
     }
 
     /// Bound source verification and the root exchange by one deadline.
@@ -133,6 +213,12 @@ impl EditorDraftTestSession {
             "Editor retirement timeout must be in (0, 30s]"
         );
         if matches!(self.phase, Phase::Drained | Phase::Cleaned) {
+            return Ok(());
+        }
+        if matches!(self.phase, Phase::Unprepared | Phase::Building) {
+            // The mutable borrow prevents retirement while construction runs.
+            // An abandoned build has no data-plane work to acknowledge.
+            self.phase = Phase::Drained;
             return Ok(());
         }
         self.phase = Phase::Retiring;

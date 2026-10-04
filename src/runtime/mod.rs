@@ -186,7 +186,9 @@ pub use control::socket::{
 };
 pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
 #[cfg(unix)]
-pub use control::{EditorDraftConfiguration, EditorDraftTestSession, EditorHttpProbeResult};
+pub use control::{
+    EditorDraftConfiguration, EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
 pub use domain_set_editor::{

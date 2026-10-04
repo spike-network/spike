@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]
-pub use session::{EditorDraftTestSession, EditorHttpProbeResult};
+pub use session::{EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult};
 
 /// Process-local inputs, not a running test session or permission to publish.
 /// The profile may be an inactive configuration being edited. Runtime and
@@ -746,6 +746,219 @@ mod tests {
             let count = stream.read(&mut bytes).await.unwrap();
             assert!(count > 0 && request.len() + count <= 8192);
             request.extend_from_slice(&bytes[..count]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_preparation_builds_an_unsaved_target_and_runs_the_owned_session() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let storage = draft_storage(&fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        drop(lease);
+        let before = std::fs::read(&fixture.edited).unwrap();
+        let mut session = EditorDraftTestSession::unprepared(storage);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        for invalid in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(61),
+        ] {
+            assert!(
+                session
+                    .prepare_from_source(
+                        &plane,
+                        EditorDraftTestSource {
+                            path: &fixture.edited,
+                            expected_binding: None,
+                            expected_revision: 7
+                        },
+                        &definition,
+                        invalid,
+                        &cancellation,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        session
+            .prepare_from_source(
+                &plane,
+                EditorDraftTestSource {
+                    path: &fixture.edited,
+                    expected_binding: None,
+                    expected_revision: 7,
+                },
+                &definition,
+                std::time::Duration::from_secs(3),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            session
+                .run_http(
+                    &plane,
+                    &url,
+                    std::time::Duration::from_secs(3),
+                    &cancellation
+                )
+                .await
+                .unwrap()
+                .status,
+            204
+        );
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
+        workers.join_next().await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_preparation_bounds_cancelled_or_dropped_source_loading_and_retains_cleanup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for mode in 0..5 {
+                let fixture = Fixture::new();
+                let plane = fixture.plane().await;
+                let storage = draft_storage(&fixture);
+                let lease = storage.lease().unwrap();
+                let root = lease
+                    .directories()
+                    .state_dir
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
+                let held = if mode == 4 {
+                    Some(lease)
+                } else {
+                    drop(lease);
+                    None
+                };
+                let mut session = EditorDraftTestSession::unprepared(storage);
+                let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+                let cancellation = tokio_util::sync::CancellationToken::new();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, resume) = std::sync::mpsc::channel();
+                // Hold the only blocking worker so initial CacheRead cannot
+                // finish. Cancellation must not wait for that source reader.
+                let blocker = tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = resume.recv();
+                });
+                ready.await.unwrap();
+                let mut preparing = Box::pin(session.prepare_from_source(
+                    &plane,
+                    EditorDraftTestSource {
+                        path: &fixture.edited,
+                        expected_binding: None,
+                        expected_revision: 7,
+                    },
+                    &definition,
+                    std::time::Duration::from_millis(30),
+                    &cancellation,
+                ));
+                assert!(futures_util::poll!(preparing.as_mut()).is_pending());
+                match mode {
+                    0 | 4 => cancellation.cancel(),
+                    2 => plane.stop_token.cancel(),
+                    _ => {}
+                }
+                if mode == 3 {
+                    drop(preparing);
+                    assert!(root.is_dir());
+                } else {
+                    let error =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), preparing.as_mut())
+                            .await
+                            .unwrap()
+                            .unwrap_err()
+                            .to_string();
+                    drop(preparing);
+                    assert!(error.contains(match mode {
+                        0 => "cancelled",
+                        1 => "timed out",
+                        2 => "stopping",
+                        _ => "still leased",
+                    }));
+                    assert_eq!(root.exists(), mode == 4);
+                }
+                drop(held);
+                session
+                    .retire(std::time::Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert!(!root.exists());
+                release.send(()).unwrap();
+                blocker.await.unwrap();
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_preparation_failure_cleans_private_storage_without_changing_sources() {
+        for stale in [false, true] {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let storage = draft_storage(&fixture);
+            let lease = storage.lease().unwrap();
+            let root = lease
+                .directories()
+                .state_dir
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            drop(lease);
+            let before = std::fs::read(&fixture.edited).unwrap();
+            let mut session = EditorDraftTestSession::unprepared(storage);
+            let definition = crate::profile::parse_proxy_definition(
+                "http,mock.example.test,8080,username=mock-user,password=mock-secret,underlying-proxy=Missing"
+            ).unwrap();
+            let error = session
+                .prepare_from_source(
+                    &plane,
+                    EditorDraftTestSource {
+                        path: &fixture.edited,
+                        expected_binding: None,
+                        expected_revision: if stale { 6 } else { 7 },
+                    },
+                    &definition,
+                    std::time::Duration::from_secs(3),
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("mock-secret"));
+            assert!(!error.contains("mock.example.test"));
+            assert!(!root.exists());
+            assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
         }
     }
 

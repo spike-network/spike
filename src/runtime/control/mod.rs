@@ -12,7 +12,9 @@ mod editor_test;
 pub(crate) mod effective;
 pub use editor_test::EditorTestInputs;
 #[cfg(unix)]
-pub use editor_test::{EditorDraftConfiguration, EditorDraftTestSession, EditorHttpProbeResult};
+pub use editor_test::{
+    EditorDraftConfiguration, EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+};
 mod encryption_benchmark;
 pub(crate) mod events;
 mod module_source;
