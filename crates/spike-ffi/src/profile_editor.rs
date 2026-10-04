@@ -2711,9 +2711,9 @@ mod tests {
                 ["section-name", "Tailscale 3"]
             ])
         );
-        assert_eq!(prepared["sources"]["sources"]["name"], "Tailscale 3");
+        assert_eq!(prepared["cached_sources"]["sources"]["name"], "Tailscale 3");
         assert!(
-            !prepared["sources"]["namespace_binding"]
+            !prepared["cached_sources"]["namespace_binding"]
                 .as_str()
                 .unwrap()
                 .is_empty()
@@ -2748,7 +2748,7 @@ mod tests {
             serde_json::json!([["section-name", "Tailscale 4"]])
         );
         assert_eq!(
-            missing_reference["sources"]["sources"]["shared_nodes"],
+            missing_reference["cached_sources"]["sources"]["shared_nodes"],
             serde_json::json!([])
         );
         std::fs::write(
@@ -2758,6 +2758,10 @@ mod tests {
         .unwrap();
         assert!(super::request(&input("Tailscale", serde_json::json!([]))).is_err());
         assert!(!cache.exists());
+        std::fs::write(&path, "[Proxy]\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        let local = super::request(&input("Tailscale", serde_json::json!([]))).unwrap();
+        assert_eq!(local["sources"]["name"], "Tailscale");
+        assert!(local["cached_sources"].is_null());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

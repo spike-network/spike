@@ -768,7 +768,8 @@ pub struct CachedNamedTunnelProxySources {
 #[derive(serde::Serialize)]
 pub struct NewNamedTunnelProxyDraft {
     pub definition: crate::profile::ProxyDefinition,
-    pub sources: CachedNamedTunnelProxySources,
+    pub sources: Option<super::named_tunnel_proxy_sources::NamedTunnelProxySources>,
+    pub cached_sources: Option<CachedNamedTunnelProxySources>,
 }
 
 /// Allocate only in a draft; publication remains guarded by the full namespace.
@@ -837,9 +838,28 @@ pub async fn prepare_new_named_tunnel_proxy(
     )
     .await?;
     ensure!(!sources.sources.proxy_read_only, "Node source is read-only");
+    if file_editor_namespace_info(path, installed_dir)?["requires_cached_validation"] == true {
+        return Ok(NewNamedTunnelProxyDraft {
+            definition,
+            sources: None,
+            cached_sources: Some(sources),
+        });
+    }
+    let local = super::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
+        path,
+        proxy_path,
+        &definition,
+        installed_dir,
+    )?;
+    ensure!(
+        local.references_complete && !local.proxy_read_only,
+        "Node sources changed; reopen the editor"
+    );
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
     Ok(NewNamedTunnelProxyDraft {
         definition,
-        sources,
+        sources: Some(local),
+        cached_sources: None,
     })
 }
 
