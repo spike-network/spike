@@ -44,6 +44,141 @@ impl Drop for EditorForkFixture {
 }
 
 #[tokio::test]
+async fn editor_state_inheritance_filters_changed_dependencies_and_omits_displayed_results() {
+    let fixture = EditorForkFixture::new();
+    let text = "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,interval=600\nSmart = smart,A,B\nSticky = load-balance,A,B,persistent=true\n";
+    let profile = parse_str(text, &ParseOptions::default()).unwrap();
+    let source = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        outbound::DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.clone(),
+    );
+    source.select_member("Manual", "B").await.unwrap();
+    source.mark_alive("Auto", "B", Some(42)).await;
+    source
+        .record_probe_snapshot(
+            source.table().find_group("Auto").unwrap(),
+            "B",
+            GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(42),
+                checked_at_unix_ms: unix_time_ms(),
+            },
+        )
+        .await;
+    {
+        let mut state = source.state.write().await;
+        state.url_test_winner.insert("Auto".into(), "B".into());
+        state.last_eval.insert("Auto".into(), Instant::now());
+        state
+            .smart_cursor
+            .get("Smart")
+            .unwrap()
+            .store(7, Ordering::Relaxed);
+        state.sticky.insert(
+            "Sticky\\0probe.example.test".into(),
+            StickyAffinity {
+                member: "B".into(),
+                last_access: AtomicU64::new(11),
+            },
+        );
+    }
+    for changed in [false, true] {
+        let edited = parse_str(
+            &if changed {
+                text.replace("B = reject", "B = direct")
+            } else {
+                text.into()
+            },
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let engine = PolicyEngine::with_runtime_context(
+            PolicyTable::from_profile(&edited).unwrap(),
+            outbound::DialOptions::default(),
+            RuntimeMetrics::new(),
+            fixture.editor.clone(),
+        );
+        engine.inherit_compatible_editor_state(&source).await;
+        assert_eq!(
+            engine.current_selection("Manual").await.as_deref(),
+            Some("B")
+        );
+        {
+            let state = engine.state.read().await;
+            assert_eq!(
+                state.health.contains_key(&health_key("Auto", "B")),
+                !changed
+            );
+            assert_eq!(state.url_test_winner.contains_key("Auto"), !changed);
+            assert_eq!(
+                state.sticky.contains_key("Sticky\\0probe.example.test"),
+                !changed
+            );
+            if !changed {
+                let health = state.health.get(&health_key("Auto", "B")).unwrap();
+                assert_eq!(health.rtt_ms, Some(42));
+                assert!(health.displayed_test.tcp.is_none());
+                assert_eq!(
+                    state
+                        .smart_cursor
+                        .get("Smart")
+                        .unwrap()
+                        .load(Ordering::Relaxed),
+                    7
+                );
+                state
+                    .smart_cursor
+                    .get("Smart")
+                    .unwrap()
+                    .store(99, Ordering::Relaxed);
+                state
+                    .sticky
+                    .get("Sticky\\0probe.example.test")
+                    .unwrap()
+                    .last_access
+                    .store(20, Ordering::Relaxed);
+            }
+        }
+        engine.select_member("Manual", "A").await.unwrap();
+        engine.mark_dead("Auto", "B").await;
+        assert_eq!(
+            source.current_selection("Manual").await.as_deref(),
+            Some("B")
+        );
+        let state = source.state.read().await;
+        assert!(state.health.get(&health_key("Auto", "B")).unwrap().alive);
+        assert!(
+            state
+                .health
+                .get(&health_key("Auto", "B"))
+                .unwrap()
+                .displayed_test
+                .tcp
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .smart_cursor
+                .get("Smart")
+                .unwrap()
+                .load(Ordering::Relaxed),
+            7
+        );
+        assert_eq!(
+            state
+                .sticky
+                .get("Sticky\\0probe.example.test")
+                .unwrap()
+                .last_access
+                .load(Ordering::Relaxed),
+            11
+        );
+    }
+}
+
+#[tokio::test]
 async fn proxy_editor_fork_preserves_dependency_decisions_without_shared_state() {
     let fixture = EditorForkFixture::new();
     let profile = parse_str(

@@ -281,9 +281,30 @@ impl PolicyEngine {
     /// selections separately.
     pub(crate) async fn inherit_compatible_group_state(&self, previous: &PolicyEngine) {
         let previous_state = previous.state.read().await;
+        self.inherit_compatible_group_state_from(previous, &previous_state)
+            .await;
+    }
+
+    /// Freeze current dependency decisions without presentation samples or
+    /// shared mutable state, then filter them against the edited policy table.
+    pub(crate) async fn inherit_compatible_editor_state(&self, previous: &PolicyEngine) {
+        let previous_state = previous.state.read().await.fork_for_editor();
+        for (group, member) in &previous_state.selected {
+            // Obsolete manual choices are handled as during ordinary reload.
+            let _ = self.select_member(group, member).await;
+        }
+        self.inherit_compatible_group_state_from(previous, &previous_state)
+            .await;
+    }
+
+    async fn inherit_compatible_group_state_from(
+        &self,
+        previous: &PolicyEngine,
+        previous_state: &GroupRuntimeState,
+    ) {
         let mut state = self.state.write().await;
         let history = self.history.bind(&state);
-        let previous_history = previous.history.bind(&previous_state);
+        let previous_history = previous.history.bind(previous_state);
         for (route, sample) in &previous_state.probe_health {
             if history
                 .route(route)

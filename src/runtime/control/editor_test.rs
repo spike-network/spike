@@ -245,6 +245,8 @@ impl ControlPlane {
         let mut snapshot = EditorDraftBuildGraph(Some(snapshot));
         snapshot.engine.bind_editor_storage(storage.clone())?;
         snapshot.dns.configure_source_editor_connectors()?;
+        self.copy_editor_source_decisions(&inputs, &path, &snapshot.engine)
+            .await?;
         ensure!(
             serde_json::to_value(snapshot.profile.as_ref())?
                 == serde_json::to_value(inputs.profile())?,
@@ -336,6 +338,48 @@ impl ControlPlane {
             geoip_binding,
             map_local_binding,
         })
+    }
+
+    #[cfg(unix)]
+    async fn copy_editor_source_decisions(
+        &self,
+        inputs: &EditorTestInputs,
+        path: &Path,
+        engine: &crate::runtime::group::PolicyEngine,
+    ) -> Result<()> {
+        let stores = self.current_stores();
+        let runtime = self.read_editor_test_runtime_snapshot(inputs)?;
+        ensure!(
+            stores.is_profile(&runtime.profile_path).await,
+            "Editor decision source changed; retry after reload"
+        );
+        if stores.profile == path {
+            engine
+                .inherit_compatible_editor_state(&runtime.engine)
+                .await;
+        } else {
+            drop(runtime);
+            let (selection, health) = tokio::join!(
+                crate::runtime::state::SelectionStore::open(path, &self.directories.state_dir),
+                crate::runtime::state::GroupRuntimeStore::open(path, &self.directories.state_dir)
+            );
+            ensure!(
+                selection.take_load_warning().is_none() && health.take_load_warning().is_none(),
+                "Editor saved decisions are unavailable; repair the source state"
+            );
+            for (group, member) in selection.snapshot().await {
+                let _ = engine.select_member(&group, &member).await;
+            }
+            engine
+                .restore_group_runtime_state(&health.snapshot().await)
+                .await;
+        }
+        self.verify_editor_test_inputs(inputs).await?;
+        ensure!(
+            Arc::ptr_eq(&stores, &self.current_stores()),
+            "Editor decision source changed; retry after reload"
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -747,6 +791,253 @@ mod tests {
             assert!(count > 0 && request.len() + count <= 8192);
             request.extend_from_slice(&bytes[..count]);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_uses_live_or_source_saved_decisions_without_display_samples_or_writes() {
+        use tokio::io::AsyncWriteExt;
+        for active in [false, true] {
+            let fixture = Fixture::new();
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/check", endpoint.local_addr().unwrap());
+            let source = format!(
+                "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,url={url},interval=600\n[Rule]\nFINAL,DIRECT\n"
+            );
+            std::fs::write(&fixture.active, &source).unwrap();
+            std::fs::write(&fixture.edited, &source).unwrap();
+            let path = if active {
+                &fixture.active
+            } else {
+                &fixture.edited
+            };
+            let stop = tokio_util::sync::CancellationToken::new();
+            let server_stop = stop.clone();
+            let mut servers = tokio::task::JoinSet::new();
+            servers.spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    let stream = tokio::select! {
+                        _ = server_stop.cancelled() => break,
+                        accepted = endpoint.accept() => accepted.unwrap().0,
+                    };
+                    connections.spawn(async move {
+                        let mut stream = stream;
+                        session_request(&mut stream).await;
+                        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    });
+                }
+                while let Some(result) = connections.join_next().await { result.unwrap(); }
+            });
+            let plane = fixture.plane().await;
+            let runtime = plane.state.load_full();
+            runtime
+                .engine
+                .select_member("Manual", if active { "B" } else { "A" })
+                .await
+                .unwrap();
+            runtime
+                .engine
+                .test_group("Auto", None, Some(Arc::clone(&runtime.dns)))
+                .await
+                .unwrap();
+            let auto = runtime.engine.table().find_group("Auto").unwrap();
+            assert!(!runtime.engine.group_probe_snapshots(auto).await.is_empty());
+            let selection =
+                crate::runtime::state::SelectionStore::open(path, &fixture.directories.state_dir)
+                    .await;
+            selection
+                .replace(std::collections::BTreeMap::from([(
+                    "Manual".into(),
+                    if active { "A".into() } else { "B".into() },
+                )]))
+                .await
+                .unwrap();
+            let health = crate::runtime::state::GroupRuntimeStore::open(
+                path,
+                &fixture.directories.state_dir,
+            )
+            .await;
+            let mut saved = runtime.engine.group_runtime_state().await;
+            if !active {
+                let member = saved
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.name == "Auto")
+                    .unwrap()
+                    .members
+                    .iter_mut()
+                    .find(|member| member.name == "A")
+                    .unwrap();
+                member.rtt_ms = Some(137);
+                member.last_probe_latency_ms = Some(137);
+            }
+            health.replace(saved).await.unwrap();
+            let saved_before = crate::runtime::state::GroupRuntimeStore::open(
+                path,
+                &fixture.directories.state_dir,
+            )
+            .await
+            .snapshot()
+            .await;
+            let selection_path =
+                std::fs::read_dir(fixture.directories.state_dir.join("selections"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+            let health_path =
+                std::fs::read_dir(fixture.directories.state_dir.join("group-runtime"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+            let selection_bytes = std::fs::read(&selection_path).unwrap();
+            let health_bytes = std::fs::read(&health_path).unwrap();
+            let active_before = runtime.engine.group_runtime_state().await;
+            let mut storage = draft_storage(&fixture);
+            let inputs = plane.read_editor_test_inputs(path, None, 7).await.unwrap();
+            let draft = plane
+                .build_editor_draft_configuration(
+                    inputs,
+                    &crate::profile::parse_proxy_definition(
+                        "http,mock.example.test,8080,underlying-proxy=Manual",
+                    )
+                    .unwrap(),
+                    storage.lease().unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                draft
+                    .snapshot
+                    .engine
+                    .current_selection("Manual")
+                    .await
+                    .as_deref(),
+                Some("B")
+            );
+            let copied = draft.snapshot.engine.group_runtime_state().await;
+            let expected = if active {
+                &active_before
+            } else {
+                &saved_before
+            };
+            let rtt = |state: &crate::runtime::state::PersistedGroupRuntimeState| {
+                state
+                    .groups
+                    .iter()
+                    .find(|group| group.name == "Auto")
+                    .unwrap()
+                    .members
+                    .iter()
+                    .find(|member| member.name == "A")
+                    .unwrap()
+                    .rtt_ms
+            };
+            assert_eq!(rtt(&copied), rtt(expected));
+            assert!(
+                draft
+                    .snapshot
+                    .engine
+                    .group_probe_snapshots(
+                        draft.snapshot.engine.table().find_group("Auto").unwrap()
+                    )
+                    .await
+                    .is_empty()
+            );
+            draft
+                .snapshot
+                .engine
+                .select_member("Manual", "A")
+                .await
+                .unwrap();
+            assert_eq!(
+                runtime.engine.current_selection("Manual").await.as_deref(),
+                Some(if active { "B" } else { "A" })
+            );
+            assert_eq!(
+                rtt(&runtime.engine.group_runtime_state().await),
+                rtt(&active_before)
+            );
+            assert_eq!(
+                crate::runtime::state::SelectionStore::open(path, &fixture.directories.state_dir)
+                    .await
+                    .snapshot()
+                    .await,
+                selection.snapshot().await
+            );
+            assert_eq!(
+                crate::runtime::state::GroupRuntimeStore::open(
+                    path,
+                    &fixture.directories.state_dir
+                )
+                .await
+                .snapshot()
+                .await,
+                saved_before
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+            assert_eq!(std::fs::read(&selection_path).unwrap(), selection_bytes);
+            assert_eq!(std::fs::read(&health_path).unwrap(), health_bytes);
+            draft
+                .snapshot
+                .dns
+                .retire_proxy_editor_context(std::time::Duration::from_secs(2))
+                .await
+                .unwrap();
+            drop(draft);
+            storage.cleanup().unwrap();
+            stop.cancel();
+            servers.join_next().await.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_rejects_corrupt_saved_decisions_without_rewriting_them() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let selection = crate::runtime::state::SelectionStore::open(
+            &fixture.edited,
+            &fixture.directories.state_dir,
+        )
+        .await;
+        selection
+            .replace(std::collections::BTreeMap::from([(
+                "Missing".into(),
+                "DIRECT".into(),
+            )]))
+            .await
+            .unwrap();
+        let path = std::fs::read_dir(fixture.directories.state_dir.join("selections"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(&path, "{mock-secret}").unwrap();
+        let mut storage = draft_storage(&fixture);
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let error = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                storage.lease().unwrap(),
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("saved decisions are unavailable"));
+        assert!(!error.contains("mock-secret"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{mock-secret}");
+        storage.cleanup().unwrap();
     }
 
     #[cfg(unix)]
