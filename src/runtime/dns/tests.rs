@@ -173,7 +173,7 @@ fn a_response(query: &[u8], address: Ipv4Addr) -> Vec<u8> {
     a_response_with_ttl(query, address, 60)
 }
 
-fn a_response_with_ttl(query: &[u8], address: Ipv4Addr, ttl: u32) -> Vec<u8> {
+pub(crate) fn a_response_with_ttl(query: &[u8], address: Ipv4Addr, ttl: u32) -> Vec<u8> {
     let mut response = empty_response(query);
     response[6..8].copy_from_slice(&1u16.to_be_bytes());
     response.extend_from_slice(&[

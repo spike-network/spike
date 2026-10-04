@@ -1,11 +1,12 @@
 //! Control operations confined to an unsaved-node test's private context.
 
-use super::context::{apply_outbound_request, list_context_groups};
+use super::context::{apply_outbound_request, dns_cache_value, list_context_groups};
 use super::{
     MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
     parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
 };
 use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{OutboundMode, Router};
 use crate::runtime::script::ScriptRuntime;
@@ -16,6 +17,7 @@ use tokio::sync::Mutex;
 pub(crate) struct EditorControlContext<'a> {
     pub router: &'a Router,
     pub engine: &'a PolicyEngine,
+    pub dns: &'a DnsResolver,
     pub scripts: &'a ScriptRuntime,
     pub events: &'a RuntimeEventLog,
     pub outbound_lock: &'a Mutex<()>,
@@ -23,6 +25,12 @@ pub(crate) struct EditorControlContext<'a> {
 
 impl EditorControlContext<'_> {
     pub(crate) async fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        self.dns
+            .scope_proxy_editor_connectors(self.dispatch(method, path, body))
+            .await?
+    }
+
+    async fn dispatch(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         if serde_json::to_vec(&body)
             .context("encode $httpAPI body")?
             .len()
@@ -35,6 +43,24 @@ impl EditorControlContext<'_> {
         let route = normalize_surge_http_api_route(route);
         let query = parse_http_api_query(query);
         match (method.as_str(), route) {
+            ("GET", "/dns") => Ok(dns_cache_value(self.dns).await),
+            ("POST", "/dns/flush") => match self.dns.flush().await {
+                Ok(result) => {
+                    let flushed = serde_json::json!({
+                        "ok": true,
+                        "cache_entries_removed": result.cache_entries_removed,
+                        "fake_ip_entries_removed": result.fake_ip_entries_removed,
+                        "real_ip_mappings_removed": result.real_ip_mappings_removed,
+                    });
+                    self.events.publish("dns.flushed", &flushed);
+                    Ok(flushed)
+                }
+                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            },
+            ("POST", "/test/dns_delay") => match self.dns.measure_delay().await {
+                Ok(delay) => Ok(serde_json::json!({ "delay": delay })),
+                Err(error) => Ok(control_error_value(error)),
+            },
             ("GET", "/outbound") => Ok(serde_json::json!({
                 "mode": spike_outbound_mode(self.router.outbound_mode().0)
             })),

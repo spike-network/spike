@@ -3698,23 +3698,8 @@ impl ControlPlane {
     }
 
     pub(crate) async fn surge_dns_cache(&self) -> Value {
-        const MAX_DNS_CACHE_DUMP: usize = 256;
         let snapshot = self.current();
-        let entries = snapshot.dns.dump_cache(MAX_DNS_CACHE_DUMP).await;
-        let records = snapshot.dns.dump_records(4096).await;
-        serde_json::json!({
-            "records": records,
-            "dnsCache": entries
-                .into_iter()
-                .map(|entry| {
-                    serde_json::json!({
-                        "domain": entry.domain,
-                        "address": entry.address,
-                        "expires": entry.expires_in,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        })
+        super::context::dns_cache_value(&snapshot.dns).await
     }
 
     pub(crate) async fn surge_dns_delay(&self) -> Value {

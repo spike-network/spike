@@ -590,6 +590,10 @@ fn run_session(
                                 .engine
                                 .as_deref()
                                 .context("Editor script engine is unavailable")?,
+                            dns: deps
+                                .dns
+                                .as_deref()
+                                .context("Editor script DNS is unavailable")?,
                             scripts: &runtime,
                             events: deps
                                 .events
@@ -1555,7 +1559,8 @@ mod permit_tests {
         source_scripts: Arc<ScriptRuntime>,
         source_events: Arc<RuntimeEventLog>,
         source_router: Arc<Router>,
-        _source_dns: Arc<DnsResolver>,
+        source_dns: Arc<DnsResolver>,
+        source_fake_store: Option<Arc<crate::runtime::state::FakeIpStore>>,
         engine: Arc<PolicyEngine>,
         router: Arc<Router>,
         dns: Arc<DnsResolver>,
@@ -1571,7 +1576,24 @@ mod permit_tests {
         }
 
         async fn with_scripts(definitions: Vec<ScriptDefinition>) -> Self {
-            use crate::runtime::dns::DnsConfig;
+            Self::with_context(
+                definitions,
+                crate::runtime::dns::DnsConfig {
+                    use_system_resolvers: false,
+                    read_etc_hosts: false,
+                    servers: Vec::new(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+        }
+
+        async fn with_context(
+            definitions: Vec<ScriptDefinition>,
+            dns_config: crate::runtime::dns::DnsConfig,
+            persistent_fake_ip: bool,
+        ) -> Self {
             use crate::runtime::policy::PolicyTable;
             use crate::runtime::stats::RuntimeMetrics;
             let fixture = crate::runtime::editor_storage::tests::Fixture::new();
@@ -1593,17 +1615,35 @@ mod permit_tests {
             source_scripts.deps.lock().unwrap().events = Some(Arc::clone(&source_events));
             let source_router = Arc::new(Router::from_profile(&profile, fixture.parent.clone()));
             source_router.attach_scripts(Arc::clone(&source_scripts));
-            let source_dns = DnsResolver::new_with_outbound(
-                DnsConfig {
-                    use_system_resolvers: false,
-                    read_etc_hosts: false,
-                    servers: Vec::new(),
-                    ..DnsConfig::default()
-                },
-                Arc::clone(&source_router),
-                Arc::clone(&source),
-                GeoDb::empty(),
-            );
+            let source_fake_store = if persistent_fake_ip {
+                Some(
+                    crate::runtime::state::FakeIpStore::open(
+                        &fixture.parent.join("mock-profile.conf"),
+                        &fixture.active.state_dir,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let source_dns = if let Some(store) = &source_fake_store {
+                DnsResolver::new_persistent_with_outbound(
+                    dns_config,
+                    Arc::clone(&source_router),
+                    Arc::clone(&source),
+                    GeoDb::empty(),
+                    Arc::clone(store),
+                    None,
+                )
+                .await
+            } else {
+                DnsResolver::new_with_outbound(
+                    dns_config,
+                    Arc::clone(&source_router),
+                    Arc::clone(&source),
+                    GeoDb::empty(),
+                )
+            };
             let owner =
                 crate::runtime::ProxyEditorStorage::create(&fixture.parent, &fixture.active)
                     .unwrap();
@@ -1624,7 +1664,8 @@ mod permit_tests {
                 source_scripts,
                 source_events,
                 source_router,
-                _source_dns: source_dns,
+                source_dns,
+                source_fake_store,
                 engine,
                 router,
                 dns,
@@ -1783,6 +1824,262 @@ mod permit_tests {
             .await
             .unwrap()
             .unwrap();
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_dns_api_flushes_only_private_cache_and_mappings() {
+        use crate::runtime::dns::DnsConfig;
+        use crate::runtime::general::HostList;
+        use std::net::{IpAddr, Ipv4Addr};
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = DnsConfig {
+            servers: vec![upstream.local_addr().unwrap()],
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            fake_ip_enabled: true,
+            always_real_ip: HostList::parse("real.example.test"),
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "real.example.test".into(),
+            vec!["192.0.2.10".parse().unwrap()],
+        );
+        let harness = EditorHarness::with_context(Vec::new(), config, true).await;
+        let server = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            for last in [1, 2, 3] {
+                let (length, peer) =
+                    tokio::time::timeout(Duration::from_secs(3), upstream.recv_from(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if last == 3 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                upstream
+                    .send_to(
+                        &crate::runtime::dns::a_response_with_ttl(
+                            &buffer[..length],
+                            Ipv4Addr::new(192, 0, 2, last),
+                            300,
+                        ),
+                        peer,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        for (dns, last) in [(&harness.source_dns, 1), (&harness.dns, 2)] {
+            let resolved =
+                tokio::time::timeout(Duration::from_secs(3), dns.resolve("cached.example.test"))
+                    .await
+                    .unwrap();
+            assert_eq!(resolved, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]);
+            let query = crate::runtime::dns::build_query("real.example.test", 1).unwrap();
+            assert!(
+                crate::runtime::dns::answer_query_for_client(
+                    dns,
+                    &query,
+                    None,
+                    Some("127.0.0.1:0".parse().unwrap())
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+        }
+        let active_fake = harness
+            .source_dns
+            .resolve_for_client("active-fake.example.test", 1)
+            .await;
+        let private_fake = harness
+            .dns
+            .resolve_for_client("private-fake.example.test", 1)
+            .await;
+        assert_eq!(active_fake.len(), 1);
+        assert_eq!(private_fake.len(), 1);
+        let store = harness.source_fake_store.as_ref().unwrap();
+        store.flush().await.unwrap();
+        let persisted = store.snapshot().await;
+        let disk = std::fs::read(store.path()).unwrap();
+        let active_before = harness.source_dns.metrics().await;
+        let private_before = harness.dns.metrics().await;
+        assert!(private_before.cache_entries > 0);
+        assert!(private_before.fake_ip_entries > 0);
+        assert!(private_before.real_ip_mappings > 0);
+        let output = harness
+            .evaluate(
+                r#"
+            $httpAPI('GET', '/v1/dns', {}, function(before) {
+              $httpAPI('POST', '/dns/flush', {}, function(flushed) {
+                $httpAPI('GET', '/dns', {}, function(after) {
+                  $httpAPI('POST', '/v1/test/dns_delay', {}, function(delay) {
+                    $done({before:before,flushed:flushed,after:after,delay:delay});
+                  });
+                });
+              });
+            });"#
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let cache = output.value["before"]["dnsCache"].as_array().unwrap();
+        let entry = cache
+            .iter()
+            .find(|entry| entry["domain"] == "cached.example.test")
+            .unwrap();
+        assert_eq!(entry["address"], serde_json::json!(["192.0.2.2"]));
+        assert!(entry["expires"].as_u64().is_some());
+        assert_eq!(output.value["flushed"]["ok"], true);
+        assert_eq!(
+            output.value["flushed"]["cache_entries_removed"],
+            private_before.cache_entries
+        );
+        assert_eq!(
+            output.value["flushed"]["fake_ip_entries_removed"],
+            private_before.fake_ip_entries
+        );
+        assert_eq!(
+            output.value["flushed"]["real_ip_mappings_removed"],
+            private_before.real_ip_mappings
+        );
+        assert!(output.value["flushed"].get("revision").is_none());
+        assert!(
+            output.value["after"]["dnsCache"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output.value["after"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["kind"] == "local" && record["domain"] == "real.example.test")
+        );
+        assert!(
+            output.value["delay"]["delay"]
+                .as_u64()
+                .is_some_and(|delay| delay >= 1)
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let active_after = harness.source_dns.metrics().await;
+        assert_eq!(active_after.cache_entries, active_before.cache_entries);
+        assert_eq!(active_after.fake_ip_entries, active_before.fake_ip_entries);
+        assert_eq!(
+            active_after.real_ip_mappings,
+            active_before.real_ip_mappings
+        );
+        assert_eq!(
+            harness.source_dns.resolve("cached.example.test").await,
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            harness
+                .source_dns
+                .fake_ip_domain(active_fake[0])
+                .await
+                .as_deref(),
+            Some("active-fake.example.test")
+        );
+        assert_eq!(store.snapshot().await, persisted);
+        assert_eq!(std::fs::read(store.path()).unwrap(), disk);
+        assert_eq!(harness.source_events.metrics().0, 0);
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            1
+        );
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
+            .await
+            .unwrap();
+        store.prepare_retirement().await.commit();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_dns_api_reports_unavailable_private_upstreams() {
+        let harness = EditorHarness::new().await;
+        let output = harness
+            .evaluate(
+                r#"
+            $httpAPI('POST', '/test/dns_delay', {}, function(delay) {
+              $httpAPI('GET', '/dns', {}, function(dns) {$done({delay:delay,dns:dns});});
+            });"#
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.value["delay"]["ok"], false);
+        assert!(
+            output.value["delay"]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        assert!(
+            output.value["dns"]["dnsCache"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            output.value["dns"]["records"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(harness.source_dns.metrics().await.cache_entries, 0);
+        assert_eq!(harness.source_events.metrics().0, 0);
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_control_api_revalidates_storage_without_an_outer_scope() {
+        let harness = EditorHarness::new().await;
+        let cache = harness.engine.runtime_directories().cache_dir.clone();
+        let held = cache.with_file_name("held-cache");
+        std::fs::rename(&cache, &held).unwrap();
+        crate::runtime::directories::ensure_private_directory(&cache).unwrap();
+        let definition = ScriptDefinition::temporary(
+            "$httpAPI('POST','/outbound',{mode:'direct'},function(v){$done(v);});".into(),
+            ScriptKind::Generic,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let result = harness
+            .scripts
+            .evaluate(&definition, ScriptInput::default())
+            .await;
+        std::fs::remove_dir(&cache).unwrap();
+        std::fs::rename(&held, &cache).unwrap();
+        assert!(
+            format!("{:#}", result.unwrap_err())
+                .contains("Editor storage directory identity changed")
+        );
+        assert_eq!(harness.router.outbound_mode(), (OutboundMode::Rule, None));
+        assert_eq!(
+            harness.source_router.outbound_mode(),
+            (OutboundMode::Rule, None)
+        );
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            0
+        );
         harness
             .dns
             .retire_proxy_editor_tasks(Duration::from_secs(1))
