@@ -190,6 +190,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "https"
             | "h2-connect"
             | "trust-tunnel"
+            | "external"
             | "vmess"
             | "socks5"
             | "socks5-tls"
@@ -225,6 +226,9 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         }
         !(schema.name == "trojan" && *key == "udp-relay")
     }));
+    if schema.name == "external" {
+        fields.push("udp-relay");
+    }
     if matches!(
         schema.name,
         "http" | "https" | "h2-connect" | "socks5" | "socks5-tls"
@@ -236,7 +240,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             continue;
         }
         if key.starts_with("shadow-tls-") {
-            if !matches!(schema.name, "ssh" | "tuic" | "tuic-v5" | "hysteria2") {
+            if !matches!(
+                schema.name,
+                "ssh" | "tuic" | "tuic-v5" | "hysteria2" | "external"
+            ) {
                 advanced.push(key);
             }
         } else if matches!(
@@ -249,8 +256,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "alpn"
                 | "client-cert"
         ) {
-            if !matches!(schema.name, "http" | "socks5" | "ss" | "snell" | "ssh")
-                && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
+            if !matches!(
+                schema.name,
+                "http" | "socks5" | "ss" | "snell" | "ssh" | "external"
+            ) && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
             {
                 fields.push(key);
             }
@@ -268,6 +277,7 @@ pub struct ProxyEditorPresentation {
     pub parameter_choices: BTreeMap<&'static str, &'static [&'static str]>,
     pub default_values: BTreeMap<&'static str, &'static str>,
     pub refresh_parameters: Vec<&'static str>,
+    pub repeatable_parameters: Vec<&'static str>,
 }
 
 /// Read-only form metadata for partial drafts; no validation or runtime startup.
@@ -288,6 +298,11 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
             .collect(),
         default_values: BTreeMap::new(),
         refresh_parameters: Vec::new(),
+        repeatable_parameters: if schema.name == "external" {
+            vec!["args", "addresses"]
+        } else {
+            Vec::new()
+        },
     };
     if matches!(schema.name, "tuic" | "tuic-v5" | "hysteria2") {
         presentation.default_values.insert("alpn", "h3");
@@ -1801,6 +1816,49 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
             assert_eq!(definition, before);
         }
+    }
+
+    #[test]
+    fn editor_external_fields_expose_ordered_repeatable_arguments_and_addresses() {
+        let definition = ProxyDefinition {
+            protocol: "external".into(),
+            server: None,
+            port: None,
+            positional: Vec::new(),
+            parameters: vec![
+                ("args".into(), "mock-first".into()),
+                ("custom".into(), "mock-value".into()),
+                ("args".into(), "".into()),
+                ("addresses".into(), "203.0.113.10".into()),
+            ],
+        };
+        let before = definition.clone();
+        let presentation = proxy_editor_presentation(&definition).unwrap();
+        let fields = presentation.editor_parameters.unwrap();
+        for key in [
+            "exec",
+            "local-port",
+            "args",
+            "addresses",
+            "udp-relay",
+            "interface",
+            "test-url",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "username",
+            "password",
+            "sni",
+            "client-cert",
+            "shadow-tls-password",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        assert_eq!(presentation.repeatable_parameters, ["args", "addresses"]);
+        assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
+        assert!(presentation.default_values.is_empty());
+        assert_eq!(definition, before);
     }
 
     #[test]

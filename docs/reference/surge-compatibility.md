@@ -256,6 +256,8 @@ TrustTunnel 编辑提供必需用户名 / 密码、请求头、最大流数及 T
 
 DIRECT 及四种 REJECT 别名编辑只主动提供通用出口与测试字段，不提供服务器、代理凭证、TLS / ShadowTLS、代理链及仅适用于代理或 iOS 的参数。已有非默认字段仍须显示并保留；该展示清单不改变 parser、校验或运行时能力，不推测新的默认值。
 
+external 策略编辑提供执行路径、SOCKS5 本地端口、参数、地址及 UDP relay，不默认提供普通代理凭证、TLS 或 ShadowTLS。私有 schema 的 `repeatable_parameters` 标明 `args` 与 `addresses` 可按声明顺序增减；其他协议返回空清单。该元数据不执行外部程序、不解析 shell 参数，也不改变现有 scalar 重复、端口及 IP 地址校验或进程生命周期。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |

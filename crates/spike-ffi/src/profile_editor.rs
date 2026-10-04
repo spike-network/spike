@@ -2391,6 +2391,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "advanced_editor_parameters": presentation.advanced_editor_parameters,
                 "parameter_choices": presentation.parameter_choices,
                 "refresh_parameters": presentation.refresh_parameters,
+                "repeatable_parameters": presentation.repeatable_parameters,
                 "default_values": presentation.default_values,
             })}).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
@@ -4940,6 +4941,31 @@ mod tests {
                 json!({"alpn":"h3", "port-hopping-interval":"30"})
             );
             assert_eq!(entry["advanced_editor_parameters"], json!([]));
+        }
+    }
+
+    #[test]
+    fn proxy_editor_external_schema_exposes_repeatable_fields_without_credentials() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let entry = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "external")
+            .unwrap();
+        assert_eq!(entry["layout"], "params_only");
+        assert_eq!(entry["repeatable_parameters"], json!(["args", "addresses"]));
+        let fields = entry["editor_parameters"].as_array().unwrap();
+        assert!(fields.contains(&json!("udp-relay")));
+        assert!(!fields.contains(&json!("password")));
+        assert!(!fields.contains(&json!("client-cert")));
+        for other in schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["name"] != "external")
+        {
+            assert_eq!(other["repeatable_parameters"], json!([]));
         }
     }
 
