@@ -1783,6 +1783,75 @@ struct CachedSources {
     lease: CacheRead,
 }
 
+/// Immutable cache-only profile namespace for an editor test, separate from its draft.
+///
+/// This does not own a runtime or authorize result publication. The caller must
+/// additionally bind the active runtime and network revision, and verify all
+/// bindings before constructing network state and before publishing results.
+/// Referenced script bodies, policy providers and other runtime resource bytes
+/// are not retained here; the session assembler must bind and load them too.
+#[doc(hidden)]
+pub struct EditorTestSources {
+    path: PathBuf,
+    cache_root: PathBuf,
+    installed_dir: Option<PathBuf>,
+    loaded: remote_include::ProfileWithDocuments,
+    binding: String,
+}
+
+impl EditorTestSources {
+    /// Load an immutable namespace without downloading missing includes.
+    /// The cache read lease is released before returning, so a network test
+    /// cannot block resource updates. Revalidation detects subsequent changes.
+    pub async fn load(
+        path: &Path,
+        cache_root: &Path,
+        installed_dir: Option<&Path>,
+        expected_binding: Option<&str>,
+    ) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        let cache_root = std::path::absolute(cache_root)?;
+        let installed_dir = installed_dir.map(std::path::absolute).transpose()?;
+        let sources = load_cached_sources(
+            &path,
+            &cache_root,
+            installed_dir.as_deref(),
+            expected_binding,
+        )
+        .await?;
+        Ok(Self {
+            path,
+            cache_root,
+            installed_dir,
+            loaded: sources.loaded,
+            binding: sources.binding,
+        })
+    }
+
+    /// The effective source namespace. Apply draft edits to a separate clone;
+    /// never substitute an independently loaded profile for this namespace.
+    pub fn profile(&self) -> &Profile {
+        &self.loaded.profile
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    /// Recheck physical sources, module selection and current cache generation.
+    /// This detects boundary changes, not an atomic transaction with execution.
+    pub async fn verify(&self) -> Result<()> {
+        load_cached_sources(
+            &self.path,
+            &self.cache_root,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct CachedProfileRenameRequest {
     pub directory: PathBuf,
@@ -2979,6 +3048,122 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_test_sources_freeze_namespace_and_reject_dependency_changes() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Root.conf");
+        let local = fixture.0.join("Local.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        let url = "https://profiles.example.test/nodes?token=mock-secret";
+        fs::write(
+            &path,
+            format!("[Proxy]\n#!include Local.conf\n#!include {url}\n[Rule]\nFINAL,Local\n"),
+        )
+        .unwrap();
+        fs::write(&local, "[Proxy]\nLocal = direct\n").unwrap();
+        let remote = fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
+        fs::write(cache.join("remote-cache.lock"), "").unwrap();
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = verbose\n",
+            )
+            .unwrap();
+        let sources = EditorTestSources::load(&path, &cache, Some(&modules), None)
+            .await
+            .unwrap();
+        let frozen = serde_json::to_value(sources.profile()).unwrap();
+        sources.verify().await.unwrap();
+        // An idle source snapshot must not retain the cache reader's lock.
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(cache.join("remote-cache.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+        fs::write(&local, "[Proxy]\nLocal = reject\n").unwrap();
+        assert!(sources.verify().await.is_err());
+        assert_eq!(serde_json::to_value(sources.profile()).unwrap(), frozen);
+        fs::write(&local, "[Proxy]\nLocal = direct\n").unwrap();
+        sources.verify().await.unwrap();
+        fs::write(&remote, "[Proxy]\nRemote = direct\n").unwrap();
+        assert!(sources.verify().await.is_err());
+        fs::write(&remote, "[Proxy]\nRemote = reject\n").unwrap();
+        sources.verify().await.unwrap();
+        catalog.set_enabled("Mock", false).unwrap();
+        assert!(sources.verify().await.is_err());
+        assert!(
+            EditorTestSources::load(&path, &cache, Some(&modules), Some(sources.binding()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_test_sources_reject_new_generation_even_with_identical_content() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        for generation in [1, 2] {
+            let name = format!("g-{generation:032x}");
+            let directory = cache.join("remote-generations").join(&name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("generation.lock"), "").unwrap();
+        }
+        let publish = |generation: u32| {
+            fs::write(
+                cache.join("remote-cache.json"),
+                format!(r#"{{"schema_version":1,"generation":"g-{generation:032x}"}}"#),
+            )
+            .unwrap();
+        };
+        publish(1);
+        let sources = EditorTestSources::load(&path, &cache, None, None)
+            .await
+            .unwrap();
+        publish(2);
+        assert!(sources.verify().await.is_err());
+        let current = EditorTestSources::load(&path, &cache, None, None)
+            .await
+            .unwrap();
+        assert_ne!(sources.binding(), current.binding());
+        assert_eq!(
+            serde_json::to_value(sources.profile()).unwrap(),
+            serde_json::to_value(current.profile()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_test_sources_missing_cache_never_fetches_or_exposes_url() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/nodes?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        fs::write(&path, format!("[Proxy]\n#!include {url}\n")).unwrap();
+        let error = EditorTestSources::load(&path, &cache, None, None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("http://"));
+        assert!(!cache.exists());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
 
     fn rename_request(path: &Path, source_path: &Path) -> CachedEntryRenameRequest {
         CachedEntryRenameRequest {
