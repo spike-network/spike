@@ -307,6 +307,14 @@ pub fn verify_named_tunnel_proxy_edit_sources(
     plan: &BoundNamedTunnelProxyEditPlan,
     published: Option<&[PublishedNamedTunnelSource]>,
 ) -> Result<()> {
+    verify_source_state(plan, published, false)
+}
+
+fn verify_source_state(
+    plan: &BoundNamedTunnelProxyEditPlan,
+    identities: Option<&[PublishedNamedTunnelSource]>,
+    restored: bool,
+) -> Result<()> {
     ensure!(
         !plan.documents.is_empty()
             && plan.documents.len() <= 128
@@ -364,6 +372,7 @@ pub fn verify_named_tunnel_proxy_edit_sources(
         .filter(|document| document.original != document.source)
         .map(|document| &document.path)
         .collect();
+    let published = identities;
     let identities: BTreeMap<_, _> = published
         .unwrap_or_default()
         .iter()
@@ -384,7 +393,9 @@ pub fn verify_named_tunnel_proxy_edit_sources(
             && let Some(document) = documents.get(target)
             && document.original != document.source
         {
-            expected.sha256 = hex::encode(Sha256::digest(document.source.as_bytes()));
+            if !restored {
+                expected.sha256 = hex::encode(Sha256::digest(document.source.as_bytes()));
+            }
             expected.identity = Some(identities[target]);
         }
         ensure!(
@@ -396,6 +407,34 @@ pub fn verify_named_tunnel_proxy_edit_sources(
     }
     recheck_targets(&plan.source_targets)?;
     Ok(())
+}
+
+/// A successful guarded rollback restores bytes but acquires new identities.
+/// Rebind only those identities, after matching the entire original namespace.
+/// The caller must supply identities captured by its own rollback transaction.
+pub fn rebind_named_tunnel_proxy_sources_after_rollback(
+    profile_path: &Path,
+    proxy_path: &Path,
+    definition: &ProxyDefinition,
+    installed_dir: Option<&Path>,
+    plan: &BoundNamedTunnelProxyEditPlan,
+    restored: &[PublishedNamedTunnelSource],
+    expected_binding: &str,
+) -> Result<NamedTunnelProxySources> {
+    verify_source_state(plan, Some(restored), true)?;
+    let mut snapshot =
+        read_named_tunnel_proxy_sources(profile_path, proxy_path, definition, installed_dir)?;
+    let binding = std::mem::take(&mut snapshot.binding);
+    let fingerprints = std::mem::replace(&mut snapshot.fingerprints, plan.fingerprints.clone());
+    ensure!(
+        hex::encode(Sha256::digest(serde_json::to_vec(&snapshot)?)) == expected_binding,
+        "Configuration namespace changed after rollback; reopen the editor"
+    );
+    snapshot.fingerprints = fingerprints;
+    snapshot.binding = binding;
+    verify_source_state(plan, Some(restored), true)?;
+    recheck_fingerprints(&snapshot.fingerprints)?;
+    Ok(snapshot)
 }
 
 /// Rebuild from disk, rather than trusting client-supplied permissions or text.
@@ -484,6 +523,176 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn restore(plan: &BoundNamedTunnelProxyEditPlan) -> Vec<PublishedNamedTunnelSource> {
+        plan.documents
+            .iter()
+            .filter(|doc| doc.original != doc.source)
+            .map(|doc| {
+                let temporary = doc.path.with_extension("rollback");
+                std::fs::write(&temporary, &doc.original).unwrap();
+                std::fs::rename(temporary, &doc.path).unwrap();
+                PublishedNamedTunnelSource {
+                    path: doc.path.clone(),
+                    identity: fingerprint(&doc.path, None).unwrap().identity.unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rollback_rebind_preserves_draft_preconditions_and_rejects_old_binding() {
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        publish(&plan);
+        let restored = restore(&plan);
+        let rebound = rebind_named_tunnel_proxy_sources_after_rollback(
+            &root,
+            &nodes,
+            &definition(),
+            None,
+            &plan,
+            &restored,
+            &snapshot.binding,
+        )
+        .unwrap();
+        assert_ne!(rebound.binding, snapshot.binding);
+        assert!(plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).is_err());
+        let retry = plan_bound_named_tunnel_proxy_edit(draft(&rebound, &tunnel, true)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&retry.documents).unwrap(),
+            serde_json::to_value(&plan.documents).unwrap()
+        );
+        verify_named_tunnel_proxy_edit_sources(&retry, None).unwrap();
+        for document in &retry.documents {
+            assert_eq!(
+                std::fs::read_to_string(&document.path).unwrap(),
+                document.original
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_rebind_requires_restored_bytes_and_exact_transaction_identities() {
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        let published = publish(&plan);
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &definition(),
+                None,
+                &plan,
+                &published,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+        let restored = restore(&plan);
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &definition(),
+                None,
+                &plan,
+                &[],
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &definition(),
+                None,
+                &plan,
+                &published,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+        let temporary = fixture.write(
+            "replacement.conf",
+            &std::fs::read_to_string(&tunnel).unwrap(),
+        );
+        std::fs::rename(temporary, &tunnel).unwrap();
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &definition(),
+                None,
+                &plan,
+                &restored,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rollback_rebind_cannot_accept_other_dependency_or_namespace_changes() {
+        let fixture = Fixture::new();
+        let (root, nodes, tunnel) = fixture.setup();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+        let plan = plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).unwrap();
+        publish(&plan);
+        let restored = restore(&plan);
+        let other = fixture.write(
+            "Other.conf",
+            "[Proxy]\nExample = tailscale, section-name=shared\n[Tailscale shared]\nmtu=1280\n",
+        );
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &other,
+                &other,
+                &definition(),
+                None,
+                &plan,
+                &restored,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+        let wrong = profile::parse_proxy_definition("tailscale, section-name=wrong").unwrap();
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &wrong,
+                None,
+                &plan,
+                &restored,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
+        let rules = fixture.0.join("rules.conf");
+        let replacement = fixture.write(
+            "replacement.conf",
+            &std::fs::read_to_string(&rules).unwrap(),
+        );
+        std::fs::rename(replacement, &rules).unwrap();
+        assert!(
+            rebind_named_tunnel_proxy_sources_after_rollback(
+                &root,
+                &nodes,
+                &definition(),
+                None,
+                &plan,
+                &restored,
+                &snapshot.binding,
+            )
+            .is_err()
+        );
     }
 
     #[test]

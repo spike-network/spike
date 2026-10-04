@@ -33,6 +33,15 @@ enum Request {
             Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
         >,
     },
+    RebindNamedTunnelProxySourcesAfterRollback {
+        profile_path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        definition: ProxyDefinition,
+        installed_dir: Option<std::path::PathBuf>,
+        plan: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
+        restored: Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        expected_binding: String,
+    },
     PlanNamedTunnelProxyEdit {
         #[serde(flatten)]
         request: spike_core::runtime::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
@@ -801,6 +810,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
     let limit = match &request {
         Request::PlanBoundNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::VerifyNamedTunnelProxyEditSources { .. } => 64 * 1024 * 1024,
+        Request::RebindNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
         Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::DomainSetEntries { .. }
         | Request::EditDomainSetEntry { .. }
@@ -2043,6 +2053,19 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )?;
             Ok(json!({"valid": true}))
         }
+        Request::RebindNamedTunnelProxySourcesAfterRollback {
+            profile_path,
+            proxy_path,
+            definition,
+            installed_dir,
+            plan,
+            restored,
+            expected_binding,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::named_tunnel_proxy_sources::rebind_named_tunnel_proxy_sources_after_rollback(
+                &profile_path, &proxy_path, &definition, installed_dir.as_deref(), &plan, &restored, &expected_binding,
+            )?,
+        )?),
         Request::FileSectionSources { path, section, arg } => Ok(serde_json::to_value(
             spike_core::profile::profile_section_source_catalog(&path, &section, arg.as_deref())
                 .map_err(|error| anyhow!(error))?,
@@ -2591,6 +2614,25 @@ mod tests {
         let verify =
             serde_json::json!({"command":"verify_named_tunnel_proxy_edit_sources", "plan":plan});
         assert_eq!(super::request(&verify.to_string()).unwrap()["valid"], true);
+        let replacement = cleanup.0.join("rollback.conf");
+        std::fs::write(&replacement, source).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let fresh = super::request(
+            &serde_json::json!({"command":"named_tunnel_proxy_sources",
+            "profile_path":path,"proxy_path":path,"definition":entry.definition})
+            .to_string(),
+        )
+        .unwrap();
+        let rebound = super::request(
+            &serde_json::json!({"command":"rebind_named_tunnel_proxy_sources_after_rollback",
+            "profile_path":path,"proxy_path":path,"definition":entry.definition,"plan":plan,
+            "restored":[{"path":path,"identity":fresh["fingerprints"][0]["identity"]}],
+            "expected_binding":snapshot["binding"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(rebound["binding"], fresh["binding"]);
+        assert!(super::request(&input.to_string()).is_err());
         std::fs::write(&path, format!("{source}# changed\n")).unwrap();
         assert!(super::request(&verify.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
