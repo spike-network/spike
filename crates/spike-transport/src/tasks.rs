@@ -1,0 +1,292 @@
+//! Optional worker ownership supplied by the runtime that uses a transport.
+
+use anyhow::Result;
+use std::cell::RefCell;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+/// A receipt is released only after task captures have been destroyed.
+pub trait WorkerReceipt: Send + Sync {
+    fn attach(&self, handle: AbortHandle);
+}
+
+/// Restores a runtime's context at the end of a poll or blocking invocation.
+/// Guards are intentionally not required to be Send.
+pub trait ScopeGuard {}
+impl<T> ScopeGuard for T {}
+
+/// The owning runtime defines admission, retirement and contextual behavior.
+pub trait WorkerScope: Send + Sync {
+    fn reserve(self: Arc<Self>) -> Result<Arc<dyn WorkerReceipt>>;
+    fn enter(self: Arc<Self>) -> Box<dyn ScopeGuard>;
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<dyn WorkerScope>>> = const { RefCell::new(None) };
+}
+
+struct Restore {
+    previous: Option<Arc<dyn WorkerScope>>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+struct Entered {
+    _hook: Box<dyn ScopeGuard>,
+    _restore: Restore,
+}
+
+/// A captured context can be used by library executors after the parent exits.
+#[derive(Clone, Default)]
+pub struct WorkerContext(Option<Arc<dyn WorkerScope>>);
+
+impl WorkerContext {
+    pub fn capture() -> Self {
+        Self(CURRENT.with(|slot| slot.borrow().clone()))
+    }
+
+    pub fn new(scope: Arc<dyn WorkerScope>) -> Self {
+        Self(Some(scope))
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn enter(&self) -> Option<Entered> {
+        self.0.as_ref().map(|scope| {
+            let previous = CURRENT.with(|slot| slot.replace(Some(Arc::clone(scope))));
+            let restore = Restore {
+                previous,
+                _thread: PhantomData,
+            };
+            let hook = Arc::clone(scope).enter();
+            Entered {
+                _hook: hook,
+                _restore: restore,
+            }
+        })
+    }
+
+    /// Enter a context without reserving a new worker (for an owned operation).
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        OwnedFuture {
+            future: Some(Box::pin(future)),
+            context: self.clone(),
+            receipt: None,
+            admitted: true,
+        }
+        .await
+    }
+
+    pub fn scope_blocking<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _entered = self.enter();
+        action()
+    }
+
+    fn prepare<F: Future>(&self, future: F) -> (OwnedFuture<F>, Option<Arc<dyn WorkerReceipt>>) {
+        let reservation = self
+            .0
+            .as_ref()
+            .map(|scope| Arc::clone(scope).reserve())
+            .transpose();
+        let admitted = reservation.is_ok();
+        let receipt = reservation.ok().flatten();
+        let future = if admitted {
+            Some(Box::pin(future))
+        } else {
+            // Do not put rejected captures in a synthetic cancelled Tokio task.
+            let _entered = self.enter();
+            drop(future);
+            None
+        };
+        (
+            OwnedFuture {
+                future,
+                context: if admitted {
+                    self.clone()
+                } else {
+                    Self::default()
+                },
+                receipt: receipt.clone(),
+                admitted,
+            },
+            receipt,
+        )
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.0.is_none() {
+            return tokio::spawn(future);
+        }
+        let (future, receipt) = self.prepare(future);
+        let admitted = future.admitted;
+        let handle = tokio::spawn(future);
+        finish_spawn(handle.abort_handle(), receipt, admitted);
+        handle
+    }
+
+    pub fn spawn_in<F>(&self, set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.0.is_none() {
+            return set.spawn(future);
+        }
+        let (future, receipt) = self.prepare(future);
+        let admitted = future.admitted;
+        let handle = set.spawn(future);
+        finish_spawn(handle.clone(), receipt, admitted);
+        handle
+    }
+
+    pub fn spawn_blocking<T, F>(&self, action: F) -> Result<JoinHandle<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        if self.0.is_none() {
+            return Ok(tokio::task::spawn_blocking(action));
+        }
+        let reservation = self
+            .0
+            .as_ref()
+            .map(|scope| Arc::clone(scope).reserve())
+            .transpose();
+        let receipt = match reservation {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let _entered = self.enter();
+                drop(action);
+                return Err(error);
+            }
+        };
+        let registration = receipt.clone();
+        let mut work = BlockingWork {
+            action: Some(action),
+            context: self.clone(),
+            receipt,
+        };
+        let handle = tokio::task::spawn_blocking(move || {
+            let action = work.action.take().expect("owned transport blocking work");
+            let output = work.context.scope_blocking(action);
+            drop(work);
+            output
+        });
+        finish_spawn(handle.abort_handle(), registration, true);
+        Ok(handle)
+    }
+}
+
+// Capture destruction and restoration must precede receipt release, including
+// cancellation before the first poll and destructor-triggered nested work.
+struct OwnedFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    context: WorkerContext,
+    receipt: Option<Arc<dyn WorkerReceipt>>,
+    admitted: bool,
+}
+
+impl<F: Future> Future for OwnedFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if !this.admitted {
+            return Poll::Pending;
+        }
+        let result = {
+            let _entered = this.context.enter();
+            let result = this
+                .future
+                .as_mut()
+                .expect("owned transport future")
+                .as_mut()
+                .poll(cx);
+            if result.is_ready() {
+                this.future.take();
+            }
+            result
+        };
+        if result.is_ready() {
+            this.context.0.take();
+            this.receipt.take();
+        }
+        result
+    }
+}
+
+impl<F> Drop for OwnedFuture<F> {
+    fn drop(&mut self) {
+        {
+            let _entered = self.context.enter();
+            self.future.take();
+        }
+        self.context.0.take();
+        self.receipt.take();
+    }
+}
+
+struct BlockingWork<F> {
+    action: Option<F>,
+    context: WorkerContext,
+    receipt: Option<Arc<dyn WorkerReceipt>>,
+}
+
+impl<F> Drop for BlockingWork<F> {
+    fn drop(&mut self) {
+        {
+            let _entered = self.context.enter();
+            self.action.take();
+        }
+        self.context.0.take();
+        self.receipt.take();
+    }
+}
+
+fn finish_spawn(handle: AbortHandle, receipt: Option<Arc<dyn WorkerReceipt>>, admitted: bool) {
+    if !admitted {
+        handle.abort();
+    } else if let Some(receipt) = receipt {
+        receipt.attach(handle);
+    }
+}
+
+pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    WorkerContext::capture().spawn(future)
+}
+
+pub fn spawn_in<F>(set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    WorkerContext::capture().spawn_in(set, future)
+}
+
+pub fn spawn_blocking<T, F>(action: F) -> Result<JoinHandle<T>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    WorkerContext::capture().spawn_blocking(action)
+}

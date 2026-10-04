@@ -64,7 +64,7 @@ impl PolicyDatagram {
         let (tx, mut requests) = mpsc::channel::<UdpSessionPacket>(64);
         let (replies, rx) = mpsc::channel::<UdpSessionPacket>(64);
         let (done_tx, done) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let task = crate::tasks::spawn(async move {
             let result = async {
                 let mut buffer = vec![0_u8; 65_535];
                 loop {

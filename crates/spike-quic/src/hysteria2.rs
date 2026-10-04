@@ -570,7 +570,7 @@ impl Hy2UdpSession {
         let router = Arc::new(Hy2UdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
-        let reader = tokio::spawn(async move {
+        let reader = spike_transport::tasks::spawn(async move {
             loop {
                 let reply = match reader_conn.read_datagram().await {
                     Ok(reply) => reply,
@@ -765,7 +765,7 @@ fn make_endpoint(
     hopping: Option<PortHoppingSchedule>,
     dial_opts: DialOptions,
 ) -> Result<Endpoint> {
-    let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
+    let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
     let inner = match transport {
         Some(transport) => transport,
         None => {
@@ -1122,7 +1122,7 @@ async fn auth_h3(
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) = h3::client::new(h3_conn).await.context("h3 client new")?;
 
-    let driver = tokio::spawn(async move {
+    let driver = spike_transport::tasks::spawn(async move {
         // Drive the connection until closed/error
         std::future::poll_fn(|cx| match driver.poll_close(cx) {
             Poll::Ready(_) => Poll::Ready(()),
@@ -1185,7 +1185,7 @@ async fn auth_h3(
     // request handle are dropped. Keep both alive for the Hysteria session;
     // the driver only owns HTTP/3 control state while Hysteria opens its data
     // streams and datagrams directly on the cloned Quinn connection.
-    guard.request_keeper = Some(tokio::spawn(async move {
+    guard.request_keeper = Some(spike_transport::tasks::spawn(async move {
         let _send_request = send_request;
         std::future::pending::<()>().await;
     }));

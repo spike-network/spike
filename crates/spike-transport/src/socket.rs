@@ -342,7 +342,7 @@ async fn connect_tcp_candidate_blocking(
     candidate: SocketAddr,
     opts: DialOptions,
 ) -> std::io::Result<TcpStream> {
-    let stream = tokio::task::spawn_blocking(move || {
+    let stream = crate::tasks::spawn_blocking(move || {
         let socket = configured_tcp_socket(candidate, opts)?;
         socket.set_write_timeout(Some(opts.timeout.max(Duration::from_millis(1))))?;
         socket.connect(&socket2::SockAddr::from(candidate))?;
@@ -350,6 +350,9 @@ async fn connect_tcp_candidate_blocking(
         socket.set_nonblocking(true)?;
         Ok::<std::net::TcpStream, std::io::Error>(socket.into())
     })
+    .map_err(|error| {
+        std::io::Error::other(format!("blocking TCP connect admission failed: {error}"))
+    })?
     .await
     .map_err(|error| {
         std::io::Error::other(format!("blocking TCP connect task failed: {error}"))

@@ -42,7 +42,7 @@ impl PolicyUdpSocket {
         let (incoming_tx, incoming) = mpsc::channel::<Vec<u8>>(POLICY_PACKET_QUEUE_CAPACITY);
         let driver_error = Arc::new(Mutex::new(None));
         let task_error = Arc::clone(&driver_error);
-        let task = tokio::spawn(async move {
+        let task = spike_transport::tasks::spawn(async move {
             let result: anyhow::Result<()> = async {
                 loop {
                     tokio::select! {

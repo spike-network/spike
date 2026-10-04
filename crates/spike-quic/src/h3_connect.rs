@@ -709,13 +709,13 @@ impl H3SessionPool {
             return;
         }
         let pool = Arc::downgrade(self);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Ok(_runtime) = tokio::runtime::Handle::try_current() else {
             session
                 .surplus_reap_scheduled
                 .store(false, Ordering::Release);
             return;
         };
-        runtime.spawn(async move {
+        spike_transport::tasks::spawn(async move {
             tokio::time::sleep(SURPLUS_SESSION_IDLE_TIMEOUT).await;
             session
                 .surplus_reap_scheduled
@@ -828,7 +828,7 @@ impl H3Session {
             .context("initialize HTTP/3 client")?;
         let dead = Arc::new(AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
-        let driver = tokio::spawn(async move {
+        let driver = spike_transport::tasks::spawn(async move {
             let error = std::future::poll_fn(|context| driver.poll_close(context)).await;
             driver_dead.store(true, Ordering::Release);
             debug!(%error, "HTTP/3 CONNECT driver stopped");
@@ -955,7 +955,7 @@ impl H3Session {
             return Err(error);
         }
         self.activate_port_hopping();
-        let control_task = tokio::spawn(async move {
+        let control_task = spike_transport::tasks::spawn(async move {
             loop {
                 match request_stream.recv_data().await {
                     Ok(Some(_)) => {}
@@ -1069,7 +1069,7 @@ fn spawn_datagram_driver(
     connection: quinn::Connection,
     flows: DatagramFlows,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    spike_transport::tasks::spawn(async move {
         loop {
             let datagram = match connection.read_datagram().await {
                 Ok(datagram) => datagram,
@@ -1186,7 +1186,7 @@ fn make_endpoint(
     hopping: Option<PortHoppingSchedule>,
     opts: DialOptions,
 ) -> Result<quinn::Endpoint> {
-    let runtime = quinn::default_runtime().context("no async runtime for HTTP/3")?;
+    let runtime = crate::runtime::default_runtime().context("no async runtime for HTTP/3")?;
     let policy_transport = socket.is_some();
     let socket = match socket {
         Some(socket) => socket,
@@ -1302,7 +1302,7 @@ impl H3ConnectStream {
     fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
         let (mut send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
         let (write_tx, mut write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let write_task = tokio::spawn(async move {
+        let write_task = spike_transport::tasks::spawn(async move {
             while let Some(message) = write_rx.recv().await {
                 match message {
                     WriteMessage::Data(data) => {
@@ -1323,7 +1323,7 @@ impl H3ConnectStream {
             let _ = send.finish().await;
         });
         let (read_tx, read_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let read_task = tokio::spawn(async move {
+        let read_task = spike_transport::tasks::spawn(async move {
             loop {
                 match recv.recv_data().await {
                     Ok(Some(mut data)) => {

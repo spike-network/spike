@@ -1,18 +1,16 @@
 //! Ownership receipts for work spawned by an editor connector context.
 
+#[cfg(test)]
 use super::ConnectorDnsContext;
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 const MAX_EDITOR_TASKS: usize = 1024;
-type Registration = Option<(Arc<EditorTasks>, u64)>;
 
 #[derive(Default)]
 struct State {
@@ -29,7 +27,7 @@ pub(super) struct EditorTasks {
 }
 
 impl EditorTasks {
-    fn reserve(self: &Arc<Self>) -> Result<Receipt> {
+    pub(super) fn reserve(self: &Arc<Self>) -> Result<Receipt> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(!state.closed, "Editor task scope is closed");
         if state.active.len() >= MAX_EDITOR_TASKS || state.next == u64::MAX {
@@ -88,9 +86,15 @@ impl EditorTasks {
     }
 }
 
-struct Receipt {
+pub(super) struct Receipt {
     owner: Arc<EditorTasks>,
     id: u64,
+}
+
+impl spike_transport::tasks::WorkerReceipt for Receipt {
+    fn attach(&self, handle: AbortHandle) {
+        self.owner.attach(self.id, handle);
+    }
 }
 
 impl Drop for Receipt {
@@ -105,98 +109,12 @@ impl Drop for Receipt {
     }
 }
 
-// Destroy task captures before publishing the receipt, including when Tokio
-// cancels an unpolled future. Field declaration order is not the contract.
-struct OwnedFuture<F> {
-    future: Option<Pin<Box<F>>>,
-    receipt: Option<Receipt>,
-    admitted: bool,
-}
-
-impl<F: Future> Future for OwnedFuture<F> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if !this.admitted {
-            return Poll::Pending;
-        }
-        match this
-            .future
-            .as_mut()
-            .expect("owned editor future")
-            .as_mut()
-            .poll(cx)
-        {
-            Poll::Ready(output) => {
-                this.future.take();
-                this.receipt.take();
-                Poll::Ready(output)
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<F> Drop for OwnedFuture<F> {
-    fn drop(&mut self) {
-        self.future.take();
-        self.receipt.take();
-    }
-}
-
-fn prepare<F: Future>(
-    future: F,
-    context: Option<Arc<ConnectorDnsContext>>,
-) -> (
-    OwnedFuture<impl Future<Output = F::Output>>,
-    Registration,
-    bool,
-) {
-    let reservation = context
-        .as_ref()
-        .map(|context| context.tasks.reserve())
-        .transpose();
-    let admitted = reservation.is_ok();
-    let receipt = reservation.ok().flatten();
-    let registration = receipt
-        .as_ref()
-        .map(|receipt| (Arc::clone(&receipt.owner), receipt.id));
-    let scoped = async move {
-        match context {
-            Some(context) => context.scope(future).await,
-            None => future.await,
-        }
-    };
-    let future = if admitted {
-        Some(Box::pin(scoped))
-    } else {
-        drop(scoped);
-        None
-    };
-    (
-        OwnedFuture {
-            future,
-            receipt,
-            admitted,
-        },
-        registration,
-        admitted,
-    )
-}
-
 pub(crate) fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    if ConnectorDnsContext::current().is_none() {
-        return tokio::spawn(future);
-    }
-    let (future, registration, admitted) = prepare(future, ConnectorDnsContext::current());
-    let task = tokio::spawn(future);
-    finish_spawn(task.abort_handle(), registration, admitted);
-    task
+    spike_transport::tasks::spawn(future)
 }
 
 pub(crate) fn spawn_in<F>(set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
@@ -204,29 +122,15 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    if ConnectorDnsContext::current().is_none() {
-        return set.spawn(future);
-    }
-    let (future, registration, admitted) = prepare(future, ConnectorDnsContext::current());
-    let handle = set.spawn(future);
-    finish_spawn(handle.clone(), registration, admitted);
-    handle
-}
-
-fn finish_spawn(handle: AbortHandle, registration: Registration, admitted: bool) {
-    if !admitted {
-        handle.abort();
-    } else if let Some((owner, id)) = registration {
-        owner.attach(id, handle);
-    }
+    spike_transport::tasks::spawn_in(set, future)
 }
 
 #[derive(Clone)]
-pub(crate) struct ConnectorExecutor(Option<Arc<ConnectorDnsContext>>);
+pub(crate) struct ConnectorExecutor(spike_transport::tasks::WorkerContext);
 
 impl ConnectorExecutor {
     pub(crate) fn new() -> Self {
-        Self(ConnectorDnsContext::current())
+        Self(spike_transport::tasks::WorkerContext::capture())
     }
 }
 
@@ -236,13 +140,7 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, future: F) {
-        let Some(context) = &self.0 else {
-            drop(tokio::spawn(future));
-            return;
-        };
-        let (future, registration, admitted) = prepare(future, Some(Arc::clone(context)));
-        let task = tokio::spawn(future);
-        finish_spawn(task.abort_handle(), registration, admitted);
+        drop(self.0.spawn(future));
     }
 }
 
@@ -252,48 +150,178 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    struct Work<F> {
-        task: Option<F>,
-        context: Option<Arc<ConnectorDnsContext>>,
-        receipt: Option<Receipt>,
-    }
-    impl<F> Drop for Work<F> {
-        fn drop(&mut self) {
-            self.task.take();
-            self.context.take();
-            self.receipt.take();
-        }
-    }
-    let context = ConnectorDnsContext::current();
-    let receipt = context
-        .as_ref()
-        .map(|context| context.tasks.reserve())
-        .transpose()?;
-    let registration = receipt
-        .as_ref()
-        .map(|receipt| (Arc::clone(&receipt.owner), receipt.id));
-    let mut work = Work {
-        task: Some(task),
-        context,
-        receipt,
-    };
-    let handle = tokio::task::spawn_blocking(move || {
-        let task = work.task.take().expect("owned editor blocking work");
-        let output = match work.context.take() {
-            Some(context) => context.scope_blocking(task),
-            None => task(),
-        };
-        drop(work);
-        output
-    });
-    finish_spawn(handle.abort_handle(), registration, true);
-    Ok(handle)
+    spike_transport::tasks::spawn_blocking(task)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn cross_crate_anytls_workers_retire_with_session_and_stream_retained() {
+        let context = ConnectorDnsContext::new(None);
+        let (client, peer) = tokio::io::duplex(4096);
+        let server = tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(peer));
+        let (session, stream) = context
+            .scope(async {
+                let session = spike_anytls::Session::from_raw(
+                    crate::runtime::stream::AnyStream::new(client),
+                    "mock-password",
+                )
+                .await
+                .unwrap();
+                let reservation = session.try_reserve_stream().unwrap();
+                let stream = session
+                    .open_stream(
+                        "node.example.test",
+                        443,
+                        Duration::from_secs(1),
+                        reservation,
+                    )
+                    .await
+                    .unwrap();
+                (session, stream)
+            })
+            .await;
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn cross_crate_policy_udp_retirement_closes_driver_with_socket_retained() {
+        use quinn::AsyncUdpSocket;
+        let context = ConnectorDnsContext::new(None);
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let socket = context
+            .scope(async {
+                let datagram = spike_transport::PolicyDatagram::loopback_for_test()
+                    .await
+                    .unwrap();
+                spike_quic::quinn_datagram::PolicyUdpSocket::new(
+                    datagram,
+                    "udp.example.test".into(),
+                    address,
+                )
+            })
+            .await;
+        let transmit = quinn::udp::Transmit {
+            destination: address,
+            contents: b"mock",
+            ecn: None,
+            segment_size: None,
+            src_ip: None,
+        };
+        socket.try_send(&transmit).unwrap();
+        let mut payload = [0_u8; 8];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&payload[..length], b"mock");
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            socket.try_send(&transmit).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_quinn_endpoint_and_captured_runtime_retire_their_internal_workers() {
+        let context = ConnectorDnsContext::new(None);
+        let (endpoint, socket, runtime) = context
+            .scope(async {
+                let runtime = spike_quic::runtime::default_runtime().unwrap();
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let socket = runtime.wrap_udp_socket(socket).unwrap();
+                let weak = Arc::downgrade(&socket);
+                let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    socket,
+                    Arc::clone(&runtime),
+                )
+                .unwrap();
+                (endpoint, weak, runtime)
+            })
+            .await;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = Capture(Arc::clone(&dropped));
+        runtime.spawn(Box::pin(async move {
+            let _capture = capture;
+            std::future::pending::<()>().await;
+        }));
+        drop(endpoint);
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(socket.upgrade().is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = Capture(Arc::clone(&dropped));
+        runtime.spawn(Box::pin(async move {
+            let _capture = capture;
+            flag.store(true, Ordering::SeqCst);
+        }));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn destructor_spawn_inherits_closed_scope_and_releases_nested_captures() {
+        struct SpawnOnDrop {
+            ran: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                assert!(ConnectorDnsContext::current().is_some());
+                let ran = Arc::clone(&self.ran);
+                let capture = Capture(Arc::clone(&self.dropped));
+                drop(spike_transport::tasks::spawn(async move {
+                    let _capture = capture;
+                    ran.store(true, Ordering::SeqCst);
+                }));
+            }
+        }
+        let context = ConnectorDnsContext::new(None);
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = SpawnOnDrop {
+            ran: Arc::clone(&ran),
+            dropped: Arc::clone(&dropped),
+        };
+        let mut task = None;
+        context
+            .scope(async {
+                task = Some(spike_transport::tasks::spawn(async move {
+                    let _capture = capture;
+                    std::future::pending::<()>().await;
+                }));
+            })
+            .await;
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(task.unwrap().await.unwrap_err().is_cancelled());
+        dropped.store(false, Ordering::SeqCst);
+        let capture = SpawnOnDrop {
+            ran: Arc::clone(&ran),
+            dropped: Arc::clone(&dropped),
+        };
+        let captured = spike_transport::tasks::WorkerContext::new(Arc::clone(&context) as Arc<_>);
+        assert!(captured.spawn_blocking(move || drop(capture)).is_err());
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
 
     struct Capture(Arc<AtomicBool>);
     impl Drop for Capture {
@@ -445,9 +473,8 @@ mod tests {
     #[tokio::test]
     async fn closure_between_reservation_and_handle_attachment_is_acknowledged() {
         let context = ConnectorDnsContext::new(None);
-        let (future, registration, admitted) = context
-            .scope(async { prepare(std::future::pending::<()>(), ConnectorDnsContext::current()) })
-            .await;
+        let receipt = context.tasks.reserve().unwrap();
+        let id = receipt.id;
         assert!(
             context
                 .tasks
@@ -455,8 +482,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        let task = tokio::spawn(future);
-        finish_spawn(task.abort_handle(), registration, admitted);
+        let task = tokio::spawn(async move {
+            let _receipt = receipt;
+            std::future::pending::<()>().await;
+        });
+        context.tasks.attach(id, task.abort_handle());
         context
             .tasks
             .close_and_wait(Duration::from_secs(1))

@@ -14,10 +14,10 @@ impl Drop for InflightCleanup {
         let id = self.id;
         // Skip silently outside a runtime: nothing can drive the resolver
         // there anyway, and spawning would panic.
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Ok(_handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        drop(handle.spawn(async move {
+        drop(spawn_connector_task(async move {
             let mut map = inflight.lock().await;
             if map.get(&host).is_some_and(|entry| entry.id == id) {
                 map.remove(&host);
@@ -627,7 +627,8 @@ fn direct_quic_socket(
         peer.is_ipv6(),
         DialOptions::default().with_interface(Some(interface)),
     )?;
-    let runtime = quinn::default_runtime().context("no async runtime for bound DNS QUIC")?;
+    let runtime =
+        spike_quic::runtime::default_runtime().context("no async runtime for bound DNS QUIC")?;
     Ok(Some(runtime.wrap_udp_socket(socket)?))
 }
 
@@ -655,8 +656,8 @@ pub(crate) async fn connect_quic_client(
 ) -> Result<QuicClientSession> {
     use quinn::crypto::rustls::QuicClientConfig;
 
-    let runtime =
-        quinn::default_runtime().with_context(|| format!("no async runtime for {label}"))?;
+    let runtime = spike_quic::runtime::default_runtime()
+        .with_context(|| format!("no async runtime for {label}"))?;
     let socket = match socket {
         Some(socket) => socket,
         None => {

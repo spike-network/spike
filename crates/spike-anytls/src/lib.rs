@@ -198,7 +198,7 @@ impl Session {
         let write_dead_w = write_dead.clone();
         let write_waiters = Arc::clone(&write.waiters);
 
-        let writer = tokio::spawn(async move {
+        let writer = spike_transport::tasks::spawn(async move {
             while let Some((permit, buf)) = write_rx.recv().await {
                 let failed = wr.write_all(&buf).await.is_err();
                 // Release the queue slot only once the frame has reached the
@@ -227,7 +227,7 @@ impl Session {
         let dead_r = dead.clone();
         let write_r = write.clone();
 
-        let reader = tokio::spawn(async move {
+        let reader = spike_transport::tasks::spawn(async move {
             let dispatch_state = DispatchState {
                 streams: &streams_r,
                 pending: &pending_r,

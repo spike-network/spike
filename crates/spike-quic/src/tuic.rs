@@ -574,7 +574,7 @@ impl TuicUdpSession {
         let router = Arc::new(TuicUdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
-        let reader = tokio::spawn(async move {
+        let reader = spike_transport::tasks::spawn(async move {
             loop {
                 match reader_conn.read_datagram().await {
                     Ok(packet) => reader_router.route(&packet, ver),
@@ -588,7 +588,7 @@ impl TuicUdpSession {
         });
         let (dissociate_tx, mut dissociate_rx) = mpsc::channel(UDP_DISSOCIATE_QUEUE_CAPACITY);
         let writer_conn = conn.clone();
-        let writer = tokio::spawn(async move {
+        let writer = spike_transport::tasks::spawn(async move {
             while let Some(assoc_id) = dissociate_rx.recv().await {
                 if let Err(error) = send_dissociate(&writer_conn, ver, assoc_id).await {
                     debug!(%error, "tuic UDP dissociate failed");
@@ -693,7 +693,7 @@ fn make_endpoint(
     hopping: Option<PortHoppingSchedule>,
     dial_opts: DialOptions,
 ) -> Result<Endpoint> {
-    let runtime = quinn::default_runtime().context("no async runtime for quinn")?;
+    let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
     let policy_transport = socket.is_some();
     let socket = match socket {
         Some(socket) => socket,

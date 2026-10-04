@@ -7,6 +7,7 @@
 mod datagram;
 mod socket;
 mod stream;
+pub mod tasks;
 mod tcp_retransmission;
 mod tls;
 

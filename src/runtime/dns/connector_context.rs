@@ -4,6 +4,8 @@ use super::capture::CaptureDnsContext;
 use super::endpoint_cache::EndpointCache;
 use std::cell::RefCell;
 use std::future::Future;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +22,27 @@ tokio::task_local! {
 
 thread_local! {
     static BLOCKING: RefCell<Option<Arc<ConnectorDnsContext>>> = const { RefCell::new(None) };
+}
+
+struct Restore {
+    previous: Option<Arc<ConnectorDnsContext>>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        BLOCKING.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+impl spike_transport::tasks::WorkerScope for ConnectorDnsContext {
+    fn reserve(self: Arc<Self>) -> anyhow::Result<Arc<dyn spike_transport::tasks::WorkerReceipt>> {
+        Ok(Arc::new(self.tasks.reserve()?))
+    }
+
+    fn enter(self: Arc<Self>) -> Box<dyn spike_transport::tasks::ScopeGuard> {
+        Box::new(self.enter_blocking())
+    }
 }
 
 impl ConnectorDnsContext {
@@ -44,20 +67,22 @@ impl ConnectorDnsContext {
     }
 
     pub(crate) async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
-        ACTIVE.scope(Arc::clone(self), future).await
+        let context = spike_transport::tasks::WorkerContext::new(Arc::clone(self) as Arc<_>);
+        ACTIVE.scope(Arc::clone(self), context.scope(future)).await
     }
 
-    #[cfg(any(feature = "scripting", test))]
-    pub(crate) fn scope_blocking<T>(self: &Arc<Self>, action: impl FnOnce() -> T) -> T {
-        struct Restore(Option<Arc<ConnectorDnsContext>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                BLOCKING.with(|slot| *slot.borrow_mut() = self.0.take());
-            }
-        }
+    fn enter_blocking(self: &Arc<Self>) -> Restore {
         let previous = BLOCKING.with(|slot| slot.replace(Some(Arc::clone(self))));
-        let _restore = Restore(previous);
-        action()
+        Restore {
+            previous,
+            _thread: PhantomData,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope_blocking<T>(self: &Arc<Self>, action: impl FnOnce() -> T) -> T {
+        spike_transport::tasks::WorkerContext::new(Arc::clone(self) as Arc<_>)
+            .scope_blocking(action)
     }
 
     pub(super) fn clear_endpoints(&self) {
