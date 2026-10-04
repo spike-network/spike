@@ -15,7 +15,7 @@ const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct ScriptStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     state: Mutex<BTreeMap<String, String>>,
 }
 
@@ -51,9 +51,21 @@ impl ScriptStore {
             }
         };
         Ok(Arc::new(Self {
-            path,
+            path: Some(path),
             state: Mutex::new(values),
         }))
+    }
+
+    pub(crate) fn fork_for_editor(&self) -> Arc<Self> {
+        Arc::new(Self {
+            path: None,
+            state: Mutex::new(
+                self.state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+            ),
+        })
     }
 
     pub(crate) fn read(&self, key: &str) -> Option<String> {
@@ -86,22 +98,25 @@ impl ScriptStore {
                 next.insert(key.to_string(), value.to_string());
             }
         }
-        persist(&self.path, &next)?;
+        persist(self.path.as_deref(), &next)?;
         *state = next;
         Ok(true)
     }
 }
 
-fn persist(path: &std::path::Path, values: &BTreeMap<String, String>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        crate::runtime::directories::ensure_private_directory(parent)?;
-    }
+fn persist(path: Option<&std::path::Path>, values: &BTreeMap<String, String>) -> Result<()> {
     let payload = serde_json::to_vec_pretty(&StoreFile {
         schema_version: SCHEMA_VERSION,
         values: values.clone(),
     })?;
     if payload.len() > MAX_FILE_BYTES {
         bail!("persistent store file would exceed {MAX_FILE_BYTES} bytes");
+    }
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        crate::runtime::directories::ensure_private_directory(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
     {
@@ -121,6 +136,25 @@ fn persist(path: &std::path::Path, values: &BTreeMap<String, String>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_store_fork_enforces_total_size_without_creating_storage() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-editor-store-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let source = ScriptStore::open(&dir).unwrap();
+        let fork = source.fork_for_editor();
+        let value = "x".repeat(3 * 1024 * 1024);
+        fork.write("one", Some(&value)).unwrap();
+        fork.write("two", Some(&value)).unwrap();
+        assert!(fork.write("three", Some(&value)).is_err());
+        assert_eq!(fork.read("three"), None);
+        assert_eq!(fork.read("two").as_deref(), Some(value.as_str()));
+        assert_eq!(source.read("one"), None);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn rejects_path_separators_and_oversize_values() {
@@ -161,14 +195,17 @@ mod tests {
         let mut rejected = false;
         for index in 0..MAX_ENTRIES {
             let key = format!("entry-{index}");
-            let before = std::fs::read(&store.path).unwrap_or_default();
+            let before = std::fs::read(store.path.as_ref().unwrap()).unwrap_or_default();
             match store.write(&key, Some(&value)) {
                 Ok(true) => {}
                 Ok(false) => panic!("store unexpectedly rejected a valid key"),
                 Err(error) => {
                     assert!(format!("{error:#}").contains("would exceed"));
                     assert_eq!(store.read(&key), None);
-                    assert_eq!(std::fs::read(&store.path).unwrap_or_default(), before);
+                    assert_eq!(
+                        std::fs::read(store.path.as_ref().unwrap()).unwrap_or_default(),
+                        before
+                    );
                     rejected = true;
                     break;
                 }

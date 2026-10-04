@@ -222,6 +222,58 @@ impl Router {
         }
     }
 
+    /// Copy loaded routing semantics into independent editor state. Script
+    /// dependencies must be attached to the isolated session before execution.
+    /// The caller must bind the source revision; component locks do not provide
+    /// a single atomic snapshot of concurrent control-plane changes.
+    #[doc(hidden)]
+    pub fn fork_proxy_editor_context(&self) -> Self {
+        let scripts = self
+            .current_script_runtime()
+            .map(|runtime| runtime.fork_for_editor());
+        self.fork_with_editor_scripts(Arc::new(RwLock::new(scripts)))
+    }
+
+    fn fork_with_editor_scripts(
+        &self,
+        scripts: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
+    ) -> Self {
+        let mut fork = Self::from_compiled(self.compiled.clone());
+        fork.script_runtime = Arc::clone(&scripts);
+        *fork
+            .outbound
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = self
+            .outbound
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        *fork
+            .dynamic_routes
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = self
+            .dynamic_routes
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let temporary = self.temporary_rules.load_full();
+        fork.temporary_rules.store(Arc::new(TemporaryRuleState {
+            entries: temporary.entries.clone(),
+            next_id: temporary.next_id,
+            generation: temporary.generation,
+            matcher: temporary
+                .matcher
+                .as_ref()
+                .map(|matcher| Arc::new(matcher.fork_with_editor_scripts(scripts))),
+            hits: temporary
+                .hits
+                .keys()
+                .map(|id| (*id, Arc::new(AtomicU64::new(0))))
+                .collect(),
+        }));
+        fork
+    }
+
     pub(crate) fn temporary_rules(&self) -> Vec<TemporaryRuleEntry> {
         self.temporary_rules.load().entries.clone()
     }

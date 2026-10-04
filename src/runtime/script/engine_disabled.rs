@@ -11,8 +11,9 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{Result, bail};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScriptInput {
@@ -25,6 +26,8 @@ pub(crate) struct ScriptInput {
     pub intent: Option<Value>,
     pub input: Option<Value>,
     pub allow_notification: bool,
+    pub editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    pub deadline: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +63,14 @@ impl ScriptRuntime {
             enabled: Arc::new(AtomicBool::new(true)),
             generation,
         }
+    }
+
+    pub(crate) fn fork_for_editor(&self) -> Arc<Self> {
+        Arc::new(Self {
+            scripts: Arc::new(self.scripts.as_ref().clone()),
+            enabled: Arc::new(AtomicBool::new(self.enabled())),
+            generation: self.generation,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

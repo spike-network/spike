@@ -4,6 +4,96 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use std::path::Path;
 
+#[test]
+fn editor_router_fork_keeps_loaded_rules_and_isolates_mutable_state() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-editor-router-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("rules.list"), "DOMAIN,loaded.example.test\n").unwrap();
+    let profile = parse_str(
+        "[Rule]\nRULE-SET,rules.list,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let source = Router::from_profile(&profile, root.clone());
+    std::fs::remove_dir_all(root).unwrap();
+    let request = |host: &str| RequestMeta {
+        host: host.into(),
+        port: 443,
+        ..Default::default()
+    };
+    source.record_rule_use(&source.match_detail(&request("loaded.example.test"), None));
+    source
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 9,
+                rule: "DOMAIN,temporary.example.test,REJECT".into(),
+            }],
+            12,
+            &profile,
+        )
+        .unwrap();
+    source.record_rule_use(&source.match_detail(&request("temporary.example.test"), None));
+    source.replace_dynamic_policy_routes(
+        "Tailnet",
+        7,
+        DynamicPolicyRoutes {
+            domain_suffixes: vec!["tailnet.example.test".into()],
+            addresses: vec!["192.0.2.9".parse().unwrap()],
+        },
+    );
+    source.set_outbound_mode(OutboundMode::Global, Some("Tailnet".into()));
+    let fork = source.fork_proxy_editor_context();
+    assert_eq!(fork.outbound_mode(), source.outbound_mode());
+    assert_eq!(fork.last_temporary_rule_id(), 12);
+    assert_eq!(
+        fork.rule_usage_page(0, 10).1,
+        source.rule_usage_page(0, 10).1
+    );
+    assert!(fork.rule_usage().iter().all(|entry| entry.hits == 0));
+    assert_eq!(source.rule_usage()[0].hits, 1);
+    assert_eq!(source.rule_usage()[1].hits, 1);
+
+    fork.set_outbound_mode(OutboundMode::Rule, None);
+    assert_eq!(source.outbound_mode().0, OutboundMode::Global);
+    for host in ["peer.tailnet.example.test", "192.0.2.9"] {
+        assert_eq!(fork.match_policy(&request(host)), "Tailnet");
+    }
+    fork.clear_dynamic_policy_routes("Tailnet", 6);
+    assert_eq!(fork.match_policy(&request("192.0.2.9")), "Tailnet");
+    fork.clear_dynamic_policy_routes("Tailnet", 7);
+    assert_eq!(fork.match_policy(&request("192.0.2.9")), "DIRECT");
+    let detail = fork.match_detail(&request("temporary.example.test"), None);
+    fork.record_rule_use(&detail);
+    fork.record_rule_use(&detail);
+    assert_eq!(fork.rule_usage()[0].hits, 2);
+    assert_eq!(source.rule_usage()[0].hits, 1);
+    fork.replace_temporary_rules(vec![], 12, &profile).unwrap();
+    assert_eq!(
+        fork.match_policy(&request("temporary.example.test")),
+        "DIRECT"
+    );
+    assert_eq!(source.temporary_rule_count(), 1);
+    let detail = fork.match_detail(&request("loaded.example.test"), None);
+    assert_eq!(detail.policy, "REJECT");
+    fork.record_rule_use(&detail);
+    fork.record_rule_use(&detail);
+    assert_eq!(fork.rule_usage()[0].hits, 2);
+    assert_eq!(source.rule_usage()[1].hits, 1);
+
+    source.set_outbound_mode(OutboundMode::Rule, None);
+    assert_eq!(source.match_policy(&request("192.0.2.9")), "Tailnet");
+    assert_eq!(
+        source.match_policy(&request("temporary.example.test")),
+        "REJECT"
+    );
+    source.set_outbound_mode(OutboundMode::Direct, None);
+    assert_eq!(fork.outbound_mode().0, OutboundMode::Rule);
+}
+
 #[tokio::test]
 async fn temporary_rules_precede_profile_rules_and_survive_router_replacement() {
     let profile = parse_str(
@@ -45,6 +135,63 @@ async fn temporary_rules_precede_profile_rules_and_survive_router_replacement() 
     second.replace_temporary_rules(vec![], 1, &profile).unwrap();
     assert_eq!(second.match_detail(&request, None).policy, "REJECT");
     assert_eq!(first.match_detail(&request, None).policy, "DIRECT");
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_router_fork_uses_independent_scripts_for_temporary_rules() {
+    use crate::runtime::script::{ScriptDefinition, ScriptKind, ScriptRuntime, ScriptStore};
+
+    let root = std::env::temp_dir().join(format!(
+        "spike-editor-router-script-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let profile = parse_str(
+        "[Script]\nGate = false\n[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let source = Router::from_profile(&profile, root.clone());
+    let mut definition = ScriptDefinition::temporary(
+        "$done({matched: true});".into(),
+        ScriptKind::Rule,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    definition.name = "Gate".into();
+    let runtime = Arc::new(ScriptRuntime::new(
+        vec![definition],
+        ScriptStore::open(&root).unwrap(),
+        1,
+    ));
+    source.attach_scripts(Arc::clone(&runtime));
+    source
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 1,
+                rule: "SCRIPT,Gate,REJECT".into(),
+            }],
+            1,
+            &profile,
+        )
+        .unwrap();
+    let fork = source.fork_proxy_editor_context();
+    let fork_runtime = fork.current_script_runtime().unwrap();
+    assert!(!Arc::ptr_eq(&runtime, &fork_runtime));
+    let request = RequestMeta {
+        host: "scripts.example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+    runtime.set_enabled(false);
+    assert_eq!(source.match_policy(&request), "DIRECT");
+    assert_eq!(fork.match_policy(&request), "REJECT");
+    fork_runtime.set_enabled(false);
+    runtime.set_enabled(true);
+    assert_eq!(fork.match_policy(&request), "DIRECT");
+    assert_eq!(source.match_policy(&request), "REJECT");
+    assert!(!root.exists());
 }
 
 #[test]

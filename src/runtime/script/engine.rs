@@ -230,6 +230,18 @@ impl ScriptRuntime {
         }
     }
 
+    pub(crate) fn fork_for_editor(&self) -> Arc<Self> {
+        let fork = Self::new(
+            self.scripts.as_ref().clone(),
+            self.store.fork_for_editor(),
+            self.generation,
+        );
+        fork.set_enabled(self.enabled());
+        fork.set_rewrite_enabled(self.rewrite_enabled());
+        fork.set_capture_enabled(self.capture_enabled());
+        Arc::new(fork)
+    }
+
     pub(crate) fn attach(
         &self,
         router: Arc<Router>,
@@ -1450,6 +1462,84 @@ pub(crate) fn next_request_id() -> String {
 #[cfg(test)]
 mod permit_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_script_fork_preserves_source_and_store_without_active_dependencies() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-editor-script-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = ScriptStore::open(&root).unwrap();
+        store.write("decision", Some("mock-original")).unwrap();
+        let original_disk = std::fs::read(root.join("script-store.json")).unwrap();
+        let definition = ScriptDefinition::temporary(
+            "var before = $persistentStore.read('decision');\n\
+             $persistentStore.write('mock-edited', 'decision');\n\
+             $done({before: before, after: $persistentStore.read('decision')});"
+                .into(),
+            ScriptKind::Generic,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let source = ScriptRuntime::new(vec![definition], store, 17);
+        source.set_enabled(false);
+        source.set_rewrite_enabled(false);
+        source.set_capture_enabled(true);
+        let source_router = Arc::new(Router::from_profile(
+            &crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap(),
+            root.clone(),
+        ));
+        source.deps.lock().unwrap().router = Some(Arc::clone(&source_router));
+        let held = Arc::clone(&source.permits).acquire_owned().await.unwrap();
+        let fork = source.fork_for_editor();
+        assert_eq!(fork.generation, 17);
+        assert!(!fork.enabled());
+        assert!(!fork.rewrite_enabled());
+        assert!(fork.capture_enabled());
+        assert_eq!(fork.permits.available_permits(), MAX_CONCURRENT);
+        assert!(!Arc::ptr_eq(&source.http_permits, &fork.http_permits));
+        let deps = fork.deps();
+        assert!(deps.router.is_none());
+        assert!(deps.engine.is_none());
+        assert!(deps.dns.is_none());
+        assert!(deps.geoip.is_none());
+        assert!(deps.events.is_none());
+        assert!(deps.control_plane.is_none());
+        fork.set_enabled(true);
+        fork.set_rewrite_enabled(true);
+        fork.set_capture_enabled(false);
+        let output = fork
+            .evaluate(&fork.definitions()[0], ScriptInput::default())
+            .await
+            .unwrap();
+        assert_eq!(output.value["before"], "mock-original");
+        assert_eq!(output.value["after"], "mock-edited");
+        assert_eq!(
+            source.store.read("decision").as_deref(),
+            Some("mock-original")
+        );
+        assert_eq!(
+            std::fs::read(root.join("script-store.json")).unwrap(),
+            original_disk
+        );
+        assert!(!source.enabled());
+        assert!(!source.rewrite_enabled());
+        assert!(source.capture_enabled());
+        assert!(Arc::ptr_eq(&source.deps().router.unwrap(), &source_router));
+        drop(held);
+        std::fs::remove_dir_all(&root).unwrap();
+        fork.store
+            .write("decision", Some("mock-memory-only"))
+            .unwrap();
+        assert!(!root.exists());
+        assert!(fork.store.write("invalid/key", Some("mock-value")).is_err());
+        assert!(
+            fork.store
+                .write("decision", Some(&"x".repeat(4 * 1024 * 1024 + 1)))
+                .is_err()
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn timed_out_blocking_worker_keeps_its_permit_until_exit() {
