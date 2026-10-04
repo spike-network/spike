@@ -164,6 +164,26 @@ pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static 
 /// This does not narrow parser acceptance or runtime capabilities.
 pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)> {
     let schema = lookup_proxy_type(name)?;
+    if matches!(
+        schema.name,
+        "direct" | "reject" | "reject-drop" | "reject-no-drop" | "reject-tinygif"
+    ) {
+        return Some((
+            vec![
+                "interface",
+                "allow-other-interface",
+                "dns-follow-interface",
+                "ip-version",
+                "tfo",
+                "tos",
+                "block-quic",
+                "test-url",
+                "test-timeout",
+                "test-udp",
+            ],
+            Vec::new(),
+        ));
+    }
     if !matches!(
         schema.name,
         "http"
@@ -1779,6 +1799,46 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
             assert_eq!(presentation.default_values["alpn"], "h3");
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
+            assert_eq!(definition, before);
+        }
+    }
+
+    #[test]
+    fn editor_builtin_aliases_scope_egress_and_testing_without_proxy_credentials() {
+        for protocol in [
+            "DIRECT",
+            "reject",
+            "reject-drop",
+            "reject-no-drop",
+            "reject-tinygif",
+        ] {
+            let definition = ProxyDefinition {
+                protocol: protocol.into(),
+                server: None,
+                port: None,
+                positional: Vec::new(),
+                parameters: vec![("custom".into(), "mock-value".into())],
+            };
+            let before = definition.clone();
+            let presentation = proxy_editor_presentation(&definition).unwrap();
+            let fields = presentation.editor_parameters.unwrap();
+            assert_eq!(
+                fields,
+                [
+                    "interface",
+                    "allow-other-interface",
+                    "dns-follow-interface",
+                    "ip-version",
+                    "tfo",
+                    "tos",
+                    "block-quic",
+                    "test-url",
+                    "test-timeout",
+                    "test-udp"
+                ]
+            );
+            assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
+            assert!(presentation.default_values.is_empty());
             assert_eq!(definition, before);
         }
     }

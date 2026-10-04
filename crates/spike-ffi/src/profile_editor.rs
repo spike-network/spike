@@ -4944,6 +4944,44 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_builtin_alias_schemas_scope_egress_and_testing() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        for name in [
+            "direct",
+            "reject",
+            "reject-drop",
+            "reject-no-drop",
+            "reject-tinygif",
+        ] {
+            let entry = schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            assert_eq!(entry["layout"], "type_only");
+            let fields = entry["editor_parameters"].as_array().unwrap();
+            for key in ["interface", "test-url", "block-quic"] {
+                assert!(fields.contains(&json!(key)));
+            }
+            for key in [
+                "username",
+                "password",
+                "client-cert",
+                "shadow-tls-password",
+                "underlying-proxy",
+                "ecn",
+                "no-error-alert",
+                "hybrid",
+            ] {
+                assert!(!fields.contains(&json!(key)));
+            }
+            assert_eq!(entry["advanced_editor_parameters"], json!([]));
+            assert_eq!(entry["default_values"], json!({}));
+        }
+    }
+
+    #[test]
     fn proxy_editor_trust_tunnel_schema_scopes_h3_extension_and_stream_default() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         let entry = schema["types"]
