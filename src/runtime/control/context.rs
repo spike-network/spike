@@ -6,6 +6,59 @@ use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
 
+pub(super) async fn test_context_policies(
+    engine: &Arc<PolicyEngine>,
+    dns: &Arc<DnsResolver>,
+    body: &Value,
+) -> Value {
+    let Some(names) = body.get("policy_names").and_then(Value::as_array) else {
+        return super::control_error_value("policy_names is required");
+    };
+    let names = names
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let url = body
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or(&engine.table().proxy_test_url);
+    match engine
+        .test_policies(&names, url, Some(Arc::clone(dns)))
+        .await
+    {
+        Ok(results) => serde_json::json!({
+            "ok": results.iter().all(|result| result.ok),
+            "results": results.into_iter().map(|result| serde_json::json!({
+                "policy": result.member,
+                "ok": result.ok,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+            })).collect::<Vec<_>>(),
+        }),
+        Err(error) => super::control_error_value(format!("{error:#}")),
+    }
+}
+
+pub(super) fn group_probe_results(
+    results: Vec<crate::runtime::group::GroupProbeResult>,
+) -> Vec<crate::runtime::ControlGroupTestResult> {
+    results
+        .into_iter()
+        .map(|result| crate::runtime::ControlGroupTestResult {
+            member: result.member,
+            paths: result.paths,
+            underlying: result.underlying,
+            ok: result.ok,
+            latency_ms: result.latency_ms,
+            error: result.error,
+            tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
+            udp_ok: result.udp.as_ref().map(|udp| udp.ok),
+            udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
+            udp_error: result.udp.and_then(|udp| udp.error),
+        })
+        .collect()
+}
+
 pub(super) async fn list_context_policies(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlPolicy> {

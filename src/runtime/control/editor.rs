@@ -1,8 +1,8 @@
 //! Control operations confined to an unsaved-node test's private context.
 
 use super::context::{
-    apply_outbound_request, dns_cache_value, group_test_results_value, list_context_groups,
-    list_context_policies,
+    apply_outbound_request, dns_cache_value, group_probe_results, group_test_results_value,
+    list_context_groups, list_context_policies, test_context_policies,
 };
 use super::{
     MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
@@ -15,12 +15,13 @@ use crate::runtime::router::{OutboundMode, Router};
 use crate::runtime::script::ScriptRuntime;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub(crate) struct EditorControlContext<'a> {
     pub router: &'a Router,
-    pub engine: &'a PolicyEngine,
-    pub dns: &'a DnsResolver,
+    pub engine: &'a Arc<PolicyEngine>,
+    pub dns: &'a Arc<DnsResolver>,
     pub scripts: &'a ScriptRuntime,
     pub events: &'a RuntimeEventLog,
     pub outbound_lock: &'a Mutex<()>,
@@ -46,6 +47,42 @@ impl EditorControlContext<'_> {
         let route = normalize_surge_http_api_route(route);
         let query = parse_http_api_query(query);
         match (method.as_str(), route) {
+            ("POST", "/policies/test") => {
+                Ok(test_context_policies(self.engine, self.dns, &body).await)
+            }
+            ("POST", "/policy_groups/test") => {
+                let name = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    return Ok(control_error_value("group_name is required"));
+                }
+                let Some(group) = self.engine.table().find_group(name) else {
+                    return Ok(control_error_value(format!("unknown group `{name}`")));
+                };
+                match self
+                    .engine
+                    .test_group(&group.name, None, Some(Arc::clone(self.dns)))
+                    .await
+                {
+                    Ok(results) => {
+                        let results = group_probe_results(results);
+                        self.events.publish(
+                            "group.test-completed",
+                            serde_json::json!({
+                                "group": group.name,
+                                "ok": results.iter().all(|result| result.ok),
+                                "results": results,
+                            }),
+                        );
+                        let available = results
+                            .iter()
+                            .filter(|result| result.ok)
+                            .map(|result| result.member.clone())
+                            .collect::<Vec<_>>();
+                        Ok(serde_json::json!({ "available": available, "results": results }))
+                    }
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
             ("GET", "/policies") => {
                 let policies = list_context_policies(self.engine).await;
                 let names = policies

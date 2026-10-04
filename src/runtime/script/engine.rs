@@ -588,11 +588,11 @@ fn run_session(
                                 .context("Editor script router is unavailable")?,
                             engine: deps
                                 .engine
-                                .as_deref()
+                                .as_ref()
                                 .context("Editor script engine is unavailable")?,
                             dns: deps
                                 .dns
-                                .as_deref()
+                                .as_ref()
                                 .context("Editor script DNS is unavailable")?,
                             scripts: &runtime,
                             events: deps
@@ -1594,11 +1594,28 @@ mod permit_tests {
             dns_config: crate::runtime::dns::DnsConfig,
             persistent_fake_ip: bool,
         ) -> Self {
+            Self::with_probe_context(
+                definitions,
+                dns_config,
+                persistent_fake_ip,
+                "http://127.0.0.1:9/",
+                "direct",
+            )
+            .await
+        }
+
+        async fn with_probe_context(
+            definitions: Vec<ScriptDefinition>,
+            dns_config: crate::runtime::dns::DnsConfig,
+            persistent_fake_ip: bool,
+            test_url: &str,
+            draft: &str,
+        ) -> Self {
             use crate::runtime::policy::PolicyTable;
             use crate::runtime::stats::RuntimeMetrics;
             let fixture = crate::runtime::editor_storage::tests::Fixture::new();
             let profile = crate::profile::parse_str(
-                "[General]\nproxy-test-url = http://127.0.0.1:9/\n[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n",
+                &format!("[General]\nproxy-test-url = {test_url}\n[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n"),
                 &Default::default(),
             ).unwrap();
             let source = PolicyEngine::with_runtime_context(
@@ -1649,7 +1666,7 @@ mod permit_tests {
                     .unwrap();
             let (engine, _) = source
                 .fork_proxy_editor_draft_with_storage(
-                    &crate::profile::parse_proxy_definition("direct").unwrap(),
+                    &crate::profile::parse_proxy_definition(draft).unwrap(),
                     &profile,
                     owner.lease().unwrap(),
                 )
@@ -1827,6 +1844,235 @@ mod permit_tests {
         harness
             .dns
             .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_probes_use_the_draft_endpoint_and_private_group_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/probe");
+        let draft = format!(
+            "http,127.0.0.1,{},username=mock-user,password=mock-pass",
+            address.port()
+        );
+        let harness = EditorHarness::with_probe_context(
+            Vec::new(),
+            crate::runtime::dns::DnsConfig {
+                use_system_resolvers: false,
+                read_etc_hosts: false,
+                ..Default::default()
+            },
+            false,
+            &url,
+            &draft,
+        )
+        .await;
+        let draft_name = harness
+            .engine
+            .table()
+            .leaves
+            .keys()
+            .find(|name| !harness.source.table().leaves.contains_key(*name))
+            .unwrap()
+            .clone();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let byte = socket.read_u8().await.unwrap();
+                    request.push(byte);
+                    assert!(request.len() <= 8192);
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        let output = harness.evaluate(format!(r#"
+            $httpAPI('POST','/v1/policies/test',{{policy_names:['{draft_name}','B']}},function(policies) {{
+              $httpAPI('POST','/policy_groups/test',{{group_name:'Pick'}},function(group) {{
+                $httpAPI('GET','/policy_groups/test_results',{{}},function(results) {{
+                  $done({{policies:policies,group:group,results:results}});
+                }});
+              }});
+            }});"#)).await.unwrap();
+        assert_eq!(output.value["policies"]["ok"], false);
+        assert_eq!(output.value["policies"]["results"][0]["policy"], draft_name);
+        assert_eq!(output.value["policies"]["results"][0]["ok"], true);
+        assert_eq!(output.value["policies"]["results"][1]["ok"], false);
+        assert_eq!(output.value["group"]["available"], serde_json::json!(["A"]));
+        let results = output.value["group"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results.iter().any(|r| r["member"] == "A"
+                && r["ok"] == true
+                && r["tested_at_unix_ms"].is_number())
+        );
+        assert_eq!(output.value["results"]["results"]["Pick"]["A"]["ok"], true);
+        assert_eq!(output.value["results"]["results"]["Pick"]["B"]["ok"], false);
+        assert!(
+            harness
+                .source
+                .group_probe_snapshots(harness.source.table().find_group("Pick").unwrap())
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            harness.source.current_selection("Pick").await.as_deref(),
+            Some("A")
+        );
+        assert_eq!(harness.source_events.metrics().0, 0);
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            1
+        );
+        let requests = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let auth = requests[0]
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+            .unwrap()
+            .1
+            .trim();
+        assert_eq!(auth, "Basic bW9jay11c2VyOm1vY2stcGFzcw==");
+        assert!(
+            !requests[1]
+                .to_ascii_lowercase()
+                .contains("proxy-authorization")
+        );
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_probe_deadline_releases_the_stalled_connection() {
+        use tokio::io::AsyncReadExt;
+        let harness = EditorHarness::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted, receiving) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() <= 8192);
+            }
+            accepted.send(()).unwrap();
+            let mut byte = [0];
+            socket.read(&mut byte).await.unwrap()
+        });
+        let definition = ScriptDefinition::temporary(format!(
+            "$httpAPI('POST','/policies/test',{{policy_names:['A'],url:'http://{address}/probe'}},function(v){{$done(v);}});"
+        ), ScriptKind::Generic, Duration::from_millis(500)).unwrap();
+        let scripts = Arc::clone(&harness.scripts);
+        let dns = Arc::clone(&harness.dns);
+        let evaluation = tokio::spawn(async move {
+            dns.scope_proxy_editor_connectors(scripts.evaluate(&definition, ScriptInput::default()))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), evaluation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(harness.source_events.metrics().0, 0);
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            0
+        );
+        assert!(
+            harness
+                .source
+                .group_probe_snapshots(harness.source.table().find_group("Pick").unwrap())
+                .await
+                .is_empty()
+        );
+        assert!(
+            harness
+                .engine
+                .group_probe_snapshots(harness.engine.table().find_group("Pick").unwrap())
+                .await
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_probe_parameter_errors_do_not_mutate_state() {
+        let harness = EditorHarness::new().await;
+        let output = harness.evaluate(r#"
+            $httpAPI('POST','/policies/test',{},function(missing) {
+              $httpAPI('POST','/policies/test',{policy_names:['not-present']},function(unknown) {
+                $httpAPI('POST','/policies/test',{policy_names:['B','b']},function(duplicate) {
+                  $httpAPI('POST','/policies/test',{policy_names:['B'],url:'invalid'},function(url) {
+                    $httpAPI('POST','/policy_groups/test',{},function(group) {
+                      $httpAPI('POST','/policy_groups/test',{group_name:'not-present'},function(unknownGroup) {
+                        $done([missing,unknown,duplicate,url,group,unknownGroup]);
+                      });
+                    });
+                  });
+                });
+              });
+            });"#.into()).await.unwrap();
+        for value in output.value.as_array().unwrap() {
+            assert_eq!(value["ok"], false);
+            assert!(
+                value["error"]
+                    .as_str()
+                    .is_some_and(|error| !error.is_empty())
+            );
+        }
+        for engine in [&harness.source, &harness.engine] {
+            assert!(
+                engine
+                    .group_probe_snapshots(engine.table().find_group("Pick").unwrap())
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(engine.current_selection("Pick").await.as_deref(), Some("A"));
+        }
+        assert_eq!(harness.source_events.metrics().0, 0);
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            0
+        );
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
             .await
             .unwrap();
     }

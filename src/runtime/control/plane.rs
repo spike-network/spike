@@ -3127,21 +3127,7 @@ impl ControlPlane {
             .engine
             .test_group(&group, member, Some(Arc::clone(&snap.dns)))
             .await?;
-        let results: Vec<_> = results
-            .into_iter()
-            .map(|result| crate::runtime::ControlGroupTestResult {
-                member: result.member,
-                paths: result.paths,
-                underlying: result.underlying,
-                ok: result.ok,
-                latency_ms: result.latency_ms,
-                error: result.error,
-                tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
-                udp_ok: result.udp.as_ref().map(|udp| udp.ok),
-                udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
-                udp_error: result.udp.and_then(|udp| udp.error),
-            })
-            .collect();
+        let results = super::context::group_probe_results(results);
         let test = crate::runtime::ControlGroupTest {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: results.iter().all(|result| result.ok),
@@ -3154,35 +3140,8 @@ impl ControlPlane {
     }
 
     pub(crate) async fn test_policies_http_api(&self, body: &Value) -> Result<Value> {
-        let Some(names) = body.get("policy_names").and_then(Value::as_array) else {
-            return Ok(control_error_value("policy_names is required"));
-        };
-        let names = names
-            .iter()
-            .filter_map(|value| value.as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        let default_url = self.state.load().engine.table().proxy_test_url.clone();
-        let url = body
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(&default_url);
-        match self.test_policies(&names, url).await {
-            Ok(results) => Ok(serde_json::json!({
-                "ok": results.iter().all(|result| result.ok),
-                "results": results
-                    .into_iter()
-                    .map(|result| {
-                        serde_json::json!({
-                            "policy": result.member,
-                            "ok": result.ok,
-                            "latency_ms": result.latency_ms,
-                            "error": result.error,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            })),
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
-        }
+        let snap = self.current();
+        Ok(super::context::test_context_policies(&snap.engine, &snap.dns, body).await)
     }
 
     pub(crate) async fn test_policy_udp_http_api(&self, body: &Value) -> Result<Value> {
