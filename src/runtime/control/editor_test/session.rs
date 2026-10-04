@@ -70,6 +70,21 @@ pub struct EditorDraftTestSession {
 }
 
 impl EditorDraftTestSession {
+    pub(super) fn is_cleaned(&self) -> bool {
+        self.phase == Phase::Cleaned
+    }
+
+    pub(super) fn close_admission(&self) {
+        if let Some(draft) = &self.draft {
+            let _ = draft.snapshot.dns.close_proxy_editor_admission();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage_lease(&self) -> Result<crate::runtime::ProxyEditorStorageLease> {
+        self.storage.lease()
+    }
+
     pub fn unprepared(storage: ProxyEditorStorage) -> Self {
         Self {
             draft: None,
@@ -133,6 +148,18 @@ impl EditorDraftTestSession {
             "Editor test timeout must be in (0, 60s]"
         );
         let deadline = tokio::time::Instant::now() + timeout;
+        self.test_protocol_from_source_until(control, source, definition, deadline, cancellation)
+            .await
+    }
+
+    pub(super) async fn test_protocol_from_source_until(
+        &mut self,
+        control: &ControlPlane,
+        source: EditorDraftTestSource<'_>,
+        definition: &crate::profile::ProxyDefinition,
+        deadline: tokio::time::Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<EditorProtocolProbeResult> {
         self.prepare_until(control, source, definition, deadline, cancellation)
             .await?;
         self.run_protocol_until(control, deadline, cancellation)

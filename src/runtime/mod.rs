@@ -187,7 +187,8 @@ pub use control::socket::{
 pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
 #[cfg(unix)]
 pub use control::{
-    EditorDraftConfiguration, EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+    EditorDraftConfiguration, EditorDraftTestRequest, EditorDraftTestSession,
+    EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus, EditorHttpProbeResult,
     EditorProtocolProbeResult, EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};

@@ -13,7 +13,8 @@ pub(crate) mod effective;
 pub use editor_test::EditorTestInputs;
 #[cfg(unix)]
 pub use editor_test::{
-    EditorDraftConfiguration, EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+    EditorDraftConfiguration, EditorDraftTestRequest, EditorDraftTestSession,
+    EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus, EditorHttpProbeResult,
     EditorProtocolProbeResult, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
@@ -302,6 +303,8 @@ pub struct ControlPlane {
     stores: ArcSwap<RuntimeStores>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
+    #[cfg(unix)]
+    editor_tests: editor_test::tasks::EditorDraftTestTasks,
     throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,
     started_at_unix: u64,

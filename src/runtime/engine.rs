@@ -1339,6 +1339,26 @@ async fn run_with_shutdown_source(
     };
 
     readiness.begin_shutdown();
+    #[cfg(unix)]
+    let (editor_shutdown_elapsed, editor_forced_shutdown) = {
+        plane.close_editor_tests();
+        let started = std::time::Instant::now();
+        let forced = tokio::select! {
+            biased;
+            forced = shutdown_source.recv_force() => {
+                let forced = forced?;
+                warn!(signal = forced.as_str(), "editor test shutdown wait interrupted");
+                Some(forced)
+            }
+            result = plane.shutdown_editor_tests(signal.grace_period(opts.limits.shutdown_deadline)) => {
+                if let Err(error) = result {
+                    warn!(%error, "editor test shutdown remains incomplete");
+                }
+                None
+            }
+        };
+        (started.elapsed(), forced)
+    };
     #[cfg(target_os = "macos")]
     {
         if let Some(stop) = dynamic_tun_stop {
@@ -1355,6 +1375,12 @@ async fn run_with_shutdown_source(
     }
     let signal_name = signal.as_str();
     let shutdown_grace = signal.grace_period(opts.limits.shutdown_deadline);
+    #[cfg(unix)]
+    let shutdown_grace = if editor_forced_shutdown.is_some() {
+        Duration::ZERO
+    } else {
+        shutdown_grace.saturating_sub(editor_shutdown_elapsed)
+    };
     info!(
         signal = signal_name,
         grace_seconds = shutdown_grace.as_secs_f64(),
@@ -1454,11 +1480,13 @@ async fn run_with_shutdown_source(
         idle_threshold_ms = SHUTDOWN_IDLE_THRESHOLD.as_millis(),
         "shutdown connection classes"
     );
-    let stats = drain_connection_tasks(
-        &mut connection_tasks,
-        shutdown_grace,
-        shutdown_source.recv_force(),
-    )
+    let stats = drain_connection_tasks(&mut connection_tasks, shutdown_grace, async {
+        #[cfg(unix)]
+        if let Some(forced) = editor_forced_shutdown {
+            return Ok(forced);
+        }
+        shutdown_source.recv_force().await
+    })
     .await?;
     info!(
         signal = signal_name,

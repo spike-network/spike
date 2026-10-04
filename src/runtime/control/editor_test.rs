@@ -13,10 +13,14 @@ use std::sync::{Arc, Weak};
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]
+pub(super) mod tasks;
+#[cfg(unix)]
 pub use session::{
     EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
     EditorProtocolProbeResult, EditorUdpProbeResult,
 };
+#[cfg(unix)]
+pub use tasks::{EditorDraftTestRequest, EditorDraftTestTask, EditorDraftTestTaskStatus};
 
 /// Process-local inputs, not a running test session or permission to publish.
 /// The profile may be an inactive configuration being edited. Runtime and
@@ -800,6 +804,328 @@ mod tests {
             request.extend_from_slice(&bytes[..count]);
         }
         String::from_utf8(request).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn task_request(fixture: &Fixture, definition: &str) -> EditorDraftTestRequest {
+        EditorDraftTestRequest {
+            path: fixture.edited.clone(),
+            expected_binding: None,
+            expected_revision: 7,
+            definition: crate::profile::parse_proxy_definition(definition).unwrap(),
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_editor_task(
+        manager: &tasks::EditorDraftTestTasks,
+        id: &str,
+        status: EditorDraftTestTaskStatus,
+    ) -> EditorDraftTestTask {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let task = manager.get(id).unwrap();
+                if task.status == status {
+                    return task;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tasks_bound_admission_and_shutdown_actual_connections() {
+        use tokio::io::AsyncReadExt;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let parent = fixture.root.join("task-storage");
+        crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = format!(
+            "http,127.0.0.1,{},test-url=http://probe.example.test/check,test-timeout=10",
+            endpoint.local_addr().unwrap().port()
+        );
+        let (requested, mut receiving) = tokio::sync::mpsc::channel(2);
+        let server = tokio::spawn(async move {
+            let mut workers = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let (mut stream, _) = endpoint.accept().await.unwrap();
+                let requested = requested.clone();
+                workers.spawn(async move {
+                    session_request(&mut stream).await;
+                    requested.send(()).await.unwrap();
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                });
+            }
+            while let Some(worker) = workers.join_next().await {
+                worker.unwrap();
+            }
+        });
+        let first = plane
+            .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
+            .unwrap();
+        let second = plane
+            .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
+            .unwrap();
+        let error = plane
+            .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
+            .unwrap_err();
+        assert!(error.to_string().contains("concurrency limit"));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 2);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            receiving.recv().await.unwrap();
+            receiving.recv().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            plane.cancel_editor_protocol_test(&first.id).unwrap().status,
+            EditorDraftTestTaskStatus::Cancelling
+        );
+        let cancelled = wait_editor_task(
+            &plane.editor_tests,
+            &first.id,
+            EditorDraftTestTaskStatus::Cancelled,
+        )
+        .await;
+        assert!(cancelled.result.is_none());
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            plane.editor_protocol_test(&second.id).unwrap().status,
+            EditorDraftTestTaskStatus::Cancelled
+        );
+        assert!(
+            plane
+                .start_editor_protocol_test(&parent, task_request(&fixture, "reject"))
+                .unwrap_err()
+                .to_string()
+                .contains("stopping")
+        );
+        assert!(plane.cancel_editor_protocol_test("unknown").is_none());
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tasks_retain_cleanup_authority_and_admission_until_retry() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let parent = fixture.root.join("task-storage");
+        crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+        let manager = tasks::EditorDraftTestTasks::new(1, 2);
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = format!(
+            "http,127.0.0.1,{},username=mock-user,password=mock-secret,test-url=http://probe.example.test/check",
+            endpoint.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            for _ in 0..2 {
+                session_request(&mut stream).await;
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+            }
+        });
+        let task = manager
+            .start(
+                Arc::clone(&plane),
+                &parent,
+                task_request(&fixture, &definition),
+            )
+            .unwrap();
+        let lease = manager.storage_lease(&task.id).await;
+        let root = lease
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let failed = wait_editor_task(
+            &manager,
+            &task.id,
+            EditorDraftTestTaskStatus::CleanupRequired,
+        )
+        .await;
+        assert!(failed.result.is_none());
+        let view = serde_json::to_string(&failed).unwrap();
+        assert!(!view.contains("mock-secret") && !view.contains("probe.example.test"));
+        assert!(
+            manager
+                .start(
+                    Arc::clone(&plane),
+                    &parent,
+                    task_request(&fixture, "reject")
+                )
+                .is_err()
+        );
+        assert_eq!(
+            manager.retry_cleanup(&task.id).await.unwrap().status,
+            EditorDraftTestTaskStatus::CleanupRequired
+        );
+        assert!(root.exists());
+        drop(lease);
+        let retired = manager.retry_cleanup(&task.id).await.unwrap();
+        assert_eq!(retired.status, EditorDraftTestTaskStatus::Failed);
+        assert!(retired.result.is_none());
+        assert!(!root.exists());
+        let next = manager
+            .start(
+                Arc::clone(&plane),
+                &parent,
+                task_request(&fixture, "reject"),
+            )
+            .unwrap();
+        wait_editor_task(&manager, &next.id, EditorDraftTestTaskStatus::Succeeded).await;
+        manager
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tasks_retire_interrupted_workers_and_bound_completed_records() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let parent = fixture.root.join("task-storage");
+        crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+        let manager = tasks::EditorDraftTestTasks::new(1, 2);
+        let interrupted = manager
+            .start(
+                Arc::clone(&plane),
+                &parent,
+                task_request(&fixture, "reject"),
+            )
+            .unwrap();
+        manager.abort_worker(&interrupted.id);
+        wait_editor_task(
+            &manager,
+            &interrupted.id,
+            EditorDraftTestTaskStatus::CleanupRequired,
+        )
+        .await;
+        assert!(
+            manager
+                .start(
+                    Arc::clone(&plane),
+                    &parent,
+                    task_request(&fixture, "reject")
+                )
+                .is_err()
+        );
+        assert!(
+            manager
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        manager.retry_cleanup(&interrupted.id).await.unwrap();
+        manager
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+
+        let manager = tasks::EditorDraftTestTasks::new(1, 2);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let task = manager
+                .start(
+                    Arc::clone(&plane),
+                    &parent,
+                    task_request(&fixture, "reject"),
+                )
+                .unwrap();
+            let completed =
+                wait_editor_task(&manager, &task.id, EditorDraftTestTaskStatus::Succeeded).await;
+            assert!(!completed.result.unwrap().ok);
+            ids.push(task.id);
+        }
+        assert!(manager.get(&ids[0]).is_none());
+        assert!(manager.get(&ids[1]).is_some() && manager.get(&ids[2]).is_some());
+        assert!(manager.retry_cleanup("unknown").await.is_err());
+        tokio::time::pause();
+        let mut request = task_request(&fixture, "reject");
+        request.timeout = std::time::Duration::from_secs(1);
+        let expired = manager.start(Arc::clone(&plane), &parent, request).unwrap();
+        // A current-thread worker cannot run before this explicit clock advance.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::resume();
+        wait_editor_task(&manager, &expired.id, EditorDraftTestTaskStatus::Failed).await;
+        manager
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tasks_restore_interrupted_shutdown_handles_and_retire_active_graphs() {
+        use tokio::io::AsyncReadExt;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let parent = fixture.root.join("task-storage");
+        crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+        let manager = tasks::EditorDraftTestTasks::new(1, 2);
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = format!(
+            "http,127.0.0.1,{},test-url=http://probe.example.test/check,test-timeout=10",
+            endpoint.local_addr().unwrap().port()
+        );
+        let (requested, receiving) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            session_request(&mut stream).await;
+            requested.send(()).unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        });
+        let task = manager
+            .start(
+                Arc::clone(&plane),
+                &parent,
+                task_request(&fixture, &definition),
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        let root = std::fs::read_dir(&parent)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut shutdown = Box::pin(manager.shutdown(std::time::Duration::from_secs(5)));
+        assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+        drop(shutdown);
+        // The same handle must still be registered after abandoning the join.
+        manager.abort_worker(&task.id);
+        let interrupted = wait_editor_task(
+            &manager,
+            &task.id,
+            EditorDraftTestTaskStatus::CleanupRequired,
+        )
+        .await;
+        assert!(interrupted.result.is_none());
+        assert!(root.exists());
+        assert_eq!(
+            manager.retry_cleanup(&task.id).await.unwrap().status,
+            EditorDraftTestTaskStatus::Failed
+        );
+        assert!(!root.exists());
+        manager.shutdown(std::time::Duration::ZERO).await.unwrap();
+        server.await.unwrap();
     }
 
     #[cfg(unix)]
