@@ -89,6 +89,15 @@ impl ScriptRuntime {
         &self.scripts
     }
 
+    pub(crate) fn attach_for_editor(
+        &self,
+        _router: &Arc<Router>,
+        _engine: &Arc<PolicyEngine>,
+        _dns: &Arc<DnsResolver>,
+        _geoip: Arc<GeoDb>,
+    ) {
+    }
+
     pub(crate) fn rewrite_enabled(&self) -> bool {
         true
     }

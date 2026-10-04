@@ -241,6 +241,18 @@ impl DnsResolver {
             .editor_connector_dns
             .set(context)
             .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))?;
+        if let Some(scripts) = router.current_script_runtime() {
+            let outbound = resolver
+                .outbound
+                .as_ref()
+                .expect("editor outbound dependencies");
+            scripts.attach_for_editor(
+                &router,
+                &outbound.engine,
+                &resolver,
+                Arc::clone(&outbound.geoip),
+            );
+        }
         Ok((router, resolver))
     }
 

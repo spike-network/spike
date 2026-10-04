@@ -186,6 +186,14 @@ struct ScriptDeps {
     dns: Option<Arc<DnsResolver>>,
     geoip: Option<Arc<GeoDb>>,
     control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+    editor: Option<EditorScriptDeps>,
+}
+
+#[derive(Clone)]
+struct EditorScriptDeps {
+    router: Weak<Router>,
+    engine: Weak<PolicyEngine>,
+    dns: Weak<DnsResolver>,
 }
 
 #[derive(Clone)]
@@ -258,14 +266,56 @@ impl ScriptRuntime {
             dns: Some(dns),
             geoip: Some(geoip),
             control_plane,
+            editor: None,
         };
     }
 
-    fn deps(&self) -> ScriptDeps {
-        self.deps
+    pub(crate) fn attach_for_editor(
+        &self,
+        router: &Arc<Router>,
+        engine: &Arc<PolicyEngine>,
+        dns: &Arc<DnsResolver>,
+        geoip: Arc<GeoDb>,
+    ) {
+        *self.deps.lock().unwrap_or_else(|error| error.into_inner()) = ScriptDeps {
+            events: Some(RuntimeEventLog::new(64)),
+            geoip: Some(geoip),
+            editor: Some(EditorScriptDeps {
+                router: Arc::downgrade(router),
+                engine: Arc::downgrade(engine),
+                dns: Arc::downgrade(dns),
+            }),
+            ..ScriptDeps::default()
+        };
+    }
+
+    fn deps(&self) -> Result<ScriptDeps> {
+        let mut deps = self
+            .deps
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .clone()
+            .clone();
+        if let Some(editor) = &deps.editor {
+            deps.router = Some(
+                editor
+                    .router
+                    .upgrade()
+                    .context("Editor script router is retired")?,
+            );
+            deps.engine = Some(
+                editor
+                    .engine
+                    .upgrade()
+                    .context("Editor script engine is retired")?,
+            );
+            deps.dns = Some(
+                editor
+                    .dns
+                    .upgrade()
+                    .context("Editor script DNS is retired")?,
+            );
+        }
+        Ok(deps)
     }
 
     pub(crate) fn definitions(&self) -> &[ScriptDefinition] {
@@ -418,7 +468,7 @@ fn run_session(
     input: ScriptInput,
 ) -> Result<ScriptOutput> {
     let handle = tokio::runtime::Handle::try_current().ok();
-    let deps = runtime.deps();
+    let deps = runtime.deps()?;
     let deadline = input
         .deadline
         .unwrap_or_else(|| Instant::now() + script.timeout);
@@ -461,6 +511,7 @@ fn run_session(
             rewrite_enabled,
             capture_enabled,
             input.editor_logs.clone(),
+            deps.editor.is_some(),
         ) {
             return Err(error.context("bind script host"));
         }
@@ -528,6 +579,9 @@ fn run_session(
                         bail!("$httpAPI requires the async runtime");
                     };
                     let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
+                        if deps.editor.is_some() {
+                            bail!("Editor script control API is not configured");
+                        }
                         bail!("$httpAPI is unavailable before the control plane is ready");
                     };
                     let response = handle.block_on(plane.call_surge_http_api(
@@ -692,6 +746,7 @@ fn bind_host(
     rewrite_enabled: Arc<AtomicBool>,
     capture_enabled: Arc<AtomicBool>,
     editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    editor: bool,
 ) -> Result<()> {
     let globals = ctx.globals();
     globals
@@ -729,6 +784,7 @@ fn bind_host(
                         events.as_ref(),
                         geoip.as_ref(),
                         &script_name,
+                        editor,
                     )
                 }
             })
@@ -799,6 +855,7 @@ fn dispatch_host_cmd(
     events: Option<&Arc<RuntimeEventLog>>,
     geoip: Option<&Arc<GeoDb>>,
     script_name: &str,
+    editor: bool,
 ) -> String {
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return "null".into();
@@ -835,7 +892,9 @@ fn dispatch_host_cmd(
             if text.len() > MAX_LOG_LINE {
                 text.truncate(MAX_LOG_LINE);
             }
-            info!(script = %script_name, "{text}");
+            if !editor {
+                info!(script = %script_name, "{text}");
+            }
             if let Some(events) = events {
                 let mut payload = serde_json::Map::new();
                 payload.insert("script".into(), Value::String(script_name.to_string()));
@@ -1463,6 +1522,264 @@ pub(crate) fn next_request_id() -> String {
 mod permit_tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct EditorHarness {
+        source: Arc<PolicyEngine>,
+        source_scripts: Arc<ScriptRuntime>,
+        source_events: Arc<RuntimeEventLog>,
+        source_router: Arc<Router>,
+        _source_dns: Arc<DnsResolver>,
+        engine: Arc<PolicyEngine>,
+        router: Arc<Router>,
+        dns: Arc<DnsResolver>,
+        scripts: Arc<ScriptRuntime>,
+        owner: crate::runtime::ProxyEditorStorage,
+        fixture: crate::runtime::editor_storage::tests::Fixture,
+    }
+
+    #[cfg(unix)]
+    impl EditorHarness {
+        async fn new() -> Self {
+            use crate::runtime::dns::DnsConfig;
+            use crate::runtime::policy::PolicyTable;
+            use crate::runtime::stats::RuntimeMetrics;
+            let fixture = crate::runtime::editor_storage::tests::Fixture::new();
+            let profile = crate::profile::parse_str(
+                "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n",
+                &Default::default(),
+            ).unwrap();
+            let source = PolicyEngine::with_runtime_context(
+                PolicyTable::from_profile(&profile).unwrap(),
+                crate::runtime::outbound::DialOptions::default(),
+                RuntimeMetrics::new(),
+                fixture.active.clone(),
+            );
+            source.select_member("Pick", "A").await.unwrap();
+            let store = ScriptStore::open(&fixture.active.state_dir).unwrap();
+            store.write("decision", Some("mock-active")).unwrap();
+            let source_scripts = Arc::new(ScriptRuntime::new(Vec::new(), store, 1));
+            let source_events = RuntimeEventLog::new(64);
+            source_scripts.deps.lock().unwrap().events = Some(Arc::clone(&source_events));
+            let source_router = Arc::new(Router::from_profile(&profile, fixture.parent.clone()));
+            source_router.attach_scripts(Arc::clone(&source_scripts));
+            let source_dns = DnsResolver::new_with_outbound(
+                DnsConfig {
+                    use_system_resolvers: false,
+                    read_etc_hosts: false,
+                    servers: Vec::new(),
+                    ..DnsConfig::default()
+                },
+                Arc::clone(&source_router),
+                Arc::clone(&source),
+                GeoDb::empty(),
+            );
+            let owner =
+                crate::runtime::ProxyEditorStorage::create(&fixture.parent, &fixture.active)
+                    .unwrap();
+            let (engine, _) = source
+                .fork_proxy_editor_draft_with_storage(
+                    &crate::profile::parse_proxy_definition("direct").unwrap(),
+                    &profile,
+                    owner.lease().unwrap(),
+                )
+                .await
+                .unwrap();
+            let (router, dns) = source_dns
+                .fork_proxy_editor_context(Arc::clone(&engine))
+                .unwrap();
+            let scripts = router.current_script_runtime().unwrap();
+            Self {
+                source,
+                source_scripts,
+                source_events,
+                source_router,
+                _source_dns: source_dns,
+                engine,
+                router,
+                dns,
+                scripts,
+                owner,
+                fixture,
+            }
+        }
+
+        async fn evaluate(&self, code: String) -> Result<ScriptOutput> {
+            let definition =
+                ScriptDefinition::temporary(code, ScriptKind::Generic, Duration::from_secs(2))?;
+            self.dns
+                .scope_proxy_editor_connectors(
+                    self.scripts.evaluate(&definition, ScriptInput::default()),
+                )
+                .await?
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_dependencies_isolate_mutations_and_release_the_session_graph() {
+        let mut harness = EditorHarness::new().await;
+        let store_path = harness.fixture.active.state_dir.join("script-store.json");
+        let original_disk = std::fs::read(&store_path).unwrap();
+        let output = harness
+            .evaluate(
+                "var selected = $surge.setSelectGroupPolicy('Pick', 'B');\n\
+             var mode = $surge.setOutboundMode('direct');\n\
+             $persistentStore.write('mock-private', 'decision');\n\
+             console.log('mock-private-log');\n\
+             $notification.post('mock-private-notification', '', 'mock-body');\n\
+             $done({selected:selected, mode:mode});"
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.value["selected"], true);
+        assert_eq!(output.value["mode"], true);
+        assert_eq!(
+            harness.engine.current_selection("Pick").await.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            harness.source.current_selection("Pick").await.as_deref(),
+            Some("A")
+        );
+        assert_eq!(harness.router.outbound_mode().0, OutboundMode::Direct);
+        assert_eq!(harness.source_router.outbound_mode().0, OutboundMode::Rule);
+        assert_eq!(
+            harness.scripts.store.read("decision").as_deref(),
+            Some("mock-private")
+        );
+        assert_eq!(
+            harness.source_scripts.store.read("decision").as_deref(),
+            Some("mock-active")
+        );
+        assert_eq!(std::fs::read(&store_path).unwrap(), original_disk);
+        assert_eq!(harness.source_events.metrics().0, 0);
+        let deps = harness.scripts.deps().unwrap();
+        assert_eq!(deps.events.as_ref().unwrap().metrics().0, 2);
+        assert!(!Arc::ptr_eq(
+            deps.events.as_ref().unwrap(),
+            &harness.source_events
+        ));
+        assert!(Arc::ptr_eq(deps.engine.as_ref().unwrap(), &harness.engine));
+        assert!(Arc::ptr_eq(deps.router.as_ref().unwrap(), &harness.router));
+        assert!(Arc::ptr_eq(deps.dns.as_ref().unwrap(), &harness.dns));
+        assert!(deps.control_plane.is_none());
+        drop(deps);
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+        harness
+            .dns
+            .retire_proxy_editor_children(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let engine = Arc::downgrade(&harness.engine);
+        let router = Arc::downgrade(&harness.router);
+        let dns = Arc::downgrade(&harness.dns);
+        drop(harness.engine);
+        drop(harness.dns);
+        drop(harness.router);
+        assert!(engine.upgrade().is_none());
+        assert!(router.upgrade().is_none());
+        assert!(dns.upgrade().is_none());
+        let late = ScriptDefinition::temporary(
+            "$persistentStore.write('mock-late', 'decision'); $done({});".into(),
+            ScriptKind::Generic,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let error = harness
+            .scripts
+            .evaluate(&late, ScriptInput::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("retired"));
+        assert_eq!(
+            harness.scripts.store.read("decision").as_deref(),
+            Some("mock-private")
+        );
+        // A retained script object cannot keep the filesystem lease alive.
+        harness.owner.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_http_uses_private_policy_choices_and_owned_connectors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let harness = EditorHarness::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            serde_json::to_string(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let code = format!(
+            "$httpClient.get({url}, function(e,r,d) {{$done({{error:e||null,status:r.status,data:d}});}});"
+        );
+        harness.engine.select_member("Pick", "B").await.unwrap();
+        let rejected = harness.evaluate(code.clone()).await.unwrap();
+        assert!(!rejected.value["error"].is_null());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                .await
+                .is_err()
+        );
+        harness.engine.select_member("Pick", "A").await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let size = stream.read(&mut buffer).await.unwrap();
+                assert!(size > 0 && request.len() + size <= 16384);
+                request.extend_from_slice(&buffer[..size]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nmock-body",
+                )
+                .await
+                .unwrap();
+        });
+        let response = harness.evaluate(code).await.unwrap();
+        assert!(response.value["error"].is_null());
+        assert_eq!(response.value["status"], 200);
+        assert_eq!(response.value["data"], "mock-body");
+        assert_eq!(
+            harness.source.current_selection("Pick").await.as_deref(),
+            Some("A")
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_control_api_does_not_fall_back_to_an_active_plane() {
+        let harness = EditorHarness::new().await;
+        let error = harness
+            .evaluate(
+                "$httpAPI('POST','/v1/outbound',{mode:'direct'},function(v){$done(v);});".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Editor script control API is not configured"));
+        assert_eq!(harness.router.outbound_mode().0, OutboundMode::Rule);
+        assert_eq!(harness.source_router.outbound_mode().0, OutboundMode::Rule);
+        assert_eq!(harness.source_events.metrics().0, 0);
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn editor_script_fork_preserves_source_and_store_without_active_dependencies() {
         let root = std::env::temp_dir().join(format!(
@@ -1499,7 +1816,7 @@ mod permit_tests {
         assert!(fork.capture_enabled());
         assert_eq!(fork.permits.available_permits(), MAX_CONCURRENT);
         assert!(!Arc::ptr_eq(&source.http_permits, &fork.http_permits));
-        let deps = fork.deps();
+        let deps = fork.deps().unwrap();
         assert!(deps.router.is_none());
         assert!(deps.engine.is_none());
         assert!(deps.dns.is_none());
@@ -1526,7 +1843,10 @@ mod permit_tests {
         assert!(!source.enabled());
         assert!(!source.rewrite_enabled());
         assert!(source.capture_enabled());
-        assert!(Arc::ptr_eq(&source.deps().router.unwrap(), &source_router));
+        assert!(Arc::ptr_eq(
+            &source.deps().unwrap().router.unwrap(),
+            &source_router
+        ));
         drop(held);
         std::fs::remove_dir_all(&root).unwrap();
         fork.store
