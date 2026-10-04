@@ -310,6 +310,13 @@ pub fn verify_named_tunnel_proxy_edit_sources(
     verify_source_state(plan, published, false)
 }
 
+pub(super) fn verify_named_tunnel_proxy_restored_sources(
+    plan: &BoundNamedTunnelProxyEditPlan,
+    restored: &[PublishedNamedTunnelSource],
+) -> Result<()> {
+    verify_source_state(plan, Some(restored), true)
+}
+
 fn verify_source_state(
     plan: &BoundNamedTunnelProxyEditPlan,
     identities: Option<&[PublishedNamedTunnelSource]>,

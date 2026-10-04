@@ -17,6 +17,13 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RebindCachedNamedTunnelProxySourcesAfterRollback {
+        envelope: spike_core::runtime::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        restored: Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        proxy_path: std::path::PathBuf,
+        definition: ProxyDefinition,
+        expected_binding: String,
+    },
     CachedNamedTunnelProxySources {
         path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
@@ -2065,6 +2072,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
             )?,
         )?),
+        Request::RebindCachedNamedTunnelProxySourcesAfterRollback { envelope, restored, proxy_path, definition, expected_binding } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                    &envelope, &restored, &proxy_path, &definition, &expected_binding,
+                ).await?)?)
+            }),
         Request::CachedNamedTunnelProxySources { path, proxy_path, cache_dir, installed_dir, definition, expected_binding } =>
             cached_editor_request(move || async move {
                 Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::read_cached_named_tunnel_proxy_sources(
@@ -2718,11 +2731,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebound["binding"], fresh["binding"]);
+        let cached_recovery = serde_json::json!({"command":"rebind_cached_named_tunnel_proxy_sources_after_rollback",
+            "envelope":cached_plan,"proxy_path":path,"definition":entry.definition,
+            "restored":[{"path":path,"identity":fresh["fingerprints"][0]["identity"]}],
+            "expected_binding":cached_sources["sources"]["binding"]});
+        let cached_rebound = super::request(&cached_recovery.to_string()).unwrap();
+        assert_ne!(
+            cached_rebound["namespace_binding"],
+            cached_sources["namespace_binding"]
+        );
+        let mut invalid_recovery = cached_recovery.clone();
+        invalid_recovery["restored"] = serde_json::json!([]);
+        assert!(super::request(&invalid_recovery.to_string()).is_err());
         assert!(super::request(&cached_request.to_string()).is_err());
         assert!(super::request(&cached_plan_request.to_string()).is_err());
         assert!(super::request(&cached_verify.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
         std::fs::write(&path, format!("{source}# changed\n")).unwrap();
+        assert!(super::request(&cached_recovery.to_string()).is_err());
         assert!(super::request(&verify.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
     }

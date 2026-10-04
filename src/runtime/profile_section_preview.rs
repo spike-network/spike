@@ -765,12 +765,7 @@ pub async fn read_cached_named_tunnel_proxy_sources(
                 .context("Shared node source is unavailable")?;
         }
     }
-    sources.binding.clear();
-    let mut digest = Sha256::new();
-    digest.update(b"cached-named-tunnel-sources-v1");
-    digest.update(namespace_binding.as_bytes());
-    digest.update(serde_json::to_vec(&sources)?);
-    sources.binding = hex::encode(digest.finalize());
+    bind_cached_named_tunnel_sources(&mut sources, &namespace_binding)?;
     load_cached_sources(path, cache_root, installed_dir, Some(&namespace_binding)).await?;
     let result = CachedNamedTunnelProxySources {
         sources,
@@ -782,6 +777,19 @@ pub async fn read_cached_named_tunnel_proxy_sources(
         "Cached named tunnel sources exceed the size limit"
     );
     Ok(result)
+}
+
+fn bind_cached_named_tunnel_sources(
+    sources: &mut super::named_tunnel_proxy_sources::NamedTunnelProxySources,
+    namespace_binding: &str,
+) -> Result<()> {
+    sources.binding.clear();
+    let mut digest = Sha256::new();
+    digest.update(b"cached-named-tunnel-sources-v1");
+    digest.update(namespace_binding.as_bytes());
+    digest.update(serde_json::to_vec(&sources)?);
+    sources.binding = hex::encode(digest.finalize());
+    Ok(())
 }
 
 pub async fn plan_cached_named_tunnel_proxy_edit(
@@ -889,6 +897,91 @@ pub async fn verify_cached_named_tunnel_proxy_edit(
         published,
     )?;
     Ok(validation)
+}
+
+/// Recover only a publisher's guarded rollback. Restored bytes and identities,
+/// unchanged cached dependencies, and the original window scope must all match.
+pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    restored: &[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource],
+    proxy_path: &Path,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: &str,
+) -> Result<CachedNamedTunnelProxySources> {
+    super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_restored_sources(
+        &envelope.plan,
+        restored,
+    )?;
+    let changed: BTreeSet<_> = envelope
+        .plan
+        .documents
+        .iter()
+        .filter(|doc| doc.original != doc.source)
+        .map(|doc| doc.path.clone())
+        .collect();
+    let edited: Vec<_> = changed.iter().cloned().collect();
+    let validation = validate_cached_document_edit(
+        &envelope.profile_path,
+        &envelope.cache_dir,
+        envelope.installed_dir.as_deref(),
+        &edited,
+        Some(&envelope.validation.guard_binding),
+        Some(&envelope.validation.error_ids),
+    )
+    .await?;
+    let mut snapshot = read_cached_named_tunnel_proxy_sources(
+        &envelope.profile_path,
+        proxy_path,
+        &envelope.cache_dir,
+        envelope.installed_dir.as_deref(),
+        definition,
+        validation["binding"].as_str(),
+    )
+    .await?;
+    let fresh_binding = snapshot.sources.binding.clone();
+    let fresh_fingerprints = snapshot.sources.fingerprints.clone();
+    // Other cached forms may own different documents. Normalize only identities
+    // for this transaction's changed files, preserving each form's own scope.
+    for current in &mut snapshot.sources.fingerprints {
+        if changed.contains(&current.path) {
+            let original = envelope
+                .plan
+                .fingerprints
+                .iter()
+                .find(|file| file.path == current.path)
+                .context("Restored source fingerprint is missing")?;
+            ensure!(
+                current.sha256 == original.sha256,
+                "Restored configuration text changed"
+            );
+            current.identity = original.identity;
+        }
+    }
+    bind_cached_named_tunnel_sources(&mut snapshot.sources, &envelope.namespace_binding)?;
+    ensure!(
+        snapshot.sources.binding == expected_binding,
+        "Cached configuration namespace changed after rollback; reopen the editor"
+    );
+    snapshot.sources.fingerprints = fresh_fingerprints;
+    snapshot.sources.binding = fresh_binding;
+    super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_restored_sources(
+        &envelope.plan,
+        restored,
+    )?;
+    let checked = validate_cached_document_edit(
+        &envelope.profile_path,
+        &envelope.cache_dir,
+        envelope.installed_dir.as_deref(),
+        &edited,
+        Some(&envelope.validation.guard_binding),
+        Some(&envelope.validation.error_ids),
+    )
+    .await?;
+    ensure!(
+        checked["binding"] == snapshot.namespace_binding,
+        "Cached configuration sources changed during rollback recovery"
+    );
+    Ok(snapshot)
 }
 
 /// Complete named-tunnel context from one bound cache namespace. This is a
@@ -3985,6 +4078,263 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cached_tunnel_rollback_rebinds_each_form_scope_and_rejects_external_changes() {
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use super::super::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, PublishedNamedTunnelSource,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let tunnel = fixture.0.join("Shared.dconf");
+        let other = fixture.0.join("Other.dconf");
+        let url = "https://nodes.example.test/list?token=mock-secret";
+        let source = format!(
+            "[Proxy]\nLocal = tailscale, section-name=shared\nOther = tailscale, section-name=other\n#!include {url}\n[Tailscale shared]\nauth-key = mock-secret\n#!include Shared.dconf\n[Tailscale other]\nauth-key = mock-other-secret\n#!include Other.dconf\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &source).unwrap();
+        fs::write(&tunnel, "[Tailscale shared]\nmtu = 1280\n").unwrap();
+        fs::write(&other, "[Tailscale other]\nmtu = 1400\n").unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nRemote = tailscale, section-name=shared\n",
+        );
+        let definition =
+            crate::profile::parse_proxy_definition("tailscale,section-name=shared").unwrap();
+        let other_definition =
+            crate::profile::parse_proxy_definition("tailscale,section-name=other").unwrap();
+        let snapshot =
+            read_cached_named_tunnel_proxy_sources(&root, &root, &cache, None, &definition, None)
+                .await
+                .unwrap();
+        let other_snapshot = read_cached_named_tunnel_proxy_sources(
+            &root,
+            &root,
+            &cache,
+            None,
+            &other_definition,
+            Some(&snapshot.namespace_binding),
+        )
+        .await
+        .unwrap();
+        let make_draft = |snapshot: &CachedNamedTunnelProxySources| {
+            let entry = crate::profile::proxy_profile_entries(&source)
+                .unwrap()
+                .remove(0);
+            let mut definition = definition.clone();
+            definition
+                .parameters
+                .push(("test-timeout".into(), "3".into()));
+            BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: root.clone(),
+                installed_dir: None,
+                expected_binding: snapshot.sources.binding.clone(),
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition,
+                },
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: tunnel.canonicalize().unwrap(),
+                    section: "Tailscale".into(),
+                    name: "shared".into(),
+                    changes: vec![crate::profile::ProfileValueChange {
+                        key: "mtu".into(),
+                        expected_value: "1280".into(),
+                        value: Some("1300".into()),
+                    }],
+                    declarations: vec![],
+                }],
+                acknowledge_shared_references: true,
+            }
+        };
+        let plan = plan_cached_named_tunnel_proxy_edit(
+            &cache,
+            &snapshot.namespace_binding,
+            make_draft(&snapshot),
+        )
+        .await
+        .unwrap();
+        let publish = |restore: bool| {
+            plan.plan
+                .documents
+                .iter()
+                .filter(|doc| doc.original != doc.source)
+                .map(|doc| {
+                    let temporary = doc.path.with_extension("transaction");
+                    fs::write(
+                        &temporary,
+                        if restore { &doc.original } else { &doc.source },
+                    )
+                    .unwrap();
+                    fs::rename(temporary, &doc.path).unwrap();
+                    PublishedNamedTunnelSource {
+                        path: doc.path.clone(),
+                        identity: super::super::profile_file_management::fingerprint(
+                            &doc.path, None,
+                        )
+                        .unwrap()
+                        .identity
+                        .unwrap(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let published = publish(false);
+        assert_eq!(published.len(), 2);
+        verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+            .await
+            .unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &published,
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        let restored = publish(true);
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &published,
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &restored[..1],
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        let rebound = rebind_cached_named_tunnel_proxy_sources_after_rollback(
+            &plan,
+            &restored,
+            &root,
+            &definition,
+            &snapshot.sources.binding,
+        )
+        .await
+        .unwrap();
+        let other_rebound = rebind_cached_named_tunnel_proxy_sources_after_rollback(
+            &plan,
+            &restored,
+            &root,
+            &other_definition,
+            &other_snapshot.sources.binding,
+        )
+        .await
+        .unwrap();
+        assert_ne!(rebound.sources.binding, snapshot.sources.binding);
+        assert_ne!(rebound.namespace_binding, snapshot.namespace_binding);
+        assert_eq!(other_rebound.namespace_binding, rebound.namespace_binding);
+        assert!(
+            other_rebound
+                .sources
+                .documents
+                .iter()
+                .any(|doc| doc.path == other.canonicalize().unwrap())
+        );
+        assert!(
+            plan_cached_named_tunnel_proxy_edit(
+                &cache,
+                &snapshot.namespace_binding,
+                make_draft(&snapshot)
+            )
+            .await
+            .is_err()
+        );
+        plan_cached_named_tunnel_proxy_edit(
+            &cache,
+            &rebound.namespace_binding,
+            make_draft(&rebound),
+        )
+        .await
+        .unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &restored,
+                &root,
+                &other_definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&other, "[Tailscale other]\nmtu = 1420\n").unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &restored,
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&other, "[Tailscale other]\nmtu = 1400\n").unwrap();
+        let remote_original = fs::read_to_string(&remote).unwrap();
+        fs::write(
+            &remote,
+            format!("{remote_original}Added = tailscale,section-name=shared\n"),
+        )
+        .unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &restored,
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&remote, &remote_original).unwrap();
+        rebind_cached_named_tunnel_proxy_sources_after_rollback(
+            &plan,
+            &restored,
+            &root,
+            &definition,
+            &snapshot.sources.binding,
+        )
+        .await
+        .unwrap();
+        let replacement = fixture.0.join("external.conf");
+        fs::write(&replacement, &source).unwrap();
+        fs::rename(&replacement, &root).unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                &plan,
+                &restored,
+                &root,
+                &definition,
+                &snapshot.sources.binding
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert!(!cache.join("remote-cache.lock").exists());
     }
 
     #[tokio::test]
