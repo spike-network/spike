@@ -270,6 +270,12 @@ impl FakeIpStoreRetirement {
 const FAKE_IP_REVISION_RETRY_MIN: Duration = Duration::from_millis(5);
 const FAKE_IP_REVISION_RETRY_MAX: Duration = Duration::from_millis(200);
 
+enum FakeIpStoreMode {
+    Active,
+    Inactive,
+    ReadOnly,
+}
+
 impl FakeIpStore {
     /// Location of the profile-scoped persisted lease file.
     pub fn path(&self) -> &Path {
@@ -277,15 +283,21 @@ impl FakeIpStore {
     }
 
     pub async fn open(profile: &Path, state_root: &Path) -> Arc<Self> {
-        Self::open_with_activity(profile, state_root, true).await
+        Self::open_with_mode(profile, state_root, FakeIpStoreMode::Active).await
     }
 
     /// A reload candidate must not flush stale loaded state when it is dropped.
     pub async fn open_inactive(profile: &Path, state_root: &Path) -> Arc<Self> {
-        Self::open_with_activity(profile, state_root, false).await
+        Self::open_with_mode(profile, state_root, FakeIpStoreMode::Inactive).await
     }
 
-    async fn open_with_activity(profile: &Path, state_root: &Path, active: bool) -> Arc<Self> {
+    /// Read a projection without starting a writer or allowing activation.
+    /// Unlike a reload candidate, this view can never publish state changes.
+    pub async fn open_read_only(profile: &Path, state_root: &Path) -> Arc<Self> {
+        Self::open_with_mode(profile, state_root, FakeIpStoreMode::ReadOnly).await
+    }
+
+    async fn open_with_mode(profile: &Path, state_root: &Path, mode: FakeIpStoreMode) -> Arc<Self> {
         let path = fake_ip_state_path(profile, state_root);
         let (leases, load_warning) = match read_fake_ip_state(&path).await {
             Ok(leases) => (leases, None),
@@ -301,7 +313,8 @@ impl FakeIpStore {
         let notify = Arc::new(Notify::new());
         let stopping = Arc::new(AtomicBool::new(false));
         let write_lock = Arc::new(Mutex::new(()));
-        let active = Arc::new(AtomicBool::new(active));
+        let active = Arc::new(AtomicBool::new(matches!(mode, FakeIpStoreMode::Active)));
+        let read_only = matches!(mode, FakeIpStoreMode::ReadOnly);
         let deferred_writes = Arc::new(AtomicU64::new(0));
         let store = Arc::new(Self {
             path,
@@ -312,11 +325,14 @@ impl FakeIpStore {
             stopping: Arc::clone(&stopping),
             write_lock: Arc::clone(&write_lock),
             active: Arc::clone(&active),
-            retired: AtomicBool::new(false),
+            retired: AtomicBool::new(read_only),
             writer: StdMutex::new(None),
             #[cfg(test)]
             deferred_writes: Arc::clone(&deferred_writes),
         });
+        if read_only {
+            return store;
+        }
         let writer_path = store.path.clone();
         let writer = tokio::spawn(async move {
             loop {

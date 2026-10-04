@@ -510,6 +510,50 @@ async fn inactive_fake_ip_candidate_drop_cannot_overwrite_a_newer_projection() {
 }
 
 #[tokio::test]
+async fn read_only_fake_ip_view_loads_without_a_writer_and_cannot_publish() {
+    let root = temp_root("fake-ip-read-only");
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let state_root = root.join("state");
+    let current = FakeIpStore::open(&profile, &state_root).await;
+    let lease = PersistedFakeIpLease {
+        name: "saved.example.test".into(),
+        address: "198.18.1.1".parse().unwrap(),
+        expires_at_unix: u64::MAX,
+        retired: false,
+    };
+    current.replace(std::slice::from_ref(&lease)).await.unwrap();
+    let path = current.path().to_path_buf();
+    let bytes = std::fs::read(&path).unwrap();
+    let worker = current.writer.lock().unwrap().take().unwrap();
+    current.prepare_retirement().await.commit();
+    drop(current);
+    worker.await.unwrap();
+
+    let view = FakeIpStore::open_read_only(&profile, &state_root).await;
+    assert!(view.writer.lock().unwrap().is_none());
+    assert_eq!(view.snapshot().await, vec![lease.clone()]);
+    view.activate();
+    assert!(view.replace(&[]).await.is_err());
+    assert!(view.upsert_deferred(lease.clone()).await.is_err());
+    assert!(view.clear().await.is_err());
+    view.flush().await.unwrap();
+    assert_eq!(view.snapshot().await, vec![lease]);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    drop(view);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let missing = root.join("missing-state");
+    let view = FakeIpStore::open_read_only(&profile, &missing).await;
+    assert!(view.snapshot().await.is_empty());
+    assert!(view.writer.lock().unwrap().is_none());
+    drop(view);
+    assert!(!missing.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn fake_ip_identical_renewal_does_not_dirty_the_projection_again() {
     let root = temp_root("fake-ip-renewal");
     std::fs::create_dir_all(&root).unwrap();

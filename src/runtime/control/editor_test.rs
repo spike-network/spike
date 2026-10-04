@@ -184,7 +184,7 @@ impl ControlPlane {
         let path = inputs.sources.path().canonicalize().map_err(|_| {
             anyhow::anyhow!("Editor configuration is unavailable; reload the sources")
         })?;
-        let stores = RuntimeStores::open_for_reload(&path, &storage.directories().state_dir).await;
+        let stores = RuntimeStores::open_for_editor(&path, &storage.directories().state_dir).await;
         let script_binding = crate::runtime::script::read_editor_script_binding(
             inputs.profile(),
             path.parent().unwrap_or_else(|| Path::new(".")),

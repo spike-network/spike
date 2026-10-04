@@ -92,6 +92,26 @@ impl RuntimeStores {
         Self::open_with_activity(profile, state_root, false).await
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn open_for_editor(profile: &Path, state_root: &Path) -> Self {
+        let identity = tokio::fs::canonicalize(profile)
+            .await
+            .unwrap_or_else(|_| profile.to_path_buf());
+        let (selection, group_runtime, fake_ip, device) = tokio::join!(
+            SelectionStore::open(&identity, state_root),
+            GroupRuntimeStore::open(&identity, state_root),
+            FakeIpStore::open_read_only(&identity, state_root),
+            DeviceStore::open(&identity, state_root)
+        );
+        Self {
+            profile: identity,
+            selection,
+            group_runtime,
+            fake_ip,
+            device,
+        }
+    }
+
     async fn open_with_activity(profile: &Path, state_root: &Path, active: bool) -> Self {
         let identity = tokio::fs::canonicalize(profile)
             .await
@@ -140,6 +160,34 @@ impl RuntimeSnapshot {
     ) -> anyhow::Result<&facts::ReloadFacts> {
         facts::reload_facts(self, options)
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn editor_runtime_stores_never_activate_a_fake_ip_writer() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-editor-stores-{:032x}",
+        rand::random::<u128>()
+    ));
+    crate::runtime::directories::ensure_private_directory(&root).unwrap();
+    let profile = root.join("Profile.conf");
+    let alias = root.join("Alias.conf");
+    let source = "[Rule]\nFINAL,DIRECT\n";
+    std::fs::write(&profile, source).unwrap();
+    std::os::unix::fs::symlink(&profile, &alias).unwrap();
+    let state = root.join("state");
+    let stores = RuntimeStores::open_for_editor(&alias, &state).await;
+    assert!(stores.is_profile(&profile).await);
+    assert!(stores.is_profile(&alias).await);
+    stores.fake_ip.activate();
+    assert!(stores.fake_ip.replace(&[]).await.is_err());
+    assert!(stores.fake_ip.clear().await.is_err());
+    stores.fake_ip.flush().await.unwrap();
+    assert!(!state.exists());
+    assert_eq!(std::fs::read_to_string(&profile).unwrap(), source);
+    drop(stores);
+    assert!(!state.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(all(test, unix))]
