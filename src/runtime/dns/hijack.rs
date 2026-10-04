@@ -1687,6 +1687,12 @@ mod editor_endpoint_tests {
         let resolver = DnsResolver::new(DnsConfig::default());
         assert!(
             resolver
+                .retire_proxy_editor_children(Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
                 .scope_proxy_editor_connectors(async {})
                 .await
                 .is_err()
@@ -1712,6 +1718,10 @@ mod editor_endpoint_tests {
                 .await
                 .is_ok()
         );
+        resolver
+            .retire_proxy_editor_children(Duration::from_secs(1))
+            .await
+            .unwrap();
         INTERFACE_ENDPOINTS.clear();
     }
 }

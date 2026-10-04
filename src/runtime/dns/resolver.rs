@@ -146,6 +146,18 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    /// Close child admission and await acknowledged exit before deleting any
+    /// editor storage. The caller must first stop operations and release sessions.
+    #[doc(hidden)]
+    pub async fn retire_proxy_editor_children(&self, timeout: Duration) -> Result<()> {
+        self.editor_connector_dns
+            .get()
+            .context("Child retirement requires an editor DNS context")?
+            .children
+            .close_and_wait(timeout)
+            .await
+    }
+
     /// Carry the editor's physical DNS view into transport resolution. Spawned
     /// workers must explicitly inherit the scope before leaving this future.
     #[doc(hidden)]

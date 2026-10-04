@@ -5,6 +5,7 @@
 //! listener. This keeps the policy out of the host routing table while using
 //! Tailscale's official control, WireGuard, DERP, route and MagicDNS stacks.
 
+use super::child_lifecycle::{ManagedChild, ManagedCommandExt};
 use crate::profile::{Entry, Profile};
 use crate::runtime::RuntimeDirectories;
 use crate::runtime::directories::ensure_private_directory;
@@ -703,7 +704,7 @@ impl Drop for TailscaleSessionLease {
 
 pub(crate) struct TailscaleSession {
     socks_address: SocketAddr,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ManagedChild>>,
     binaries: Binaries,
     runtime_socket: RuntimeSocket,
     activity: Arc<SessionActivity>,
@@ -867,7 +868,7 @@ impl TailscaleSession {
                 .env("https_proxy", &value);
         }
         super::configure_child_parent_death_signal(&mut command);
-        let mut child = command.spawn().with_context(|| {
+        let mut child = ManagedChild::spawn(&mut command, false).with_context(|| {
             format!(
                 "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
                 Path::new(&binaries.tailscaled).display()
@@ -1000,7 +1001,7 @@ impl TailscaleSession {
                     return;
                 };
                 if let Some(child) = child.take() {
-                    terminate_child(child);
+                    drop(child);
                 }
                 if let Some(sink) = session._dynamic_route_sink.as_ref() {
                     sink.clear();
@@ -1133,9 +1134,9 @@ impl TailscaleSession {
             for target in targets.into_iter().take(4) {
                 let binary = binaries.tailscale.clone();
                 let socket_path = self.runtime_socket.path.clone();
-                probes.spawn(async move {
+                probes.spawn(crate::runtime::dns::inherit_connector_dns(async move {
                     run_peer_probe(&binary, &socket_path, &target, timeout).await
-                });
+                }));
             }
             let mut failures = Vec::new();
             while let Some(result) = probes.join_next().await {
@@ -1268,7 +1269,7 @@ async fn query_daemon_status(
             .arg("--json")
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
-            .output(),
+            .managed_output(),
     )
     .await
     .with_context(|| format!("Tailscale {purpose} status query timed out"))?
@@ -1354,7 +1355,7 @@ async fn run_peer_probe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output(),
+            .managed_output(),
     )
     .await
     .with_context(|| format!("Tailscale peer probe to {target} timed out"))?
@@ -1385,7 +1386,7 @@ async fn run_home_derp_probe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output(),
+            .managed_output(),
     )
     .await
     .with_context(|| format!("Tailscale home DERP probe for {relay} timed out"))?
@@ -1464,13 +1465,9 @@ impl Drop for TailscaleSession {
         if let Ok(child) = self.child.get_mut()
             && let Some(child) = child.take()
         {
-            terminate_child(child);
+            drop(child);
         }
     }
-}
-
-fn terminate_child(child: Child) {
-    crate::runtime::outbound::terminate_child_in_background(child, None);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2234,15 +2231,18 @@ async fn configure_daemon(
     if let Some(auth_file) = auth_file.as_ref() {
         command.arg(format!("--auth-key=file:{}", auth_file.path.display()));
     }
-    let output = tokio::time::timeout(command_timeout + Duration::from_secs(1), command.output())
-        .await
-        .context("Tailscale registration command timed out")?
-        .with_context(|| {
-            format!(
-                "run official Tailscale CLI `{}`; install tailscale or set SPIKE_TAILSCALE",
-                Path::new(&binaries.tailscale).display()
-            )
-        })?;
+    let output = tokio::time::timeout(
+        command_timeout + Duration::from_secs(1),
+        command.managed_output(),
+    )
+    .await
+    .context("Tailscale registration command timed out")?
+    .with_context(|| {
+        format!(
+            "run official Tailscale CLI `{}`; install tailscale or set SPIKE_TAILSCALE",
+            Path::new(&binaries.tailscale).display()
+        )
+    })?;
     if !output.status.success() {
         if config.interactive_login {
             bail!(
@@ -2277,7 +2277,7 @@ async fn configure_automatic_exit_node(
                 .arg("--json")
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped())
-                .output(),
+                .managed_output(),
         )
         .await
         .context("Tailscale exit-node status query timed out")?
@@ -2303,7 +2303,7 @@ async fn configure_automatic_exit_node(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output(),
+            .managed_output(),
     )
     .await
     .context("Tailscale exit-node=auto selection timed out")?
@@ -2578,7 +2578,7 @@ async fn refresh_dynamic_routes(
             .arg("--json")
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
-            .output(),
+            .managed_output(),
     )
     .await
     .context("Tailscale dynamic route status query timed out")?
@@ -2616,7 +2616,7 @@ fn spawn_dynamic_route_monitor(
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
-    tokio::spawn(async move {
+    tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
         let mut interval = tokio::time::interval(DYNAMIC_ROUTE_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
@@ -2648,7 +2648,7 @@ fn spawn_dynamic_route_monitor(
                 );
             }
         }
-    });
+    }));
 }
 
 fn dynamic_routes_from_status(

@@ -1,0 +1,409 @@
+//! Ownership and acknowledged exit of connector child processes.
+
+use anyhow::{Result, bail, ensure};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+
+const MAX_EDITOR_CHILDREN: usize = 64;
+
+#[derive(Default)]
+struct ExitState {
+    closed: bool,
+    active: usize,
+    failed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ChildExitTracker {
+    state: Mutex<ExitState>,
+    changed: Notify,
+}
+
+impl ChildExitTracker {
+    fn register(self: &Arc<Self>) -> Result<ChildLease> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(!state.closed, "Editor child process scope is closed");
+        ensure!(
+            !state.failed,
+            "Editor child process exit was not acknowledged"
+        );
+        ensure!(
+            state.active < MAX_EDITOR_CHILDREN,
+            "Editor child process limit reached"
+        );
+        state.active += 1;
+        Ok(ChildLease {
+            tracker: Arc::clone(self),
+            completed: false,
+        })
+    }
+
+    pub(crate) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(30),
+            "Child retirement timeout must be greater than zero and at most 30 seconds"
+        );
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        let wait = async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.failed {
+                        bail!("Editor child process exit was not acknowledged");
+                    }
+                    if state.active == 0 {
+                        return Ok(());
+                    }
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .map_err(|_| anyhow::anyhow!("Editor child process retirement timed out"))?
+    }
+}
+
+pub(super) struct ChildLease {
+    tracker: Arc<ChildExitTracker>,
+    completed: bool,
+}
+
+impl ChildLease {
+    pub(super) fn complete(mut self, acknowledged: bool) {
+        self.finish(acknowledged);
+    }
+
+    fn finish(&mut self, acknowledged: bool) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let mut state = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        state.failed |= !acknowledged;
+        drop(state);
+        self.tracker.changed.notify_waiters();
+    }
+}
+
+impl Drop for ChildLease {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
+
+pub(crate) struct ManagedChild {
+    child: Option<Child>,
+    process_group_id: Option<i32>,
+    lease: Option<ChildLease>,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(command: &mut Command, process_group: bool) -> Result<Self> {
+        let lease = crate::runtime::dns::ConnectorDnsContext::current()
+            .map(|context| context.children.register())
+            .transpose()?;
+        match command.spawn() {
+            Ok(child) => {
+                let process_group_id = process_group
+                    .then(|| child.id().and_then(|id| i32::try_from(id).ok()))
+                    .flatten();
+                Ok(Self {
+                    child: Some(child),
+                    process_group_id,
+                    lease,
+                })
+            }
+            Err(error) => {
+                if let Some(lease) = lease {
+                    lease.complete(true);
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Deref for ManagedChild {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        self.child.as_ref().expect("owned child")
+    }
+}
+
+impl DerefMut for ManagedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("owned child")
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            super::terminate_owned_child(child, self.process_group_id, self.lease.take());
+        }
+    }
+}
+
+pub(crate) trait ManagedCommandExt {
+    async fn managed_output(&mut self) -> Result<std::process::Output>;
+}
+
+impl ManagedCommandExt for Command {
+    async fn managed_output(&mut self) -> Result<std::process::Output> {
+        use std::process::Stdio;
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = ManagedChild::spawn(self, false)?;
+        let mut stdout = child.stdout.take().expect("piped child stdout");
+        let mut stderr = child.stderr.take().expect("piped child stderr");
+        let read_stdout = async {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let read_stderr = async {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::dns::ConnectorDnsContext;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_output_preserves_streams_and_nonzero_exit_status() {
+        let context = ConnectorDnsContext::new(None);
+        context
+            .scope(async {
+                let output = Command::new("sh")
+                    .args(["-c", "printf mock-stdout; printf mock-stderr >&2; exit 7"])
+                    .managed_output()
+                    .await
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(7));
+                assert_eq!(output.stdout, b"mock-stdout");
+                assert_eq!(output.stderr, b"mock-stderr");
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_output_still_waits_for_child_exit() {
+        let context = ConnectorDnsContext::new(None);
+        context
+            .scope(async {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exec sleep 10"]);
+                let mut output = Box::pin(command.managed_output());
+                tokio::select! {
+                    result = &mut output => panic!("mock command exited early: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                assert_eq!(context.children.state.lock().unwrap().active, 1);
+                drop(output);
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_reaper_keeps_ownership_after_retirement_timeout() {
+        let context = ConnectorDnsContext::new(None);
+        let mut child = None;
+        context
+            .scope(async {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exec sleep 2"]);
+                child = Some(ManagedChild::spawn(&mut command, false).unwrap());
+            })
+            .await;
+        let mut child = child.unwrap();
+        let pid = child.id().unwrap() as i32;
+        // Exercise the slow-observation path without issuing the normal kill.
+        let job = super::super::ChildReapJob {
+            child: child.child.take().unwrap(),
+            lease: child.lease.take(),
+        };
+        let reaper = std::thread::spawn(move || super::super::reap_child_blocking(job));
+        assert!(
+            context
+                .children
+                .close_and_wait(Duration::from_millis(1200))
+                .await
+                .is_err()
+        );
+        context
+            .children
+            .close_and_wait(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        reaper.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn retirement_waits_for_acknowledgement_and_closes_admission() {
+        let tracker = Arc::new(ChildExitTracker::default());
+        let lease = tracker.register().unwrap();
+        assert!(
+            tracker
+                .close_and_wait(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        assert!(tracker.register().is_err());
+        lease.complete(true);
+        tracker
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        tracker
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_or_failed_receipts_never_authorize_storage_removal() {
+        for acknowledge in [false, true] {
+            let tracker = Arc::new(ChildExitTracker::default());
+            let lease = tracker.register().unwrap();
+            if acknowledge {
+                lease.complete(false);
+            } else {
+                drop(lease);
+            }
+            assert!(tracker.register().is_err());
+            assert!(
+                tracker
+                    .close_and_wait(Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn child_admission_is_bounded_and_invalid_deadlines_do_not_close_it() {
+        let tracker = Arc::new(ChildExitTracker::default());
+        assert!(tracker.close_and_wait(Duration::ZERO).await.is_err());
+        assert!(
+            tracker
+                .close_and_wait(Duration::from_secs(31))
+                .await
+                .is_err()
+        );
+        let leases: Vec<_> = (0..MAX_EDITOR_CHILDREN)
+            .map(|_| tracker.register().unwrap())
+            .collect();
+        assert!(tracker.register().is_err());
+        for lease in leases {
+            lease.complete(true);
+        }
+        tracker
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_child_is_reaped_after_parent_scope_exits() {
+        let context = ConnectorDnsContext::new(None);
+        let mut child = None;
+        context
+            .scope(async {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exec sleep 10"]);
+                child = Some(ManagedChild::spawn(&mut command, false).unwrap());
+            })
+            .await;
+        let pid = child.as_ref().unwrap().id().unwrap() as i32;
+        assert!(
+            context
+                .children
+                .close_and_wait(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        drop(child);
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        context
+            .scope(async {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 0"]);
+                let error = ManagedChild::spawn(&mut command, false).err().unwrap();
+                assert!(error.to_string().contains("scope is closed"));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn failed_spawn_releases_reservation_and_scopes_are_independent() {
+        let first = ConnectorDnsContext::new(None);
+        let second = ConnectorDnsContext::new(None);
+        first
+            .scope(async {
+                let mut command = Command::new("/nonexistent-mock-child.example.test");
+                assert!(ManagedChild::spawn(&mut command, false).is_err());
+            })
+            .await;
+        first
+            .children
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let lease = second.children.register().unwrap();
+        assert!(
+            second
+                .children
+                .close_and_wait(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        lease.complete(true);
+        second
+            .children
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+}

@@ -5,6 +5,7 @@
 //! remain scoped to their owning policy engine, restart after an observed exit,
 //! and are terminated when the engine is replaced or shuts down.
 
+use super::child_lifecycle::ManagedChild;
 use crate::profile::ParsedProxy;
 use crate::runtime::RuntimeDirectories;
 use crate::runtime::directories::ensure_private_directory;
@@ -23,7 +24,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -178,8 +179,7 @@ struct ProcessKey {
 
 pub(crate) struct ExternalProcess {
     local_address: SocketAddr,
-    child: Mutex<Option<Child>>,
-    process_group_id: Option<i32>,
+    child: Mutex<Option<ManagedChild>>,
     log_path: PathBuf,
 }
 
@@ -215,14 +215,13 @@ impl ExternalProcess {
             command.as_std_mut().process_group(0);
         }
         super::configure_child_parent_death_signal(&mut command);
-        let child = command.spawn().with_context(|| {
+        let child = ManagedChild::spawn(&mut command, true).with_context(|| {
             format!(
                 "start external proxy `{}`; process log: {}",
                 config.executable,
                 log_path.display()
             )
         })?;
-        let process_group_id = child.id().and_then(|id| i32::try_from(id).ok());
         debug!(
             executable = %config.executable,
             local_port = config.local_port,
@@ -232,7 +231,6 @@ impl ExternalProcess {
         Ok(Arc::new(Self {
             local_address,
             child: Mutex::new(Some(child)),
-            process_group_id,
             log_path,
         }))
     }
@@ -259,7 +257,7 @@ impl ExternalProcess {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(child) = child {
-            terminate_child(child, self.process_group_id);
+            drop(child);
         }
     }
 
@@ -338,12 +336,8 @@ impl Drop for ExternalProcess {
         let Some(child) = child.take() else {
             return;
         };
-        terminate_child(child, self.process_group_id);
+        drop(child);
     }
-}
-
-fn terminate_child(child: Child, process_group_id: Option<i32>) {
-    crate::runtime::outbound::terminate_child_in_background(child, process_group_id);
 }
 
 struct OwnedExternalStream {

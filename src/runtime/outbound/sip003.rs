@@ -6,6 +6,7 @@
 //! supplied a preconnected stream, a loopback bridge preserves that policy
 //! path instead of allowing the child to dial the server directly.
 
+use super::child_lifecycle::ManagedChild;
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -43,7 +44,7 @@ struct PluginBridge {
 
 struct PluginInstance {
     local_addr: SocketAddr,
-    child: StdMutex<Option<Child>>,
+    child: StdMutex<Option<ManagedChild>>,
     bridge: Option<PluginBridge>,
 }
 
@@ -65,15 +66,9 @@ impl Drop for PluginInstance {
             bridge.task.abort();
         }
         if let Ok(child) = self.child.get_mut()
-            && let Some(mut child) = child.take()
+            && let Some(child) = child.take()
         {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = child.kill().await;
-                });
-            } else {
-                let _ = child.start_kill();
-            }
+            drop(child);
         }
     }
 }
@@ -232,8 +227,7 @@ async fn start_plugin(key: &PluginKey) -> Result<PluginInstance> {
     if let Some(options) = key.options.as_deref() {
         command.env("SS_PLUGIN_OPTIONS", options);
     }
-    let child = command
-        .spawn()
+    let child = ManagedChild::spawn(&mut command, false)
         .with_context(|| format!("start SIP003 plugin `{}`", key.executable))?;
     debug!(plugin = %key.executable, local = %local_addr, bridged = key.bridged, "started SIP003 plugin");
 

@@ -2,6 +2,7 @@
 
 pub(crate) mod anytls;
 pub(crate) mod brutal;
+pub(crate) mod child_lifecycle;
 pub(crate) mod connect_udp;
 pub(crate) mod ecn_udp;
 pub(crate) mod external;
@@ -99,12 +100,15 @@ impl BlockQuicMode {
     }
 }
 
-pub(crate) fn terminate_child_in_background(
+fn terminate_owned_child(
     mut child: tokio::process::Child,
     process_group_id: Option<i32>,
+    lease: Option<child_lifecycle::ChildLease>,
 ) {
     #[cfg(unix)]
-    if let Some(process_group_id) = process_group_id {
+    if child.id().is_some()
+        && let Some(process_group_id) = process_group_id
+    {
         // The child remains owned until the reaper observes its exit, so the
         // PID/PGID cannot be reused before this group signal is issued.
         unsafe {
@@ -115,13 +119,14 @@ pub(crate) fn terminate_child_in_background(
     let _ = process_group_id;
     let _ = child.start_kill();
 
-    match child_reaper().try_send(child) {
+    let job = ChildReapJob { child, lease };
+    match child_reaper().try_send(job) {
         Ok(()) => {}
-        Err(std::sync::mpsc::TrySendError::Full(child))
-        | Err(std::sync::mpsc::TrySendError::Disconnected(child)) => {
+        Err(std::sync::mpsc::TrySendError::Full(job))
+        | Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
             let _ = std::thread::Builder::new()
                 .name("spike-child-reaper-overflow".into())
-                .spawn(move || reap_child_blocking(child));
+                .spawn(move || reap_child_blocking(job));
         }
     }
 }
@@ -150,8 +155,13 @@ pub(crate) fn configure_child_parent_death_signal(command: &mut tokio::process::
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_child_parent_death_signal(_command: &mut tokio::process::Command) {}
 
-fn child_reaper() -> &'static std::sync::mpsc::SyncSender<tokio::process::Child> {
-    static REAPER: std::sync::OnceLock<std::sync::mpsc::SyncSender<tokio::process::Child>> =
+struct ChildReapJob {
+    child: tokio::process::Child,
+    lease: Option<child_lifecycle::ChildLease>,
+}
+
+fn child_reaper() -> &'static std::sync::mpsc::SyncSender<ChildReapJob> {
+    static REAPER: std::sync::OnceLock<std::sync::mpsc::SyncSender<ChildReapJob>> =
         std::sync::OnceLock::new();
     REAPER.get_or_init(|| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(128);
@@ -167,14 +177,39 @@ fn child_reaper() -> &'static std::sync::mpsc::SyncSender<tokio::process::Child>
     })
 }
 
-fn reap_child_blocking(mut child: tokio::process::Child) {
+fn reap_child_blocking(mut job: ChildReapJob) {
     for _ in 0..100 {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        if acknowledge_child_exit(&mut job) {
+            return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let _ = child.try_wait();
+    // A caller's bounded retirement wait may expire, but ownership must not.
+    // Move a slow exit off the shared queue and retain its receipt until wait
+    // actually observes termination (or fails visibly).
+    let _ = std::thread::Builder::new()
+        .name("spike-child-reaper-slow".into())
+        .spawn(move || {
+            while !acknowledge_child_exit(&mut job) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+}
+
+fn acknowledge_child_exit(job: &mut ChildReapJob) -> bool {
+    match job.child.try_wait() {
+        Ok(Some(_)) => {
+            if let Some(lease) = job.lease.take() {
+                lease.complete(true);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "connector child exit was not acknowledged");
+            true
+        }
+        Ok(None) => false,
+    }
 }
 
 #[cfg(test)]
@@ -204,7 +239,7 @@ mod pending_write_tests {
             .unwrap();
         let pid = child.id().unwrap() as i32;
         let started = std::time::Instant::now();
-        super::terminate_child_in_background(child, None);
+        super::terminate_owned_child(child, None, None);
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
 
         for _ in 0..100 {

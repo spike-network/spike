@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub(crate) struct ConnectorDnsContext {
     pub(super) capture: Option<Arc<CaptureDnsContext>>,
     pub(super) interfaces: EndpointCache,
+    pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
 }
 
 tokio::task_local! {
@@ -24,6 +25,7 @@ impl ConnectorDnsContext {
         Arc::new(Self {
             capture,
             interfaces: EndpointCache::default(),
+            children: Arc::default(),
         })
     }
 
