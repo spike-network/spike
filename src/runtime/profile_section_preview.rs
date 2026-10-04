@@ -840,6 +840,14 @@ fn read_only_named_tunnel_projections(
             }
         }
     }
+    for (url, document) in &cached.loaded.remote_documents {
+        let origin = PathBuf::from(url);
+        if document.contains_section(&sources.section, Some(&sources.name))
+            && seen.insert(origin.clone())
+        {
+            origins.push((origin.clone(), origin, true));
+        }
+    }
     ensure!(
         origins.len() <= 128,
         "Named tunnel projections exceed the source limit"
@@ -862,11 +870,29 @@ fn read_only_named_tunnel_projections(
                     .into_owned(),
             )
         };
+        let text = if remote {
+            cached
+                .loaded
+                .remote_documents
+                .get(&origin.to_string_lossy().into_owned())
+                .context("Named tunnel source is unavailable")?
+                .text
+                .to_string()
+        } else {
+            String::from_utf8(super::profile_import::read_file(&canonical)?)?
+        };
+        let parsed = crate::profile::parse_str(
+            &text,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )?;
         let source = crate::profile::profile_section_view_source(
-            &cached.loaded.profile,
+            &parsed,
             &sources.section,
             Some(&sources.name),
-            Some(&origin),
+            None,
         )
         .map_err(anyhow::Error::msg)?;
         projections.push(ReadOnlyNamedTunnelProjection {
@@ -4291,14 +4317,16 @@ mod tests {
         let module_source = "#!arguments=mtu=1320\n[WireGuard shared]\nmtu = %mtu%\ndns-server = %APPEND% 192.0.2.54\n";
         fs::write(&module, module_source).unwrap();
         let url = "https://nodes.example.test/tunnel?token=mock-secret";
+        let overridden_url = "https://nodes.example.test/overridden";
         let key = "01".repeat(32);
         let source = format!(
-            "[Proxy]\nLocal = wireguard, section-name=shared\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\nmtu = 1280 # keep\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n#!include {url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340\n[Rule]\nFINAL,DIRECT\n"
+            "[Proxy]\nLocal = wireguard, section-name=shared\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\nmtu = 1280 # keep\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n#!include {url}\n#!include {overridden_url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340\n[Rule]\nFINAL,DIRECT\n"
         );
         fs::write(&root, &source).unwrap();
-        let remote_source =
-            "[WireGuard shared]\ndns-server = 192.0.2.53\nprefer-ipv6 = true #!MACOS-ONLY\n";
+        let remote_source = "[WireGuard shared]\nmtu = 1240\ndns-server = 192.0.2.53\nprefer-ipv6 = true #!MACOS-ONLY\n";
         let remote = fixture.cache(&cache, url, remote_source);
+        let overridden_source = "[WireGuard shared]\nmtu = 1260\n";
+        let overridden = fixture.cache(&cache, overridden_url, overridden_source);
         let modified = fs::metadata(&remote).unwrap().modified().unwrap();
         let definition =
             crate::profile::parse_proxy_definition("wireguard,section-name=shared").unwrap();
@@ -4313,17 +4341,20 @@ mod tests {
         .await
         .unwrap();
         let projected = &snapshot.read_only_tunnel_sources;
-        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.len(), 3);
         assert!(projected.iter().all(|view| view.read_only));
         assert_eq!(projected[0].kind, "remote");
         assert_eq!(projected[0].display_path, "nodes.example.test");
         assert_eq!(projected[0].id, hex::encode(Sha256::digest(url.as_bytes())));
         assert!(!projected[0].display_path.contains("mock-secret"));
         assert!(projected[0].source.contains("#!MACOS-ONLY"));
-        assert_eq!(projected[1].kind, "module");
-        assert_eq!(projected[1].display_path, "Feature");
-        assert!(projected[1].source.contains("mtu = 1340"));
-        assert!(projected[1].source.contains("%APPEND%"));
+        assert!(projected[0].source.contains("mtu = 1240"));
+        assert_eq!(projected[1].kind, "remote");
+        assert!(projected[1].source.contains("mtu = 1260"));
+        assert_eq!(projected[2].kind, "module");
+        assert_eq!(projected[2].display_path, "Feature");
+        assert!(projected[2].source.contains("mtu = 1340"));
+        assert!(projected[2].source.contains("%APPEND%"));
         let effective = snapshot.tunnel_view["source"].as_str().unwrap();
         assert!(effective.contains("mtu = 1340"));
         assert!(effective.contains("dns-server = 192.0.2.53, 192.0.2.54"));
@@ -4332,6 +4363,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&root).unwrap(), source);
         assert_eq!(fs::read_to_string(&module).unwrap(), module_source);
         assert_eq!(fs::read_to_string(&remote).unwrap(), remote_source);
+        assert_eq!(fs::read_to_string(&overridden).unwrap(), overridden_source);
         assert_eq!(fs::metadata(&remote).unwrap().modified().unwrap(), modified);
         assert!(!cache.join("remote-cache.lock").exists());
         fs::write(&module, module_source.replace("1320", "1360")).unwrap();
