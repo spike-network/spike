@@ -17,8 +17,17 @@ enum MapLocalData {
     TinyGif,
     Base64(Vec<u8>),
     File(PathBuf),
+    EditorFile {
+        source: PathBuf,
+        canonical: PathBuf,
+        body: Vec<u8>,
+        mime: String,
+    },
     RemoteUrl(String),
-    Remote { body: Vec<u8>, mime: String },
+    Remote {
+        body: Vec<u8>,
+        mime: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +118,10 @@ impl MapLocalRules {
     }
 
     pub(crate) fn from_profile(profile: &Profile, base_dir: &Path) -> Result<Self> {
+        Self::from_profile_inner(profile, base_dir, false)
+    }
+
+    fn from_profile_inner(profile: &Profile, base_dir: &Path, editor: bool) -> Result<Self> {
         let mut rules = Vec::new();
         for section in profile.sections_named("Map Local") {
             for entry in &section.entries {
@@ -117,6 +130,9 @@ impl MapLocalRules {
                 };
                 if value.trim().is_empty() {
                     continue;
+                }
+                if editor && rules.len() >= 512 {
+                    bail!("Editor mappings exceed the count limit");
                 }
                 rules.push(parse_map_local(value, base_dir)?);
             }
@@ -129,41 +145,150 @@ impl MapLocalRules {
         cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
         fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
     ) -> Result<()> {
+        self.load_contents(cache_opts, fetch_policy, false).await
+    }
+
+    pub(crate) async fn load_for_editor(
+        profile: &Profile,
+        base_dir: &Path,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            cache_opts.cache_only && !cache_opts.cache_writes && !cache_opts.force_refresh,
+            "Editor mappings require cache-only loading"
+        );
+        let mut rules = if crate::runtime::general::GeneralSettings::from_profile(profile)
+            .http_rewrite_enabled
+        {
+            Self::from_profile_inner(profile, base_dir, true)?
+        } else {
+            Self::default()
+        };
+        rules.load_contents(cache_opts, fetch_policy, true).await?;
+        Ok(rules)
+    }
+
+    async fn load_contents(
+        &mut self,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+        editor: bool,
+    ) -> Result<()> {
         let mut opts = cache_opts.clone();
         opts.max_bytes = MAX_MAP_LOCAL_BYTES;
+        let mut total = 0usize;
         for rule in &mut self.rules {
-            let MapLocalData::RemoteUrl(url) = &rule.data else {
-                continue;
-            };
-            let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
-                url,
-                Path::new("."),
-                "map-local",
-                "map-local",
-                std::time::Duration::from_secs(86_400),
-                &opts,
-                fetch_policy,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "fetch Map Local {}",
-                    crate::runtime::display_remote_resource(url)
+            if let MapLocalData::RemoteUrl(url) = &rule.data {
+                let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
+                    url,
+                    Path::new("."),
+                    "map-local",
+                    "map-local",
+                    std::time::Duration::from_secs(86_400),
+                    &opts,
+                    fetch_policy,
                 )
-            })?;
-            if body.len() > MAX_MAP_LOCAL_BYTES {
-                bail!(
-                    "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
-                    crate::runtime::display_remote_resource(url)
+                .await
+                .with_context(|| {
+                    format!(
+                        "fetch Map Local {}",
+                        crate::runtime::display_remote_resource(url)
+                    )
+                })?;
+                if body.len() > MAX_MAP_LOCAL_BYTES {
+                    bail!(
+                        "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
+                        crate::runtime::display_remote_resource(url)
+                    );
+                }
+                let mime = url_mime(url).unwrap_or("application/octet-stream");
+                rule.data = MapLocalData::Remote {
+                    body,
+                    mime: mime.to_string(),
+                };
+            }
+            if editor {
+                if let MapLocalData::File(source) = &rule.data {
+                    let source = source.clone();
+                    let path = source.clone();
+                    let (canonical, body) =
+                        tokio::task::spawn_blocking(move || read_editor_file(&path)).await??;
+                    let mime = source
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .and_then(mime_from_extension)
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    rule.data = MapLocalData::EditorFile {
+                        source,
+                        canonical,
+                        body,
+                        mime,
+                    };
+                }
+                let bytes = match &rule.data {
+                    MapLocalData::Text(text) => text.len(),
+                    MapLocalData::TinyGif => TINY_GIF.len(),
+                    MapLocalData::Base64(body)
+                    | MapLocalData::Remote { body, .. }
+                    | MapLocalData::EditorFile { body, .. } => body.len(),
+                    _ => bail!("Editor mapping content is unavailable"),
+                };
+                anyhow::ensure!(
+                    bytes <= MAX_MAP_LOCAL_BYTES,
+                    "Editor mapping exceeds the size limit"
+                );
+                total = total.saturating_add(bytes);
+                anyhow::ensure!(
+                    total <= 64 * 1024 * 1024,
+                    "Editor mappings exceed the total size limit"
                 );
             }
-            let mime = url_mime(url).unwrap_or("application/octet-stream");
-            rule.data = MapLocalData::Remote {
-                body,
-                mime: mime.to_string(),
-            };
         }
         Ok(())
+    }
+
+    pub(crate) fn editor_content_binding(&self) -> Result<blake3::Hash> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"spike-editor-mappings-v1");
+        hash.update(&(self.rules.len() as u64).to_le_bytes());
+        let field = |hash: &mut blake3::Hasher, bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        for rule in &self.rules {
+            field(&mut hash, rule.url_pattern.as_str().as_bytes());
+            hash.update(&rule.status.to_le_bytes());
+            hash.update(&(rule.headers.len() as u64).to_le_bytes());
+            for (key, value) in &rule.headers {
+                field(&mut hash, key.as_bytes());
+                field(&mut hash, value.as_bytes());
+            }
+            let (kind, body, mime, paths) = match &rule.data {
+                MapLocalData::Text(text) => (0, text.as_bytes(), "text/plain", None),
+                MapLocalData::TinyGif => (1, TINY_GIF, "image/gif", None),
+                MapLocalData::Base64(body) => {
+                    (2, body.as_slice(), "application/octet-stream", None)
+                }
+                MapLocalData::Remote { body, mime } => (3, body.as_slice(), mime.as_str(), None),
+                MapLocalData::EditorFile {
+                    source,
+                    canonical,
+                    body,
+                    mime,
+                } => (4, body.as_slice(), mime.as_str(), Some((source, canonical))),
+                _ => bail!("Editor mapping content is unavailable"),
+            };
+            hash.update(&[kind]);
+            if let Some((source, canonical)) = paths {
+                field(&mut hash, source.as_os_str().as_encoded_bytes());
+                field(&mut hash, canonical.as_os_str().as_encoded_bytes());
+            }
+            field(&mut hash, mime.as_bytes());
+            field(&mut hash, body);
+        }
+        Ok(hash.finalize())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -179,6 +304,67 @@ impl MapLocalRules {
         }
         Ok(None)
     }
+}
+
+fn read_editor_file(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    use std::io::Read;
+    let canonical = path.canonicalize()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(&canonical)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= MAX_MAP_LOCAL_BYTES as u64,
+        "Editor mapping file is invalid or exceeds the size limit"
+    );
+    let mut body = Vec::with_capacity(64 * 1024);
+    file.take(MAX_MAP_LOCAL_BYTES as u64 + 1)
+        .read_to_end(&mut body)?;
+    anyhow::ensure!(
+        body.len() <= MAX_MAP_LOCAL_BYTES && path.canonicalize()? == canonical,
+        "Editor mapping file changed or exceeds the size limit"
+    );
+    Ok((canonical, body))
+}
+
+pub(crate) async fn read_editor_map_local_binding(
+    profile: &Profile,
+    base_dir: &Path,
+    cache_root: &Path,
+) -> Result<blake3::Hash> {
+    let unavailable =
+        || anyhow::anyhow!("Editor mapping sources are unavailable or invalid; reload the sources");
+    let lease = crate::runtime::provider::cache_generation::CacheRead::open(cache_root)
+        .await
+        .map_err(|_| unavailable())?;
+    let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        cache_dir: lease.root.clone(),
+        cache_only: true,
+        cache_writes: false,
+        allow_stale_on_error: false,
+        redact_resource_urls: true,
+        ..Default::default()
+    };
+    let mut policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let first = MapLocalRules::load_for_editor(profile, base_dir, &opts, &policy)
+        .await
+        .map_err(|_| unavailable())?
+        .editor_content_binding()?;
+    let second = MapLocalRules::load_for_editor(profile, base_dir, &opts, &policy)
+        .await
+        .map_err(|_| unavailable())?
+        .editor_content_binding()?;
+    anyhow::ensure!(
+        first == second,
+        "Editor mapping sources changed; reload the sources"
+    );
+    Ok(first)
 }
 
 impl MapLocalRule {
@@ -212,6 +398,7 @@ impl MapLocalRule {
                 );
             }
             MapLocalData::Remote { body, mime } => (body.clone(), mime.as_str()),
+            MapLocalData::EditorFile { body, mime, .. } => (body.clone(), mime.as_str()),
         };
         let mut headers = self.headers.clone();
         if !headers
@@ -394,6 +581,169 @@ fn mime_from_extension(ext: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EditorFixture(PathBuf);
+    impl EditorFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "spike-editor-mappings-{:032x}",
+                rand::random::<u128>()
+            ));
+            crate::runtime::directories::ensure_private_directory(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for EditorFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_mapping_limits_cover_count_retained_bytes_and_disabled_rewrite() {
+        let fixture = EditorFixture::new();
+        let cache = fixture.0.join("cache");
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+            cache_dir: cache.clone(),
+            cache_only: true,
+            cache_writes: false,
+            ..Default::default()
+        };
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        let declarations = (0..513)
+            .map(|index| format!("^http://mock.example.test/{index} data-type=text data=mock\n"))
+            .collect::<String>();
+        let profile =
+            crate::profile::parse_str(&format!("[Map Local]\n{declarations}"), &Default::default())
+                .unwrap();
+        assert!(
+            MapLocalRules::load_for_editor(&profile, &fixture.0, &opts, &policy)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("count limit")
+        );
+        assert_eq!(
+            MapLocalRules::from_profile(&profile, &fixture.0)
+                .unwrap()
+                .rules
+                .len(),
+            513
+        );
+        let url = "https://mappings.example.test/body.bin?token=mock-secret";
+        std::fs::create_dir_all(cache.join("map-local")).unwrap();
+        let path = crate::runtime::provider::remote_cache::cache_file(&cache, "map-local", url);
+        let body = vec![0xff; MAX_MAP_LOCAL_BYTES];
+        std::fs::write(&path, &body).unwrap();
+        let declarations = (0..65)
+            .map(|index| format!("^http://mock.example.test/{index} data={url}\n"))
+            .collect::<String>();
+        let profile =
+            crate::profile::parse_str(&format!("[Map Local]\n{declarations}"), &Default::default())
+                .unwrap();
+        assert!(
+            MapLocalRules::load_for_editor(&profile, &fixture.0, &opts, &policy)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("total size limit")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let disabled = crate::profile::parse_str("[General]\nhttp-rewrite-enabled=false\n[Map Local]\n^http://mock.example.test/ data=Missing.bin\n", &Default::default()).unwrap();
+        let loaded = MapLocalRules::load_for_editor(&disabled, &fixture.0, &opts, &policy)
+            .await
+            .unwrap();
+        assert!(loaded.is_empty());
+        assert_eq!(
+            loaded.editor_content_binding().unwrap(),
+            MapLocalRules::default().editor_content_binding().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_mapping_files_freeze_binary_responses_and_bind_symlink_targets() {
+        let fixture = EditorFixture::new();
+        let first = fixture.0.join("First.json");
+        let second = fixture.0.join("Second.json");
+        let alias = fixture.0.join("Alias.json");
+        let original = b"\0\xffmock-body";
+        std::fs::write(&first, original).unwrap();
+        std::fs::write(&second, original).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let profile = crate::profile::parse_str(
+            "[Map Local]\n^http://mock.example.test/ data=Alias.json status-code=201\n",
+            &Default::default(),
+        )
+        .unwrap();
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+            cache_dir: fixture.0.join("cache"),
+            cache_only: true,
+            cache_writes: false,
+            ..Default::default()
+        };
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        let frozen = MapLocalRules::load_for_editor(&profile, &fixture.0, &opts, &policy)
+            .await
+            .unwrap();
+        let binding = frozen.editor_content_binding().unwrap();
+        std::fs::write(&first, b"changed").unwrap();
+        let response = frozen
+            .resolve("http://mock.example.test/a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.body, original);
+        assert_eq!(response.status, 201);
+        assert!(
+            response
+                .headers
+                .iter()
+                .any(|(key, value)| key == "Content-Type" && value == "application/json")
+        );
+        let ordinary = MapLocalRules::from_profile(&profile, &fixture.0).unwrap();
+        assert_eq!(
+            ordinary
+                .resolve("http://mock.example.test/a")
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            b"changed"
+        );
+        std::fs::write(&first, original).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        assert_ne!(
+            MapLocalRules::load_for_editor(&profile, &fixture.0, &opts, &policy)
+                .await
+                .unwrap()
+                .editor_content_binding()
+                .unwrap(),
+            binding
+        );
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(fixture.0.join("Missing.bin"), &alias).unwrap();
+        assert!(
+            MapLocalRules::load_for_editor(&profile, &fixture.0, &opts, &policy)
+                .await
+                .is_err()
+        );
+        assert!(read_editor_file(&fixture.0).is_err());
+        let fifo = fixture.0.join("Pipe.bin");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(read_editor_file(&fifo).is_err());
+        let large = fixture.0.join("Large.bin");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_MAP_LOCAL_BYTES as u64 + 1)
+            .unwrap();
+        assert!(read_editor_file(&large).is_err());
+        assert!(!fixture.0.join("cache").exists());
+    }
 
     #[tokio::test]
     async fn text_rule_renders_status_and_default_type() {

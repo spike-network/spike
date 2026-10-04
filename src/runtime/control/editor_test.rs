@@ -36,6 +36,7 @@ pub struct EditorDraftConfiguration {
     policy_path_binding: blake3::Hash,
     ruleset_binding: blake3::Hash,
     geoip_binding: blake3::Hash,
+    map_local_binding: blake3::Hash,
 }
 
 #[cfg(unix)]
@@ -173,6 +174,13 @@ impl ControlPlane {
         let geoip_binding =
             crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?;
         self.verify_editor_test_inputs(&inputs).await?;
+        let map_local_binding = crate::runtime::http_inspect::read_editor_map_local_binding(
+            inputs.profile(),
+            path.parent().unwrap_or_else(|| Path::new(".")),
+            &self.directories.cache_dir,
+        )
+        .await?;
+        self.verify_editor_test_inputs(&inputs).await?;
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -210,6 +218,10 @@ impl ControlPlane {
         ensure!(
             snapshot.geoip.editor_source_binding() == Some(geoip_binding),
             "Editor geodata sources changed; reload the sources"
+        );
+        ensure!(
+            snapshot.http_inspect.map_local.editor_content_binding()? == map_local_binding,
+            "Editor mapping sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
@@ -251,6 +263,17 @@ impl ControlPlane {
             "Editor geodata sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
+        ensure!(
+            crate::runtime::http_inspect::read_editor_map_local_binding(
+                inputs.profile(),
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == map_local_binding,
+            "Editor mapping sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         Ok(EditorDraftConfiguration {
             inputs,
@@ -261,6 +284,7 @@ impl ControlPlane {
             policy_path_binding,
             ruleset_binding,
             geoip_binding,
+            map_local_binding,
         })
     }
 
@@ -322,6 +346,21 @@ impl ControlPlane {
             crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
                 == draft.geoip_binding,
             "Editor geodata sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        ensure!(
+            crate::runtime::http_inspect::read_editor_map_local_binding(
+                draft.inputs.profile(),
+                draft
+                    .snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == draft.map_local_binding,
+            "Editor mapping sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
@@ -1070,6 +1109,107 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
         assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
         assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_binds_local_and_cached_mapping_contents_and_keeps_responses_frozen() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let local = fixture.root.join("Local.bin");
+        let local_body = b"\0\xffmock-local";
+        let remote_body = b"\0\xffmock-remote";
+        std::fs::write(&local, local_body).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/body.bin?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        std::fs::create_dir_all(fixture.directories.cache_dir.join("map-local")).unwrap();
+        let remote = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "map-local",
+            &url,
+        );
+        std::fs::write(&remote, remote_body).unwrap();
+        let original = format!(
+            "[Map Local]\n^http://mock.example.test/local data=Local.bin\n^http://mock.example.test/remote data={url}\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        assert!(plane.current().http_inspect.map_local.is_empty());
+        let captured = draft
+            .snapshot
+            .http_inspect
+            .map_local
+            .editor_content_binding()
+            .unwrap();
+        for (path, body, target) in [
+            (&local, local_body.as_slice(), "local"),
+            (&remote, remote_body.as_slice(), "remote"),
+        ] {
+            std::fs::write(path, b"changed").unwrap();
+            assert!(
+                plane
+                    .verify_editor_draft_configuration(&draft)
+                    .await
+                    .is_err()
+            );
+            let response = draft
+                .snapshot
+                .http_inspect
+                .map_local
+                .resolve(&format!("http://mock.example.test/{target}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.body, body);
+            assert_eq!(
+                draft
+                    .snapshot
+                    .http_inspect
+                    .map_local
+                    .editor_content_binding()
+                    .unwrap(),
+                captured
+            );
+            std::fs::write(path, body).unwrap();
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_file(&remote).unwrap();
+        let error = plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("http://"));
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert_eq!(std::fs::read(&local).unwrap(), local_body);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await

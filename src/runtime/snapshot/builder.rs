@@ -593,13 +593,23 @@ async fn load_snapshot_inner(
         }
     };
     let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
-    let http_inspect = crate::runtime::http_inspect::HttpInspectConfig::from_profile(
-        &profile,
-        profile_path.parent().unwrap_or_else(|| Path::new(".")),
-        &remote_opts,
-        &fetch_policy,
-    )
-    .await
+    let http_inspect = if options.editor_source_directories.is_some() {
+        crate::runtime::http_inspect::HttpInspectConfig::from_profile_for_editor(
+            &profile,
+            profile_path.parent().unwrap_or_else(|| Path::new(".")),
+            &remote_opts,
+            &fetch_policy,
+        )
+        .await
+    } else {
+        crate::runtime::http_inspect::HttpInspectConfig::from_profile(
+            &profile,
+            profile_path.parent().unwrap_or_else(|| Path::new(".")),
+            &remote_opts,
+            &fetch_policy,
+        )
+        .await
+    }
     .context("load [Map Local]")?;
     let script_store = crate::runtime::script::ScriptStore::open(&directories.state_dir)?;
     let scripts = if options.editor_source_directories.is_some() {

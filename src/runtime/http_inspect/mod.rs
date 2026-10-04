@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
+pub(crate) use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
 pub(crate) use peek::{InspectHint, PrefixedStream, peek_inspect_hint};
 pub(crate) use quic_sni::quic_initial_sni;
@@ -47,6 +48,25 @@ impl HttpInspectConfig {
         cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
         fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
     ) -> Result<Arc<Self>> {
+        Self::load(profile, base_dir, cache_opts, fetch_policy, false).await
+    }
+
+    pub(crate) async fn from_profile_for_editor(
+        profile: &Profile,
+        base_dir: &Path,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    ) -> Result<Arc<Self>> {
+        Self::load(profile, base_dir, cache_opts, fetch_policy, true).await
+    }
+
+    async fn load(
+        profile: &Profile,
+        base_dir: &Path,
+        cache_opts: &crate::runtime::provider::remote_cache::RemoteCacheOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+        editor: bool,
+    ) -> Result<Arc<Self>> {
         let rewrite_enabled = GeneralSettings::from_profile(profile).http_rewrite_enabled;
         let mut config = Self {
             rewrite: if rewrite_enabled {
@@ -59,7 +79,9 @@ impl HttpInspectConfig {
             } else {
                 BodyRewriteRules::default()
             },
-            map_local: if rewrite_enabled {
+            map_local: if editor {
+                MapLocalRules::load_for_editor(profile, base_dir, cache_opts, fetch_policy).await?
+            } else if rewrite_enabled {
                 MapLocalRules::from_profile(profile, base_dir)?
             } else {
                 MapLocalRules::default()
@@ -67,10 +89,12 @@ impl HttpInspectConfig {
             mitm: MitmRuntime::from_profile(profile)?,
             mitm_enabled: Arc::new(AtomicBool::new(true)),
         };
-        config
-            .map_local
-            .fetch_remote_files(cache_opts, fetch_policy)
-            .await?;
+        if !editor {
+            config
+                .map_local
+                .fetch_remote_files(cache_opts, fetch_policy)
+                .await?;
+        }
         Ok(Arc::new(config))
     }
 
