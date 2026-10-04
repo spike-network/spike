@@ -30,6 +30,17 @@ struct CaptureDnsPath {
 }
 
 impl CaptureDnsContext {
+    pub(crate) fn fork_for_editor(&self) -> Self {
+        let path = self.path();
+        Self {
+            system: path.system,
+            physical: path.physical,
+            scoped: path.scoped,
+            updated: Arc::default(),
+            endpoints: Arc::default(),
+        }
+    }
+
     fn path(&self) -> CaptureDnsPath {
         self.updated
             .load_full()
@@ -713,6 +724,77 @@ fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_capture_fork_freezes_current_path_and_keeps_private_endpoint_cache() {
+        let snapshot = |server: &str| {
+            CaptureDnsContext::from_test_snapshot(&format!(
+                "resolver #1\n nameserver[0] : {server}\n"
+            ))
+        };
+        let source = snapshot("192.0.2.53");
+        source
+            .updated
+            .store(Some(Arc::new(snapshot("203.0.113.53").path())));
+        let answer = |last| AddressAnswer {
+            ips: vec![IpAddr::from([192, 0, 2, last])],
+            ttl: Some(Duration::from_secs(300)),
+            server: None,
+        };
+        source
+            .endpoints
+            .resolve(None, "endpoint.example.test", false, async {
+                Ok(answer(1))
+            })
+            .await
+            .unwrap();
+        let fork = source.fork_for_editor();
+        assert_eq!(fork.path(), source.path());
+        assert_eq!(
+            fork.endpoints
+                .resolve(None, "endpoint.example.test", false, async {
+                    Ok(answer(2))
+                })
+                .await
+                .unwrap(),
+            answer(2).ips
+        );
+        fork.endpoints.clear();
+        assert_eq!(
+            source
+                .endpoints
+                .resolve(None, "endpoint.example.test", false, async {
+                    Ok(answer(3))
+                })
+                .await
+                .unwrap(),
+            answer(1).ips
+        );
+        source
+            .updated
+            .store(Some(Arc::new(snapshot("192.0.2.54").path())));
+        assert_eq!(
+            fork.selected_resolver("query.example.test")
+                .unwrap()
+                .endpoints[0]
+                .address
+                .ip()
+                .to_string(),
+            "203.0.113.53"
+        );
+        fork.updated
+            .store(Some(Arc::new(snapshot("203.0.113.54").path())));
+        assert_eq!(
+            source
+                .selected_resolver("query.example.test")
+                .unwrap()
+                .endpoints[0]
+                .address
+                .ip()
+                .to_string(),
+            "192.0.2.54"
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

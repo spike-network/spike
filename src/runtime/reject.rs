@@ -109,6 +109,23 @@ pub(crate) struct RejectTracker {
 }
 
 impl RejectTracker {
+    pub(crate) fn fork_for_editor(&self) -> Self {
+        Self {
+            requests: Mutex::new(
+                self.requests
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+            ),
+            no_drop_tcp_resets: Mutex::new(
+                self.no_drop_tcp_resets
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+            ),
+        }
+    }
+
     pub(crate) fn decide(&self, policy: RejectPolicy, host: &str) -> RejectDecision {
         self.decide_at(policy, host, Instant::now())
     }
@@ -220,6 +237,49 @@ pub(crate) async fn hold_drop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_tracker_keeps_initial_guard_history_without_sharing_counters() {
+        let source = RejectTracker::default();
+        let now = Instant::now();
+        for _ in 0..AUTO_DROP_THRESHOLD - 2 {
+            assert_eq!(
+                source.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+                RejectDecision::Respond(RejectPolicy::Reject)
+            );
+        }
+        for _ in 0..NO_DROP_TCP_GUARD_THRESHOLD - 2 {
+            assert_eq!(
+                source.decide_tcp(RejectPolicy::NoDrop, "tcp.example.test"),
+                RejectDecision::Respond(RejectPolicy::NoDrop)
+            );
+        }
+        let fork = source.fork_for_editor();
+        assert_eq!(
+            fork.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            RejectDecision::Respond(RejectPolicy::Reject)
+        );
+        assert_eq!(
+            fork.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            RejectDecision::Drop
+        );
+        assert_eq!(
+            source.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            RejectDecision::Respond(RejectPolicy::Reject)
+        );
+        assert_eq!(
+            fork.decide_tcp(RejectPolicy::NoDrop, "tcp.example.test"),
+            RejectDecision::Respond(RejectPolicy::NoDrop)
+        );
+        assert_eq!(
+            fork.decide_tcp(RejectPolicy::NoDrop, "tcp.example.test"),
+            RejectDecision::Drop
+        );
+        assert_eq!(
+            source.decide_tcp(RejectPolicy::NoDrop, "tcp.example.test"),
+            RejectDecision::Respond(RejectPolicy::NoDrop)
+        );
+    }
 
     #[test]
     fn reject_upgrades_at_fifty_requests_in_thirty_seconds() {

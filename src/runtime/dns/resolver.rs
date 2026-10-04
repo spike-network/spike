@@ -145,6 +145,39 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    /// Build independent router/DNS state from the loaded runtime. The caller
+    /// must supply its isolated draft engine and bind source/network revisions.
+    /// Script dependencies, connector DNS scopes and session teardown are not
+    /// established by this constructor.
+    #[doc(hidden)]
+    pub fn fork_proxy_editor_context(
+        &self,
+        engine: Arc<PolicyEngine>,
+    ) -> Result<(Arc<Router>, Arc<Self>)> {
+        let source = self
+            .outbound
+            .as_ref()
+            .context("Editor DNS context requires loaded outbound dependencies")?;
+        anyhow::ensure!(
+            !Arc::ptr_eq(&source.engine, &engine),
+            "Editor DNS context must not reuse the active policy engine"
+        );
+        engine
+            .runtime_directories()
+            .validate_editor_isolation(source.engine.runtime_directories())?;
+        let router = Arc::new(source.router.fork_proxy_editor_context());
+        let mut cfg = self.cfg.clone();
+        cfg.reject_tracker = Arc::new(self.cfg.reject_tracker.fork_for_editor());
+        cfg.capture_dns = self
+            .cfg
+            .capture_dns
+            .as_ref()
+            .map(|context| Arc::new(context.fork_for_editor()));
+        let resolver =
+            Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
+        Ok((router, resolver))
+    }
+
     #[cfg(any(test, feature = "bench-internals"))]
     pub fn new(cfg: DnsConfig) -> Arc<Self> {
         Self::new_inner(cfg, None)

@@ -1,0 +1,331 @@
+use super::*;
+use crate::runtime::outbound::DialOptions;
+use crate::runtime::stats::RuntimeMetrics;
+
+struct EditorDnsFixture {
+    root: PathBuf,
+    active: Arc<PolicyEngine>,
+    editor: Arc<PolicyEngine>,
+}
+
+impl EditorDnsFixture {
+    fn new(profile: &crate::profile::Profile) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "spike-editor-dns-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let engine = |name: &str| {
+            let directories = crate::runtime::RuntimeDirectories {
+                cache_dir: root.join(format!("{name}-cache")),
+                state_dir: root.join(format!("{name}-state")),
+                runtime_dir: root.join(format!("{name}-runtime")),
+            };
+            directories.prepare().unwrap();
+            PolicyEngine::with_runtime_context(
+                PolicyTable::from_profile(profile).unwrap(),
+                DialOptions::default(),
+                RuntimeMetrics::new(),
+                directories,
+            )
+        };
+        let active = engine("active");
+        let editor = engine("editor");
+        Self {
+            root,
+            active,
+            editor,
+        }
+    }
+}
+
+impl Drop for EditorDnsFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fake_state() {
+    let profile = parse_str(
+        "[General]\nread-etc-hosts = false\n[Host]\nstatic.example.test = 192.0.2.10\nalias.example.test = static.example.test\n[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    ).unwrap();
+    let fixture = EditorDnsFixture::new(&profile);
+    let router = Arc::new(Router::from_profile(&profile, fixture.root.clone()));
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = DnsConfig::from_general(&profile, &GeneralSettings::from_profile(&profile));
+    cfg.servers = vec![upstream.local_addr().unwrap()];
+    cfg.use_system_resolvers = false;
+    cfg.fake_ip_enabled = true;
+    let store = FakeIpStore::open(
+        &fixture.root.join("profile.conf"),
+        &fixture.active.runtime_directories().state_dir,
+    )
+    .await;
+    let source = DnsResolver::new_persistent_with_outbound(
+        cfg,
+        router,
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+        Arc::clone(&store),
+        None,
+    )
+    .await;
+    let queries = tokio::spawn(async move {
+        let mut buffer = [0_u8; 512];
+        for last in [1, 2] {
+            let (length, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            upstream
+                .send_to(
+                    &a_response_with_ttl(&buffer[..length], Ipv4Addr::new(192, 0, 2, last), 300),
+                    peer,
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let resolve = |dns: Arc<DnsResolver>| async move {
+        tokio::time::timeout(Duration::from_secs(3), dns.resolve("cached.example.test"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        resolve(Arc::clone(&source)).await,
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+    );
+    let active_fake = source
+        .resolve_for_client("active-fake.example.test", 1)
+        .await;
+    assert_eq!(active_fake.len(), 1);
+    let persisted = store.snapshot().await;
+    assert_eq!(persisted.len(), 1);
+    store.flush().await.unwrap();
+    let persisted_disk = std::fs::read(store.path()).unwrap();
+    let held = Arc::clone(&source.inflight_permits)
+        .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
+        .await
+        .unwrap();
+    let (_, fork) = source
+        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
+        .unwrap();
+    assert_ne!(
+        source.cache_token().resolver_id,
+        fork.cache_token().resolver_id
+    );
+    assert_eq!(fork.metrics().await.cache_entries, 0);
+    assert_eq!(fork.metrics().await.fake_ip_entries, 0);
+    assert_eq!(
+        fork.inflight_permits.available_permits(),
+        MAX_DISTINCT_UPSTREAM_FLIGHTS
+    );
+    assert_eq!(fork.config().servers, source.config().servers);
+    assert_eq!(fork.config().host_mappings, source.config().host_mappings);
+    assert!(!fork.config().read_etc_hosts);
+    assert!(!fork.config().use_system_resolvers);
+    assert!(fork.config().fake_ip_enabled);
+    assert_eq!(
+        fork.resolve("alias.example.test").await,
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        resolve(Arc::clone(&fork)).await,
+        vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+    );
+    queries.await.unwrap();
+    let draft_fake = fork.resolve_for_client("draft-fake.example.test", 1).await;
+    assert_eq!(draft_fake.len(), 1);
+    assert_eq!(
+        source.fake_ip_domain(active_fake[0]).await.as_deref(),
+        Some("active-fake.example.test")
+    );
+    assert_eq!(
+        fork.fake_ip_domain(draft_fake[0]).await.as_deref(),
+        Some("draft-fake.example.test")
+    );
+    fork.flush().await.unwrap();
+    assert_eq!(fork.metrics().await.fake_ip_entries, 0);
+    assert_eq!(
+        source.fake_ip_domain(active_fake[0]).await.as_deref(),
+        Some("active-fake.example.test")
+    );
+    assert_eq!(store.snapshot().await, persisted);
+    assert_eq!(std::fs::read(store.path()).unwrap(), persisted_disk);
+    assert_eq!(
+        resolve(Arc::clone(&source)).await,
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+    );
+    drop(held);
+    // Retire the fixture writer under its write lock before removing storage.
+    store.prepare_retirement().await.commit();
+}
+
+#[tokio::test]
+async fn editor_dns_fork_uses_its_own_router_for_dedicated_upstream_connections() {
+    let profile = parse_str("[Rule]\nFINAL,REJECT\n", &ParseOptions::default()).unwrap();
+    let fixture = EditorDnsFixture::new(&profile);
+    let router = Arc::new(Router::from_profile(&profile, fixture.root.clone()));
+    router.set_outbound_mode(crate::runtime::router::OutboundMode::Direct, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let source = DnsResolver::new_with_outbound(
+        DnsConfig {
+            encrypted: vec![EncryptedUpstream::Tcp {
+                host: "127.0.0.1".into(),
+                port: address.port(),
+            }],
+            encrypted_configured: true,
+            follow_outbound: true,
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        },
+        Arc::clone(&router),
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+    );
+    let (fork_router, fork) = source
+        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
+        .unwrap();
+    router.set_outbound_mode(crate::runtime::router::OutboundMode::Rule, None);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let length = stream.read_u16().await.unwrap();
+        let mut query = vec![0; length as usize];
+        stream.read_exact(&mut query).await.unwrap();
+        let answer = a_response(&query, Ipv4Addr::new(192, 0, 2, 20));
+        stream.write_u16(answer.len() as u16).await.unwrap();
+        stream.write_all(&answer).await.unwrap();
+        // Keep the DNS stream alive until the resolver has consumed the reply.
+        let mut byte = [0];
+        let _ = stream.read(&mut byte).await;
+    });
+    assert_eq!(
+        fork_router.outbound_mode().0,
+        crate::runtime::router::OutboundMode::Direct
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), fork.resolve("routed.example.test"))
+            .await
+            .unwrap(),
+        vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            source.resolve("routed.example.test")
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(router.rule_usage()[0].hits, 0);
+    server.abort();
+    let _ = server.await;
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_dns_fork_keeps_loaded_host_scripts_and_private_store_writes() {
+    use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
+    use crate::runtime::script::{ScriptRuntime, ScriptStore};
+
+    let profile = parse_str(
+        "[General]\nread-etc-hosts = false\n[Host]\n*.example.test = script:lookup\n[Script]\nlookup = type=dns,script-path=lookup.js,timeout=1\n[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    ).unwrap();
+    let fixture = EditorDnsFixture::new(&profile);
+    let path = fixture.root.join("lookup.js");
+    std::fs::write(
+        &path,
+        "var count = Number($persistentStore.read('calls') || 0) + 1;\n\
+         $persistentStore.write(String(count), 'calls');\n\
+         $done({address: '192.0.2.' + count, ttl: 300});",
+    )
+    .unwrap();
+    let store = ScriptStore::open(&fixture.active.runtime_directories().state_dir).unwrap();
+    let scripts = ScriptRuntime::load(
+        &profile,
+        &fixture.root,
+        Arc::clone(&store),
+        &RemoteCacheOptions {
+            cache_writes: false,
+            ..Default::default()
+        },
+        &RemoteFetchPolicy::default(),
+        1,
+    )
+    .await
+    .unwrap();
+    let router = Arc::new(Router::from_profile(&profile, fixture.root.clone()));
+    router.attach_scripts(scripts);
+    let mut cfg = DnsConfig::from_general(&profile, &GeneralSettings::from_profile(&profile));
+    cfg.use_system_resolvers = false;
+    cfg.servers.clear();
+    let source =
+        DnsResolver::new_with_outbound(cfg, router, Arc::clone(&fixture.active), GeoDb::empty());
+    assert_eq!(
+        source.resolve("script.example.test").await,
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+    );
+    let store_path = fixture
+        .active
+        .runtime_directories()
+        .state_dir
+        .join("script-store.json");
+    let disk = std::fs::read(&store_path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let (_, fork) = source
+        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
+        .unwrap();
+    assert_eq!(
+        fork.resolve("script.example.test").await,
+        vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(store.read("calls").as_deref(), Some("1"));
+    assert_eq!(std::fs::read(&store_path).unwrap(), disk);
+    assert_eq!(
+        source.resolve("script.example.test").await,
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        source.resolve("active.example.test").await,
+        vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        fork.resolve("draft.example.test").await,
+        vec!["192.0.2.3".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(store.read("calls").as_deref(), Some("2"));
+}
+
+#[test]
+fn editor_dns_fork_rejects_missing_context_and_active_or_shared_storage_engines() {
+    let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+    let fixture = EditorDnsFixture::new(&profile);
+    let missing = DnsResolver::new(DnsConfig::default());
+    assert!(
+        missing
+            .fork_proxy_editor_context(Arc::clone(&fixture.editor))
+            .is_err()
+    );
+    let source = DnsResolver::new_with_outbound(
+        DnsConfig::default(),
+        Arc::new(Router::from_profile(&profile, fixture.root.clone())),
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+    );
+    assert!(
+        source
+            .fork_proxy_editor_context(Arc::clone(&fixture.active))
+            .is_err()
+    );
+    let shared_storage = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.runtime_directories().clone(),
+    );
+    assert!(source.fork_proxy_editor_context(shared_storage).is_err());
+}
