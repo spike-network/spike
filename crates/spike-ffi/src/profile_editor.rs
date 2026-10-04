@@ -4945,6 +4945,25 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_named_tunnel_effective_reference_preserves_empty_and_case_precedence() {
+        for protocol in ["WIREGUARD", "TailScale"] {
+            for (upper, expected) in [("mock-upper", json!("mock-upper")), ("", json!(null))] {
+                let presentation = request(
+                    &json!({"command":"proxy_editor_presentation", "definition":{
+                        "protocol":protocol, "server":null, "port":null, "positional":[],
+                        "parameters":[["SECTION-NAME",upper],["section-name","mock-lower"],
+                                      ["password","mock-secret"]]
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(presentation["effective_section_name"], expected);
+                assert!(!presentation.to_string().contains("mock-secret"));
+            }
+        }
+    }
+
+    #[test]
     fn proxy_editor_named_tunnel_schemas_scope_section_reference_and_transport_fields() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         for name in ["wireguard", "tailscale"] {

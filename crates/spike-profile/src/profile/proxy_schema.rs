@@ -288,12 +288,20 @@ pub struct ProxyEditorPresentation {
     pub default_values: BTreeMap<&'static str, &'static str>,
     pub refresh_parameters: Vec<&'static str>,
     pub repeatable_parameters: Vec<&'static str>,
+    pub effective_section_name: Option<String>,
 }
 
 /// Read-only form metadata for partial drafts; no validation or runtime startup.
 pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEditorPresentation> {
     let schema = lookup_proxy_type(&definition.protocol)?;
     let fields = proxy_editor_parameters(schema.name);
+    // Match runtime's map: last exact duplicate wins, then first spelling in
+    // case-sensitive map order wins among case-insensitive matches.
+    let parameters = definition
+        .parameters
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect::<BTreeMap<_, _>>();
     let mut presentation = ProxyEditorPresentation {
         editor_parameters: fields.as_ref().map(|(fields, _)| fields.clone()),
         advanced_editor_parameters: fields.map(|(_, fields)| fields),
@@ -313,6 +321,16 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         } else {
             Vec::new()
         },
+        effective_section_name: if matches!(schema.name, "wireguard" | "tailscale") {
+            parameters
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("section-name"))
+                .map(|(_, value)| *value)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        },
     };
     if matches!(schema.name, "tuic" | "tuic-v5" | "hysteria2") {
         presentation.default_values.insert("alpn", "h3");
@@ -327,13 +345,6 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         return Some(presentation);
     }
 
-    // Match runtime's map: last exact duplicate wins, then first spelling in
-    // case-sensitive map order wins among case-insensitive matches.
-    let parameters = definition
-        .parameters
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect::<BTreeMap<_, _>>();
     let declared = parameters
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("version"));
@@ -1872,6 +1883,60 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert!(presentation.repeatable_parameters.is_empty());
             assert!(presentation.default_values.is_empty());
             assert_eq!(definition, before);
+        }
+    }
+
+    #[test]
+    fn editor_named_tunnel_reference_matches_runtime_parameter_precedence() {
+        let cases = [
+            (vec![], None),
+            (vec![("section-name", "mock-single")], Some("mock-single")),
+            (
+                vec![
+                    ("section-name", "mock-first"),
+                    ("section-name", "mock-last"),
+                ],
+                Some("mock-last"),
+            ),
+            (
+                vec![
+                    ("SECTION-NAME", "mock-upper"),
+                    ("section-name", "mock-lower"),
+                ],
+                Some("mock-upper"),
+            ),
+            (
+                vec![
+                    ("section-name", "mock-lower"),
+                    ("SECTION-NAME", "mock-upper"),
+                ],
+                Some("mock-upper"),
+            ),
+            (
+                vec![("SECTION-NAME", ""), ("section-name", "mock-lower")],
+                None,
+            ),
+        ];
+        for protocol in ["WIREGUARD", "TailScale", "http"] {
+            for (parameters, expected) in &cases {
+                let definition = ProxyDefinition {
+                    protocol: protocol.into(),
+                    server: None,
+                    port: None,
+                    positional: Vec::new(),
+                    parameters: parameters
+                        .iter()
+                        .map(|(key, value)| ((*key).into(), (*value).into()))
+                        .collect(),
+                };
+                let before = definition.clone();
+                let presentation = proxy_editor_presentation(&definition).unwrap();
+                assert_eq!(
+                    presentation.effective_section_name.as_deref(),
+                    if protocol == "http" { None } else { *expected }
+                );
+                assert_eq!(definition, before);
+            }
         }
     }
 
