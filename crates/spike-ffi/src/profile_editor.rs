@@ -23,6 +23,8 @@ enum Request {
         proxy_path: std::path::PathBuf,
         definition: ProxyDefinition,
         expected_binding: String,
+        #[serde(default)]
+        runtime_reloaded: bool,
     },
     CachedNamedTunnelProxySources {
         path: std::path::PathBuf,
@@ -49,6 +51,10 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         definition: ProxyDefinition,
         expected_binding: Option<String>,
+    },
+    VerifyCachedNamedTunnelProxyEditPublication {
+        envelope: spike_core::runtime::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        published: Vec<spike_core::runtime::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
     },
     NamedTunnelProxySources {
         profile_path: std::path::PathBuf,
@@ -844,6 +850,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
         Request::PlanBoundNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
+        Request::PlanCachedNamedTunnelProxyEdit { .. }
+        | Request::VerifyCachedNamedTunnelProxyEdit { .. }
+        | Request::VerifyCachedNamedTunnelProxyEditPublication { .. }
+        | Request::RebindCachedNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
         Request::VerifyNamedTunnelProxyEditSources { .. } => 64 * 1024 * 1024,
         Request::RebindNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
         Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
@@ -2075,11 +2085,16 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
             )?,
         )?),
-        Request::RebindCachedNamedTunnelProxySourcesAfterRollback { envelope, restored, proxy_path, definition, expected_binding } =>
+        Request::RebindCachedNamedTunnelProxySourcesAfterRollback { envelope, restored, proxy_path, definition, expected_binding, runtime_reloaded } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
-                    &envelope, &restored, &proxy_path, &definition, &expected_binding,
-                ).await?)?)
+                let result = if runtime_reloaded {
+                    spike_core::runtime::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+                        &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
+                } else {
+                    spike_core::runtime::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                        &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
+                };
+                Ok(serde_json::to_value(result)?)
             }),
         Request::CachedNamedTunnelProxySources { path, proxy_path, cache_dir, installed_dir, definition, expected_binding } =>
             cached_editor_request(move || async move {
@@ -2104,6 +2119,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 spike_core::runtime::profile_section_preview::read_cached_named_tunnel_proxy_context(
                     &path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
                 ).await
+            }),
+        Request::VerifyCachedNamedTunnelProxyEditPublication { envelope, published } =>
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_section_preview::verify_cached_named_tunnel_proxy_edit_publication(
+                    &envelope, &published).await
             }),
         Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
@@ -2726,6 +2746,17 @@ mod tests {
             "envelope":cached_plan});
         let checked = super::request(&cached_verify.to_string()).unwrap();
         assert_eq!(checked["binding"], context["namespace_binding"]);
+        assert!(
+            cached_plan["validation"]["publication_guard_binding"]
+                .as_str()
+                .is_some()
+        );
+        let publication = serde_json::json!({"command":"verify_cached_named_tunnel_proxy_edit_publication",
+            "envelope":cached_plan});
+        assert!(super::request(&publication.to_string()).is_err());
+        let publication = serde_json::json!({"command":"verify_cached_named_tunnel_proxy_edit_publication",
+            "envelope":cached_plan,"published":[]});
+        assert!(super::request(&publication.to_string()).is_err());
         let replacement = cleanup.0.join("rollback.conf");
         std::fs::write(&replacement, source).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
@@ -2749,6 +2780,12 @@ mod tests {
             "restored":[{"path":path,"identity":fresh["fingerprints"][0]["identity"]}],
             "expected_binding":cached_sources["sources"]["binding"]});
         let cached_rebound = super::request(&cached_recovery.to_string()).unwrap();
+        let mut runtime_recovery = cached_recovery.clone();
+        runtime_recovery["runtime_reloaded"] = serde_json::json!(true);
+        assert_eq!(
+            super::request(&runtime_recovery.to_string()).unwrap(),
+            cached_rebound
+        );
         assert_ne!(
             cached_rebound["namespace_binding"],
             cached_sources["namespace_binding"]

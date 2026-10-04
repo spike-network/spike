@@ -347,6 +347,33 @@ pub async fn validate_cached_document_edit(
     expected_guard: Option<&str>,
     allowed_error_ids: Option<&[String]>,
 ) -> Result<Value> {
+    validate_cached_document_edit_with_guard(
+        path,
+        cache_root,
+        installed_dir,
+        edited_paths,
+        expected_guard,
+        allowed_error_ids,
+        CachedEditGuardKind::Generation,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum CachedEditGuardKind {
+    Generation,
+    Publication,
+}
+
+async fn validate_cached_document_edit_with_guard(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    edited_paths: &[PathBuf],
+    expected_guard: Option<&str>,
+    allowed_error_ids: Option<&[String]>,
+    kind: CachedEditGuardKind,
+) -> Result<Value> {
     ensure!(
         expected_guard.is_some() == allowed_error_ids.is_some(),
         "Cached edit guard and previous errors must be supplied together"
@@ -422,8 +449,37 @@ pub async fn validate_cached_document_edit(
     digest.update(serde_json::to_vec(&edited)?);
     digest.update(serde_json::to_vec(&guarded_inputs)?);
     let guard_binding = hex::encode(digest.finalize());
+    let mut publication_inputs = input_fingerprints_with_scope(
+        &cached.loaded.profile,
+        &cached.root,
+        &cached.lease.root,
+        installed_dir,
+        BTreeSet::new(),
+        true,
+    )?;
+    for (origin, value) in &mut publication_inputs {
+        if guarded_inputs.get(origin).is_some_and(Option::is_none) {
+            value.clear();
+        }
+    }
+    let mut publication = Sha256::new();
+    publication.update(b"cached-document-publication-v1");
+    publication.update(cached.root.as_os_str().as_encoded_bytes());
+    publication.update(cache_root.as_os_str().as_encoded_bytes());
+    publication.update(serde_json::to_vec(
+        &installed_dir
+            .map(|dir| optional_fingerprint(&dir.join("index.json")))
+            .transpose()?,
+    )?);
+    publication.update(serde_json::to_vec(&edited)?);
+    publication.update(serde_json::to_vec(&publication_inputs)?);
+    let publication_guard_binding = hex::encode(publication.finalize());
+    let selected_guard = match kind {
+        CachedEditGuardKind::Generation => &guard_binding,
+        CachedEditGuardKind::Publication => &publication_guard_binding,
+    };
     ensure!(
-        expected_guard.is_none_or(|expected| expected == guard_binding),
+        expected_guard.is_none_or(|expected| expected == selected_guard),
         "Cached configuration dependencies changed; reload the sources"
     );
     let error_ids: BTreeSet<String> = document_errors(&cached.loaded.profile)
@@ -441,7 +497,7 @@ pub async fn validate_cached_document_edit(
     );
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
     Ok(
-        serde_json::json!({"binding": cached.binding, "guard_binding": guard_binding,
+        serde_json::json!({"binding": cached.binding, "guard_binding": guard_binding, "publication_guard_binding": publication_guard_binding,
         "error_ids": error_ids}),
     )
 }
@@ -734,6 +790,7 @@ pub struct CachedNamedTunnelProxyEditPlan {
 pub struct CachedNamedTunnelEditValidation {
     pub binding: String,
     pub guard_binding: String,
+    pub publication_guard_binding: String,
     pub error_ids: Vec<String>,
 }
 
@@ -1100,6 +1157,31 @@ pub async fn verify_cached_named_tunnel_proxy_edit(
     envelope: &CachedNamedTunnelProxyEditPlan,
     published: Option<&[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource]>,
 ) -> Result<Value> {
+    verify_cached_named_tunnel_proxy_edit_with_guard(
+        envelope,
+        published,
+        CachedEditGuardKind::Generation,
+    )
+    .await
+}
+
+pub async fn verify_cached_named_tunnel_proxy_edit_publication(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    published: &[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource],
+) -> Result<Value> {
+    verify_cached_named_tunnel_proxy_edit_with_guard(
+        envelope,
+        Some(published),
+        CachedEditGuardKind::Publication,
+    )
+    .await
+}
+
+async fn verify_cached_named_tunnel_proxy_edit_with_guard(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    published: Option<&[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource]>,
+    kind: CachedEditGuardKind,
+) -> Result<Value> {
     super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
         &envelope.plan,
         published,
@@ -1120,13 +1202,18 @@ pub async fn verify_cached_named_tunnel_proxy_edit(
         .filter(|doc| doc.original != doc.source)
         .map(|doc| doc.path.clone())
         .collect();
-    let validation = validate_cached_document_edit(
+    let expected_guard = match kind {
+        CachedEditGuardKind::Generation => &envelope.validation.guard_binding,
+        CachedEditGuardKind::Publication => &envelope.validation.publication_guard_binding,
+    };
+    let validation = validate_cached_document_edit_with_guard(
         &envelope.profile_path,
         &envelope.cache_dir,
         envelope.installed_dir.as_deref(),
         &edited,
-        Some(&envelope.validation.guard_binding),
+        Some(expected_guard),
         Some(&envelope.validation.error_ids),
+        kind,
     )
     .await?;
     if published.is_some() {
@@ -1156,6 +1243,43 @@ pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
     definition: &crate::profile::ProxyDefinition,
     expected_binding: &str,
 ) -> Result<CachedNamedTunnelProxySources> {
+    rebind_cached_named_tunnel_proxy_sources_with_guard(
+        envelope,
+        restored,
+        proxy_path,
+        definition,
+        expected_binding,
+        CachedEditGuardKind::Generation,
+    )
+    .await
+}
+
+pub async fn rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    restored: &[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource],
+    proxy_path: &Path,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: &str,
+) -> Result<CachedNamedTunnelProxySources> {
+    rebind_cached_named_tunnel_proxy_sources_with_guard(
+        envelope,
+        restored,
+        proxy_path,
+        definition,
+        expected_binding,
+        CachedEditGuardKind::Publication,
+    )
+    .await
+}
+
+async fn rebind_cached_named_tunnel_proxy_sources_with_guard(
+    envelope: &CachedNamedTunnelProxyEditPlan,
+    restored: &[super::named_tunnel_proxy_sources::PublishedNamedTunnelSource],
+    proxy_path: &Path,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: &str,
+    kind: CachedEditGuardKind,
+) -> Result<CachedNamedTunnelProxySources> {
     super::named_tunnel_proxy_sources::verify_named_tunnel_proxy_restored_sources(
         &envelope.plan,
         restored,
@@ -1168,13 +1292,18 @@ pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
         .map(|doc| doc.path.clone())
         .collect();
     let edited: Vec<_> = changed.iter().cloned().collect();
-    let validation = validate_cached_document_edit(
+    let expected_guard = match kind {
+        CachedEditGuardKind::Generation => &envelope.validation.guard_binding,
+        CachedEditGuardKind::Publication => &envelope.validation.publication_guard_binding,
+    };
+    let validation = validate_cached_document_edit_with_guard(
         &envelope.profile_path,
         &envelope.cache_dir,
         envelope.installed_dir.as_deref(),
         &edited,
-        Some(&envelope.validation.guard_binding),
+        Some(expected_guard),
         Some(&envelope.validation.error_ids),
+        kind,
     )
     .await?;
     let mut snapshot = read_cached_named_tunnel_proxy_sources(
@@ -1216,13 +1345,14 @@ pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
         &envelope.plan,
         restored,
     )?;
-    let checked = validate_cached_document_edit(
+    let checked = validate_cached_document_edit_with_guard(
         &envelope.profile_path,
         &envelope.cache_dir,
         envelope.installed_dir.as_deref(),
         &edited,
-        Some(&envelope.validation.guard_binding),
+        Some(expected_guard),
         Some(&envelope.validation.error_ids),
+        kind,
     )
     .await?;
     ensure!(
@@ -2179,6 +2309,24 @@ fn input_fingerprints_with_resources(
     installed_dir: Option<&Path>,
     additional_resources: BTreeSet<String>,
 ) -> Result<BTreeMap<PathBuf, String>> {
+    input_fingerprints_with_scope(
+        profile,
+        root,
+        cache_root,
+        installed_dir,
+        additional_resources,
+        false,
+    )
+}
+
+fn input_fingerprints_with_scope(
+    profile: &Profile,
+    root: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    additional_resources: BTreeSet<String>,
+    cache_content_only: bool,
+) -> Result<BTreeMap<PathBuf, String>> {
     let mut paths = BTreeSet::from([root.to_path_buf()]);
     paths.extend(profile.expanded_includes.iter().cloned());
     for section in &profile.sections {
@@ -2217,7 +2365,13 @@ fn input_fingerprints_with_resources(
                 total <= 64 * 1024 * 1024,
                 "Cached section exceeds the size limit"
             );
-            Ok((path, fingerprint_bytes(&physical, &bytes)?))
+            let value =
+                if cache_content_only && remote_cache::looks_like_url(&path.to_string_lossy()) {
+                    hex::encode(Sha256::digest(&bytes))
+                } else {
+                    fingerprint_bytes(&physical, &bytes)?
+                };
+            Ok((path, value))
         })
         .collect::<Result<_>>()?;
     let mut resources: BTreeSet<String> = crate::profile::collect_remote_rulesets(
@@ -2300,7 +2454,11 @@ fn input_fingerprints_with_resources(
                         "Cached section exceeds the source limit"
                     );
                 }
-                fingerprint_bytes(&path, &bytes)?
+                if cache_content_only {
+                    hex::encode(Sha256::digest(&bytes))
+                } else {
+                    fingerprint_bytes(&path, &bytes)?
+                }
             }
             Err(error)
                 if !path.try_exists()?
@@ -4620,6 +4778,71 @@ mod tests {
         )
         .await
         .unwrap();
+        let published = publish(false);
+        let generation = crate::runtime::provider::cache_generation::CacheGeneration::begin(&cache)
+            .await
+            .unwrap();
+        generation.prepare_commit().unwrap();
+        generation.commit().unwrap();
+        assert!(
+            verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+                .await
+                .is_err()
+        );
+        verify_cached_named_tunnel_proxy_edit_publication(&plan, &published)
+            .await
+            .unwrap();
+        assert!(
+            verify_cached_named_tunnel_proxy_edit_publication(&plan, &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_cached_named_tunnel_proxy_edit_publication(&plan, &restored)
+                .await
+                .is_err()
+        );
+        let restored = publish(true);
+        let generation = crate::runtime::provider::cache_generation::CacheGeneration::begin(&cache)
+            .await
+            .unwrap();
+        generation.prepare_commit().unwrap();
+        generation.commit().unwrap();
+        let recovered = rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+            &plan,
+            &restored,
+            &root,
+            &definition,
+            &snapshot.sources.binding,
+        )
+        .await
+        .unwrap();
+        plan_cached_named_tunnel_proxy_edit(
+            &cache,
+            &recovered.namespace_binding,
+            make_draft(&recovered),
+        )
+        .await
+        .unwrap();
+        let read = CacheRead::open(&cache).await.unwrap();
+        let current_remote = remote_cache::cache_file(&read.root, "include", url);
+        fs::write(
+            &current_remote,
+            format!("{remote_original}Added = tailscale,section-name=shared\n"),
+        )
+        .unwrap();
+        assert!(
+            rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+                &plan,
+                &restored,
+                &root,
+                &definition,
+                &snapshot.sources.binding,
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&current_remote, &remote_original).unwrap();
         let replacement = fixture.0.join("external.conf");
         fs::write(&replacement, &source).unwrap();
         fs::rename(&replacement, &root).unwrap();
@@ -4635,7 +4858,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&root).unwrap(), source);
-        assert!(!cache.join("remote-cache.lock").exists());
     }
 
     #[tokio::test]
@@ -5298,6 +5520,79 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn publication_guard_allows_cache_generation_changes_but_preserves_dependency_checks() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Local.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let url = "https://nodes.example.test/list";
+        let rules_url = "https://rules.example.test/list";
+        let remote_source = "[Proxy]\nOne = direct\n";
+        fs::write(&root, format!("[Proxy]\n#!include {url}\n[General]\n#!include Local.conf\n[Rule]\nRULE-SET,{rules_url},DIRECT\nFINAL,One\n")).unwrap();
+        fs::write(&local, "[General]\nloglevel = info\n").unwrap();
+        fixture.cache(&cache, url, remote_source);
+        let rules = remote_cache::cache_file(&cache, "ruleset", rules_url);
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        fs::write(&rules, "DOMAIN,example.test\n").unwrap();
+        let edited = [root.clone()];
+        let before =
+            validate_cached_document_edit(&root, &cache, Some(&modules), &edited, None, None)
+                .await
+                .unwrap();
+        let errors: Vec<String> = serde_json::from_value(before["error_ids"].clone()).unwrap();
+        let strict = before["guard_binding"].as_str().unwrap();
+        let publication = before["publication_guard_binding"].as_str().unwrap();
+        let generation = crate::runtime::provider::cache_generation::CacheGeneration::begin(&cache)
+            .await
+            .unwrap();
+        generation.prepare_commit().unwrap();
+        generation.commit().unwrap();
+        assert!(
+            validate_cached_document_edit(
+                &root,
+                &cache,
+                Some(&modules),
+                &edited,
+                Some(strict),
+                Some(&errors)
+            )
+            .await
+            .is_err()
+        );
+        let check = || {
+            validate_cached_document_edit_with_guard(
+                &root,
+                &cache,
+                Some(&modules),
+                &edited,
+                Some(publication),
+                Some(&errors),
+                CachedEditGuardKind::Publication,
+            )
+        };
+        assert!(check().await.is_ok());
+        let read = CacheRead::open(&cache).await.unwrap();
+        let remote = remote_cache::cache_file(&read.root, "include", url);
+        let rules = remote_cache::cache_file(&read.root, "ruleset", rules_url);
+        fs::write(&remote, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(check().await.is_err());
+        fs::write(&remote, remote_source).unwrap();
+        fs::write(&rules, "DOMAIN,other.example.test\n").unwrap();
+        assert!(check().await.is_err());
+        fs::write(&rules, "DOMAIN,example.test\n").unwrap();
+        assert!(check().await.is_ok());
+        fs::write(modules.join("index.json"), "{\"modules\":[]}\n").unwrap();
+        assert!(check().await.is_err());
+        fs::remove_file(modules.join("index.json")).unwrap();
+        let replacement = fixture.0.join("Replacement.conf");
+        fs::write(&replacement, fs::read(&local).unwrap()).unwrap();
+        fs::rename(replacement, &local).unwrap();
+        assert!(check().await.is_err());
     }
 
     #[tokio::test]

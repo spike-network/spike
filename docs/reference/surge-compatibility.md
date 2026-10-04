@@ -276,6 +276,8 @@ WireGuard / Tailscale 节点编辑提供命名 section 引用及通用测试、�
 
 WireGuard 同窗本地来源允许使用片段读写接口保留 section 内的 include。`wireguard_entries` 默认仍拒绝未展开 include，只有显式 `fragment=true` 的读取返回本地字段；片段写入校验字段值和前置条件，保留 include、注释及行尾，并拒绝重复命名 section。片段通过不代表完整隧道可运行，完整来源校验仍拒绝未展开 include，保存计划必须对绑定的实际合并配置继续校验。
 
+活动同窗保存的运行时重载会发布新缓存 generation。发布前仍使用严格 generation 守护；私有 `verify_cached_named_tunnel_proxy_edit_publication` 在重载后使用单独的 `publication_guard_binding`，仅允许远程 include / ruleset 缓存路径和物理身份变化，正文 SHA-256、完整来源集合、本地未编辑文件身份 / 正文、模块索引和模块文档必须保持一致。请求必须携带实际发布文件身份，完整配置及隧道专用校验继续执行。受保护回滚并恢复运行时后，`rebind_cached_named_tunnel_proxy_sources_after_rollback` 的显式 `runtime_reloaded=true` 使用同一发布守护重绑定旧草稿；默认仍保留严格 generation 校验。它们不执行文件写入或 runtime 重载，也不保证跨进程原子性。
+
 远程只读视图使用已绑定缓存的物理原文，外部本地只读视图使用对应文件原文，不从模块合并后的 AST 反推原声明。即使模块覆盖远程来源的全部字段，该远程来源仍按加载器记录的实际 section 引入范围显示；不把同一远程文件中未引入的其他 section 混入来源列表。合并有效视图继续反映最终覆盖和追加结果。
 
 `rebind_cached_named_tunnel_proxy_sources_after_rollback` 复核发布方自己的恢复后文件身份和全部计划原文，以缓存保存守护验证未改动的缓存、模块、配置及资源，再重新发现请求表单的完整引用范围。复核原窗口 binding 时只还原本次事务修改文件的历史身份及原缓存 namespace binding，保留每份表单各自的来源目录，支持同一窗口缓存多个不同引用的草稿；全部匹配后返回当前新绑定，且返回前再次复核恢复状态和缓存守护。陈旧或不完整恢复记录、外部编辑、同内容替换及引用范围变化均拒绝。它不执行回滚，也不批准外部文件替换或运行时恢复；原生缓存发布和表单接线需单独验收。
