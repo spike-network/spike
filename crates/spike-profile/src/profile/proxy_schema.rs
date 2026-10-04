@@ -169,6 +169,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         "http"
             | "https"
             | "h2-connect"
+            | "trust-tunnel"
             | "vmess"
             | "socks5"
             | "socks5-tls"
@@ -186,6 +187,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let mut fields = schema.required_params.to_vec();
     let mut advanced = Vec::new();
     fields.extend(schema.optional_params.iter().copied().filter(|key| {
+        if schema.name == "trust-tunnel" && *key == "h3" {
+            advanced.push(*key);
+            return false;
+        }
         if schema.name == "h2-connect" && *key == "udp-relay" {
             advanced.push(*key);
             return false;
@@ -270,7 +275,7 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
             .default_values
             .insert("port-hopping-interval", "30");
     }
-    if schema.name == "h2-connect" {
+    if matches!(schema.name, "h2-connect" | "trust-tunnel") {
         presentation.default_values.insert("max-streams", "3");
     }
     if schema.name != "snell" {
@@ -1776,6 +1781,54 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
             assert_eq!(definition, before);
         }
+    }
+
+    #[test]
+    fn editor_trust_tunnel_fields_scope_required_auth_and_h3_extension() {
+        let definition = ProxyDefinition {
+            protocol: "Trust-Tunnel".into(),
+            server: None,
+            port: None,
+            positional: Vec::new(),
+            parameters: vec![("h3".into(), "true".into())],
+        };
+        let before = definition.clone();
+        let presentation = proxy_editor_presentation(&definition).unwrap();
+        let fields = presentation.editor_parameters.unwrap();
+        for key in [
+            "username",
+            "password",
+            "headers",
+            "max-streams",
+            "sni",
+            "client-cert",
+            "alpn",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "h3",
+            "udp-relay",
+            "tls",
+            "always-use-connect",
+            "token",
+            "uuid",
+            "shadow-tls-password",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
+        assert!(
+            presentation
+                .advanced_editor_parameters
+                .unwrap()
+                .contains(&"h3")
+        );
+        assert_eq!(
+            presentation.default_values,
+            BTreeMap::from([("max-streams", "3")])
+        );
+        assert_eq!(definition, before);
     }
 
     #[test]

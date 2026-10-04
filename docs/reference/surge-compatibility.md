@@ -252,6 +252,8 @@ Hysteria 2 节点编辑提供密码、下载带宽、Salamander / Gecko 密码�
 
 HTTP/2 CONNECT 编辑提供可选用户名 / 密码、请求头、最大流数及 TLS 字段；不提供 TLS 或 always-use-connect 开关。UDP relay 是 Core 扩展，与 ShadowTLS 参数同列高级字段；已有声明仍保留。最大流数展示默认值为 3，不自动写入草稿，不改变认证、复用或 UDP 与 ShadowTLS 的互斥规则。
 
+TrustTunnel 编辑提供必需用户名 / 密码、请求头、最大流数及 TLS 字段，不默认补 UDP、TLS 开关或其他协议凭证。Core 扩展 `h3` 放入高级字段，已有声明仍保留；最大流数展示默认值为 3，不自动写入草稿。认证校验、HTTP/2 / HTTP/3 选择和运行时行为没有修改。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |
