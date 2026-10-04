@@ -258,6 +258,8 @@ DIRECT 及四种 REJECT 别名编辑只主动提供通用出口与测试字段�
 
 external 策略编辑提供执行路径、SOCKS5 本地端口、参数、地址及 UDP relay，不默认提供普通代理凭证、TLS 或 ShadowTLS。私有 schema 的 `repeatable_parameters` 标明 `args` 与 `addresses` 可按声明顺序增减；其他协议返回空清单。该元数据不执行外部程序、不解析 shell 参数，也不改变现有 scalar 重复、端口及 IP 地址校验或进程生命周期。
 
+WireGuard / Tailscale 节点编辑提供命名 section 引用及通用测试、代理链、出口字段，不默认提供服务器、代理凭证、普通 TLS / ShadowTLS 或不支持的接口绑定字段。已有声明仍须保留；该字段清单不改变命名 section 查找、运行时校验、认证或隧道行为。
+
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
 | 类型或参数 | 状态 | 当前行为与限制 |

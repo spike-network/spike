@@ -191,6 +191,8 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "h2-connect"
             | "trust-tunnel"
             | "external"
+            | "wireguard"
+            | "tailscale"
             | "vmess"
             | "socks5"
             | "socks5-tls"
@@ -239,10 +241,18 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         if fields.contains(&key) {
             continue;
         }
+        if matches!(schema.name, "wireguard" | "tailscale")
+            && matches!(
+                key,
+                "interface" | "allow-other-interface" | "dns-follow-interface"
+            )
+        {
+            continue;
+        }
         if key.starts_with("shadow-tls-") {
             if !matches!(
                 schema.name,
-                "ssh" | "tuic" | "tuic-v5" | "hysteria2" | "external"
+                "ssh" | "tuic" | "tuic-v5" | "hysteria2" | "external" | "wireguard" | "tailscale"
             ) {
                 advanced.push(key);
             }
@@ -258,7 +268,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         ) {
             if !matches!(
                 schema.name,
-                "http" | "socks5" | "ss" | "snell" | "ssh" | "external"
+                "http" | "socks5" | "ss" | "snell" | "ssh" | "external" | "wireguard" | "tailscale"
             ) && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
             {
                 fields.push(key);
@@ -1613,7 +1623,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         let (vmess, _) = proxy_editor_parameters("vmess").unwrap();
         assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
         assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
-        assert!(proxy_editor_parameters("wireguard").is_none());
+        assert!(proxy_editor_parameters("unknown-protocol").is_none());
     }
 
     #[test]
@@ -1814,6 +1824,53 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
             assert_eq!(presentation.default_values["alpn"], "h3");
             assert_eq!(presentation.default_values["port-hopping-interval"], "30");
+            assert_eq!(definition, before);
+        }
+    }
+
+    #[test]
+    fn editor_named_tunnel_fields_exclude_physical_binding_credentials_and_tls() {
+        for protocol in ["wireguard", "tailscale"] {
+            let definition = ProxyDefinition {
+                protocol: protocol.into(),
+                server: None,
+                port: None,
+                positional: Vec::new(),
+                parameters: vec![
+                    ("section-name".into(), "mock-tunnel".into()),
+                    ("interface".into(), "mock0".into()),
+                ],
+            };
+            let before = definition.clone();
+            let presentation = proxy_editor_presentation(&definition).unwrap();
+            let fields = presentation.editor_parameters.unwrap();
+            for key in [
+                "section-name",
+                "underlying-proxy",
+                "test-url",
+                "test-timeout",
+                "test-udp",
+                "ecn",
+                "block-quic",
+            ] {
+                assert!(fields.contains(&key));
+            }
+            for key in [
+                "username",
+                "password",
+                "interface",
+                "allow-other-interface",
+                "dns-follow-interface",
+                "client-cert",
+                "sni",
+                "shadow-tls-password",
+                "udp-relay",
+            ] {
+                assert!(!fields.contains(&key));
+            }
+            assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
+            assert!(presentation.repeatable_parameters.is_empty());
+            assert!(presentation.default_values.is_empty());
             assert_eq!(definition, before);
         }
     }

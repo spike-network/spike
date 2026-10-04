@@ -4945,6 +4945,35 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_named_tunnel_schemas_scope_section_reference_and_transport_fields() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        for name in ["wireguard", "tailscale"] {
+            let entry = schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            assert_eq!(entry["layout"], "params_only");
+            let fields = entry["editor_parameters"].as_array().unwrap();
+            for key in ["section-name", "underlying-proxy", "ecn", "test-url"] {
+                assert!(fields.contains(&json!(key)));
+            }
+            for key in [
+                "username",
+                "password",
+                "interface",
+                "client-cert",
+                "shadow-tls-password",
+            ] {
+                assert!(!fields.contains(&json!(key)));
+            }
+            assert_eq!(entry["advanced_editor_parameters"], json!([]));
+            assert_eq!(entry["repeatable_parameters"], json!([]));
+        }
+    }
+
+    #[test]
     fn proxy_editor_external_schema_exposes_repeatable_fields_without_credentials() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         let entry = schema["types"]
