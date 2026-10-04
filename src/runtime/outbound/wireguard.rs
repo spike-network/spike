@@ -1702,24 +1702,28 @@ impl WireGuardSession {
             let endpoint_host = config.peers[index].endpoint_host.clone();
             let endpoint_port = config.peers[index].endpoint_port;
             peer_tasks.push(match transport {
-                PeerTransport::Direct { socket, resolver } => tokio::spawn(run_direct_peer(
-                    index,
-                    config.peers[index].clone(),
-                    socket,
-                    resolver,
-                    receiver,
-                    events,
-                    Arc::clone(&runtime),
-                )),
-                PeerTransport::Policy(datagram) => tokio::spawn(run_policy_peer(
-                    index,
-                    endpoint_host,
-                    endpoint_port,
-                    datagram,
-                    receiver,
-                    events,
-                    Arc::clone(&runtime),
-                )),
+                PeerTransport::Direct { socket, resolver } => {
+                    tokio::spawn(crate::runtime::dns::inherit_connector_dns(run_direct_peer(
+                        index,
+                        config.peers[index].clone(),
+                        socket,
+                        resolver,
+                        receiver,
+                        events,
+                        Arc::clone(&runtime),
+                    )))
+                }
+                PeerTransport::Policy(datagram) => {
+                    tokio::spawn(crate::runtime::dns::inherit_connector_dns(run_policy_peer(
+                        index,
+                        endpoint_host,
+                        endpoint_port,
+                        datagram,
+                        receiver,
+                        events,
+                        Arc::clone(&runtime),
+                    )))
+                }
             });
         }
         drop(peer_event_tx);
@@ -1743,16 +1747,18 @@ impl WireGuardSession {
             .collect();
         let healthy = Arc::new(AtomicBool::new(true));
         let (driver_commands, driver_command_rx) = mpsc::channel(DRIVER_COMMAND_QUEUE);
-        let driver_task = tokio::spawn(run_wireguard_driver(
-            Arc::clone(&config),
-            network_pipe,
-            peers,
-            peer_senders,
-            peer_events,
-            driver_command_rx,
-            Arc::clone(&healthy),
-            Arc::clone(&runtime),
-            ecn,
+        let driver_task = tokio::spawn(crate::runtime::dns::inherit_connector_dns(
+            run_wireguard_driver(
+                Arc::clone(&config),
+                network_pipe,
+                peers,
+                peer_senders,
+                peer_events,
+                driver_command_rx,
+                Arc::clone(&healthy),
+                Arc::clone(&runtime),
+                ecn,
+            ),
         ));
         Ok(Arc::new(Self {
             config,

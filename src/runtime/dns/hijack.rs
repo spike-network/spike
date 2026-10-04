@@ -1015,6 +1015,12 @@ pub(crate) async fn endpoint_addresses_on_interface(
             .await;
     }
     let query = query_system_servers_on_interface(name, want_v6, binding);
+    if let Some(context) = ConnectorDnsContext::current() {
+        return context
+            .interfaces
+            .resolve(Some(binding), name, want_v6, query)
+            .await;
+    }
     INTERFACE_ENDPOINTS
         .resolve(Some(binding), name, want_v6, query)
         .await
@@ -1653,3 +1659,59 @@ pub(crate) fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 use super::endpoint_cache::EndpointCache;
 use super::*;
 use std::sync::LazyLock;
+
+#[cfg(test)]
+mod editor_endpoint_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn editor_flush_drops_private_interface_answers_without_clearing_live_cache() {
+        let answer = || async {
+            Ok(AddressAnswer {
+                ips: vec![IpAddr::from([192, 0, 2, 10])],
+                ttl: Some(Duration::from_secs(300)),
+                server: None,
+            })
+        };
+        let name = "editor-cache.example.test";
+        INTERFACE_ENDPOINTS
+            .resolve(None, name, false, answer())
+            .await
+            .unwrap();
+        let context = ConnectorDnsContext::new(None);
+        context
+            .interfaces
+            .resolve(None, name, false, answer())
+            .await
+            .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::default());
+        assert!(
+            resolver
+                .scope_proxy_editor_connectors(async {})
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .editor_connector_dns
+                .set(Arc::clone(&context))
+                .is_ok()
+        );
+        resolver.clear_endpoint_answers();
+        let missing = || async { Err(anyhow::anyhow!("mock cache miss")) };
+        assert!(
+            context
+                .interfaces
+                .resolve(None, name, false, missing())
+                .await
+                .is_err()
+        );
+        assert!(
+            INTERFACE_ENDPOINTS
+                .resolve(None, name, false, missing())
+                .await
+                .is_ok()
+        );
+        INTERFACE_ENDPOINTS.clear();
+    }
+}

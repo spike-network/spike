@@ -393,9 +393,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    let context = crate::runtime::dns::ConnectorDnsContext::current();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        task()
+        match context {
+            Some(context) => context.scope_blocking(task),
+            None => task(),
+        }
     })
 }
 
@@ -1539,6 +1543,45 @@ mod permit_tests {
                 .write("decision", Some(&"x".repeat(4 * 1024 * 1024 + 1)))
                 .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_connector_context_reaches_script_blocking_worker_and_nested_runtime() {
+        use crate::runtime::dns::ConnectorDnsContext;
+        let context = ConnectorDnsContext::new(None);
+        let expected = Arc::clone(&context);
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.acquire_owned().await.unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let mut worker = None;
+        context
+            .scope(async {
+                worker = Some(spawn_blocking_with_permit(permit, move || {
+                    assert!(Arc::ptr_eq(
+                        &ConnectorDnsContext::current().unwrap(),
+                        &expected
+                    ));
+                    handle.block_on(async {
+                        let expected = Arc::clone(&expected);
+                        tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
+                            assert!(Arc::ptr_eq(
+                                &ConnectorDnsContext::current().unwrap(),
+                                &expected
+                            ));
+                        }))
+                        .await
+                        .unwrap();
+                    });
+                }));
+            })
+            .await;
+        worker.unwrap().await.unwrap();
+        assert!(ConnectorDnsContext::current().is_none());
+        tokio::task::spawn_blocking(|| {
+            assert!(ConnectorDnsContext::current().is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -100,12 +100,12 @@ impl Admission {
         let admission = ACTIVE
             .try_with(|context| Arc::clone(&context.admission))
             .ok();
-        async move {
+        crate::runtime::dns::inherit_connector_dns(async move {
             match admission {
                 Some(admission) => admission.run(future).await,
                 None => future.await,
             }
-        }
+        })
     }
 }
 

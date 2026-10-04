@@ -513,7 +513,7 @@ impl PolicyHttpProxy {
         let address = listener
             .local_addr()
             .context("read Tailscale policy proxy address")?;
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
             loop {
                 let (stream, peer) = match listener.accept().await {
                     Ok(accepted) => accepted,
@@ -525,7 +525,7 @@ impl PolicyHttpProxy {
                 let derp_dial = Arc::clone(&derp_dial);
                 let control_dial = Arc::clone(&control_dial);
                 let control_host = control_host.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
                     if let Err(error) = serve_policy_proxy_connection(
                         stream,
                         derp_dial,
@@ -536,9 +536,9 @@ impl PolicyHttpProxy {
                     {
                         debug!(%peer, %error, "Tailscale policy proxy connection failed");
                     }
-                });
+                }));
             }
-        });
+        }));
         Ok(Self { address, task })
     }
 }
@@ -3163,6 +3163,7 @@ mod tests {
 
     #[tokio::test]
     async fn policy_http_proxy_separates_control_and_derp_dials() {
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
         let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -3175,7 +3176,12 @@ mod tests {
         let derp_task = tokio::spawn(echo_once(derp));
         let derp_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&derp_calls);
+        let expected = Arc::clone(&context);
         let derp_dial: UnderlyingDial = Arc::new(move |_host, _port| {
+            assert!(Arc::ptr_eq(
+                &crate::runtime::dns::ConnectorDnsContext::current().unwrap(),
+                &expected,
+            ));
             calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
                 Ok(AnyStream::new(
@@ -3187,7 +3193,12 @@ mod tests {
         });
         let control_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&control_calls);
+        let expected = Arc::clone(&context);
         let control_dial: UnderlyingDial = Arc::new(move |_host, _port| {
+            assert!(Arc::ptr_eq(
+                &crate::runtime::dns::ConnectorDnsContext::current().unwrap(),
+                &expected,
+            ));
             calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move {
                 Ok(AnyStream::new(
@@ -3197,10 +3208,15 @@ mod tests {
                 ))
             })
         });
-        let proxy =
-            PolicyHttpProxy::start(derp_dial, control_dial, "control.example.test".to_string())
-                .await
-                .unwrap();
+        let proxy = context
+            .scope(PolicyHttpProxy::start(
+                derp_dial,
+                control_dial,
+                "control.example.test".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert!(crate::runtime::dns::ConnectorDnsContext::current().is_none());
 
         assert_proxy_echo(proxy.address, "control.example.test:443", b"control-routed").await;
         assert_eq!(control_calls.load(Ordering::Acquire), 1);

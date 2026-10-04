@@ -1449,10 +1449,10 @@ async fn open_leaf_datagram(
         tailscale_session,
         external_process,
     };
-    let task = tokio::spawn(async move {
+    let task = tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
         let result = run_outbound_session(session, UdpReplySink::Channel(reply_tx), rx).await;
         let _ = done_tx.send(result);
-    });
+    }));
     let mut datagram = PolicyDatagram::new(tx, reply_rx, done, task);
     if let Some(context) = smart {
         datagram = datagram.with_observer(Box::new(SmartDatagramObserver {

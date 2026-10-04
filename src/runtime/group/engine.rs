@@ -701,13 +701,13 @@ impl PolicyEngine {
             let engine = Arc::clone(self);
             let group = Arc::new(group);
             let resolver = resolver.clone();
-            tokio::spawn(async move {
+            tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
                 let mut stamp = engine.probe_flight_stamp(&group.name).await;
                 if engine.group_probe_due(group.as_ref()).await {
                     stamp = engine.run_probe_batch(group, resolver).await;
                 }
                 flight_guard.complete(stamp);
-            });
+            }));
         }
     }
 
@@ -4959,13 +4959,13 @@ impl PolicyEngine {
         };
         let engine = Arc::clone(self);
         let group = Arc::new(group.clone());
-        tokio::spawn(async move {
+        tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
             let mut stamp = engine.probe_flight_stamp(&group.name).await;
             if engine.group_probe_due(group.as_ref()).await {
                 stamp = engine.run_probe_batch(group, resolver).await;
             }
             flight_guard.complete(stamp);
-        });
+        }));
     }
 
     pub(in crate::runtime::group) fn begin_probe_flight(
@@ -5103,11 +5103,11 @@ impl PolicyEngine {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
                 let resolver = resolver.clone();
-                set.spawn(async move {
+                set.spawn(crate::runtime::dns::inherit_connector_dns(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
                     let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
-                });
+                }));
             }
         }
         while set.join_next().await.is_some() {
@@ -5115,11 +5115,11 @@ impl PolicyEngine {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
                 let resolver = resolver.clone();
-                set.spawn(async move {
+                set.spawn(crate::runtime::dns::inherit_connector_dns(async move {
                     #[cfg(test)]
                     eng.record_probe_group_instance(&group);
                     let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
-                });
+                }));
             }
         }
         self.finalize_probe_batch(group.as_ref(), &coverage).await;

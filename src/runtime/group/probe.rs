@@ -530,7 +530,7 @@ fn spawn_indexed_probe(
 ) {
     let engine = Arc::clone(engine);
     let group = Arc::clone(group);
-    probes.spawn(async move {
+    probes.spawn(crate::runtime::dns::inherit_connector_dns(async move {
         let started = Instant::now();
         let (outcome, udp) = engine
             .probe_target_health(group.as_ref(), &target, resolver)
@@ -557,7 +557,7 @@ fn spawn_indexed_probe(
             },
         };
         (index, result)
-    });
+    }));
 }
 
 pub(super) fn probe_error_detail(error: &anyhow::Error) -> String {

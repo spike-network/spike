@@ -30,6 +30,10 @@ struct CaptureDnsPath {
 }
 
 impl CaptureDnsContext {
+    pub(super) fn clear_endpoints(&self) {
+        self.endpoints.clear();
+    }
+
     pub(crate) fn fork_for_editor(&self) -> Self {
         let path = self.path();
         Self {
@@ -435,6 +439,9 @@ impl Drop for CaptureDnsRegistration {
 }
 
 pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
+    if let Some(context) = super::ConnectorDnsContext::current() {
+        return context.capture.clone();
+    }
     ACTIVE_CAPTURE_DNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -455,6 +462,10 @@ impl DnsResolver {
     /// Endpoint answers kept outside the shared cache follow its flushes and
     /// network changes.
     pub(super) fn clear_endpoint_answers(&self) {
+        if let Some(context) = self.editor_connector_dns.get() {
+            context.clear_endpoints();
+            return;
+        }
         if let Some(context) = &self.cfg.capture_dns {
             context.endpoints.clear();
         }
@@ -724,6 +735,62 @@ fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_connector_scope_overrides_helper_without_replacing_registration() {
+        let helper = Arc::new(CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 192.0.2.53\n",
+        ));
+        let registration = CaptureDnsRegistration::register(Arc::clone(&helper)).unwrap();
+        let private = Arc::new(helper.fork_for_editor());
+        let name = "scoped-endpoint.example.test";
+        for (capture, last) in [(&helper, 1), (&private, 2)] {
+            capture
+                .endpoints
+                .resolve(None, name, false, async {
+                    Ok(AddressAnswer {
+                        ips: vec![IpAddr::from([192, 0, 2, last])],
+                        ttl: Some(Duration::from_secs(300)),
+                        server: None,
+                    })
+                })
+                .await
+                .unwrap();
+        }
+        let options = crate::runtime::outbound::DialOptions {
+            ipv6: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        let context = super::super::ConnectorDnsContext::new(Some(Arc::clone(&private)));
+        context
+            .scope(async {
+                assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &private));
+                assert_eq!(
+                    crate::runtime::outbound::resolve_addresses(name, 443, options)
+                        .await
+                        .unwrap(),
+                    ["192.0.2.2:443".parse::<SocketAddr>().unwrap()]
+                );
+                let without_capture = super::super::ConnectorDnsContext::new(None);
+                without_capture
+                    .scope(async {
+                        assert!(active_capture_dns().is_none());
+                    })
+                    .await;
+                assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &private));
+            })
+            .await;
+        assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &helper));
+        assert_eq!(
+            crate::runtime::outbound::resolve_addresses(name, 443, options)
+                .await
+                .unwrap(),
+            ["192.0.2.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        drop(registration);
+        assert!(active_capture_dns().is_none());
+    }
 
     #[tokio::test]
     async fn editor_capture_fork_freezes_current_path_and_keeps_private_endpoint_cache() {

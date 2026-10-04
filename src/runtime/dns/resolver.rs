@@ -33,6 +33,7 @@ pub struct DnsResolver {
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
     capture_bootstrap: std::sync::OnceLock<Arc<DnsResolver>>,
+    pub(super) editor_connector_dns: std::sync::OnceLock<Arc<ConnectorDnsContext>>,
 }
 
 pub(crate) struct FakeIpActivation<'a> {
@@ -145,9 +146,23 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    /// Carry the editor's physical DNS view into transport resolution. Spawned
+    /// workers must explicitly inherit the scope before leaving this future.
+    #[doc(hidden)]
+    pub async fn scope_proxy_editor_connectors<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> Result<F::Output> {
+        let context = self
+            .editor_connector_dns
+            .get()
+            .context("Connector scope requires an editor DNS context")?;
+        Ok(context.scope(future).await)
+    }
+
     /// Build independent router/DNS state from the loaded runtime. The caller
     /// must supply its isolated draft engine and bind source/network revisions.
-    /// Script dependencies, connector DNS scopes and session teardown are not
+    /// Script dependencies, entering connector DNS scopes and session teardown are not
     /// established by this constructor.
     #[doc(hidden)]
     pub fn fork_proxy_editor_context(
@@ -175,6 +190,10 @@ impl DnsResolver {
             .map(|context| Arc::new(context.fork_for_editor()));
         let resolver =
             Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
+        resolver
+            .editor_connector_dns
+            .set(ConnectorDnsContext::new(resolver.cfg.capture_dns.clone()))
+            .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))?;
         Ok((router, resolver))
     }
 
@@ -336,6 +355,7 @@ impl DnsResolver {
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
             capture_bootstrap: std::sync::OnceLock::new(),
+            editor_connector_dns: std::sync::OnceLock::new(),
         })
     }
 
@@ -1498,7 +1518,7 @@ impl DnsResolver {
                 .remove(&host);
             return;
         };
-        tokio::spawn(async move {
+        tokio::spawn(inherit_connector_dns(async move {
             let _cleanup = RefreshCleanup {
                 refreshing: Arc::clone(&resolver.refreshing),
                 host: host.clone(),
@@ -1523,7 +1543,7 @@ impl DnsResolver {
                     .refresh_successes_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-        });
+        }));
     }
 
     async fn run_host_chain(&self, host: &str) -> Arc<UpstreamOutcome> {
@@ -3056,7 +3076,7 @@ impl DnsResolver {
     fn capture_bootstrap_resolver(&self) -> Option<Arc<DnsResolver>> {
         let context = self.cfg.capture_dns.as_ref()?;
         Some(Arc::clone(self.capture_bootstrap.get_or_init(|| {
-            Self::new_inner(
+            let resolver = Self::new_inner(
                 DnsConfig {
                     servers: self.cfg.servers.clone(),
                     use_system_resolvers: true,
@@ -3066,7 +3086,11 @@ impl DnsResolver {
                     ..Default::default()
                 },
                 None,
-            )
+            );
+            if let Some(context) = self.editor_connector_dns.get() {
+                let _ = resolver.editor_connector_dns.set(Arc::clone(context));
+            }
+            resolver
         })))
     }
 
