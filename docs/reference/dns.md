@@ -51,6 +51,10 @@ Spike supports the following DNS configuration beyond plain UDP:
 
 Data-plane dial **always** uses real IPs (`resolve` / `resolve_one`).
 
+## DNS delay measurement
+
+`POST /test/dns_delay` measures a fresh wire query through the configured resolver chain. It does not use or populate the runtime address cache. A validated NOERROR or NXDOMAIN response completes the measurement; missing upstreams, transport failures, malformed replies and other response error codes fail visibly instead of reporting a minimum delay. NXDOMAIN is expected for the reserved probe name and still proves a DNS round trip. This measures the selected resolver chain, including configured dedicated / domain-specific routing and fallbacks, rather than each upstream independently.
+
 ## Proxy endpoint resolution
 
 只携带 `DialOptions` 的 connector 在每次拨号时解析代理服务器域名（`outbound::resolve_addresses`）。字面 IP 与 `/etc/hosts`（启用时）之后按以下路径解析：

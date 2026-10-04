@@ -1221,10 +1221,19 @@ impl DnsResolver {
 
     pub(crate) async fn measure_delay(&self) -> Result<u64, String> {
         let started = Instant::now();
-        match self.query_diagnostic("dns-delay.invalid", 1, false).await {
-            Ok(_) => Ok(started.elapsed().as_millis().max(1) as u64),
-            Err(error) => Err(error.to_string()),
+        let name = "dns-delay.invalid";
+        let query = build_probe_query(name).map_err(|error| error.to_string())?;
+        let response = self
+            .relay_message(&query, name)
+            .await
+            .map_err(|error| error.to_string())?;
+        validate_dns_response_for_relay(&query, &response, false)
+            .map_err(|error| error.to_string())?;
+        let rcode = u16::from_be_bytes([response[2], response[3]]) & 0x000f;
+        if !matches!(rcode, 0 | 3) {
+            return Err(format!("DNS delay probe returned error code {rcode}"));
         }
+        Ok(started.elapsed().as_millis().max(1) as u64)
     }
 
     pub(crate) async fn dump_records(&self, limit: usize) -> Vec<DnsRecordDumpEntry> {
@@ -3207,3 +3216,7 @@ impl DnsResolver {
         addresses.unwrap_or_else(|| ResolvedAddresses::resolved(std::iter::empty()))
     }
 }
+
+#[cfg(test)]
+#[path = "delay_tests.rs"]
+mod delay_tests;
