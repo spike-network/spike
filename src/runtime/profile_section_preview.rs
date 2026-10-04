@@ -701,6 +701,87 @@ pub async fn read_cached_named_section_names(
     )
 }
 
+/// Complete named-tunnel context from one bound cache namespace. This is a
+/// read projection; it does not authorize physical writes or publish a draft.
+pub async fn read_cached_named_tunnel_proxy_context(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    let section = match definition.protocol.to_ascii_lowercase().as_str() {
+        "wireguard" => "WireGuard",
+        "tailscale" => "Tailscale",
+        _ => anyhow::bail!("Node does not reference a named tunnel"),
+    };
+    let name = crate::profile::proxy_editor_presentation(definition)
+        .and_then(|presentation| presentation.effective_section_name)
+        .ok_or_else(|| anyhow::anyhow!("Node has no effective named tunnel reference"))?;
+    validate_editor_section(section, Some(&name))?;
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    let mut shared_nodes = Vec::new();
+    let mut references_complete = true;
+    for block in cached.loaded.profile.sections_named("Proxy") {
+        for entry in &block.entries {
+            let crate::profile::Entry::Named {
+                name: node_name,
+                body,
+                requirement,
+                line,
+                file,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let Ok(node) = crate::profile::parse_proxy_definition(body) else {
+                references_complete = false;
+                continue;
+            };
+            if node.protocol.eq_ignore_ascii_case(section)
+                && crate::profile::proxy_editor_presentation(&node)
+                    .and_then(|presentation| presentation.effective_section_name)
+                    .as_deref()
+                    == Some(&name)
+            {
+                let origin = file
+                    .as_deref()
+                    .or(block.file.as_deref())
+                    .unwrap_or(&cached.root);
+                let path = if remote_cache::looks_like_url(&origin.to_string_lossy()) {
+                    PathBuf::from(remote_cache::redact_remote_url(&origin.to_string_lossy()))
+                } else {
+                    origin.to_path_buf()
+                };
+                shared_nodes.push(serde_json::json!({"path": path, "line": line,
+                    "name": node_name, "requirement": requirement,
+                    "source_id": hex::encode(Sha256::digest(origin.as_os_str().as_encoded_bytes()))}));
+            }
+        }
+    }
+    let mut tunnel_view = super::control::loaded_section_view(
+        &cached.loaded.profile,
+        &cached.root,
+        0,
+        section,
+        Some(&name),
+        &cached.loaded.remote_documents,
+    )?;
+    tunnel_view["kind"] = "cached".into();
+    tunnel_view["revision"] = Value::Null;
+    tunnel_view["binding"] = cached.binding.clone().into();
+    let result = serde_json::json!({"kind": "cached", "profile_path": cached.root,
+        "namespace_binding": cached.binding, "section": section, "name": name,
+        "references_complete": references_complete, "shared_nodes": shared_nodes, "tunnel_view": tunnel_view});
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+        "Cached named tunnel context exceeds the size limit"
+    );
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(result)
+}
+
 fn empty_profile() -> Profile {
     Profile {
         path: None,
@@ -3453,6 +3534,153 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_context_binds_complete_cached_references_and_module_fields() {
+        let fixture = Fixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/nodes?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let root = fixture.0.join("Example.conf");
+        let local = fixture.0.join("Tunnel.dconf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = true\n").unwrap();
+        let key = "01".repeat(32);
+        let source = format!(
+            "[Proxy]\nLocal = wireguard, section-name=shared\n#!include {url}\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\n#!include Tunnel.dconf\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &source).unwrap();
+        fs::write(&local, "[WireGuard shared]\nmtu = 1280\n").unwrap();
+        let cached_path = fixture.cache(&cache, &url, "[Proxy]\nRemote = WireGuard, section-name=other, SECTION-NAME=shared #!MACOS-ONLY\nUnrelated = WireGuard, section-name=other\n");
+        let modified = fs::metadata(&cached_path).unwrap().modified().unwrap();
+        let definition =
+            crate::profile::parse_proxy_definition("wireguard, section-name=shared").unwrap();
+        let context = read_cached_named_tunnel_proxy_context(
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(context["references_complete"], true);
+        assert_eq!(context["section"], "WireGuard");
+        assert_eq!(context["name"], "shared");
+        let nodes = context["shared_nodes"].as_array().unwrap();
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Local", "Remote"]
+        );
+        assert_eq!(nodes[1]["requirement"], "#!MACOS-ONLY");
+        assert!(!nodes[1]["path"].as_str().unwrap().contains("mock-secret"));
+        assert_eq!(
+            nodes[1]["source_id"],
+            hex::encode(Sha256::digest(url.as_bytes()))
+        );
+        let tunnel = context["tunnel_view"]["source"].as_str().unwrap();
+        assert!(tunnel.contains("mtu = 1280"));
+        assert!(tunnel.contains("prefer-ipv6 = true"));
+        assert_eq!(
+            context["tunnel_view"]["binding"],
+            context["namespace_binding"]
+        );
+        assert!(context["tunnel_view"]["revision"].is_null());
+        let binding = context["namespace_binding"].as_str().unwrap();
+        read_cached_named_tunnel_proxy_context(
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            Some(binding),
+        )
+        .await
+        .unwrap();
+        fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = false\n").unwrap();
+        assert!(
+            read_cached_named_tunnel_proxy_context(
+                &root,
+                &cache,
+                Some(&modules),
+                &definition,
+                Some(binding)
+            )
+            .await
+            .is_err()
+        );
+        fs::write(&module, "[WireGuard shared]\nprefer-ipv6 = true\n").unwrap();
+        read_cached_named_tunnel_proxy_context(
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            Some(binding),
+        )
+        .await
+        .unwrap();
+        let replacement = fixture.0.join("replacement.sgmodule");
+        fs::write(&replacement, fs::read(&module).unwrap()).unwrap();
+        fs::rename(&replacement, &module).unwrap();
+        assert!(
+            read_cached_named_tunnel_proxy_context(
+                &root,
+                &cache,
+                Some(&modules),
+                &definition,
+                Some(binding)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(
+            fs::metadata(&cached_path).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(!cache.join("remote-cache.lock").exists());
+        fs::remove_file(&cached_path).unwrap();
+        let error = read_cached_named_tunnel_proxy_context(
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().contains("mock-secret"));
+        assert!(!error.to_string().contains(&url));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_context_rejects_invalid_reference_before_loading_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Missing.conf");
+        let cache = fixture.0.join("cache");
+        for value in ["direct", "tailscale", "wireguard,section-name="] {
+            let definition = crate::profile::parse_proxy_definition(value).unwrap();
+            assert!(
+                read_cached_named_tunnel_proxy_context(&root, &cache, None, &definition, None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!root.exists());
+        assert!(!cache.exists());
     }
 
     #[tokio::test]

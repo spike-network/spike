@@ -17,6 +17,13 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CachedNamedTunnelProxyContext {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: ProxyDefinition,
+        expected_binding: Option<String>,
+    },
     NamedTunnelProxySources {
         profile_path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
@@ -2039,6 +2046,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
             )?,
         )?),
+        Request::CachedNamedTunnelProxyContext { path, cache_dir, installed_dir, definition, expected_binding } =>
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_section_preview::read_cached_named_tunnel_proxy_context(
+                    &path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
+                ).await
+            }),
         Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
                 request,
@@ -2614,6 +2627,21 @@ mod tests {
         let verify =
             serde_json::json!({"command":"verify_named_tunnel_proxy_edit_sources", "plan":plan});
         assert_eq!(super::request(&verify.to_string()).unwrap()["valid"], true);
+        let cache = cleanup.0.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let context = super::request(
+            &serde_json::json!({"command":"cached_named_tunnel_proxy_context",
+            "path":path,"cache_dir":cache,"definition":entry.definition})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(context["references_complete"], true);
+        assert_eq!(context["shared_nodes"][0]["name"], "Example");
+        assert_eq!(context["tunnel_view"]["kind"], "cached");
+        let cached_request = serde_json::json!({"command":"cached_named_tunnel_proxy_context",
+            "path":path,"cache_dir":cache,"definition":entry.definition,
+            "expected_binding":context["namespace_binding"]});
+        super::request(&cached_request.to_string()).unwrap();
         let replacement = cleanup.0.join("rollback.conf");
         std::fs::write(&replacement, source).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
@@ -2632,6 +2660,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebound["binding"], fresh["binding"]);
+        assert!(super::request(&cached_request.to_string()).is_err());
         assert!(super::request(&input.to_string()).is_err());
         std::fs::write(&path, format!("{source}# changed\n")).unwrap();
         assert!(super::request(&verify.to_string()).is_err());
