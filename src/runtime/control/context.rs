@@ -2,7 +2,123 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::router::{OutboundMode, Router};
 use anyhow::{Context, Result};
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
+use std::sync::Arc;
+
+pub(super) async fn list_context_policies(
+    engine: &PolicyEngine,
+) -> Vec<crate::runtime::ControlPolicy> {
+    let engine_scope = format!("{engine:p}");
+    let directories = engine.runtime_directories().clone();
+    let dial_options = engine.dial_options();
+    let policies = engine
+        .table()
+        .leaves
+        .iter()
+        .map(|(name, leaf)| {
+            let tailscale = match &leaf.outbound {
+                crate::runtime::outbound::Outbound::Tailscale(config) => Some(Arc::clone(config)),
+                _ => None,
+            };
+            let wireguard = match &leaf.outbound {
+                crate::runtime::outbound::Outbound::WireGuard(config) => Some(Arc::clone(config)),
+                _ => None,
+            };
+            (
+                name.clone(),
+                leaf.outbound.kind().to_string(),
+                leaf.outbound.udp_capable(),
+                leaf.underlying.clone(),
+                tailscale,
+                wireguard,
+                leaf.physical_dial_options(dial_options).ecn,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut policies = stream::iter(policies)
+        .map(
+            |(name, policy_type, udp, underlying, tailscale, wireguard, ecn)| {
+                let engine_scope = engine_scope.clone();
+                let directories = directories.clone();
+                async move {
+                    let chained = underlying
+                        .as_deref()
+                        .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+                    let scope = format!(
+                        "{engine_scope}:{name}:{}",
+                        underlying.as_deref().unwrap_or("DIRECT")
+                    );
+                    let tailscale = match tailscale {
+                        Some(config) => Some(super::control_tailscale_status(
+                            crate::runtime::outbound::tailscale::runtime_status(
+                                &scope,
+                                &config,
+                                &directories,
+                                chained,
+                                super::POLICY_STATUS_TIMEOUT,
+                            )
+                            .await,
+                        )),
+                        None => None,
+                    };
+                    let wireguard = wireguard.map(|config| {
+                        super::control_wireguard_status(
+                            crate::runtime::outbound::wireguard::runtime_status(
+                                &scope, &config, ecn, chained,
+                            ),
+                        )
+                    });
+                    crate::runtime::ControlPolicy {
+                        name,
+                        r#type: policy_type,
+                        udp,
+                        underlying_proxy: underlying,
+                        tailscale,
+                        wireguard,
+                    }
+                }
+            },
+        )
+        .buffer_unordered(super::POLICY_STATUS_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    policies.sort_by(|left, right| {
+        left.name
+            .to_ascii_lowercase()
+            .cmp(&right.name.to_ascii_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    policies
+}
+
+pub(super) fn group_test_results_value(groups: Vec<crate::runtime::ControlGroup>) -> Value {
+    let mut results = serde_json::Map::new();
+    for group in groups {
+        let mut members = serde_json::Map::new();
+        for member in group.member_info {
+            if member.last_test_ok.is_some()
+                || member.last_test_ms.is_some()
+                || member.last_udp_test_ok.is_some()
+                || member.last_udp_test_ms.is_some()
+            {
+                members.insert(
+                    member.name,
+                    serde_json::json!({
+                        "delay": member.last_test_ms,
+                        "ok": member.last_test_ok,
+                        "udp_delay": member.last_udp_test_ms,
+                        "udp_ok": member.last_udp_test_ok,
+                        "updated_at": member.last_test_at_unix_ms,
+                        "udp_updated_at": member.last_udp_test_at_unix_ms,
+                    }),
+                );
+            }
+        }
+        results.insert(group.name, Value::Object(members));
+    }
+    serde_json::json!({ "results": results })
+}
 
 pub(super) async fn dns_cache_value(dns: &DnsResolver) -> Value {
     let entries = dns.dump_cache(256).await;

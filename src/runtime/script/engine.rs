@@ -1598,7 +1598,7 @@ mod permit_tests {
             use crate::runtime::stats::RuntimeMetrics;
             let fixture = crate::runtime::editor_storage::tests::Fixture::new();
             let profile = crate::profile::parse_str(
-                "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n",
+                "[General]\nproxy-test-url = http://127.0.0.1:9/\n[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n",
                 &Default::default(),
             ).unwrap();
             let source = PolicyEngine::with_runtime_context(
@@ -1827,6 +1827,117 @@ mod permit_tests {
         harness
             .dns
             .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_policy_views_use_the_private_table_and_test_results() {
+        let harness = EditorHarness::new().await;
+        let draft_name = harness
+            .engine
+            .table()
+            .leaves
+            .keys()
+            .find(|name| !harness.source.table().leaves.contains_key(*name))
+            .unwrap()
+            .clone();
+        let output = harness.evaluate(format!(r#"
+            $httpAPI('GET', '/v1/policies', {{}}, function(list) {{
+              $httpAPI('GET', '/policies/detail?policy_name={draft_name}', {{}}, function(detail) {{
+                $httpAPI('GET', '/policies/detail', {{}}, function(missing) {{
+                  $httpAPI('GET', '/policies/detail', {{policy_name:'not-present'}}, function(unknown) {{
+                    $done({{list:list,detail:detail,missing:missing,unknown:unknown}});
+                  }});
+                }});
+              }});
+            }});"#)).await.unwrap();
+        let mut names = harness
+            .engine
+            .table()
+            .leaves
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        names.sort_by(|left, right| {
+            left.to_ascii_lowercase()
+                .cmp(&right.to_ascii_lowercase())
+                .then_with(|| left.cmp(right))
+        });
+        assert_eq!(output.value["list"]["policies"], serde_json::json!(names));
+        let details = output.value["list"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), names.len());
+        for detail in details {
+            let leaf = &harness.engine.table().leaves[detail["name"].as_str().unwrap()];
+            assert_eq!(detail["type"], leaf.outbound.kind());
+            assert_eq!(detail["udp"], leaf.outbound.udp_capable());
+        }
+        assert_eq!(output.value["detail"]["policy"]["name"], draft_name);
+        assert_eq!(output.value["detail"]["policy"]["type"], "direct");
+        assert_eq!(output.value["missing"]["ok"], false);
+        assert_eq!(output.value["unknown"]["ok"], false);
+
+        // REJECT proves recording and projection without accessing an external endpoint.
+        let active = harness
+            .source
+            .test_group("Pick", Some("B"), Some(Arc::clone(&harness.source_dns)))
+            .await
+            .unwrap();
+        assert!(!active[0].ok);
+        let empty = harness
+            .evaluate(
+                "$httpAPI('GET','/policy_groups/test_results',{},function(v){$done(v);});".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.value["results"]["Pick"], serde_json::json!({}));
+        harness
+            .dns
+            .scope_proxy_editor_connectors(harness.engine.test_group(
+                "Pick",
+                Some("B"),
+                Some(Arc::clone(&harness.dns)),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let active_group = harness.source.table().find_group("Pick").unwrap();
+        let active_before = harness.source.group_probe_snapshots(active_group).await;
+        let output = harness
+            .evaluate(
+                "$httpAPI('GET','/v1/policy_groups/test_results',{},function(v){$done(v);});"
+                    .into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.value["results"]["Pick"]["B"]["ok"], false);
+        let private = harness
+            .engine
+            .group_probe_snapshots(harness.engine.table().find_group("Pick").unwrap())
+            .await;
+        assert_eq!(
+            output.value["results"]["Pick"]["B"]["updated_at"],
+            private["B"].checked_at_unix_ms
+        );
+        assert!(
+            output.value["results"]["Pick"]["B"]["updated_at"]
+                .as_u64()
+                .is_some()
+        );
+        let active_after = harness.source.group_probe_snapshots(active_group).await;
+        assert_eq!(active_before.len(), active_after.len());
+        for (name, before) in active_before {
+            let after = &active_after[&name];
+            assert_eq!(
+                (before.ok, before.latency_ms, before.checked_at_unix_ms),
+                (after.ok, after.latency_ms, after.checked_at_unix_ms)
+            );
+        }
+        assert_eq!(harness.source_events.metrics().0, 0);
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
             .await
             .unwrap();
     }

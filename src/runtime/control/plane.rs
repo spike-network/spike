@@ -1623,31 +1623,7 @@ impl ControlPlane {
 
     pub(super) async fn surge_policy_group_test_results(&self) -> Value {
         let groups = self.list_groups().await;
-        let mut results = serde_json::Map::new();
-        for group in groups.groups {
-            let mut members = serde_json::Map::new();
-            for member in group.member_info {
-                if member.last_test_ok.is_some()
-                    || member.last_test_ms.is_some()
-                    || member.last_udp_test_ok.is_some()
-                    || member.last_udp_test_ms.is_some()
-                {
-                    members.insert(
-                        member.name,
-                        serde_json::json!({
-                            "delay": member.last_test_ms,
-                            "ok": member.last_test_ok,
-                            "udp_delay": member.last_udp_test_ms,
-                            "udp_ok": member.last_udp_test_ok,
-                            "updated_at": member.last_test_at_unix_ms,
-                            "udp_updated_at": member.last_udp_test_at_unix_ms,
-                        }),
-                    );
-                }
-            }
-            results.insert(group.name, Value::Object(members));
-        }
-        serde_json::json!({ "results": results })
+        super::context::group_test_results_value(groups.groups)
     }
 
     pub(super) async fn surge_policy_group_test(&self, group: &str) -> Value {
@@ -3126,91 +3102,7 @@ impl ControlPlane {
 
     pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {
         let snap = self.state.load_full();
-        let engine_scope = format!("{:p}", Arc::as_ptr(&snap.engine));
-        let directories = snap.engine.runtime_directories().clone();
-        let dial_options = snap.engine.dial_options();
-        let policies = snap
-            .engine
-            .table()
-            .leaves
-            .iter()
-            .map(|(name, leaf)| {
-                let tailscale = match &leaf.outbound {
-                    crate::runtime::outbound::Outbound::Tailscale(config) => {
-                        Some(Arc::clone(config))
-                    }
-                    _ => None,
-                };
-                let wireguard = match &leaf.outbound {
-                    crate::runtime::outbound::Outbound::WireGuard(config) => {
-                        Some(Arc::clone(config))
-                    }
-                    _ => None,
-                };
-                (
-                    name.clone(),
-                    leaf.outbound.kind().to_string(),
-                    leaf.outbound.udp_capable(),
-                    leaf.underlying.clone(),
-                    tailscale,
-                    wireguard,
-                    leaf.physical_dial_options(dial_options).ecn,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut policies = stream::iter(policies)
-            .map(
-                |(name, policy_type, udp, underlying, tailscale, wireguard, ecn)| {
-                    let engine_scope = engine_scope.clone();
-                    let directories = directories.clone();
-                    async move {
-                        let chained = underlying
-                            .as_deref()
-                            .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
-                        let scope = format!(
-                            "{engine_scope}:{name}:{}",
-                            underlying.as_deref().unwrap_or("DIRECT")
-                        );
-                        let tailscale = match tailscale {
-                            Some(config) => {
-                                let status = crate::runtime::outbound::tailscale::runtime_status(
-                                    &scope,
-                                    &config,
-                                    &directories,
-                                    chained,
-                                    POLICY_STATUS_TIMEOUT,
-                                )
-                                .await;
-                                Some(control_tailscale_status(status))
-                            }
-                            None => None,
-                        };
-                        let wireguard = wireguard.map(|config| {
-                            let status = crate::runtime::outbound::wireguard::runtime_status(
-                                &scope, &config, ecn, chained,
-                            );
-                            control_wireguard_status(status)
-                        });
-                        crate::runtime::ControlPolicy {
-                            name,
-                            r#type: policy_type,
-                            udp,
-                            underlying_proxy: underlying,
-                            tailscale,
-                            wireguard,
-                        }
-                    }
-                },
-            )
-            .buffer_unordered(POLICY_STATUS_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        policies.sort_by(|left, right| {
-            left.name
-                .to_ascii_lowercase()
-                .cmp(&right.name.to_ascii_lowercase())
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        let policies = super::context::list_context_policies(&snap.engine).await;
         crate::runtime::ControlPolicies {
             schema_version: crate::runtime::CONTROL_POLICIES_SCHEMA_VERSION,
             ok: true,

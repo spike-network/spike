@@ -1,6 +1,9 @@
 //! Control operations confined to an unsaved-node test's private context.
 
-use super::context::{apply_outbound_request, dns_cache_value, list_context_groups};
+use super::context::{
+    apply_outbound_request, dns_cache_value, group_test_results_value, list_context_groups,
+    list_context_policies,
+};
 use super::{
     MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
     parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
@@ -43,6 +46,32 @@ impl EditorControlContext<'_> {
         let route = normalize_surge_http_api_route(route);
         let query = parse_http_api_query(query);
         match (method.as_str(), route) {
+            ("GET", "/policies") => {
+                let policies = list_context_policies(self.engine).await;
+                let names = policies
+                    .iter()
+                    .map(|policy| policy.name.clone())
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policies": names, "details": policies }))
+            }
+            ("GET", "/policies/detail") => {
+                let Some(name) = http_api_param(&body, &query, "policy_name") else {
+                    return Ok(control_error_value("policy_name is required"));
+                };
+                match list_context_policies(self.engine)
+                    .await
+                    .into_iter()
+                    .find(|policy| policy.name == name)
+                {
+                    Some(policy) => Ok(serde_json::json!({ "policy": policy })),
+                    None => Ok(control_error_value(format!(
+                        "policy `{name}` was not found"
+                    ))),
+                }
+            }
+            ("GET", "/policy_groups/test_results") => Ok(group_test_results_value(
+                list_context_groups(self.engine).await,
+            )),
             ("GET", "/dns") => Ok(dns_cache_value(self.dns).await),
             ("POST", "/dns/flush") => match self.dns.flush().await {
                 Ok(result) => {
