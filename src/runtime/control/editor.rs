@@ -1,0 +1,160 @@
+//! Control operations confined to an unsaved-node test's private context.
+
+use super::context::{apply_outbound_request, list_context_groups};
+use super::{
+    MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
+    parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
+};
+use crate::runtime::control::events::RuntimeEventLog;
+use crate::runtime::group::PolicyEngine;
+use crate::runtime::router::{OutboundMode, Router};
+use crate::runtime::script::ScriptRuntime;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+pub(crate) struct EditorControlContext<'a> {
+    pub router: &'a Router,
+    pub engine: &'a PolicyEngine,
+    pub scripts: &'a ScriptRuntime,
+    pub events: &'a RuntimeEventLog,
+    pub outbound_lock: &'a Mutex<()>,
+}
+
+impl EditorControlContext<'_> {
+    pub(crate) async fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        if serde_json::to_vec(&body)
+            .context("encode $httpAPI body")?
+            .len()
+            > MAX_CONTROL_BODY_BYTES
+        {
+            bail!("$httpAPI body exceeds {MAX_CONTROL_BODY_BYTES} bytes");
+        }
+        let method = method.trim().to_ascii_uppercase();
+        let (route, query) = split_http_api_path(path);
+        let route = normalize_surge_http_api_route(route);
+        let query = parse_http_api_query(query);
+        match (method.as_str(), route) {
+            ("GET", "/outbound") => Ok(serde_json::json!({
+                "mode": spike_outbound_mode(self.router.outbound_mode().0)
+            })),
+            ("GET", "/outbound/global") => Ok(serde_json::json!({
+                "policy": self.router.outbound_mode().1
+            })),
+            ("POST", "/outbound") => {
+                let Some(mode) = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_spike_outbound_mode)
+                else {
+                    return Ok(control_error_value("mode must be direct, proxy, or rule"));
+                };
+                let policy = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let _guard = self.outbound_lock.lock().await;
+                match apply_outbound_request(
+                    self.router,
+                    self.engine,
+                    crate::runtime::ControlOutboundRequest { mode, policy },
+                ) {
+                    Ok(outbound) => {
+                        self.events.publish("outbound.changed", &outbound);
+                        Ok(serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }))
+                    }
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("POST", "/outbound/global") => {
+                let Some(policy) = body
+                    .get("policy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return Ok(control_error_value("policy is required"));
+                };
+                let _guard = self.outbound_lock.lock().await;
+                match apply_outbound_request(
+                    self.router,
+                    self.engine,
+                    crate::runtime::ControlOutboundRequest {
+                        mode: OutboundMode::Global,
+                        policy: Some(policy),
+                    },
+                ) {
+                    Ok(outbound) => {
+                        self.events.publish("outbound.changed", &outbound);
+                        Ok(serde_json::json!({ "policy": outbound.global_policy }))
+                    }
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/policy_groups") => {
+                let groups = list_context_groups(self.engine)
+                    .await
+                    .into_iter()
+                    .map(|group| {
+                        serde_json::json!({
+                            "name": group.name,
+                            "type": group.kind,
+                            "policies": group.members,
+                            "policy": group.selected,
+                            "hidden": group.hidden,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(serde_json::json!({ "policy_groups": groups }))
+            }
+            ("GET", "/policy_groups/select") => {
+                let Some(name) = http_api_param(&body, &query, "group_name") else {
+                    return Ok(control_error_value("group_name is required"));
+                };
+                let Some(group) = self.engine.table().find_group(&name) else {
+                    return Ok(control_error_value(format!("group `{name}` was not found")));
+                };
+                match self.engine.current_selection(&group.name).await {
+                    Some(selected) => Ok(serde_json::json!({ "policy": selected })),
+                    None => Ok(control_error_value(format!("group `{name}` was not found"))),
+                }
+            }
+            ("POST", "/policy_groups/select") => {
+                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+                let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
+                if group.is_empty() || policy.is_empty() {
+                    return Ok(control_error_value("group_name and policy are required"));
+                }
+                match self.engine.select_member(group, policy).await {
+                    Ok((group, member)) => {
+                        self.events.publish(
+                            "group.selected",
+                            serde_json::json!({ "group": group, "member": member }),
+                        );
+                        Ok(serde_json::json!({ "policy": member }))
+                    }
+                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                }
+            }
+            ("GET", "/features/scripting") | ("POST", "/features/scripting") => {
+                if method == "POST" {
+                    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+                        return Ok(control_error_value("enabled must be a boolean"));
+                    };
+                    if enabled && self.scripts.definitions().is_empty() {
+                        return Ok(control_error_value(
+                            "no scripts are configured in the editor context",
+                        ));
+                    }
+                    self.scripts.set_enabled(enabled);
+                    self.events.publish(
+                        "feature.changed",
+                        serde_json::json!({ "name": "scripting", "enabled": enabled }),
+                    );
+                }
+                let enabled = self.scripts.enabled() && !self.scripts.definitions().is_empty();
+                Ok(serde_json::json!({ "enabled": enabled }))
+            }
+            _ => bail!("unsupported editor $httpAPI route {method} {route}"),
+        }
+    }
+}

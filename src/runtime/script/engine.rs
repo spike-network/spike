@@ -194,6 +194,7 @@ struct EditorScriptDeps {
     router: Weak<Router>,
     engine: Weak<PolicyEngine>,
     dns: Weak<DnsResolver>,
+    outbound_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -284,6 +285,7 @@ impl ScriptRuntime {
                 router: Arc::downgrade(router),
                 engine: Arc::downgrade(engine),
                 dns: Arc::downgrade(dns),
+                outbound_lock: Arc::new(tokio::sync::Mutex::new(())),
             }),
             ..ScriptDeps::default()
         };
@@ -578,10 +580,35 @@ fn run_session(
                     let Some(handle) = &handle else {
                         bail!("$httpAPI requires the async runtime");
                     };
+                    if let Some(editor) = &deps.editor {
+                        let context = crate::runtime::control::editor::EditorControlContext {
+                            router: deps
+                                .router
+                                .as_deref()
+                                .context("Editor script router is unavailable")?,
+                            engine: deps
+                                .engine
+                                .as_deref()
+                                .context("Editor script engine is unavailable")?,
+                            scripts: &runtime,
+                            events: deps
+                                .events
+                                .as_deref()
+                                .context("Editor script events are unavailable")?,
+                            outbound_lock: &editor.outbound_lock,
+                        };
+                        let response = handle.block_on(async {
+                            tokio::time::timeout(
+                                deadline.saturating_duration_since(Instant::now()),
+                                context.call(&request.method, &request.path, request.body),
+                            )
+                            .await
+                            .context("Editor script control API timed out")?
+                        })?;
+                        invoke(&ctx, id, &serde_json::json!([response]))?;
+                        continue;
+                    }
                     let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
-                        if deps.editor.is_some() {
-                            bail!("Editor script control API is not configured");
-                        }
                         bail!("$httpAPI is unavailable before the control plane is ready");
                     };
                     let response = handle.block_on(plane.call_surge_http_api(
@@ -1540,6 +1567,10 @@ mod permit_tests {
     #[cfg(unix)]
     impl EditorHarness {
         async fn new() -> Self {
+            Self::with_scripts(Vec::new()).await
+        }
+
+        async fn with_scripts(definitions: Vec<ScriptDefinition>) -> Self {
             use crate::runtime::dns::DnsConfig;
             use crate::runtime::policy::PolicyTable;
             use crate::runtime::stats::RuntimeMetrics;
@@ -1557,7 +1588,7 @@ mod permit_tests {
             source.select_member("Pick", "A").await.unwrap();
             let store = ScriptStore::open(&fixture.active.state_dir).unwrap();
             store.write("decision", Some("mock-active")).unwrap();
-            let source_scripts = Arc::new(ScriptRuntime::new(Vec::new(), store, 1));
+            let source_scripts = Arc::new(ScriptRuntime::new(definitions, store, 1));
             let source_events = RuntimeEventLog::new(64);
             source_scripts.deps.lock().unwrap().events = Some(Arc::clone(&source_events));
             let source_router = Arc::new(Router::from_profile(&profile, fixture.parent.clone()));
@@ -1761,15 +1792,181 @@ mod permit_tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_control_api_uses_private_routing_and_feature_state() {
+        let definition = ScriptDefinition::temporary(
+            "$done({});".into(),
+            ScriptKind::Generic,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let harness = EditorHarness::with_scripts(vec![definition]).await;
+        let disk =
+            std::fs::read(harness.fixture.active.state_dir.join("script-store.json")).unwrap();
+        let output = harness.evaluate(
+            r#"var result = {};
+            $httpAPI(' post ', '/v1/policy_groups/select', {group_name:'Pick',policy:'B'}, function(v){result.selection=v;});
+            $httpAPI('GET', '/policy_groups/select?group_name=%50ick', {}, function(v){result.selected=v;});
+            $httpAPI('GET', '/policy_groups', {}, function(v){result.groups=v;});
+            $httpAPI('POST', '/v1/outbound/global', {policy:' pick '}, function(v){result.global=v;});
+            $httpAPI('GET', '/outbound', {}, function(v){result.outbound=v;});
+            $httpAPI('GET', '/v1/outbound/global', {}, function(v){result.remembered=v;});
+            $httpAPI('POST', '/features/scripting', {enabled:true}, function(v){result.scriptingEnabled=v;});
+            $httpAPI('POST', '/features/scripting', {enabled:false}, function(v){result.scripting=v;});
+            $httpAPI('GET', '/features/scripting', {}, function(v){result.scriptingRead=v;$done(result);});"#.into()
+        ).await.unwrap();
+        assert_eq!(output.value["selection"]["policy"], "B");
+        assert_eq!(output.value["selected"]["policy"], "B");
+        assert_eq!(output.value["groups"]["policy_groups"][0]["policy"], "B");
+        assert_eq!(output.value["global"]["policy"], "Pick");
+        assert_eq!(output.value["remembered"]["policy"], "Pick");
+        assert_eq!(output.value["outbound"]["mode"], "proxy");
+        assert_eq!(output.value["scripting"]["enabled"], false);
+        assert_eq!(output.value["scriptingEnabled"]["enabled"], true);
+        assert_eq!(output.value["scriptingRead"]["enabled"], false);
+        assert_eq!(
+            harness.router.outbound_mode(),
+            (OutboundMode::Global, Some("Pick".into()))
+        );
+        assert_eq!(
+            harness.source_router.outbound_mode(),
+            (OutboundMode::Rule, None)
+        );
+        assert_eq!(
+            harness.source.current_selection("Pick").await.as_deref(),
+            Some("A")
+        );
+        assert!(harness.source_scripts.enabled());
+        assert!(harness.source_scripts.rewrite_enabled());
+        assert!(!harness.source_scripts.capture_enabled());
+        assert_eq!(harness.source_events.metrics().0, 0);
+        assert_eq!(
+            std::fs::read(harness.fixture.active.state_dir.join("script-store.json")).unwrap(),
+            disk
+        );
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_control_api_invalid_parameters_preserve_private_state() {
+        let harness = EditorHarness::new().await;
+        let output = harness.evaluate(
+            r#"var result = [];
+            function keep(v){result.push(v);}
+            $httpAPI('POST', '/outbound', {mode:'proxy'}, keep);
+            $httpAPI('POST', '/outbound/global', {policy:'missing'}, keep);
+            $httpAPI('POST', '/outbound', {mode:'direct',policy:'missing'}, keep);
+            $httpAPI('POST', '/outbound', {mode:'invalid'}, keep);
+            $httpAPI('POST', '/policy_groups/select', {group_name:'Pick',policy:'missing'}, keep);
+            $httpAPI('GET', '/policy_groups/select', {}, keep);
+            $httpAPI('POST', '/features/scripting', {enabled:true}, keep);
+            $httpAPI('POST', '/features/scripting', {enabled:'true'}, function(v){result.push(v);$done(result);});"#.into()
+        ).await.unwrap();
+        let values = output.value.as_array().unwrap();
+        assert_eq!(values.len(), 8);
+        for value in values {
+            assert_eq!(value["ok"], false);
+            assert!(
+                value["error"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+            );
+        }
+        assert_eq!(harness.router.outbound_mode(), (OutboundMode::Rule, None));
+        assert_eq!(
+            harness.engine.current_selection("Pick").await.as_deref(),
+            Some("A")
+        );
+        assert!(!harness.scripts.capture_enabled());
+        assert!(harness.scripts.enabled());
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            0
+        );
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_control_api_deadline_cancels_waiting_mutations() {
+        let harness = EditorHarness::new().await;
+        let lock = harness
+            .scripts
+            .deps()
+            .unwrap()
+            .editor
+            .unwrap()
+            .outbound_lock;
+        let guard = lock.lock().await;
+        let definition = ScriptDefinition::temporary(
+            "$httpAPI('POST','/outbound',{mode:'direct'},function(v){$done(v);});".into(),
+            ScriptKind::Generic,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness
+                .dns
+                .scope_proxy_editor_connectors(harness.scripts.evaluate(
+                    &definition,
+                    ScriptInput {
+                        deadline: Some(Instant::now() + Duration::from_secs(1)),
+                        ..ScriptInput::default()
+                    },
+                )),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"));
+        harness
+            .dns
+            .retire_proxy_editor_tasks(Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(harness.router.outbound_mode(), (OutboundMode::Rule, None));
+        assert_eq!(
+            harness.source_router.outbound_mode(),
+            (OutboundMode::Rule, None)
+        );
+        assert_eq!(
+            harness.scripts.deps().unwrap().events.unwrap().metrics().0,
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
     async fn editor_script_control_api_does_not_fall_back_to_an_active_plane() {
         let harness = EditorHarness::new().await;
-        let error = harness
-            .evaluate(
-                "$httpAPI('POST','/v1/outbound',{mode:'direct'},function(v){$done(v);});".into(),
-            )
-            .await
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("Editor script control API is not configured"));
+        for path in [
+            "/profiles/reload",
+            "/profiles/switch",
+            "/stop",
+            "/log/level",
+            "/features/system_proxy",
+            "/features/enhanced_mode",
+            "/features/mitm",
+            "/features/rewrite",
+            "/features/capture",
+            "/modules",
+            "/v1evil/outbound",
+        ] {
+            let path = serde_json::to_string(path).unwrap();
+            let error = harness.evaluate(format!("$httpAPI('POST',{path},{{mode:'direct',enabled:true}},function(v){{$done(v);}});")).await.unwrap_err();
+            assert!(format!("{error:#}").contains("unsupported editor $httpAPI route"));
+        }
         assert_eq!(harness.router.outbound_mode().0, OutboundMode::Rule);
         assert_eq!(harness.source_router.outbound_mode().0, OutboundMode::Rule);
         assert_eq!(harness.source_events.metrics().0, 0);

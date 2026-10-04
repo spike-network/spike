@@ -3,8 +3,11 @@
 mod api;
 pub(crate) mod client;
 pub(crate) mod compat;
+mod context;
 mod dashboard;
 pub(crate) mod doctor;
+#[cfg(feature = "scripting")]
+pub(crate) mod editor;
 pub(crate) mod effective;
 mod encryption_benchmark;
 pub(crate) mod events;
