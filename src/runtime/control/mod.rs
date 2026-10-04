@@ -8,7 +8,9 @@ mod dashboard;
 pub(crate) mod doctor;
 #[cfg(feature = "scripting")]
 pub(crate) mod editor;
+mod editor_test;
 pub(crate) mod effective;
+pub use editor_test::EditorTestInputs;
 mod encryption_benchmark;
 pub(crate) mod events;
 mod module_source;

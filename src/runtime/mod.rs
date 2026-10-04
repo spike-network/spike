@@ -184,7 +184,7 @@ pub use control::effective::{
 pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
-pub use control::{ControlPlane, DashboardAssets};
+pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
 pub use domain_set_editor::{
