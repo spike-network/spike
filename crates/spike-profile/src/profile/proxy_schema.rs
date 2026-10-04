@@ -190,6 +190,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "https"
             | "h2-connect"
             | "trust-tunnel"
+            | "masque"
             | "external"
             | "wireguard"
             | "tailscale"
@@ -210,6 +211,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     let mut fields = schema.required_params.to_vec();
     let mut advanced = Vec::new();
     fields.extend(schema.optional_params.iter().copied().filter(|key| {
+        if schema.name == "masque" && matches!(*key, "port-hopping" | "port-hopping-interval") {
+            advanced.push(*key);
+            return false;
+        }
         if schema.name == "trust-tunnel" && *key == "h3" {
             advanced.push(*key);
             return false;
@@ -233,7 +238,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
     }
     if matches!(
         schema.name,
-        "http" | "https" | "h2-connect" | "socks5" | "socks5-tls"
+        "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls"
     ) {
         fields.extend_from_slice(&["username", "password"]);
     }
@@ -252,7 +257,14 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         if key.starts_with("shadow-tls-") {
             if !matches!(
                 schema.name,
-                "ssh" | "tuic" | "tuic-v5" | "hysteria2" | "external" | "wireguard" | "tailscale"
+                "ssh"
+                    | "tuic"
+                    | "tuic-v5"
+                    | "hysteria2"
+                    | "masque"
+                    | "external"
+                    | "wireguard"
+                    | "tailscale"
             ) {
                 advanced.push(key);
             }
@@ -340,6 +352,11 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
     }
     if matches!(schema.name, "h2-connect" | "trust-tunnel") {
         presentation.default_values.insert("max-streams", "3");
+    }
+    if schema.name == "masque" {
+        presentation
+            .default_values
+            .insert("port-hopping-interval", "30");
     }
     if schema.name != "snell" {
         return Some(presentation);
@@ -1938,6 +1955,52 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 assert_eq!(definition, before);
             }
         }
+    }
+
+    #[test]
+    fn editor_masque_fields_scope_optional_auth_tls_and_advanced_port_hopping() {
+        let definition = ProxyDefinition {
+            protocol: "MASQUE".into(),
+            server: Some("proxy.example.test".into()),
+            port: Some(443),
+            positional: Vec::new(),
+            parameters: Vec::new(),
+        };
+        let presentation = proxy_editor_presentation(&definition).unwrap();
+        let fields = presentation.editor_parameters.unwrap();
+        for key in [
+            "username",
+            "password",
+            "sni",
+            "client-cert",
+            "server-cert-fingerprint-sha256",
+            "test-url",
+        ] {
+            assert!(fields.contains(&key));
+        }
+        for key in [
+            "udp-relay",
+            "tls",
+            "headers",
+            "max-streams",
+            "token",
+            "uuid",
+            "port-hopping",
+            "port-hopping-interval",
+            "shadow-tls-password",
+        ] {
+            assert!(!fields.contains(&key));
+        }
+        assert_eq!(
+            presentation.advanced_editor_parameters.unwrap(),
+            ["port-hopping", "port-hopping-interval"]
+        );
+        assert_eq!(
+            presentation.default_values,
+            BTreeMap::from([("port-hopping-interval", "30")])
+        );
+        assert!(presentation.repeatable_parameters.is_empty());
+        assert!(definition.parameters.is_empty());
     }
 
     #[test]

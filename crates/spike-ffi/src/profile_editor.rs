@@ -4964,6 +4964,32 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_masque_schema_exposes_tls_and_advanced_hopping_without_shadow_tls() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let entry = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "masque")
+            .unwrap();
+        let fields = entry["editor_parameters"].as_array().unwrap();
+        for key in ["username", "password", "sni", "client-cert"] {
+            assert!(fields.contains(&json!(key)));
+        }
+        for key in ["udp-relay", "tls", "port-hopping", "shadow-tls-password"] {
+            assert!(!fields.contains(&json!(key)));
+        }
+        assert_eq!(
+            entry["advanced_editor_parameters"],
+            json!(["port-hopping", "port-hopping-interval"])
+        );
+        assert_eq!(
+            entry["default_values"],
+            json!({"port-hopping-interval":"30"})
+        );
+    }
+
+    #[test]
     fn proxy_editor_named_tunnel_schemas_scope_section_reference_and_transport_fields() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         for name in ["wireguard", "tailscale"] {

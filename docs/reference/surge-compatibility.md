@@ -264,6 +264,8 @@ WireGuard / Tailscale 节点编辑提供命名 section 引用及通用测试、�
 
 WireGuard peer 表单的 `fields` 使用运行时大小写优先级，`parameters` 保留有序重复参数。修改某字段仅更新实际生效的声明，删除字段则移除其所有大小写变体；未修改参数不因表单规范化而改变取值。
 
+MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃范围与间隔置于更多设置；不主动提供普通 UDP relay、TLS 开关、其他协议凭证或不支持的 ShadowTLS。跳端口间隔默认提示 30 秒，与现有运行时默认一致，不写入未声明参数。原有字段和重复声明继续保留；该元数据不改变认证、QUIC、ECN、代理链或数据路径。
+
 | 类型或参数 | 状态 | 当前行为与限制 |
 |------------|------|----------------|
 | Shadowsocks `encrypt-method` | 🟡 按值生效 | 八种 AEAD/2022、十一种 legacy stream 方法及免密码 `none` 已有 TCP/UDP reference CI。legacy 方法缺少现代完整性保护，仅用于兼容旧服务，`none` 不提供加密；`auto` 不受支持 |
