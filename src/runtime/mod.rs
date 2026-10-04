@@ -188,6 +188,7 @@ pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
 #[cfg(unix)]
 pub use control::{
     EditorDraftConfiguration, EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+    EditorProtocolProbeResult, EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

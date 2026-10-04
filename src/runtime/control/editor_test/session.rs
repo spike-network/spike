@@ -40,8 +40,25 @@ pub struct EditorHttpProbeResult {
     pub latency_ms: u64,
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EditorProtocolProbeResult {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+    pub udp: Option<EditorUdpProbeResult>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EditorUdpProbeResult {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
 /// Owns private storage before construction and the completed draft afterward.
-/// Does not implement the native editor's full protocol test semantics.
+/// Provides isolated HTTP and protocol probes, not a complete native test panel.
 /// Each session prepares and runs once.
 /// Dropping an operation stops its root future synchronously; dropping the
 /// owner closes admission and preserves storage without claiming retirement.
@@ -143,6 +160,59 @@ impl EditorDraftTestSession {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<EditorHttpProbeResult> {
+        self.run_probe(control, timeout, cancellation, async |draft| {
+            let (status, latency_ms, _) = crate::runtime::group::http_probe_once(
+                &draft.snapshot.engine,
+                &draft.target,
+                url,
+                Arc::clone(&draft.snapshot.dns),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Editor HTTP probe failed"))?;
+            Ok(EditorHttpProbeResult { status, latency_ms })
+        })
+        .await
+    }
+
+    /// Use the ordinary leaf protocol probe, including keep-alive RTT rounds,
+    /// per-leaf settings, native tunnels and optional UDP. Only status/timing
+    /// leave the private graph; raw errors may contain draft credentials.
+    pub async fn run_protocol(
+        &mut self,
+        control: &ControlPlane,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<EditorProtocolProbeResult> {
+        self.run_probe(control, timeout, cancellation, async |draft| {
+            let result = draft
+                .snapshot
+                .engine
+                .test_editor_leaf(&draft.target, Arc::clone(&draft.snapshot.dns))
+                .await
+                .map_err(|_| anyhow::anyhow!("Editor protocol probe failed"))?;
+            Ok(EditorProtocolProbeResult {
+                ok: result.ok,
+                latency_ms: result.latency_ms,
+                error: result
+                    .error
+                    .map(|_| "Editor policy probe failed".to_string()),
+                udp: result.udp.map(|udp| EditorUdpProbeResult {
+                    ok: udp.ok,
+                    latency_ms: udp.latency_ms,
+                    error: udp.error.map(|_| "Editor UDP probe failed".to_string()),
+                }),
+            })
+        })
+        .await
+    }
+
+    async fn run_probe<T>(
+        &mut self,
+        control: &ControlPlane,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+        probe: impl AsyncFnOnce(&EditorDraftConfiguration) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.phase == Phase::Ready,
             "Editor test session already used"
@@ -157,18 +227,11 @@ impl EditorDraftTestSession {
             let draft = self.draft.as_ref().expect("ready editor draft");
             let operation = async {
                 control.verify_editor_draft_configuration(draft).await?;
-                let (status, latency_ms, _) = draft
+                draft
                     .snapshot
                     .dns
-                    .scope_proxy_editor_connectors(crate::runtime::group::http_probe_once(
-                        &draft.snapshot.engine,
-                        &draft.target,
-                        url,
-                        Arc::clone(&draft.snapshot.dns),
-                    ))
+                    .scope_proxy_editor_connectors(probe(draft))
                     .await?
-                    .map_err(|_| anyhow::anyhow!("Editor HTTP probe failed"))?;
-                Ok(EditorHttpProbeResult { status, latency_ms })
             };
             tokio::select! {
                 biased;

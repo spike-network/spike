@@ -13,7 +13,10 @@ use std::sync::{Arc, Weak};
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]
-pub use session::{EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult};
+pub use session::{
+    EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
+    EditorProtocolProbeResult, EditorUdpProbeResult,
+};
 
 /// Process-local inputs, not a running test session or permission to publish.
 /// The profile may be an inactive configuration being edited. Runtime and
@@ -783,6 +786,11 @@ mod tests {
 
     #[cfg(unix)]
     async fn session_request(stream: &mut tokio::net::TcpStream) {
+        let _ = session_request_text(stream).await;
+    }
+
+    #[cfg(unix)]
+    async fn session_request_text(stream: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;
         let mut request = Vec::new();
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -791,6 +799,213 @@ mod tests {
             assert!(count > 0 && request.len() + count <= 8192);
             request.extend_from_slice(&bytes[..count]);
         }
+        String::from_utf8(request).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn prepared_protocol_session(
+        fixture: &Fixture,
+        plane: &ControlPlane,
+        definition: &str,
+    ) -> (EditorDraftTestSession, PathBuf) {
+        let storage = draft_storage(fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        drop(lease);
+        let mut session = EditorDraftTestSession::unprepared(storage);
+        session
+            .prepare_from_source(
+                plane,
+                EditorDraftTestSource {
+                    path: &fixture.edited,
+                    expected_binding: None,
+                    expected_revision: 7,
+                },
+                &crate::profile::parse_proxy_definition(definition).unwrap(),
+                std::time::Duration::from_secs(3),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        (session, root)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_protocol_probe_reuses_two_head_rounds_and_isolates_udp_failure() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = format!(
+            "http,127.0.0.1,{},username=mock-user,password=mock-secret,test-url=http://probe.example.test/check,test-udp=udp.example.test@127.0.0.1",
+            endpoint.local_addr().unwrap().port()
+        );
+        let (mut session, root) = prepared_protocol_session(&fixture, &plane, &definition).await;
+        let before = std::fs::read(&fixture.edited).unwrap();
+        let active = plane.state.load_full();
+        let active_before = active.engine.group_runtime_state().await;
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            for _ in 0..2 {
+                let request = session_request_text(&mut stream).await;
+                assert!(request.starts_with("HEAD http://probe.example.test/check HTTP/1.1\r\n"));
+                assert!(request.contains("Proxy-Authorization: Basic bW9jay11c2VyOm1vY2stc2VjcmV0\r\n"));
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nSet-Cookie: mock-secret\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+            }
+        });
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let running =
+            session.run_protocol(&plane, std::time::Duration::from_secs(3), &cancellation);
+        fn assert_send<T: Send>(_: &T) {}
+        assert_send(&running);
+        let result = running.await.unwrap();
+        assert!(result.ok);
+        assert!(result.latency_ms.is_some());
+        assert!(result.error.is_none());
+        assert!(!result.udp.as_ref().unwrap().ok);
+        assert_eq!(
+            result.udp.as_ref().unwrap().error.as_deref(),
+            Some("Editor UDP probe failed")
+        );
+        assert!(!format!("{result:?}").contains("mock-secret"));
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("probe.example.test")
+        );
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
+        assert_eq!(active.engine.group_runtime_state().await, active_before);
+        workers.join_next().await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_protocol_probe_retires_stalled_rounds_on_cancel_timeout_stop_or_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for mode in 0..4 {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let definition = format!(
+                "http,127.0.0.1,{},test-url=http://probe.example.test/check",
+                endpoint.local_addr().unwrap().port()
+            );
+            let (mut session, root) =
+                prepared_protocol_session(&fixture, &plane, &definition).await;
+            let (started, receiving) = tokio::sync::oneshot::channel();
+            let mut workers = tokio::task::JoinSet::new();
+            workers.spawn(async move {
+                let (mut stream, _) = endpoint.accept().await.unwrap();
+                session_request(&mut stream).await;
+                if mode != 1 {
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+                session_request(&mut stream).await;
+                }
+                started.send(()).unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            });
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let cancelling = async {
+                receiving.await.unwrap();
+                match mode {
+                    0 => cancellation.cancel(),
+                    2 => plane.stop_token.cancel(),
+                    _ => {}
+                }
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::join!(
+                    session.run_protocol(
+                        &plane,
+                        std::time::Duration::from_secs(if mode == 3 { 10 } else { 1 }),
+                        &cancellation
+                    ),
+                    cancelling
+                )
+            })
+            .await
+            .unwrap();
+            if mode == 3 {
+                assert!(result.unwrap().ok);
+            } else {
+                assert!(result.unwrap_err().to_string().contains(match mode {
+                    0 => "cancelled",
+                    2 => "stopping",
+                    _ => "timed out",
+                }));
+            }
+            assert!(!root.exists());
+            workers.join_next().await.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_protocol_probe_returns_safe_failure_after_cleanup() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let (mut session, root) = prepared_protocol_session(&fixture, &plane, "reject").await;
+        let result = session
+            .run_protocol(
+                &plane,
+                std::time::Duration::from_secs(3),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("Editor policy probe failed"));
+        assert!(result.udp.is_none());
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_protocol_probe_uses_native_wireguard_without_an_http_fallback() {
+        let fixture = Fixture::new();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!(
+            "[General]\nproxy-test-url=http://{}/check\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint={})\n[Rule]\nFINAL,DIRECT\n",
+            http.local_addr().unwrap(),
+            peer.local_addr().unwrap()
+        );
+        std::fs::write(&fixture.edited, &source).unwrap();
+        let plane = fixture.plane().await;
+        let (mut session, root) =
+            prepared_protocol_session(&fixture, &plane, "wireguard,section-name=mock-tunnel").await;
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let observing = async {
+            let mut packet = [0; 2048];
+            tokio::select! {
+                datagram = peer.recv_from(&mut packet) => {
+                    let (length, _) = datagram.unwrap();
+                    assert!(length >= 148);
+                    assert_eq!(&packet[..4], &[1, 0, 0, 0]);
+                    cancellation.cancel();
+                },
+                accepted = http.accept() => panic!("native WireGuard unexpectedly used HTTP: {accepted:?}"),
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(
+                session.run_protocol(&plane, std::time::Duration::from_secs(5), &cancellation),
+                observing
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(!root.exists());
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
     }
 
     #[cfg(unix)]

@@ -2118,6 +2118,53 @@ impl PolicyEngine {
         Ok(results)
     }
 
+    /// Use the ordinary protocol probe for one private editor leaf.
+    #[cfg(unix)]
+    pub(crate) async fn test_editor_leaf(
+        self: &Arc<Self>,
+        name: &str,
+        resolver: Arc<DnsResolver>,
+    ) -> Result<GroupProbeResult> {
+        ensure!(
+            self.editor_storage_lease().is_some(),
+            "Editor protocol test requires a private engine"
+        );
+        ensure!(
+            self.table.find_leaf(name).is_some(),
+            "Editor target is not a leaf"
+        );
+        let mut ordinal = 0usize;
+        let group_name = loop {
+            let candidate = format!("__spike_editor_probe_{ordinal}");
+            if !self.table.has_policy(&candidate) {
+                break candidate;
+            }
+            ordinal += 1;
+        };
+        // An ephemeral group supplies the existing probe path and semantics;
+        // it is never inserted into the source or private policy table.
+        let group = Arc::new(crate::runtime::policy::group_def_from_parsed(
+            &group_name,
+            &crate::profile::ParsedGroup {
+                type_name: "select".into(),
+                members: vec![name.to_string()],
+                params: Default::default(),
+                ordered_params: Vec::new(),
+            },
+            &[name.to_string()],
+        )?);
+        let targets = self
+            .expand_group_probe_targets(&group, vec![name.to_string()])
+            .await?;
+        ensure!(
+            targets.len() == 1,
+            "Editor target did not resolve to one leaf"
+        );
+        let mut results = probe_leaves_pooled(self, &group, targets, Some(resolver), None).await?;
+        ensure!(results.len() == 1, "Editor probe returned no result");
+        Ok(results.remove(0))
+    }
+
     /// Probe named leaves or groups with an explicit HTTP URL.
     pub(crate) async fn test_policies(
         self: &Arc<Self>,
