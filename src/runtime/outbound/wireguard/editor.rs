@@ -205,7 +205,7 @@ pub fn update_wireguard_editor_fragment(
     update_wireguard_editor_source_impl(source, name, changes, declarations, false)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireGuardBlockChange {
     pub header_line: usize,

@@ -13,7 +13,7 @@ pub struct ProfileKeyValueEntry {
     pub requirement: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileValueChange {
     pub key: String,
@@ -23,7 +23,7 @@ pub struct ProfileValueChange {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEntryValueChange {
     pub line: usize,

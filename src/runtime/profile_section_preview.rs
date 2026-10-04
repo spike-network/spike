@@ -1801,6 +1801,103 @@ pub struct EditorTestSources {
 
 impl EditorTestSources {
     #[cfg(unix)]
+    pub(crate) async fn named_tunnel_draft_namespace(
+        &self,
+        definition: &crate::profile::ProxyDefinition,
+        mut draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<remote_include::ProfileWithDocuments> {
+        ensure!(
+            serde_json::to_vec(&draft)?.len() <= 4 * 1024 * 1024,
+            "Editor dependency draft exceeds 4 MiB"
+        );
+        ensure!(
+            draft.profile_path.canonicalize()? == self.path.canonicalize()?
+                && serde_json::to_value(draft.mutation.definition())?
+                    == serde_json::to_value(definition)?,
+            "Editor dependency draft does not match the test source"
+        );
+        draft.installed_dir = self.installed_dir.clone();
+        // Shared-reference acknowledgement protects publication. A private
+        // candidate cannot modify any of those sources or active decisions.
+        draft.acknowledge_shared_references = true;
+        self.verify().await?;
+        let plan =
+            plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft).await?;
+        let root = self.loaded.profile.path.as_deref().unwrap_or(&self.path);
+        let remote: std::collections::HashMap<_, _> = self
+            .loaded
+            .remote_documents
+            .iter()
+            .map(|(url, document)| {
+                (
+                    url.clone(),
+                    crate::profile::RemoteIncludeDocument {
+                        source: PathBuf::from(remote_cache::display_remote_resource(url)),
+                        text: document.text.to_string(),
+                    },
+                )
+            })
+            .collect();
+        let expand = |edited: bool| -> Result<Profile> {
+            let sources = plan
+                .plan
+                .documents
+                .iter()
+                .map(|document| {
+                    (
+                        document.path.clone(),
+                        if edited {
+                            document.source.clone()
+                        } else {
+                            document.original.clone()
+                        },
+                    )
+                })
+                .collect();
+            let parsed = crate::profile::parse_file_with_bound_sources(
+                root,
+                &ParseOptions::default(),
+                sources,
+                remote.clone(),
+            )?;
+            let modules = plan
+                .plan
+                .documents
+                .iter()
+                .map(|document| {
+                    (
+                        document.path.clone(),
+                        if edited {
+                            document.source.clone()
+                        } else {
+                            document.original.clone()
+                        },
+                    )
+                })
+                .collect();
+            remote_include::apply_loaded_modules(
+                parsed,
+                root,
+                &ParseOptions::default(),
+                self.installed_dir.as_deref(),
+                Some(&modules),
+            )
+        };
+        ensure!(
+            serde_json::to_value(expand(false)?)? == serde_json::to_value(&self.loaded.profile)?,
+            "Editor dependency source namespace changed"
+        );
+        let namespace = remote_include::ProfileWithDocuments {
+            profile: expand(true)?,
+            remote_documents: self.loaded.remote_documents.clone(),
+            remote_resources: self.loaded.remote_resources.clone(),
+        };
+        verify_cached_named_tunnel_proxy_edit(&plan, None).await?;
+        self.verify().await?;
+        Ok(namespace)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn namespace(&self) -> &remote_include::ProfileWithDocuments {
         &self.loaded
     }

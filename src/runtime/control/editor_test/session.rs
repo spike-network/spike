@@ -126,6 +126,7 @@ impl EditorDraftTestSession {
             control,
             source,
             definition,
+            None,
             tokio::time::Instant::now() + timeout,
             cancellation,
         )
@@ -148,8 +149,15 @@ impl EditorDraftTestSession {
             "Editor test timeout must be in (0, 60s]"
         );
         let deadline = tokio::time::Instant::now() + timeout;
-        self.test_protocol_from_source_until(control, source, definition, deadline, cancellation)
-            .await
+        self.test_protocol_from_source_until(
+            control,
+            source,
+            definition,
+            None,
+            deadline,
+            cancellation,
+        )
+        .await
     }
 
     pub(super) async fn test_protocol_from_source_until(
@@ -157,11 +165,21 @@ impl EditorDraftTestSession {
         control: &ControlPlane,
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
+        named_tunnel_draft: Option<
+            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        >,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
-        self.prepare_until(control, source, definition, deadline, cancellation)
-            .await?;
+        self.prepare_until(
+            control,
+            source,
+            definition,
+            named_tunnel_draft,
+            deadline,
+            cancellation,
+        )
+        .await?;
         self.run_protocol_until(control, deadline, cancellation)
             .await
     }
@@ -171,6 +189,9 @@ impl EditorDraftTestSession {
         control: &ControlPlane,
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
+        named_tunnel_draft: Option<
+            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        >,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<()> {
@@ -190,7 +211,12 @@ impl EditorDraftTestSession {
                     )
                     .await?;
                 control
-                    .build_editor_draft_configuration(inputs, definition, storage)
+                    .build_editor_draft_configuration_with_dependencies(
+                        inputs,
+                        definition,
+                        storage,
+                        named_tunnel_draft,
+                    )
                     .await
             };
             tokio::select! {

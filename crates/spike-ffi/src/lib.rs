@@ -132,6 +132,9 @@ struct EditorDraftProbeRequest {
     expected_binding: Option<String>,
     expected_revision: u64,
     definition: spike_core::profile::ProxyDefinition,
+    #[serde(default)]
+    named_tunnel_draft:
+        Option<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     timeout_ms: u64,
 }
 
@@ -154,6 +157,7 @@ impl EditorDraftProbeRequest {
             expected_binding: self.expected_binding,
             expected_revision: self.expected_revision,
             definition: self.definition,
+            named_tunnel_draft: self.named_tunnel_draft,
             timeout: Duration::from_millis(self.timeout_ms),
         }
     }
@@ -1356,9 +1360,20 @@ mod tests {
             "http,proxy.example.test,8080,username=mock-user,password=mock-secret",
         )
         .unwrap();
-        let request = json!({
+        let mut request = json!({
             "path":"/mock-private/profile.conf", "expected_binding":"mock-binding",
             "expected_revision":7, "definition":definition, "timeout_ms":5000
+        });
+        request["named_tunnel_draft"] = json!({
+            "profile_path":"/mock-private/profile.conf", "proxy_path":"/mock-private/profile.conf",
+            "expected_binding":"mock-binding", "mutation":{
+                "kind":"update", "line":1, "expected_raw_line":"Draft = mock-secret",
+                "definition":request["definition"]
+            }, "tunnel_sources":[{
+                "path":"/mock-private/tunnel.conf", "section":"Tailscale", "name":"mock-tunnel",
+                "changes":[{"key":"auth-key","expected_value":"mock-secret","value":"mock-secret"}],
+                "declarations":[]
+            }]
         });
         let parsed: EditorDraftProbeRequest = serde_json::from_value(request.clone()).unwrap();
         let debug = format!("{parsed:?}");
@@ -1370,6 +1385,7 @@ mod tests {
         ] {
             assert!(!debug.contains(private));
         }
+        assert!(parsed.into_core().named_tunnel_draft.is_some());
         for required in ["expected_revision", "timeout_ms"] {
             let mut missing = request.clone();
             missing.as_object_mut().unwrap().remove(required);
@@ -1500,6 +1516,100 @@ mod tests {
         runtime.control.shutdown();
         runtime.join();
         server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_named_tunnel_draft_crosses_c_abi_and_probes_the_unsaved_peer() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let revision =
+            abi_request(&mut runtime, json!({"command":"status"}))["result"]["revision"].clone();
+        let saved = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let edited = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        edited
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        saved.set_nonblocking(true).unwrap();
+        let peer = |address| {
+            format!(
+                "(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,allowed-ips=192.0.2.0/24,endpoint={address})"
+            )
+        };
+        let saved_peer = peer(saved.local_addr().unwrap());
+        let path = root.join("Edited.conf");
+        let raw_node = "Draft = wireguard,section-name=mock-tunnel";
+        let source = format!(
+            "[Proxy]\n{raw_node}\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer={saved_peer}\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&path, &source).unwrap();
+        let entry = spike_core::profile::proxy_profile_entries(&source)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == "Draft")
+            .unwrap();
+        let definition =
+            spike_core::profile::parse_proxy_definition("wireguard,section-name=mock-tunnel")
+                .unwrap();
+        let input = CString::new(
+            json!({"command":"cached_named_tunnel_proxy_sources",
+                "path":path, "proxy_path":path, "cache_dir":root.join("cache"),
+                "installed_dir":root.join("state/modules"), "definition":definition
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = unsafe { spike_profile_editor_request(input.as_ptr()) };
+        assert!(!output.is_null());
+        let sources: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(output) }.to_str().unwrap()).unwrap();
+        unsafe { spike_string_free(output) };
+        assert_eq!(sources["ok"], true);
+        let sources = &sources["result"];
+        let command = json!({"command":"start_editor_protocol_test", "request":{
+            "path":path, "expected_revision":revision, "expected_binding":sources["namespace_binding"],
+            "definition":definition, "timeout_ms":5000, "named_tunnel_draft":{
+                "profile_path":sources["sources"]["profile_path"], "proxy_path":sources["sources"]["proxy_path"],
+                "expected_binding":sources["sources"]["binding"], "mutation":{
+                    "kind":"update", "line":entry.line, "expected_raw_line":entry.raw_line, "definition":definition
+                }, "tunnel_sources":[{
+                    "path":sources["sources"]["tunnel_sources"][0]["path"], "section":"WireGuard", "name":"mock-tunnel",
+                    "changes":[{"key":"peer", "expected_value":saved_peer, "value":peer(edited.local_addr().unwrap())}],
+                    "declarations":[]
+                }]
+            }
+        }});
+        let started = abi_request(&mut runtime, command);
+        assert_eq!(started["ok"], true, "{started}");
+        let mut packet = [0; 2048];
+        let received = edited.recv_from(&mut packet).unwrap_or_else(|error| {
+            let task = abi_request(
+                &mut runtime,
+                json!({"command":"editor_protocol_test","id":started["result"]["id"]}),
+            );
+            panic!("unsaved peer did not receive a probe ({error}); task: {task}");
+        });
+        assert!(received.0 >= 148);
+        assert_eq!(&packet[..4], &[1, 0, 0, 0]);
+        assert_eq!(
+            saved.recv_from(&mut packet).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let cancelled = abi_request(
+            &mut runtime,
+            json!({"command":"cancel_editor_protocol_test","id":started["result"]["id"]}),
+        );
+        assert_eq!(cancelled["ok"], true);
+        let settled = wait_editor_task(&mut runtime, &started["result"]["id"]);
+        assert_eq!(settled["result"]["status"], "cancelled", "{settled}");
+        assert!(!settled.to_string().contains("AQEBA"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(
+            abi_request(&mut runtime, json!({"command":"status"}))["result"]["revision"],
+            revision
+        );
+        runtime.control.shutdown();
+        runtime.join();
         std::fs::remove_dir_all(root).unwrap();
     }
 

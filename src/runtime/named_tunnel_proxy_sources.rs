@@ -44,7 +44,7 @@ pub struct NamedTunnelProxySources {
     pub binding: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundNamedTunnelProxyDraft {
     pub profile_path: PathBuf,

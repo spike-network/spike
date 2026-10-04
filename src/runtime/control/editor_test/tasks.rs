@@ -22,6 +22,8 @@ pub struct EditorDraftTestRequest {
     pub expected_binding: Option<String>,
     pub expected_revision: u64,
     pub definition: ProxyDefinition,
+    pub named_tunnel_draft:
+        Option<crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     pub timeout: Duration,
 }
 
@@ -191,6 +193,10 @@ impl EditorDraftTestTasks {
             serde_json::to_vec(&request.definition)?.len() <= 64 * 1024,
             "Editor test definition exceeds 64 KiB"
         );
+        ensure!(
+            serde_json::to_vec(&request.named_tunnel_draft)?.len() <= 4 * 1024 * 1024,
+            "Editor dependency draft exceeds 4 MiB"
+        );
         let executor =
             tokio::runtime::Handle::try_current().context("Editor test executor unavailable")?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -252,6 +258,7 @@ impl EditorDraftTestTasks {
                         expected_revision: request.expected_revision,
                     },
                     &request.definition,
+                    request.named_tunnel_draft,
                     deadline,
                     &cancel,
                 )

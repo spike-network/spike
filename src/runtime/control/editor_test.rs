@@ -180,9 +180,42 @@ impl ControlPlane {
         definition: &crate::profile::ProxyDefinition,
         storage: crate::runtime::ProxyEditorStorageLease,
     ) -> Result<EditorDraftConfiguration> {
+        self.build_editor_draft_configuration_with_dependencies(inputs, definition, storage, None)
+            .await
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn build_editor_draft_configuration_with_dependencies(
+        &self,
+        inputs: EditorTestInputs,
+        definition: &crate::profile::ProxyDefinition,
+        storage: crate::runtime::ProxyEditorStorageLease,
+        named_tunnel_draft: Option<
+            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        >,
+    ) -> Result<EditorDraftConfiguration> {
         use crate::runtime::snapshot::{
             RuntimeStores, SnapshotLoadOptions, load_editor_snapshot_with_draft,
         };
+        self.verify_editor_test_inputs(&inputs).await?;
+        let dependency_namespace =
+            if let Some(draft) = named_tunnel_draft {
+                Some(inputs
+                .sources
+                .named_tunnel_draft_namespace(definition, draft)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Editor dependency draft is unavailable or invalid; reopen the editor"
+                    )
+                })?)
+            } else {
+                None
+            };
+        let namespace = dependency_namespace
+            .as_ref()
+            .unwrap_or_else(|| inputs.sources.namespace());
         self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         storage
@@ -240,7 +273,7 @@ impl ControlPlane {
             SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics),
             definition,
             &physical,
-            inputs.sources.namespace(),
+            namespace,
         )
         .await
         .map_err(|_| {
@@ -257,7 +290,7 @@ impl ControlPlane {
             .await?;
         ensure!(
             serde_json::to_value(snapshot.profile.as_ref())?
-                == serde_json::to_value(inputs.profile())?,
+                == serde_json::to_value(&namespace.profile)?,
             "Editor configuration sources changed; reload the sources"
         );
         ensure!(
@@ -814,8 +847,296 @@ mod tests {
             expected_binding: None,
             expected_revision: 7,
             definition: crate::profile::parse_proxy_definition(definition).unwrap(),
+            named_tunnel_draft: None,
             timeout: std::time::Duration::from_secs(5),
         }
+    }
+
+    #[cfg(unix)]
+    async fn named_tunnel_request(
+        fixture: &Fixture,
+        definition: &str,
+        changes: Vec<crate::profile::ProfileValueChange>,
+    ) -> EditorDraftTestRequest {
+        use crate::runtime::named_tunnel_proxy_editor::{
+            NamedTunnelSourceDraft, ProxyDraftMutation,
+        };
+        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        let mut request = task_request(fixture, definition);
+        let installed_dir = fixture.directories.state_dir.join("modules");
+        let sources =
+            crate::runtime::profile_section_preview::read_cached_named_tunnel_proxy_sources(
+                &fixture.edited,
+                &fixture.edited,
+                &fixture.directories.cache_dir,
+                Some(&installed_dir),
+                &request.definition,
+                None,
+            )
+            .await
+            .unwrap();
+        let original = std::fs::read_to_string(&fixture.edited).unwrap();
+        let entry = crate::profile::proxy_profile_entries(&original)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == "Draft")
+            .unwrap();
+        let tunnel = sources.sources.tunnel_sources.last().unwrap();
+        request.named_tunnel_draft = Some(BoundNamedTunnelProxyDraft {
+            profile_path: sources.sources.profile_path,
+            proxy_path: sources.sources.proxy_path,
+            installed_dir: Some(installed_dir),
+            expected_binding: sources.sources.binding,
+            mutation: ProxyDraftMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                definition: request.definition.clone(),
+            },
+            tunnel_sources: vec![NamedTunnelSourceDraft {
+                path: tunnel.path.clone(),
+                section: sources.sources.section,
+                name: sources.sources.name,
+                changes,
+                declarations: Vec::new(),
+                blocks: Vec::new(),
+            }],
+            acknowledge_shared_references: false,
+        });
+        request.expected_binding = Some(sources.namespace_binding);
+        request
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_named_tunnel_dependencies_compile_unsaved_fields_without_source_writes() {
+        for (protocol, section, fields) in [
+            (
+                "wireguard",
+                "WireGuard",
+                "private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,allowed-ips=192.0.2.0/24,endpoint=203.0.113.2:51820)\n",
+            ),
+            ("tailscale", "Tailscale", "auth-key=mock-secret\n"),
+        ] {
+            let fixture = Fixture::new();
+            let definition = format!("{protocol},section-name=mock-tunnel");
+            let original = format!(
+                "[Proxy]\nDraft = {definition}\nShared = {definition}\n[{section} mock-tunnel]\n#!include Tunnel.conf\n[Rule]\nFINAL,DIRECT\n"
+            );
+            std::fs::write(&fixture.edited, &original).unwrap();
+            let tunnel_path = fixture.root.join("Tunnel.conf");
+            let tunnel_source = format!("[{section} mock-tunnel]\n{fields}mtu=1280 # preserved\n");
+            std::fs::write(&tunnel_path, &tunnel_source).unwrap();
+            let plane = fixture.plane().await;
+            let request = named_tunnel_request(
+                &fixture,
+                &definition,
+                vec![crate::profile::ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1280".into(),
+                    value: Some("1400".into()),
+                }],
+            )
+            .await;
+            let inputs = plane
+                .read_editor_test_inputs(&request.path, request.expected_binding.as_deref(), 7)
+                .await
+                .unwrap();
+            let base = crate::runtime::policy::PolicyTable::from_profile(inputs.profile()).unwrap();
+            let base_fingerprint = base
+                .find_leaf("Draft")
+                .unwrap()
+                .outbound
+                .history_fingerprint()
+                .unwrap();
+            let storage = draft_storage(&fixture);
+            let root = storage
+                .lease()
+                .unwrap()
+                .directories()
+                .state_dir
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let draft = plane
+                .build_editor_draft_configuration_with_dependencies(
+                    inputs,
+                    &request.definition,
+                    storage.lease().unwrap(),
+                    request.named_tunnel_draft,
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                draft
+                    .snapshot
+                    .engine
+                    .table()
+                    .find_leaf(draft.target_policy())
+                    .unwrap()
+                    .outbound
+                    .history_fingerprint()
+                    .unwrap(),
+                base_fingerprint
+            );
+            assert_eq!(
+                base.find_leaf("Shared")
+                    .unwrap()
+                    .outbound
+                    .history_fingerprint()
+                    .unwrap(),
+                base_fingerprint
+            );
+            assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+            assert_eq!(
+                std::fs::read_to_string(&tunnel_path).unwrap(),
+                tunnel_source
+            );
+            assert_eq!(plane.state.load().revision, 7);
+            let mut session = draft.into_test_session(storage).unwrap();
+            session
+                .retire(std::time::Duration::from_secs(3))
+                .await
+                .unwrap();
+            assert!(!root.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_named_tunnel_dependencies_reject_stale_mismatched_or_foreign_drafts() {
+        for mode in 0..4 {
+            let fixture = Fixture::new();
+            let original = "[Proxy]\nDraft = tailscale,section-name=mock-tunnel\n[Tailscale mock-tunnel]\nauth-key=mock-secret\nmtu=1280\n[Rule]\nFINAL,DIRECT\n";
+            std::fs::write(&fixture.edited, original).unwrap();
+            let plane = fixture.plane().await;
+            let mut request = named_tunnel_request(
+                &fixture,
+                "tailscale,section-name=mock-tunnel",
+                vec![crate::profile::ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1280".into(),
+                    value: Some("1400".into()),
+                }],
+            )
+            .await;
+            let inputs = plane
+                .read_editor_test_inputs(&request.path, request.expected_binding.as_deref(), 7)
+                .await
+                .unwrap();
+            match mode {
+                0 => {
+                    request
+                        .named_tunnel_draft
+                        .as_mut()
+                        .unwrap()
+                        .expected_binding = "mock-stale".into()
+                }
+                1 => request.definition = crate::profile::parse_proxy_definition("direct").unwrap(),
+                2 => {
+                    request.named_tunnel_draft.as_mut().unwrap().profile_path =
+                        fixture.active.clone()
+                }
+                _ => std::fs::write(&fixture.edited, original.replace("1280", "1300")).unwrap(),
+            }
+            let before = std::fs::read(&fixture.edited).unwrap();
+            let mut storage = draft_storage(&fixture);
+            let error = plane
+                .build_editor_draft_configuration_with_dependencies(
+                    inputs,
+                    &request.definition,
+                    storage.lease().unwrap(),
+                    request.named_tunnel_draft,
+                )
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("mock-secret"));
+            assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_named_tunnel_dependency_size_limit_precedes_storage_creation() {
+        let fixture = Fixture::new();
+        let original = "[Proxy]\nDraft = tailscale,section-name=mock-tunnel\n[Tailscale mock-tunnel]\nauth-key=mock-secret\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&fixture.edited, original).unwrap();
+        let plane = Arc::new(fixture.plane().await);
+        let request = named_tunnel_request(
+            &fixture,
+            "tailscale,section-name=mock-tunnel",
+            vec![crate::profile::ProfileValueChange {
+                key: "auth-key".into(),
+                expected_value: "mock-secret".into(),
+                value: Some("x".repeat(4 * 1024 * 1024)),
+            }],
+        )
+        .await;
+        let error = plane
+            .start_editor_protocol_test_in_temporary_storage(request)
+            .unwrap_err();
+        assert!(error.to_string().contains("4 MiB"));
+        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_named_tunnel_dependency_task_probes_only_the_unsaved_wireguard_peer() {
+        let fixture = Fixture::new();
+        let saved = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let edited = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = |address| {
+            format!(
+                "(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=,allowed-ips=192.0.2.0/24,endpoint={address})"
+            )
+        };
+        let saved_peer = peer(saved.local_addr().unwrap());
+        let original = format!(
+            "[Proxy]\nDraft = wireguard,section-name=mock-tunnel\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer={saved_peer}\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let plane = Arc::new(fixture.plane().await);
+        let request = named_tunnel_request(
+            &fixture,
+            "wireguard,section-name=mock-tunnel",
+            vec![crate::profile::ProfileValueChange {
+                key: "peer".into(),
+                expected_value: saved_peer,
+                value: Some(peer(edited.local_addr().unwrap())),
+            }],
+        )
+        .await;
+        let task = plane
+            .start_editor_protocol_test_in_temporary_storage(request)
+            .unwrap();
+        let mut packet = [0; 2048];
+        let mut saved_packet = [0; 2048];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                received = edited.recv_from(&mut packet) => {
+                    assert!(received.unwrap().0 >= 148);
+                    assert_eq!(&packet[..4], &[1, 0, 0, 0]);
+                },
+                received = saved.recv_from(&mut saved_packet) => panic!("saved peer received a probe: {received:?}"),
+            }
+        }).await.unwrap();
+        plane.cancel_editor_protocol_test(&task.id).unwrap();
+        let cancelled = wait_editor_task(
+            &plane.editor_tests,
+            &task.id,
+            EditorDraftTestTaskStatus::Cancelled,
+        )
+        .await;
+        assert!(!serde_json::to_string(&cancelled).unwrap().contains("AQEBA"));
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(plane.editor_tests.temporary_storage_root().is_none());
     }
 
     #[cfg(unix)]
