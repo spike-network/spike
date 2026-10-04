@@ -67,11 +67,14 @@ impl EditorTasks {
         }
     }
 
-    pub(super) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
-        ensure!(
-            !timeout.is_zero() && timeout <= Duration::from_secs(30),
-            "Editor task retirement timeout must be in (0, 30s]"
-        );
+    pub(super) fn ensure_open(&self) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(!state.closed, "Editor task scope is closed");
+        ensure!(!state.failed, "Editor task retirement was not acknowledged");
+        Ok(())
+    }
+
+    pub(super) fn close(&self) {
         let handles = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.closed = true;
@@ -80,6 +83,14 @@ impl EditorTasks {
         for handle in handles {
             handle.abort();
         }
+    }
+
+    pub(super) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(30),
+            "Editor task retirement timeout must be in (0, 30s]"
+        );
+        self.close();
         tokio::time::timeout(timeout, async {
             loop {
                 let changed = self.changed.notified();

@@ -755,6 +755,149 @@ mod tests {
         drop(draft);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_context_retirement_clears_only_its_pooled_ssh_sessions() {
+        use crate::runtime::{
+            ProxyEditorStorage,
+            dns::{DnsConfig, DnsResolver},
+            geoip::GeoDb,
+            group::PolicyEngine,
+            policy::PolicyTable,
+            router::Router,
+            stats::RuntimeMetrics,
+        };
+        let fixture = crate::runtime::editor_storage::tests::Fixture::new();
+        let profile = crate::profile::parse_str(
+            "[Proxy]\nSaved=direct\n[Rule]\nFINAL,DIRECT\n",
+            &Default::default(),
+        )
+        .unwrap();
+        let active_engine = PolicyEngine::with_runtime_context(
+            PolicyTable::from_profile(&profile).unwrap(),
+            super::super::DialOptions::default(),
+            RuntimeMetrics::new(),
+            fixture.active.clone(),
+        );
+        let source = DnsResolver::new_with_outbound(
+            DnsConfig {
+                use_system_resolvers: false,
+                read_etc_hosts: false,
+                ..Default::default()
+            },
+            Arc::new(Router::from_profile(&profile, fixture.parent.clone())),
+            Arc::clone(&active_engine),
+            GeoDb::empty(),
+        );
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = owner.lease().unwrap();
+        let root = lease
+            .directories()
+            .cache_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let (engine, _) = active_engine
+            .fork_proxy_editor_draft_with_storage(
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                &profile,
+                lease,
+            )
+            .await
+            .unwrap();
+        let (router, resolver) = source
+            .fork_proxy_editor_context(Arc::clone(&engine))
+            .unwrap();
+        let draft_scope = format!("{:p}:mock-ssh:DIRECT", &*engine);
+        let active_scope = format!("{:p}:mock-ssh:DIRECT", &*active_engine);
+        let (draft_stream, draft_peer, draft_io) = observed_pair();
+        let (draft_config, draft_server) = start_mock_server(draft_peer);
+        let draft_key = PoolKey::new(draft_scope.clone(), &draft_config);
+        let mut draft_channel = resolver
+            .scope_proxy_editor_connectors(dial_ssh_reused(
+                draft_scope,
+                &draft_config,
+                "target.example.test",
+                443,
+                Duration::from_secs(5),
+                || async { Ok(draft_stream) },
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        echo_mock_payload(&mut draft_channel).await;
+        assert!(session_pool().lock().unwrap().contains_key(&draft_key));
+        let (active_stream, active_peer, active_io) = observed_pair();
+        let (active_config, active_server) = start_mock_server(active_peer);
+        let active_key = PoolKey::new(active_scope.clone(), &active_config);
+        let mut active_channel = dial_ssh_reused(
+            active_scope.clone(),
+            &active_config,
+            "target.example.test",
+            443,
+            Duration::from_secs(5),
+            || async { Ok(active_stream) },
+        )
+        .await
+        .unwrap();
+        resolver
+            .retire_proxy_editor_context(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!session_pool().lock().unwrap().contains_key(&draft_key));
+        assert!(session_pool().lock().unwrap().contains_key(&active_key));
+        assert!(draft_io.upgrade().is_none());
+        assert!(active_io.upgrade().is_some());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), draft_channel.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        echo_mock_payload(&mut active_channel).await;
+        let mut entered = false;
+        assert!(
+            resolver
+                .scope_proxy_editor_connectors(async { entered = true })
+                .await
+                .is_err()
+        );
+        assert!(!entered);
+        resolver
+            .retire_proxy_editor_context(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(owner.cleanup().is_err());
+        drop(draft_channel);
+        drop(engine);
+        drop(router);
+        drop(resolver);
+        owner.cleanup().unwrap();
+        assert!(!root.exists());
+        assert!(active_io.upgrade().is_some());
+        let active = session_pool()
+            .lock()
+            .unwrap()
+            .get(&active_key)
+            .cloned()
+            .unwrap();
+        active
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "mock shutdown", "en")
+            .await
+            .unwrap();
+        clear_session_scopes(&active_scope);
+        drop(active_channel);
+        drop(active);
+        for server in [draft_server, active_server] {
+            let _ = tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     async fn abandoned_handshake_retires(timeout: bool) {
         let context = ConnectorDnsContext::new(None);
         let (stream, peer, weak) = observed_pair();

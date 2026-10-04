@@ -139,12 +139,16 @@ impl ChildExitTracker {
         })
     }
 
+    pub(crate) fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
     pub(crate) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
         ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(30),
             "Child retirement timeout must be greater than zero and at most 30 seconds"
         );
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.close();
         let wait = async {
             loop {
                 let changed = self.changed.notified();

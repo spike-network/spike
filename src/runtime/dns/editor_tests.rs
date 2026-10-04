@@ -48,6 +48,125 @@ impl Drop for EditorDnsFixture {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_exit() {
+    use crate::runtime::ProxyEditorStorage;
+    use crate::runtime::outbound::child_lifecycle::ManagedChild;
+    let fixture = crate::runtime::editor_storage::tests::Fixture::new();
+    let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+    let active = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.clone(),
+    );
+    let source = DnsResolver::new_with_outbound(
+        DnsConfig {
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        },
+        Arc::new(Router::from_profile(&profile, fixture.parent.clone())),
+        Arc::clone(&active),
+        GeoDb::empty(),
+    );
+    assert!(
+        source
+            .retire_proxy_editor_context(Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+    let lease = owner.lease().unwrap();
+    let root = lease
+        .directories()
+        .cache_dir
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let (engine, _) = active
+        .fork_proxy_editor_draft_with_storage(
+            &crate::profile::parse_proxy_definition("direct").unwrap(),
+            &profile,
+            lease,
+        )
+        .await
+        .unwrap();
+    let (router, dns) = source
+        .fork_proxy_editor_context(Arc::clone(&engine))
+        .unwrap();
+    for timeout in [Duration::ZERO, Duration::from_secs(31)] {
+        assert!(dns.retire_proxy_editor_context(timeout).await.is_err());
+    }
+    let (child, context) = dns
+        .scope_proxy_editor_connectors(async {
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args(["-c", "read mock_value"])
+                .stdin(std::process::Stdio::piped());
+            (
+                ManagedChild::spawn(&mut command, false).unwrap(),
+                ConnectorDnsContext::current().unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+    let (started, receiving) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let worker = dns
+        .scope_proxy_editor_connectors(async move {
+            super::editor_tasks::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    receiving.await.unwrap();
+    let error = dns
+        .retire_proxy_editor_context(Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("tasks:"));
+    assert!(error.to_string().contains("children:"));
+    assert!(owner.cleanup().is_err());
+    assert!(root.exists());
+    let mut entered = false;
+    assert!(
+        dns.scope_proxy_editor_connectors(async { entered = true })
+            .await
+            .is_err()
+    );
+    assert!(!entered);
+    context
+        .scope(async {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            assert!(ManagedChild::spawn(&mut command, false).is_err());
+        })
+        .await;
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    drop(child);
+    dns.retire_proxy_editor_context(Duration::from_secs(2))
+        .await
+        .unwrap();
+    drop(context);
+    drop(dns);
+    drop(router);
+    drop(engine);
+    owner.cleanup().unwrap();
+    assert!(!root.exists());
+    assert!(
+        source
+            .retire_proxy_editor_context(Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes() {
     use crate::runtime::ProxyEditorStorage;
     use crate::runtime::editor_storage::tests::Fixture;

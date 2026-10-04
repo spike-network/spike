@@ -146,6 +146,44 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    /// Stop admission, release this editor engine's pooled transports and await
+    /// task / child acknowledgement. Owners must first stop root operations and
+    /// must release returned references before cleaning private storage.
+    #[doc(hidden)]
+    pub async fn retire_proxy_editor_context(&self, timeout: Duration) -> Result<()> {
+        anyhow::ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(30),
+            "Editor context retirement timeout must be in (0, 30s]"
+        );
+        let context = self
+            .editor_connector_dns
+            .get()
+            .context("Context retirement requires an editor DNS context")?;
+        let outbound = self
+            .outbound
+            .as_ref()
+            .context("Editor context retirement requires outbound dependencies")?;
+        context.children.close();
+        context.tasks.close();
+        context
+            .scope(async {
+                outbound.engine.clear_policy_scoped_sessions();
+            })
+            .await;
+        let (tasks, children) = tokio::join!(
+            context.retire_tasks(timeout),
+            context.children.close_and_wait(timeout),
+        );
+        match (tasks, children) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(tasks), Err(children)) => anyhow::bail!(
+                "Editor context retirement failed: tasks: {tasks:#}; children: {children:#}"
+            ),
+            (Err(error), _) => Err(error).context("Retire editor tasks"),
+            (_, Err(error)) => Err(error).context("Retire editor children"),
+        }
+    }
+
     /// Close worker admission, cancel asynchronous workers, and await capture
     /// release. Running blocking work retains ownership until it returns.
     #[doc(hidden)]
@@ -180,6 +218,7 @@ impl DnsResolver {
             .editor_connector_dns
             .get()
             .context("Connector scope requires an editor DNS context")?;
+        context.tasks.ensure_open()?;
         #[cfg(unix)]
         if let Some(storage) = self
             .outbound
@@ -193,8 +232,8 @@ impl DnsResolver {
 
     /// Build independent router/DNS state from the loaded runtime. The caller
     /// must supply its isolated draft engine and bind source/network revisions.
-    /// Script dependencies, entering connector DNS scopes and session teardown are not
-    /// established by this constructor.
+    /// Root cancellation, entering connector DNS scopes and complete session
+    /// teardown are not established by this constructor.
     #[doc(hidden)]
     pub fn fork_proxy_editor_context(
         &self,

@@ -1093,7 +1093,7 @@ impl PolicyEngine {
         crate::runtime::outbound::external::clear_process_scopes(prefix);
     }
 
-    pub(in crate::runtime::group) fn clear_policy_scoped_sessions(&self) {
+    pub(crate) fn clear_policy_scoped_sessions(&self) {
         self.clear_policy_scoped_sessions_with_wireguard(true);
     }
 
