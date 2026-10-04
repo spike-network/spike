@@ -706,6 +706,16 @@ pub struct CachedNamedTunnelProxySources {
     pub sources: super::named_tunnel_proxy_sources::NamedTunnelProxySources,
     pub namespace_binding: String,
     pub tunnel_view: Value,
+    pub read_only_tunnel_sources: Vec<ReadOnlyNamedTunnelProjection>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ReadOnlyNamedTunnelProjection {
+    pub id: String,
+    pub kind: &'static str,
+    pub display_path: String,
+    pub source: String,
+    pub read_only: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -766,17 +776,229 @@ pub async fn read_cached_named_tunnel_proxy_sources(
         }
     }
     bind_cached_named_tunnel_sources(&mut sources, &namespace_binding)?;
-    load_cached_sources(path, cache_root, installed_dir, Some(&namespace_binding)).await?;
+    let cached =
+        load_cached_sources(path, cache_root, installed_dir, Some(&namespace_binding)).await?;
+    let read_only_tunnel_sources =
+        read_only_named_tunnel_projections(&cached, &sources, installed_dir).map_err(|_| {
+            anyhow::anyhow!("Named tunnel source views are unavailable; reload the sources")
+        })?;
     let result = CachedNamedTunnelProxySources {
         sources,
         namespace_binding,
         tunnel_view: context["tunnel_view"].clone(),
+        read_only_tunnel_sources,
     };
     ensure!(
         serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
         "Cached named tunnel sources exceed the size limit"
     );
+    load_cached_sources(
+        path,
+        cache_root,
+        installed_dir,
+        Some(&result.namespace_binding),
+    )
+    .await?;
     Ok(result)
+}
+
+fn read_only_named_tunnel_projections(
+    cached: &CachedSources,
+    sources: &super::named_tunnel_proxy_sources::NamedTunnelProxySources,
+    installed_dir: Option<&Path>,
+) -> Result<Vec<ReadOnlyNamedTunnelProjection>> {
+    let local: BTreeSet<_> = sources
+        .tunnel_sources
+        .iter()
+        .map(|source| source.path.clone())
+        .collect();
+    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
+    let mut origins = Vec::new();
+    let mut seen = BTreeSet::new();
+    for block in cached
+        .loaded
+        .profile
+        .sections_named(&sources.section)
+        .filter(|block| block.arg.as_deref() == Some(&sources.name))
+    {
+        for origin in block
+            .file
+            .iter()
+            .chain(block.entries.iter().filter_map(|entry| entry.file()))
+        {
+            if origin == Path::new("<string>") {
+                continue;
+            }
+            let remote = remote_cache::looks_like_url(&origin.to_string_lossy());
+            let canonical = if remote {
+                origin.clone()
+            } else {
+                origin.canonicalize()?
+            };
+            if !local.contains(&canonical) && seen.insert(origin.clone()) {
+                origins.push((origin.clone(), canonical, remote));
+            }
+        }
+    }
+    ensure!(
+        origins.len() <= 128,
+        "Named tunnel projections exceed the source limit"
+    );
+    let mut projections = Vec::new();
+    for (origin, canonical, remote) in origins {
+        let (kind, display_path) = if remote {
+            let host = reqwest::Url::parse(&origin.to_string_lossy())?
+                .host_str()
+                .unwrap_or_default()
+                .to_owned();
+            ("remote", host)
+        } else {
+            (
+                "external",
+                canonical
+                    .file_name()
+                    .context("Named tunnel source has no filename")?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let source = crate::profile::profile_section_view_source(
+            &cached.loaded.profile,
+            &sources.section,
+            Some(&sources.name),
+            Some(&origin),
+        )
+        .map_err(anyhow::Error::msg)?;
+        projections.push(ReadOnlyNamedTunnelProjection {
+            id: hex::encode(Sha256::digest(origin.as_os_str().as_encoded_bytes())),
+            kind,
+            display_path,
+            source,
+            read_only: true,
+        });
+    }
+    for declaration in modules.sources {
+        let path = &declaration.source.path;
+        let text = String::from_utf8(super::profile_import::read_file(path)?)?;
+        let parsed = crate::profile::parse_module_source_with_arguments(
+            &text,
+            path,
+            &ParseOptions::default(),
+            &declaration.arguments,
+        )?;
+        if !parsed
+            .sections_named(&sources.section)
+            .any(|block| block.arg.as_deref() == Some(&sources.name))
+        {
+            continue;
+        }
+        let source = crate::profile::profile_section_view_source(
+            &parsed,
+            &sources.section,
+            Some(&sources.name),
+            None,
+        )
+        .map_err(anyhow::Error::msg)?;
+        projections.push(ReadOnlyNamedTunnelProjection {
+            id: hex::encode(Sha256::digest(serde_json::to_vec(&(
+                &declaration.source.name,
+                path.canonicalize()?,
+                &declaration.arguments,
+            ))?)),
+            kind: "module",
+            display_path: declaration.source.name,
+            source,
+            read_only: true,
+        });
+    }
+    ensure!(
+        projections.len() <= 128,
+        "Named tunnel projections exceed the source limit"
+    );
+    Ok(projections)
+}
+
+struct CachedEditorModules {
+    parsed: Profile,
+    instance_arguments: crate::profile::ModuleInstanceArguments,
+    source_arguments: crate::profile::ModuleSourceArguments,
+    sources: Vec<crate::profile::ModuleResolvedDeclaration>,
+}
+
+fn prepare_cached_editor_modules(
+    root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<CachedEditorModules> {
+    let options = ParseOptions::default();
+    let mut parsed = crate::profile::parse_file(root, &options)?;
+    let mut instance_arguments = Default::default();
+    let mut source_arguments = Default::default();
+    if let Some(dir) = installed_dir {
+        let catalog = super::modules::ModuleCatalog::at(dir);
+        instance_arguments = catalog.instance_arguments()?;
+        source_arguments = catalog.local_arguments()?;
+        catalog.merge_enabled_into_profile(&mut parsed)?;
+        catalog.merge_enabled_local_into_profile(&mut parsed, root)?;
+    }
+    let mut sources = crate::profile::resolve_profile_module_sources_with_arguments(
+        &parsed,
+        root,
+        &options,
+        installed_dir,
+    )?;
+    for declaration in &mut sources {
+        let mut arguments = BTreeMap::new();
+        if installed_dir.is_some_and(|dir| {
+            dir.join(format!("{}.sgmodule", declaration.source.name)) == declaration.source.path
+        }) && let Some(values) = instance_arguments.get(&declaration.source.name)
+        {
+            arguments.extend(values.clone());
+        }
+        if let Some(values) = source_arguments.get(&declaration.source.path.canonicalize()?) {
+            arguments.extend(values.clone());
+        }
+        arguments.extend(std::mem::take(&mut declaration.arguments));
+        declaration.arguments = arguments;
+    }
+    Ok(CachedEditorModules {
+        parsed,
+        instance_arguments,
+        source_arguments,
+        sources,
+    })
+}
+
+fn named_tunnel_effective_source(profile: &Profile, section: &str, name: &str) -> Result<String> {
+    let mut projection = empty_profile();
+    projection.sections.extend(
+        profile
+            .sections_named(section)
+            .filter(|block| block.arg.as_deref() == Some(name))
+            .cloned(),
+    );
+    for block in &mut projection.sections {
+        if block.name != section || block.arg.as_deref() != Some(name) {
+            continue;
+        }
+        for entry in &mut block.entries {
+            if let crate::profile::Entry::KeyValue {
+                key,
+                value,
+                requirement,
+                raw,
+                ..
+            } = entry
+            {
+                *raw = format!("{key} = {value}");
+                if let Some(requirement) = requirement {
+                    raw.push(' ');
+                    raw.push_str(requirement);
+                }
+            }
+        }
+    }
+    crate::profile::profile_section_view_source(&projection, section, Some(name), None)
+        .map_err(anyhow::Error::msg)
 }
 
 fn bind_cached_named_tunnel_sources(
@@ -1054,6 +1276,8 @@ pub async fn read_cached_named_tunnel_proxy_context(
     tunnel_view["kind"] = "cached".into();
     tunnel_view["revision"] = Value::Null;
     tunnel_view["binding"] = cached.binding.clone().into();
+    tunnel_view["source"] =
+        named_tunnel_effective_source(&cached.loaded.profile, section, &name)?.into();
     let result = serde_json::json!({"kind": "cached", "profile_path": cached.root,
         "namespace_binding": cached.binding, "section": section, "name": name,
         "references_complete": references_complete, "shared_nodes": shared_nodes, "tunnel_view": tunnel_view});
@@ -1446,36 +1670,12 @@ fn cached_rename_namespace(
     installed_dir: Option<&Path>,
 ) -> Result<super::profile_rename::ResolvedRenameNamespace> {
     let options = ParseOptions::default();
-    let mut parsed = crate::profile::parse_file(&cached.root, &options)?;
-    let mut instance_arguments = Default::default();
-    let mut source_arguments = Default::default();
-    if let Some(dir) = installed_dir {
-        let catalog = super::modules::ModuleCatalog::at(dir);
-        instance_arguments = catalog.instance_arguments()?;
-        source_arguments = catalog.local_arguments()?;
-        catalog.merge_enabled_into_profile(&mut parsed)?;
-        catalog.merge_enabled_local_into_profile(&mut parsed, &cached.root)?;
-    }
-    let mut module_sources = crate::profile::resolve_profile_module_sources_with_arguments(
-        &parsed,
-        &cached.root,
-        &options,
-        installed_dir,
-    )?;
-    for declaration in &mut module_sources {
-        let mut arguments = BTreeMap::new();
-        if installed_dir.is_some_and(|dir| {
-            dir.join(format!("{}.sgmodule", declaration.source.name)) == declaration.source.path
-        }) && let Some(values) = instance_arguments.get(&declaration.source.name)
-        {
-            arguments.extend(values.clone());
-        }
-        if let Some(values) = source_arguments.get(&declaration.source.path.canonicalize()?) {
-            arguments.extend(values.clone());
-        }
-        arguments.extend(std::mem::take(&mut declaration.arguments));
-        declaration.arguments = arguments;
-    }
+    let CachedEditorModules {
+        parsed,
+        instance_arguments,
+        source_arguments,
+        sources: module_sources,
+    } = prepare_cached_editor_modules(&cached.root, installed_dir)?;
     let local = crate::profile::apply_profile_modules_with_source_arguments(
         parsed,
         &cached.root,
@@ -4077,6 +4277,75 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_tunnel_views_distinguish_remote_module_and_effective_fields_without_writes() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        let module_source = "#!arguments=mtu=1320\n[WireGuard shared]\nmtu = %mtu%\ndns-server = %APPEND% 192.0.2.54\n";
+        fs::write(&module, module_source).unwrap();
+        let url = "https://nodes.example.test/tunnel?token=mock-secret";
+        let key = "01".repeat(32);
+        let source = format!(
+            "[Proxy]\nLocal = wireguard, section-name=shared\n[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\nmtu = 1280 # keep\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n#!include {url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &source).unwrap();
+        let remote_source =
+            "[WireGuard shared]\ndns-server = 192.0.2.53\nprefer-ipv6 = true #!MACOS-ONLY\n";
+        let remote = fixture.cache(&cache, url, remote_source);
+        let modified = fs::metadata(&remote).unwrap().modified().unwrap();
+        let definition =
+            crate::profile::parse_proxy_definition("wireguard,section-name=shared").unwrap();
+        let snapshot = read_cached_named_tunnel_proxy_sources(
+            &root,
+            &root,
+            &cache,
+            Some(&modules),
+            &definition,
+            None,
+        )
+        .await
+        .unwrap();
+        let projected = &snapshot.read_only_tunnel_sources;
+        assert_eq!(projected.len(), 2);
+        assert!(projected.iter().all(|view| view.read_only));
+        assert_eq!(projected[0].kind, "remote");
+        assert_eq!(projected[0].display_path, "nodes.example.test");
+        assert_eq!(projected[0].id, hex::encode(Sha256::digest(url.as_bytes())));
+        assert!(!projected[0].display_path.contains("mock-secret"));
+        assert!(projected[0].source.contains("#!MACOS-ONLY"));
+        assert_eq!(projected[1].kind, "module");
+        assert_eq!(projected[1].display_path, "Feature");
+        assert!(projected[1].source.contains("mtu = 1340"));
+        assert!(projected[1].source.contains("%APPEND%"));
+        let effective = snapshot.tunnel_view["source"].as_str().unwrap();
+        assert!(effective.contains("mtu = 1340"));
+        assert!(effective.contains("dns-server = 192.0.2.53, 192.0.2.54"));
+        assert!(effective.contains("#!MACOS-ONLY"));
+        assert!(!effective.contains("%APPEND%"));
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(fs::read_to_string(&module).unwrap(), module_source);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), remote_source);
+        assert_eq!(fs::metadata(&remote).unwrap().modified().unwrap(), modified);
+        assert!(!cache.join("remote-cache.lock").exists());
+        fs::write(&module, module_source.replace("1320", "1360")).unwrap();
+        assert!(
+            read_cached_named_tunnel_proxy_sources(
+                &root,
+                &root,
+                &cache,
+                Some(&modules),
+                &definition,
+                Some(&snapshot.namespace_binding)
+            )
+            .await
+            .is_err()
         );
     }
 

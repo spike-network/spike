@@ -2702,6 +2702,16 @@ mod tests {
         )
         .unwrap();
         let mut cached_draft = input.clone();
+        assert_eq!(
+            cached_sources["read_only_tunnel_sources"],
+            serde_json::json!([])
+        );
+        assert!(
+            cached_sources["tunnel_view"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("auth-key = mock-secret")
+        );
         cached_draft.as_object_mut().unwrap().remove("command");
         cached_draft["expected_binding"] = cached_sources["sources"]["binding"].clone();
         let cached_plan_request = serde_json::json!({"command":"plan_cached_named_tunnel_proxy_edit",
