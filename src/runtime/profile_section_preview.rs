@@ -1200,6 +1200,31 @@ pub async fn plan_cached_named_tunnel_proxy_edit(
     expected_namespace_binding: &str,
     draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
 ) -> Result<CachedNamedTunnelProxyEditPlan> {
+    plan_cached_named_tunnel_proxy_edit_inner(cache_root, expected_namespace_binding, draft, None)
+        .await
+}
+
+pub async fn plan_cached_copied_named_tunnel_proxy_edit(
+    cache_root: &Path,
+    expected_namespace_binding: &str,
+    draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    original_name: &str,
+) -> Result<CachedNamedTunnelProxyEditPlan> {
+    plan_cached_named_tunnel_proxy_edit_inner(
+        cache_root,
+        expected_namespace_binding,
+        draft,
+        Some(original_name),
+    )
+    .await
+}
+
+async fn plan_cached_named_tunnel_proxy_edit_inner(
+    cache_root: &Path,
+    expected_namespace_binding: &str,
+    draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    original_name: Option<&str>,
+) -> Result<CachedNamedTunnelProxyEditPlan> {
     let snapshot = read_cached_named_tunnel_proxy_sources(
         &draft.profile_path,
         &draft.proxy_path,
@@ -1211,10 +1236,35 @@ pub async fn plan_cached_named_tunnel_proxy_edit(
     .await?;
     let profile_path = draft.profile_path.clone();
     let installed_dir = draft.installed_dir.clone();
-    let plan = super::named_tunnel_proxy_sources::plan_named_tunnel_proxy_edit_from_sources(
-        draft,
-        snapshot.sources,
-    )?;
+    ensure!(
+        snapshot.sources.binding == draft.expected_binding,
+        "Configuration sources changed; reopen the editor"
+    );
+    let seed = if let Some(original_name) = original_name {
+        super::named_tunnel_proxy_sources::validate_copy_origin(
+            &draft,
+            &snapshot.sources,
+            original_name,
+        )?;
+        Some(
+            cached_wireguard_copy_seed(
+                &snapshot.sources,
+                cache_root,
+                installed_dir.as_deref(),
+                &snapshot.namespace_binding,
+                original_name,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let plan =
+        super::named_tunnel_proxy_sources::plan_named_tunnel_proxy_edit_from_sources_with_seed(
+            draft,
+            snapshot.sources,
+            seed,
+        )?;
     let edited: Vec<_> = plan
         .documents
         .iter()
@@ -1247,6 +1297,168 @@ pub async fn plan_cached_named_tunnel_proxy_edit(
         plan,
         validation,
     })
+}
+
+pub(super) async fn cached_wireguard_copy_seed(
+    sources: &super::named_tunnel_proxy_sources::NamedTunnelProxySources,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: &str,
+    original_name: &str,
+) -> Result<crate::profile::PolicyFileEdit> {
+    let cached = load_cached_sources(
+        &sources.profile_path,
+        cache_root,
+        installed_dir,
+        Some(expected_binding),
+    )
+    .await?;
+    let mut policy = remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let options = ParseOptions {
+        keep_comments: true,
+        ..Default::default()
+    };
+    let annotated = load(
+        &cached.root,
+        &options,
+        &cached.lease.root,
+        installed_dir,
+        &policy,
+    )
+    .await?;
+    fn semantics(profile: &Profile) -> Result<Value> {
+        let mut profile = profile.clone();
+        for section in &mut profile.sections {
+            section
+                .entries
+                .retain(|entry| !matches!(entry, crate::profile::Entry::Comment { .. }));
+        }
+        fn strip_origins(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    fields.remove("file");
+                    for value in fields.values_mut() {
+                        strip_origins(value);
+                    }
+                }
+                Value::Array(values) => {
+                    for value in values {
+                        strip_origins(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(profile)?;
+        strip_origins(&mut value);
+        Ok(value)
+    }
+    ensure!(
+        semantics(&annotated.profile)? == semantics(&cached.loaded.profile)?
+            && annotated.remote_documents == cached.loaded.remote_documents,
+        "Copy namespace changed during materialization"
+    );
+    super::named_tunnel_proxy_sources::validate_copy_namespace(
+        sources,
+        &annotated.profile,
+        original_name,
+    )?;
+    let mut origins = BTreeSet::new();
+    for block in annotated
+        .profile
+        .sections_named("WireGuard")
+        .filter(|block| block.arg.as_deref() == Some(original_name))
+    {
+        origins.extend(block.file.iter().cloned());
+        origins.extend(
+            block
+                .entries
+                .iter()
+                .filter_map(|entry| entry.file())
+                .cloned(),
+        );
+    }
+    ensure!(
+        origins.len() <= 128,
+        "Copy sources exceed the document limit"
+    );
+    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
+    let mut module_texts = BTreeMap::new();
+    let mut module_bytes = 0usize;
+    for declaration in modules.sources {
+        let path = declaration.source.path;
+        let canonical = path.canonicalize()?;
+        let matching: Vec<_> = origins
+            .iter()
+            .filter(|origin| **origin == path || **origin == canonical)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8(super::profile_import::read_file(&path)?)?;
+        let expanded = crate::profile::expand_module_source_arguments(
+            &text,
+            &path,
+            &options,
+            &declaration.arguments,
+        )?;
+        for origin in matching {
+            module_bytes = module_bytes.saturating_add(expanded.len());
+            ensure!(
+                module_bytes <= 32 * 1024 * 1024,
+                "Copy module sources exceed the size limit"
+            );
+            if let Some(previous) = module_texts.insert(origin.clone(), expanded.clone()) {
+                ensure!(
+                    previous == expanded,
+                    "Copy module instances require distinct source provenance"
+                );
+            }
+        }
+    }
+    let mut documents = Vec::new();
+    let mut bytes = 0usize;
+    for path in origins {
+        let text = if let Some(text) = module_texts.get(&path) {
+            text.clone()
+        } else if let Some(document) = annotated
+            .remote_documents
+            .get(&path.to_string_lossy().to_string())
+        {
+            document.text.to_string()
+        } else {
+            String::from_utf8(
+                super::profile_import::read_file(&path)
+                    .map_err(|_| anyhow!("Copy source is unavailable"))?,
+            )?
+        };
+        bytes = bytes.saturating_add(text.len());
+        ensure!(
+            bytes <= 32 * 1024 * 1024,
+            "Copy sources exceed the size limit"
+        );
+        documents.push(crate::profile::PolicyFileEdit {
+            path,
+            original: text.clone(),
+            source: text,
+        });
+    }
+    let fragment = crate::profile::materialize_wireguard_profile_fragment(
+        &annotated.profile,
+        &documents,
+        original_name,
+        &sources.name,
+    )
+    .map_err(|_| anyhow!("Copy origin requires fully materialized tunnel declarations"))?;
+    load_cached_sources(
+        &sources.profile_path,
+        cache_root,
+        installed_dir,
+        Some(expected_binding),
+    )
+    .await?;
+    super::named_tunnel_proxy_sources::append_copy_fragment(sources, &fragment)
 }
 
 /// Check file identities and full cached dependencies around a native transaction.
@@ -4293,6 +4505,180 @@ mod tests {
             read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", None)
                 .await
                 .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_wireguard_copy_materializes_bound_remote_and_module_declarations() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, PublishedNamedTunnelSource,
+            prepare_copied_named_tunnel_proxy,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        let module_source = "#!arguments=mtu=1320\r\n[WireGuard shared]\r\n# module comment\r\n  mtu = %mtu% # module MTU\r\ndns-server = %APPEND% 192.0.2.54 # merged DNS\r\n";
+        fs::write(&module, module_source).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/tunnel?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let key = "01".repeat(32);
+        let original = format!(
+            "[Proxy]\r\nOriginal = wireguard, section-name=shared\r\n[WireGuard shared] # root header\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\r\n#!include {url}\r\n[Module]\r\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340\r\n[Rule]\r\nFINAL,DIRECT\r\n"
+        );
+        fs::write(&root, &original).unwrap();
+        let root = root.canonicalize().unwrap();
+        let remote_source = "[WireGuard shared]\r\n# remote comment\r\n\r\nmtu = 1240\r\ndns-server = 192.0.2.53\r\nprefer-ipv6 = true #!MACOS-ONLY\r\n";
+        let remote = fixture.cache(&cache, &url, remote_source);
+        let modified = fs::metadata(&remote).unwrap().modified().unwrap();
+        let definition =
+            crate::profile::parse_proxy_definition("wireguard,section-name=shared").unwrap();
+        let prepared =
+            prepare_copied_named_tunnel_proxy(&root, &root, &cache, Some(&modules), definition)
+                .await
+                .unwrap();
+        let snapshot = prepared.draft.cached_sources.as_ref().unwrap();
+        assert!(prepared.draft.sources.is_none());
+        assert!(prepared.source.starts_with(&original));
+        assert!(prepared.source.contains("  mtu = 1340 # module MTU\r\n"));
+        assert!(
+            prepared
+                .source
+                .contains("dns-server = 192.0.2.53, 192.0.2.54 # merged DNS\r\n")
+        );
+        assert!(prepared.source.contains("# remote comment\r\n"));
+        assert!(prepared.source.contains("# module comment\r\n"));
+        let copied_entries =
+            crate::profile::wireguard_profile_entries(&prepared.source, &snapshot.sources.name)
+                .unwrap();
+        assert!(
+            copied_entries
+                .iter()
+                .any(|field| field.requirement.as_deref() == Some("#!MACOS-ONLY"))
+        );
+        assert!(!prepared.source[original.len()..].contains("#!include"));
+        assert!(!prepared.source[original.len()..].contains("%APPEND%"));
+        let entry = crate::profile::proxy_profile_entries(&original)
+            .unwrap()
+            .remove(0);
+        let make_request = |snapshot: &CachedNamedTunnelProxySources| BoundNamedTunnelProxyDraft {
+            profile_path: root.clone(),
+            proxy_path: root.clone(),
+            installed_dir: Some(modules.clone()),
+            expected_binding: snapshot.sources.binding.clone(),
+            mutation: ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                name: "Independent".into(),
+                definition: prepared.draft.definition.clone(),
+            },
+            tunnel_sources: vec![],
+            acknowledge_shared_references: false,
+        };
+        let plan = plan_cached_copied_named_tunnel_proxy_edit(
+            &cache,
+            &snapshot.namespace_binding,
+            make_request(snapshot),
+            "shared",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), original);
+        verify_cached_named_tunnel_proxy_edit(&plan, None)
+            .await
+            .unwrap();
+        let publish = |restoring: bool| {
+            plan.plan
+                .documents
+                .iter()
+                .filter(|doc| doc.original != doc.source)
+                .map(|doc| {
+                    let staging = doc.path.with_extension("staging");
+                    fs::write(
+                        &staging,
+                        if restoring {
+                            &doc.original
+                        } else {
+                            &doc.source
+                        },
+                    )
+                    .unwrap();
+                    fs::rename(&staging, &doc.path).unwrap();
+                    PublishedNamedTunnelSource {
+                        path: doc.path.clone(),
+                        identity: super::super::profile_file_management::file_identity(
+                            &fs::metadata(&doc.path).unwrap(),
+                        )
+                        .unwrap(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let published = publish(false);
+        verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&root).unwrap(),
+            plan.plan
+                .documents
+                .iter()
+                .find(|doc| doc.path == root)
+                .unwrap()
+                .source
+        );
+        let restored = publish(true);
+        let rebound = rebind_cached_named_tunnel_proxy_sources_after_rollback(
+            &plan,
+            &restored,
+            &root,
+            &prepared.draft.definition,
+            &snapshot.sources.binding,
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan_cached_copied_named_tunnel_proxy_edit(
+                &cache,
+                &snapshot.namespace_binding,
+                make_request(snapshot),
+                "shared"
+            )
+            .await
+            .is_err()
+        );
+        plan_cached_copied_named_tunnel_proxy_edit(
+            &cache,
+            &rebound.namespace_binding,
+            make_request(&rebound),
+            "shared",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&module).unwrap(), module_source);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), remote_source);
+        assert_eq!(fs::metadata(&remote).unwrap().modified().unwrap(), modified);
+        fs::write(&module, module_source.replace("1320", "1360")).unwrap();
+        assert!(
+            plan_cached_copied_named_tunnel_proxy_edit(
+                &cache,
+                &rebound.namespace_binding,
+                make_request(&rebound),
+                "shared"
+            )
+            .await
+            .is_err()
         );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())

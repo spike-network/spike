@@ -57,6 +57,12 @@ enum Request {
         expected_namespace_binding: String,
         request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
+    PlanCachedCopiedNamedTunnelProxyEdit {
+        cache_dir: std::path::PathBuf,
+        expected_namespace_binding: String,
+        original_name: String,
+        request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    },
     VerifyCachedNamedTunnelProxyEdit {
         envelope: spike_core::runtime::profile_section_preview::CachedNamedTunnelProxyEditPlan,
         published: Option<
@@ -870,6 +876,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::PlanBoundNamedTunnelProxyEdit { .. }
         | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::PlanCachedNamedTunnelProxyEdit { .. }
+        | Request::PlanCachedCopiedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEditPublication { .. }
         | Request::RebindCachedNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
@@ -2127,6 +2134,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &cache_dir, &expected_namespace_binding, request,
                 ).await?)?)
             }),
+        Request::PlanCachedCopiedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, original_name, request } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::plan_cached_copied_named_tunnel_proxy_edit(
+                    &cache_dir, &expected_namespace_binding, request, &original_name,
+                ).await?)?)
+            }),
         Request::VerifyCachedNamedTunnelProxyEdit { envelope, published } =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_section_preview::verify_cached_named_tunnel_proxy_edit(
@@ -2730,6 +2743,24 @@ mod tests {
                 .unwrap()
                 .contains("[WireGuard WireGuard]")
         );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+        let cached = super::request(
+            &serde_json::json!({
+                "command":"cached_named_tunnel_proxy_sources", "path":path, "proxy_path":path,
+                "cache_dir":cache, "definition":definition,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cached_request = input["request"].clone();
+        cached_request["expected_binding"] = cached["sources"]["binding"].clone();
+        let cached_plan = super::request(&serde_json::json!({
+            "command":"plan_cached_copied_named_tunnel_proxy_edit", "cache_dir":cache,
+            "expected_namespace_binding":cached["namespace_binding"], "original_name":prepared["original_name"],
+            "request":cached_request,
+        }).to_string()).unwrap();
+        assert_eq!(cached_plan["plan"]["documents"], plan["documents"]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         assert!(!cache.exists());
         input["request"]["source"] = serde_json::json!("[General]\nallow-lan=true\n");

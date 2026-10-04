@@ -314,7 +314,7 @@ pub fn parse_module_source_with_arguments(
     overrides: &BTreeMap<String, String>,
 ) -> Result<Profile, ParseError> {
     let expanded = expand_module_source_arguments(text, path, options, overrides)?;
-    let module = parse_str(
+    let mut module = parse_str(
         &expanded,
         &ParseOptions {
             base_dir: path.parent().map(Path::to_path_buf),
@@ -322,6 +322,27 @@ pub fn parse_module_source_with_arguments(
         },
     )
     .map_err(|error| module_parse_error(path, error))?;
+    // Editor loads retain physical provenance for annotations. Default runtime
+    // loads keep their existing AST and binding representation unchanged.
+    if options.keep_comments {
+        for section in &mut module.sections {
+            if section.file.as_deref() == Some(Path::new("<string>")) {
+                section.file = Some(path.to_path_buf());
+            }
+            for entry in &mut section.entries {
+                let file = match entry {
+                    Entry::KeyValue { file, .. }
+                    | Entry::Named { file, .. }
+                    | Entry::List { file, .. }
+                    | Entry::Include { file, .. }
+                    | Entry::Comment { file, .. } => file,
+                };
+                if file.as_deref() == Some(Path::new("<string>")) {
+                    *file = Some(path.to_path_buf());
+                }
+            }
+        }
+    }
     validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
     Ok(module)
 }
@@ -1060,6 +1081,10 @@ fn merge_key_value_section(
     let section_name = module_section.name.clone();
     let target = ensure_section(profile, &module_section);
     for entry in module_section.entries {
+        if matches!(entry, Entry::Comment { .. }) {
+            target.entries.push(entry);
+            continue;
+        }
         let (key, value, requirement, line, file, raw) = match entry {
             Entry::KeyValue {
                 key,
@@ -1388,6 +1413,37 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn comment_preserving_key_value_modules_match_runtime_values() {
+        let base = "[WireGuard shared]\n# root\nmtu = 1280\ndns-server = 192.0.2.1\n[General]\nloglevel = notify\n[MITM]\nhostname = api.example.test\n";
+        let overlay = "[WireGuard shared]\n# module\nmtu = 1300 # override\ndns-server = %APPEND% 192.0.2.2\n[General]\n# general\nloglevel = debug\n[MITM]\n# mitm\nhostname = %INSERT% ads.example.test\n";
+        let mut outputs = Vec::new();
+        for keep_comments in [false, true] {
+            let options = ParseOptions {
+                keep_comments,
+                expand_includes: false,
+                ..Default::default()
+            };
+            let mut profile = parse_str(base, &options).unwrap();
+            merge_module(&mut profile, parse_str(overlay, &options).unwrap()).unwrap();
+            if keep_comments {
+                assert!(profile.sections.iter().all(|section| {
+                    section
+                        .entries
+                        .iter()
+                        .any(|entry| matches!(entry, Entry::Comment { .. }))
+                }));
+                for section in &mut profile.sections {
+                    section
+                        .entries
+                        .retain(|entry| !matches!(entry, Entry::Comment { .. }));
+                }
+            }
+            outputs.push(format!("{profile:?}"));
+        }
+        assert_eq!(outputs[0], outputs[1]);
     }
 
     #[test]

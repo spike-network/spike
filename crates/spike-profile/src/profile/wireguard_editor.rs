@@ -4,6 +4,220 @@
 use super::{Entry, ParseOptions, parse_str};
 use serde::Serialize;
 
+/// Materialize the expanded declarations, retaining block boundaries and raw
+/// annotations. The caller supplies the bound source texts; this performs no I/O.
+pub fn materialize_wireguard_profile_fragment(
+    profile: &super::Profile,
+    documents: &[super::PolicyFileEdit],
+    original_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    if original_name.len() > LIMIT
+        || new_name.len() > LIMIT
+        || documents.len() > 128
+        || documents
+            .iter()
+            .map(|document| document.original.len())
+            .sum::<usize>()
+            > 32 * 1024 * 1024
+    {
+        return Err("WireGuard copy sources exceed the size limit".into());
+    }
+    let source_lines: std::collections::BTreeMap<_, Vec<_>> = documents
+        .iter()
+        .map(|document| {
+            (
+                &document.path,
+                document.original.split_inclusive('\n').collect(),
+            )
+        })
+        .collect();
+    check_named_editor_target("", "WireGuard", original_name, true)?;
+    check_named_editor_target("", "WireGuard", new_name, true)?;
+    if original_name.eq_ignore_ascii_case(new_name)
+        || profile.sections_named("WireGuard").any(|block| {
+            block
+                .arg
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(new_name))
+        })
+    {
+        return Err("WireGuard copy requires an unused independent name".into());
+    }
+    let mut output = String::new();
+    let mut expected = Vec::new();
+    for block in profile
+        .sections_named("WireGuard")
+        .filter(|block| block.arg.as_deref() == Some(original_name))
+    {
+        let physical_line = |file: Option<&std::path::PathBuf>, line: usize| {
+            source_lines.get(file?)?.get(line.checked_sub(1)?).copied()
+        };
+        let header = physical_line(block.file.as_ref(), block.line)
+            .and_then(|line| {
+                let parsed = parse_str(
+                    line,
+                    &ParseOptions {
+                        expand_includes: false,
+                        ..Default::default()
+                    },
+                )
+                .ok()?;
+                let section = parsed.sections.first()?;
+                (section.name == "WireGuard" && section.arg.as_deref() == Some(original_name))
+                    .then_some(line)
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("[WireGuard {original_name}]\n"));
+        let copied_header = copy_wireguard_profile_fragment(&header, original_name, new_name)?;
+        if output
+            .len()
+            .saturating_add(copied_header.len())
+            .saturating_add(1)
+            > LIMIT
+        {
+            return Err("WireGuard copy draft exceeds the size limit".into());
+        }
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&copied_header);
+        if !output.ends_with('\n') && !block.entries.is_empty() {
+            output.push('\n');
+        }
+        let mut values = Vec::new();
+        for entry in &block.entries {
+            let physical = physical_line(entry.file(), entry.line());
+            if let Some(lines) = entry.file().and_then(|file| source_lines.get(file)) {
+                let end = entry.line().saturating_sub(1).min(lines.len());
+                let start = lines[..end]
+                    .iter()
+                    .rposition(|line| !line.trim().is_empty())
+                    .map_or(0, |index| index + 1);
+                for blank in &lines[start..end] {
+                    if output.len().saturating_add(blank.len()) > LIMIT {
+                        return Err("WireGuard copy draft exceeds the size limit".into());
+                    }
+                    output.push_str(blank);
+                }
+            }
+            let raw = match entry {
+                Entry::KeyValue {
+                    key,
+                    value,
+                    requirement,
+                    raw,
+                    ..
+                } => {
+                    let row = physical
+                        .filter(|line| {
+                            super::comment::strip_inline_comment(line.trim()).0.trim() == raw.trim()
+                        })
+                        .unwrap_or(raw);
+                    if row
+                        .len()
+                        .saturating_add(new_name.len())
+                        .saturating_add(value.len())
+                        > LIMIT
+                    {
+                        return Err("WireGuard copy declaration exceeds the size limit".into());
+                    }
+                    let row_source = format!("[WireGuard {new_name}]\n{row}");
+                    let parsed = super::wireguard_profile_entries(&row_source, new_name)?;
+                    let field = parsed
+                        .first()
+                        .filter(|_| parsed.len() == 1)
+                        .ok_or("WireGuard copy declaration is invalid")?;
+                    if field.key != *key || field.requirement != *requirement {
+                        return Err("WireGuard copy declaration annotations changed".into());
+                    }
+                    values.push((key.clone(), value.clone(), requirement.clone()));
+                    if field.value == *value {
+                        row.to_string()
+                    } else {
+                        let updated = super::update_wireguard_profile_entry_values(
+                            &row_source,
+                            new_name,
+                            &[super::ProfileEntryValueChange {
+                                line: field.line,
+                                expected_raw_line: field.raw_line.clone(),
+                                value: value.clone(),
+                            }],
+                        )?;
+                        updated
+                            .split_once('\n')
+                            .ok_or("WireGuard copy declaration is missing")?
+                            .1
+                            .to_string()
+                    }
+                }
+                Entry::Comment { text, .. } => physical
+                    .filter(|line| line.trim() == text.trim())
+                    .unwrap_or(text)
+                    .to_string(),
+                _ => return Err("WireGuard copy requires fully expanded declarations".into()),
+            };
+            if output.len().saturating_add(raw.len()).saturating_add(1) > LIMIT {
+                return Err("WireGuard copy draft exceeds the size limit".into());
+            }
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&raw);
+        }
+        if let Some(last) = block.entries.last()
+            && let Some(lines) = last.file().and_then(|file| source_lines.get(file))
+        {
+            for blank in lines
+                .iter()
+                .skip(last.line())
+                .take_while(|line| line.trim().is_empty())
+            {
+                if output.len().saturating_add(blank.len()) > LIMIT {
+                    return Err("WireGuard copy draft exceeds the size limit".into());
+                }
+                output.push_str(blank);
+            }
+        }
+        expected.push(values);
+    }
+    if expected.is_empty() || output.len() > LIMIT {
+        return Err("WireGuard copy section is missing or exceeds the size limit".into());
+    }
+    let parsed = parse_str(
+        &output,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "WireGuard copy cannot be reparsed")?;
+    let actual: Vec<_> = parsed
+        .sections_named("WireGuard")
+        .filter(|block| block.arg.as_deref() == Some(new_name))
+        .map(|block| {
+            block
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::KeyValue {
+                        key,
+                        value,
+                        requirement,
+                        ..
+                    } => Some((key.clone(), value.clone(), requirement.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if actual != expected || parsed.sections.len() != expected.len() || !parsed.meta.is_empty() {
+        return Err("WireGuard copy changes expanded declaration semantics".into());
+    }
+    Ok(output)
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub struct WireGuardEditorKeySpec {
     pub key: &'static str,
@@ -200,6 +414,80 @@ pub(super) fn check_named_editor_target(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn materialization_keeps_block_boundaries_annotations_and_merged_values() {
+        let source = "[WireGuard Original] # header\r\n\r\n  MTU\t= 1280 # keep\r\n# before peers\r\npeer = (public-key=mock-one) #!MACOS-ONLY\r\npeer = (public-key=mock-two)\r\nunknown =\r\n[WireGuard Original]\r\nmtu = 999";
+        let path = std::path::PathBuf::from("/mock/Source.conf");
+        let mut parsed = parse_str(
+            source,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for block in &mut parsed.sections {
+            block.file = Some(path.clone());
+            for entry in &mut block.entries {
+                match entry {
+                    Entry::KeyValue { file, .. } | Entry::Comment { file, .. } => {
+                        *file = Some(path.clone())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let documents = vec![super::super::PolicyFileEdit {
+            path,
+            original: source.into(),
+            source: source.into(),
+        }];
+        let copied =
+            materialize_wireguard_profile_fragment(&parsed, &documents, "Original", "Independent")
+                .unwrap();
+        assert_eq!(
+            copied,
+            source.replace("[WireGuard Original]", "[WireGuard Independent]")
+        );
+
+        if let Entry::KeyValue {
+            value, raw, file, ..
+        } = &mut parsed.sections[0].entries[0]
+        {
+            *value = "1300".into();
+            *raw = "MTU = %APPEND% 1300 # module annotation".into();
+            *file = None;
+        } else {
+            panic!("expected field");
+        }
+        let copied =
+            materialize_wireguard_profile_fragment(&parsed, &documents, "Original", "Independent")
+                .unwrap();
+        assert!(copied.contains("MTU = 1300 # module annotation"));
+        assert!(!copied.contains("%APPEND%"));
+        let reparsed = parse_str(&copied, &ParseOptions::default()).unwrap();
+        assert_eq!(reparsed.sections.len(), 2);
+        assert!(
+            matches!(&reparsed.sections[1].entries[0], Entry::KeyValue { value, .. } if value == "999")
+        );
+        assert!(
+            materialize_wireguard_profile_fragment(&parsed, &documents, "Original", "Original")
+                .is_err()
+        );
+        parsed.sections[0].entries.push(Entry::Include {
+            paths: vec!["missing.conf".into()],
+            line: 1,
+            file: None,
+            raw: "#!include missing.conf".into(),
+        });
+        assert!(
+            materialize_wireguard_profile_fragment(&parsed, &documents, "Original", "Independent")
+                .is_err()
+        );
+    }
+
     use super::super::*;
 
     #[test]

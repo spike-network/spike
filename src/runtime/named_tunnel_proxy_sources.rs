@@ -466,7 +466,7 @@ pub(super) fn plan_named_tunnel_proxy_edit_from_sources(
     plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, None)
 }
 
-fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
+pub(super) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
     draft: BoundNamedTunnelProxyDraft,
     snapshot: NamedTunnelProxySources,
     seed: Option<PolicyFileEdit>,
@@ -565,11 +565,25 @@ pub async fn prepare_copied_named_tunnel_proxy(
         definition,
     )
     .await?;
+    let seed = if let Some(snapshot) = draft.sources.as_ref() {
+        local_wireguard_copy_seed(snapshot, &original_name)?
+    } else if let Some(cached) = draft.cached_sources.as_ref() {
+        super::profile_section_preview::cached_wireguard_copy_seed(
+            &cached.sources,
+            cache_root,
+            installed_dir,
+            &cached.namespace_binding,
+            &original_name,
+        )
+        .await?
+    } else {
+        return Err(anyhow!("Copy sources are unavailable"));
+    };
     let snapshot = draft
         .sources
         .as_ref()
-        .ok_or_else(|| anyhow!("Independent copy requires materialized complete cached sources"))?;
-    let seed = local_wireguard_copy_seed(snapshot, &original_name)?;
+        .or_else(|| draft.cached_sources.as_ref().map(|cached| &cached.sources))
+        .ok_or_else(|| anyhow!("Copy sources are unavailable"))?;
     recheck_fingerprints(&snapshot.fingerprints)?;
     recheck_targets(&snapshot.source_targets)?;
     let result = CopiedNamedTunnelProxyDraft {
@@ -599,6 +613,16 @@ pub fn plan_bound_copied_named_tunnel_proxy_edit(
         snapshot.binding == draft.expected_binding,
         "Configuration sources changed; reopen the editor"
     );
+    validate_copy_origin(&draft, &snapshot, original_name)?;
+    let seed = local_wireguard_copy_seed(&snapshot, original_name)?;
+    plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, Some(seed))
+}
+
+pub(super) fn validate_copy_origin(
+    draft: &BoundNamedTunnelProxyDraft,
+    snapshot: &NamedTunnelProxySources,
+    original_name: &str,
+) -> Result<()> {
     let ProxyDraftMutation::Duplicate {
         line,
         expected_raw_line,
@@ -628,8 +652,7 @@ pub fn plan_bound_copied_named_tunnel_proxy_edit(
                 == Some(original_name),
         "Copy origin no longer matches the original node"
     );
-    let seed = local_wireguard_copy_seed(&snapshot, original_name)?;
-    plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, Some(seed))
+    Ok(())
 }
 
 fn local_wireguard_copy_seed(
@@ -642,12 +665,56 @@ fn local_wireguard_copy_seed(
             && !snapshot.proxy_read_only,
         "Independent copy requires complete editable local sources"
     );
+    let profile = profile::parse_file(
+        &snapshot.profile_path,
+        &profile::ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Copy namespace is unavailable"))?;
+    validate_copy_namespace(snapshot, &profile, original_name)?;
+    let catalog = profile::profile_section_source_catalog(
+        &snapshot.profile_path,
+        "WireGuard",
+        Some(original_name),
+    )
+    .map_err(|_| anyhow!("Copy origin sources are unavailable"))?;
     ensure!(
-        !snapshot.name.eq_ignore_ascii_case(original_name),
-        "Independent copy requires a new section name"
+        !catalog.has_remote_sources,
+        "Copy origin requires materialized cached sources"
     );
-    let profile = profile::parse_file(&snapshot.profile_path, &profile::ParseOptions::default())
-        .map_err(|_| anyhow!("Copy namespace is unavailable"))?;
+    for document in &catalog.documents {
+        ensure!(
+            snapshot
+                .documents
+                .iter()
+                .any(|bound| bound.path == document.path && bound.original == document.original),
+            "Copy origin changed; reopen the editor"
+        );
+    }
+    let fragment = profile::materialize_wireguard_profile_fragment(
+        &profile,
+        &snapshot.documents,
+        original_name,
+        &snapshot.name,
+    )
+    .map_err(|_| anyhow!("Copy origin requires fully materialized tunnel declarations"))?;
+    append_copy_fragment(snapshot, &fragment)
+}
+
+pub(super) fn validate_copy_namespace(
+    snapshot: &NamedTunnelProxySources,
+    profile: &profile::Profile,
+    original_name: &str,
+) -> Result<()> {
+    ensure!(
+        snapshot.section == "WireGuard"
+            && snapshot.references_complete
+            && !snapshot.proxy_read_only
+            && !snapshot.name.eq_ignore_ascii_case(original_name),
+        "Independent copy requires complete editable sources and a new section name"
+    );
     ensure!(
         !profile.sections_named("WireGuard").any(|section| section
             .arg
@@ -671,57 +738,13 @@ fn local_wireguard_copy_seed(
             );
         }
     }
-    let catalog = profile::profile_section_source_catalog(
-        &snapshot.profile_path,
-        "WireGuard",
-        Some(original_name),
-    )
-    .map_err(|_| anyhow!("Copy origin sources are unavailable"))?;
-    ensure!(
-        !catalog.has_remote_sources,
-        "Copy origin requires materialized cached sources"
-    );
-    let mut candidates = Vec::new();
-    for document in &catalog.documents {
-        ensure!(
-            snapshot
-                .documents
-                .iter()
-                .any(|bound| bound.path == document.path && bound.original == document.original),
-            "Copy origin changed; reopen the editor"
-        );
-        let parsed = profile::parse_str(
-            &document.original,
-            &profile::ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| anyhow!("Copy origin is invalid"))?;
-        let blocks: Vec<_> = parsed
-            .sections_named("WireGuard")
-            .filter(|block| block.arg.as_deref() == Some(original_name))
-            .collect();
-        let has_values = blocks.iter().any(|block| {
-            block
-                .entries
-                .iter()
-                .any(|entry| matches!(entry, profile::Entry::KeyValue { .. }))
-        });
-        if has_values {
-            candidates.push(document);
-        }
-    }
-    ensure!(
-        candidates.len() == 1,
-        "Copy origin requires a materialized tunnel fragment"
-    );
-    let fragment = profile::copy_wireguard_profile_fragment(
-        &candidates[0].original,
-        original_name,
-        &snapshot.name,
-    )
-    .map_err(|_| anyhow!("Copy origin requires a materialized tunnel fragment"))?;
+    Ok(())
+}
+
+pub(super) fn append_copy_fragment(
+    snapshot: &NamedTunnelProxySources,
+    fragment: &str,
+) -> Result<PolicyFileEdit> {
     let root = snapshot
         .profile_path
         .canonicalize()
@@ -983,16 +1006,58 @@ mod tests {
             .is_err()
         );
         std::fs::write(&root, "[WireGuard shared]\nmtu = 1280\n#!include Fields.dconf\n[Proxy]\nOriginal = wireguard, section-name=shared\n").unwrap();
-        fixture.write("Fields.dconf", "[WireGuard shared]\nprefer-ipv6 = true\n");
+        fixture.write("Fields.dconf", "[WireGuard shared]\n# leaf comment\nprefer-ipv6 = true #!MACOS-ONLY\n#!include Deep.dconf\n");
+        let deep = fixture.write(
+            "Deep.dconf",
+            "[WireGuard shared]\r\nunknown = # empty value\r\npeer = (public-key=mock-key)\r\n",
+        );
+        let materialized = prepare_copied_named_tunnel_proxy(
+            &root,
+            &root,
+            &fixture.0.join("cache"),
+            None,
+            original.clone(),
+        )
+        .await
+        .unwrap();
+        let copied = profile::wireguard_profile_entries(
+            &materialized.source,
+            &materialized.draft.sources.as_ref().unwrap().name,
+        )
+        .unwrap();
+        assert_eq!(
+            copied
+                .iter()
+                .map(|entry| (entry.key.as_str(), entry.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("mtu", "1280"),
+                ("prefer-ipv6", "true"),
+                ("unknown", ""),
+                ("peer", "(public-key=mock-key)")
+            ]
+        );
+        assert!(materialized.source.contains("# leaf comment\n"));
+        assert!(materialized.source.contains("unknown = # empty value\r\n"));
+        assert_eq!(copied[1].requirement.as_deref(), Some("#!MACOS-ONLY"));
+        let multi_snapshot = materialized.draft.sources.as_ref().unwrap();
+        let plan = plan_bound_copied_named_tunnel_proxy_edit(
+            independent_copy_request(multi_snapshot, &materialized.draft.definition, vec![]),
+            "shared",
+        )
+        .unwrap();
         assert!(
-            prepare_copied_named_tunnel_proxy(
-                &root,
-                &root,
-                &fixture.0.join("cache"),
-                None,
-                original.clone()
+            plan.documents
+                .iter()
+                .filter(|doc| doc.path != root)
+                .all(|doc| doc.source == doc.original)
+        );
+        std::fs::write(&deep, "[WireGuard shared]\nunknown = changed\n").unwrap();
+        assert!(
+            plan_bound_copied_named_tunnel_proxy_edit(
+                independent_copy_request(multi_snapshot, &materialized.draft.definition, vec![]),
+                "shared"
             )
-            .await
             .is_err()
         );
         std::fs::write(&root, "[Proxy]\nOriginal = wireguard, section-name=shared\n[WireGuard shared]\n#!include https://config.example.test/tunnel\n").unwrap();
