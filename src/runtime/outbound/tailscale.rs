@@ -5,7 +5,7 @@
 //! listener. This keeps the policy out of the host routing table while using
 //! Tailscale's official control, WireGuard, DERP, route and MagicDNS stacks.
 
-use super::child_lifecycle::{ManagedChild, ManagedCommandExt};
+use super::child_lifecycle::{ChildExitCleanup, ManagedChild, ManagedCommandExt};
 use crate::profile::{Entry, Profile};
 use crate::runtime::RuntimeDirectories;
 use crate::runtime::directories::ensure_private_directory;
@@ -800,7 +800,7 @@ impl TailscaleSession {
         ensure_private_directory(&directories.runtime_dir)?;
 
         let socket_id = hex_prefix(&key.config_digest, 12);
-        let runtime_socket = allocate_socket_path(&directories.runtime_dir, &socket_id)?;
+        let mut runtime_socket = allocate_socket_path(&directories.runtime_dir, &socket_id)?;
         let socket_path = runtime_socket.path.clone();
 
         let control_host = config
@@ -868,7 +868,12 @@ impl TailscaleSession {
                 .env("https_proxy", &value);
         }
         super::configure_child_parent_death_signal(&mut command);
-        let mut child = ManagedChild::spawn(&mut command, false).with_context(|| {
+        let mut child = ManagedChild::spawn_with_cleanup(
+            &mut command,
+            false,
+            vec![runtime_socket.defer_cleanup()],
+        )
+        .with_context(|| {
             format!(
                 "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
                 Path::new(&binaries.tailscaled).display()
@@ -2231,9 +2236,13 @@ async fn configure_daemon(
     if let Some(auth_file) = auth_file.as_ref() {
         command.arg(format!("--auth-key=file:{}", auth_file.path.display()));
     }
+    let cleanups = auth_file
+        .map(AuthKeyFile::defer_cleanup)
+        .into_iter()
+        .collect();
     let output = tokio::time::timeout(
         command_timeout + Duration::from_secs(1),
-        command.managed_output(),
+        command.managed_output_with_cleanup(cleanups),
     )
     .await
     .context("Tailscale registration command timed out")?
@@ -2713,6 +2722,7 @@ fn magic_dns_from_status(value: &serde_json::Value) -> MagicDnsRecords {
 
 struct AuthKeyFile {
     path: PathBuf,
+    cleanup: Option<ChildExitCleanup>,
 }
 
 impl AuthKeyFile {
@@ -2732,31 +2742,62 @@ impl AuthKeyFile {
                 directory.display()
             )
         })?;
+        let cleanup_path = path.clone();
+        let guard = Self {
+            path,
+            cleanup: Some(ChildExitCleanup::new(move || {
+                remove_file_if_exists(&cleanup_path)
+            })),
+        };
         file.write_all(auth_key.as_bytes())
             .context("write private Tailscale auth-key file")?;
         file.sync_all()
             .context("sync private Tailscale auth-key file")?;
-        Ok(Self { path })
+        Ok(guard)
     }
-}
 
-impl Drop for AuthKeyFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    fn defer_cleanup(mut self) -> ChildExitCleanup {
+        self.cleanup.take().expect("owned auth-key cleanup")
     }
 }
 
 struct RuntimeSocket {
     path: PathBuf,
+    #[cfg(test)]
     fallback_directory: Option<PathBuf>,
+    cleanup: Option<ChildExitCleanup>,
 }
 
-impl Drop for RuntimeSocket {
-    fn drop(&mut self) {
-        remove_runtime_socket(&self.path);
-        if let Some(directory) = self.fallback_directory.as_deref() {
-            let _ = std::fs::remove_dir(directory);
+impl RuntimeSocket {
+    fn new(path: PathBuf, fallback_directory: Option<PathBuf>) -> Self {
+        let cleanup_path = path.clone();
+        let cleanup_directory = fallback_directory.clone();
+        Self {
+            path,
+            #[cfg(test)]
+            fallback_directory,
+            cleanup: Some(ChildExitCleanup::new(move || {
+                remove_runtime_socket(&cleanup_path)?;
+                if let Some(directory) = cleanup_directory {
+                    match std::fs::remove_dir(directory) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        result => result?,
+                    }
+                }
+                Ok(())
+            })),
         }
+    }
+
+    fn defer_cleanup(&mut self) -> ChildExitCleanup {
+        self.cleanup.take().expect("owned runtime socket cleanup")
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -2764,10 +2805,7 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
     let filename = format!("ts-{socket_id}-{:08x}.sock", rand::random::<u32>());
     let preferred = runtime_directory.join(&filename);
     if validate_socket_path(&preferred).is_ok() {
-        return Ok(RuntimeSocket {
-            path: preferred,
-            fallback_directory: None,
-        });
+        return Ok(RuntimeSocket::new(preferred, None));
     }
 
     let fallback_directory = std::env::temp_dir().join(format!(
@@ -2792,10 +2830,7 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
         let _ = std::fs::remove_dir(&fallback_directory);
         return Err(error);
     }
-    Ok(RuntimeSocket {
-        path: fallback,
-        fallback_directory: Some(fallback_directory),
-    })
+    Ok(RuntimeSocket::new(fallback, Some(fallback_directory)))
 }
 
 fn validate_socket_path(path: &Path) -> Result<()> {
@@ -2811,23 +2846,30 @@ fn validate_socket_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_runtime_socket(path: &Path) {
+fn remove_runtime_socket(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileTypeExt;
                 if metadata.file_type().is_socket() {
-                    let _ = std::fs::remove_file(path);
+                    remove_file_if_exists(path)
                 } else {
-                    warn!(path = %path.display(), "refusing to remove non-socket Tailscale runtime path");
+                    Err(io::Error::other(
+                        "Refusing to remove non-socket Tailscale runtime path",
+                    ))
                 }
             }
             #[cfg(not(unix))]
-            let _ = metadata;
+            {
+                let _ = metadata;
+                Err(io::Error::other(
+                    "Cannot verify Tailscale runtime socket file type",
+                ))
+            }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => warn!(path = %path.display(), %error, "inspect Tailscale runtime socket"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -2841,6 +2883,207 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(unix)]
+    struct CleanupFixture(PathBuf);
+
+    #[cfg(unix)]
+    impl CleanupFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = std::env::temp_dir().join(format!("sc-{:016x}", rand::random::<u64>()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CleanupFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_and_fallback_cleanup_wait_for_daemon_exit() {
+        let fixture = CleanupFixture::new();
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let directory = fixture.0.join("fallback");
+        ensure_private_directory(&directory).unwrap();
+        let path = directory.join("daemon.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut child = None;
+        context
+            .scope(async {
+                let mut socket = RuntimeSocket::new(path.clone(), Some(directory.clone()));
+                let mut command = Command::new("sh");
+                command.args(["-c", "exec sleep 10"]);
+                child = Some(
+                    ManagedChild::spawn_with_cleanup(
+                        &mut command,
+                        false,
+                        vec![socket.defer_cleanup()],
+                    )
+                    .unwrap(),
+                );
+                drop(socket);
+                assert!(path.exists());
+            })
+            .await;
+        assert!(
+            context
+                .children
+                .close_and_wait(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        assert!(path.exists());
+        drop(listener);
+        drop(child);
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(!directory.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_registration_keeps_auth_file_until_cli_exit() {
+        let fixture = CleanupFixture::new();
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let mut path = None;
+        context
+            .scope(async {
+                let auth = AuthKeyFile::create(&fixture.0, "mock-auth-key").unwrap();
+                path = Some(auth.path.clone());
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\" && exec sleep 10"])
+                    .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
+                let mut output =
+                    Box::pin(command.managed_output_with_cleanup(vec![auth.defer_cleanup()]));
+                tokio::select! {
+                    result = &mut output => panic!("mock registration exited early: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                assert!(path.as_ref().unwrap().exists());
+                drop(output);
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!path.unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_registration_releases_auth_file_after_cli_exit() {
+        let fixture = CleanupFixture::new();
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let mut path = None;
+        context
+            .scope(async {
+                let auth = AuthKeyFile::create(&fixture.0, "mock-auth-key").unwrap();
+                path = Some(auth.path.clone());
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\""])
+                    .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
+                let output = command
+                    .managed_output_with_cleanup(vec![auth.defer_cleanup()])
+                    .await
+                    .unwrap();
+                assert!(output.status.success());
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!path.unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_and_unpolled_registration_release_auth_files() {
+        let fixture = CleanupFixture::new();
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        context
+            .scope(async {
+                for poll in [false, true] {
+                    let auth = AuthKeyFile::create(&fixture.0, "mock-auth-key").unwrap();
+                    let path = auth.path.clone();
+                    let mut command = Command::new("/nonexistent-mock-child.example.test");
+                    let output = command.managed_output_with_cleanup(vec![auth.defer_cleanup()]);
+                    if poll {
+                        assert!(output.await.is_err());
+                    } else {
+                        drop(output);
+                    }
+                    assert!(!path.exists());
+                }
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_socket_is_preserved_and_retirement_fails() {
+        for started in [false, true] {
+            let fixture = CleanupFixture::new();
+            let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+            let path = fixture.0.join("daemon.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            context
+                .scope(async {
+                    let mut socket = RuntimeSocket::new(path.clone(), None);
+                    let child = if started {
+                        let mut command = Command::new("sh");
+                        command.args(["-c", "exit 0"]);
+                        let mut child = ManagedChild::spawn_with_cleanup(
+                            &mut command,
+                            false,
+                            vec![socket.defer_cleanup()],
+                        )
+                        .unwrap();
+                        child.wait().await.unwrap();
+                        Some(child)
+                    } else {
+                        None
+                    };
+                    drop(listener);
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::write(&path, b"mock-unrelated-file").unwrap();
+                    drop(child);
+                    drop(socket);
+                })
+                .await;
+            assert!(
+                context
+                    .children
+                    .close_and_wait(Duration::from_secs(2))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"mock-unrelated-file");
+        }
+    }
 
     fn parse_config(section: &str) -> Result<Arc<TailscaleConfig>> {
         let profile = parse_str(

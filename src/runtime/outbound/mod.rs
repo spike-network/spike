@@ -104,6 +104,7 @@ fn terminate_owned_child(
     mut child: tokio::process::Child,
     process_group_id: Option<i32>,
     lease: Option<child_lifecycle::ChildLease>,
+    cleanups: Vec<child_lifecycle::ChildExitCleanup>,
 ) {
     #[cfg(unix)]
     if child.id().is_some()
@@ -119,7 +120,11 @@ fn terminate_owned_child(
     let _ = process_group_id;
     let _ = child.start_kill();
 
-    let job = ChildReapJob { child, lease };
+    let job = ChildReapJob {
+        child,
+        lease,
+        cleanups,
+    };
     match child_reaper().try_send(job) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(job))
@@ -158,6 +163,7 @@ pub(crate) fn configure_child_parent_death_signal(_command: &mut tokio::process:
 struct ChildReapJob {
     child: tokio::process::Child,
     lease: Option<child_lifecycle::ChildLease>,
+    cleanups: Vec<child_lifecycle::ChildExitCleanup>,
 }
 
 fn child_reaper() -> &'static std::sync::mpsc::SyncSender<ChildReapJob> {
@@ -199,8 +205,10 @@ fn reap_child_blocking(mut job: ChildReapJob) {
 fn acknowledge_child_exit(job: &mut ChildReapJob) -> bool {
     match job.child.try_wait() {
         Ok(Some(_)) => {
+            let complete =
+                child_lifecycle::finish_child_cleanups(std::mem::take(&mut job.cleanups));
             if let Some(lease) = job.lease.take() {
-                lease.complete(true);
+                lease.complete(complete);
             }
             true
         }
@@ -239,7 +247,7 @@ mod pending_write_tests {
             .unwrap();
         let pid = child.id().unwrap() as i32;
         let started = std::time::Instant::now();
-        super::terminate_owned_child(child, None, None);
+        super::terminate_owned_child(child, None, None, Vec::new());
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
 
         for _ in 0..100 {

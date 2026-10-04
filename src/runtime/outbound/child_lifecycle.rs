@@ -10,6 +10,64 @@ use tokio::sync::Notify;
 
 const MAX_EDITOR_CHILDREN: usize = 64;
 
+pub(crate) struct ChildExitCleanup {
+    action: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send + Sync>>,
+    unstarted: bool,
+    owner: Option<Arc<ChildExitTracker>>,
+}
+
+impl ChildExitCleanup {
+    pub(crate) fn new(
+        action: impl FnOnce() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            action: Some(Box::new(action)),
+            unstarted: true,
+            owner: crate::runtime::dns::ConnectorDnsContext::current()
+                .map(|context| Arc::clone(&context.children)),
+        }
+    }
+
+    fn defer(&mut self) {
+        self.unstarted = false;
+    }
+
+    fn run(mut self) -> bool {
+        let result = self.action.take().expect("owned child cleanup")();
+        if let Err(error) = result {
+            if let Some(owner) = &self.owner {
+                owner.mark_failed();
+            }
+            tracing::warn!(%error, "connector child resource cleanup failed");
+            false
+        } else {
+            true
+        }
+    }
+}
+
+impl Drop for ChildExitCleanup {
+    fn drop(&mut self) {
+        if self.unstarted
+            && let Some(action) = self.action.take()
+            && let Err(error) = action()
+        {
+            if let Some(owner) = &self.owner {
+                owner.mark_failed();
+            }
+            tracing::warn!(%error, "unstarted connector child resource cleanup failed");
+        }
+    }
+}
+
+pub(super) fn finish_child_cleanups(cleanups: Vec<ChildExitCleanup>) -> bool {
+    let mut complete = true;
+    for cleanup in cleanups {
+        complete &= cleanup.run();
+    }
+    complete
+}
+
 #[derive(Default)]
 struct ExitState {
     closed: bool,
@@ -24,12 +82,17 @@ pub(crate) struct ChildExitTracker {
 }
 
 impl ChildExitTracker {
+    fn mark_failed(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+        self.changed.notify_waiters();
+    }
+
     fn register(self: &Arc<Self>) -> Result<ChildLease> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!state.closed, "Editor child process scope is closed");
         ensure!(
             !state.failed,
-            "Editor child process exit was not acknowledged"
+            "Editor child process retirement was not acknowledged"
         );
         ensure!(
             state.active < MAX_EDITOR_CHILDREN,
@@ -56,7 +119,7 @@ impl ChildExitTracker {
                 {
                     let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.failed {
-                        bail!("Editor child process exit was not acknowledged");
+                        bail!("Editor child process retirement was not acknowledged");
                     }
                     if state.active == 0 {
                         return Ok(());
@@ -104,15 +167,40 @@ pub(crate) struct ManagedChild {
     child: Option<Child>,
     process_group_id: Option<i32>,
     lease: Option<ChildLease>,
+    cleanups: Vec<ChildExitCleanup>,
 }
 
 impl ManagedChild {
     pub(crate) fn spawn(command: &mut Command, process_group: bool) -> Result<Self> {
-        let lease = crate::runtime::dns::ConnectorDnsContext::current()
+        Self::spawn_with_cleanup(command, process_group, Vec::new())
+    }
+
+    pub(crate) fn spawn_with_cleanup(
+        command: &mut Command,
+        process_group: bool,
+        mut cleanups: Vec<ChildExitCleanup>,
+    ) -> Result<Self> {
+        let context = crate::runtime::dns::ConnectorDnsContext::current();
+        let lease = match context
+            .as_ref()
             .map(|context| context.children.register())
-            .transpose()?;
+            .transpose()
+        {
+            Ok(lease) => lease,
+            Err(error) => {
+                if !finish_child_cleanups(cleanups)
+                    && let Some(context) = context
+                {
+                    context.children.mark_failed();
+                }
+                return Err(error);
+            }
+        };
         match command.spawn() {
             Ok(child) => {
+                for cleanup in &mut cleanups {
+                    cleanup.defer();
+                }
                 let process_group_id = process_group
                     .then(|| child.id().and_then(|id| i32::try_from(id).ok()))
                     .flatten();
@@ -120,11 +208,13 @@ impl ManagedChild {
                     child: Some(child),
                     process_group_id,
                     lease,
+                    cleanups,
                 })
             }
             Err(error) => {
+                let complete = finish_child_cleanups(cleanups);
                 if let Some(lease) = lease {
-                    lease.complete(true);
+                    lease.complete(complete);
                 }
                 Err(error.into())
             }
@@ -148,22 +238,38 @@ impl DerefMut for ManagedChild {
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
-            super::terminate_owned_child(child, self.process_group_id, self.lease.take());
+            super::terminate_owned_child(
+                child,
+                self.process_group_id,
+                self.lease.take(),
+                std::mem::take(&mut self.cleanups),
+            );
         }
     }
 }
 
 pub(crate) trait ManagedCommandExt {
     async fn managed_output(&mut self) -> Result<std::process::Output>;
+    async fn managed_output_with_cleanup(
+        &mut self,
+        cleanups: Vec<ChildExitCleanup>,
+    ) -> Result<std::process::Output>;
 }
 
 impl ManagedCommandExt for Command {
     async fn managed_output(&mut self) -> Result<std::process::Output> {
+        self.managed_output_with_cleanup(Vec::new()).await
+    }
+
+    async fn managed_output_with_cleanup(
+        &mut self,
+        cleanups: Vec<ChildExitCleanup>,
+    ) -> Result<std::process::Output> {
         use std::process::Stdio;
         self.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = ManagedChild::spawn(self, false)?;
+        let mut child = ManagedChild::spawn_with_cleanup(self, false, cleanups)?;
         let mut stdout = child.stdout.take().expect("piped child stdout");
         let mut stderr = child.stderr.take().expect("piped child stderr");
         let read_stdout = async {
@@ -189,6 +295,75 @@ impl ManagedCommandExt for Command {
 mod tests {
     use super::*;
     use crate::runtime::dns::ConnectorDnsContext;
+
+    #[tokio::test]
+    async fn cleanup_failure_does_not_skip_remaining_resources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let context = ConnectorDnsContext::new(None);
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&cleaned);
+        context
+            .scope(async {
+                let cleanups = vec![
+                    ChildExitCleanup::new(|| Err(std::io::Error::other("mock cleanup failure"))),
+                    ChildExitCleanup::new(move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                ];
+                let mut command = Command::new("/nonexistent-mock-child.example.test");
+                assert!(ManagedChild::spawn_with_cleanup(&mut command, false, cleanups).is_err());
+            })
+            .await;
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+        assert!(
+            context
+                .children
+                .close_and_wait(Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lost_exit_receipt_preserves_deferred_resources() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let context = ConnectorDnsContext::new(None);
+        let cleaned = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&cleaned);
+        context
+            .scope(async {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exit 0"]);
+                let mut child = ManagedChild::spawn_with_cleanup(
+                    &mut command,
+                    false,
+                    vec![ChildExitCleanup::new(move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })],
+                )
+                .unwrap();
+                child.wait().await.unwrap();
+                // Simulate losing the reaper job, with the mock process already
+                // collected so this fault fixture cannot leave a live child.
+                drop(super::super::ChildReapJob {
+                    child: child.child.take().unwrap(),
+                    lease: child.lease.take(),
+                    cleanups: std::mem::take(&mut child.cleanups),
+                });
+            })
+            .await;
+        assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+        assert!(
+            context
+                .children
+                .close_and_wait(Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -255,6 +430,7 @@ mod tests {
         let job = super::super::ChildReapJob {
             child: child.child.take().unwrap(),
             lease: child.lease.take(),
+            cleanups: std::mem::take(&mut child.cleanups),
         };
         let reaper = std::thread::spawn(move || super::super::reap_child_blocking(job));
         assert!(
