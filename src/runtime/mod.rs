@@ -25,6 +25,8 @@ mod listen;
 pub(crate) mod live_listeners;
 pub(crate) mod modules;
 mod mtproto_editor;
+#[doc(hidden)]
+pub mod named_tunnel_proxy_editor;
 mod network;
 mod network_change;
 mod outbound;

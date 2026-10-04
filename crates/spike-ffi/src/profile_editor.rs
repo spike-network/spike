@@ -17,6 +17,10 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PlanNamedTunnelProxyEdit {
+        #[serde(flatten)]
+        request: spike_core::runtime::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
+    },
     CachedNamedSectionNames {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -779,6 +783,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
+        Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::DomainSetEntries { .. }
         | Request::EditDomainSetEntry { .. }
         | Request::PlanDomainSetResourceEdit { .. }
@@ -1993,6 +1998,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({"names": spike_core::runtime::dns_script_names(&profile)}))
         }
+        Request::PlanNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
+            spike_core::runtime::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
+        )?),
         Request::FileSectionSources { path, section, arg } => Ok(serde_json::to_value(
             spike_core::profile::profile_section_source_catalog(&path, &section, arg.as_deref())
                 .map_err(|error| anyhow!(error))?,
@@ -2492,6 +2500,33 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_tunnel_proxy_plan_composes_drafts_without_file_access() {
+        let original = "[Tailscale test]\nauth-key = mock-secret\n[Proxy]\nExample = Tailscale, section-name=test\n";
+        let entry = spike_core::profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let input = serde_json::json!({
+            "command": "plan_named_tunnel_proxy_edit",
+            "documents": [{"path":"/mock/Example.conf","original":original,"source":original}],
+            "proxy_path":"/mock/Example.conf",
+            "mutation":{"kind":"update","line":entry.line,"expected_raw_line":entry.raw_line,"definition":entry.definition},
+            "tunnel_sources":[{"path":"/mock/Example.conf","section":"Tailscale","name":"test","changes":[{"key":"mtu","expected_value":"","value":"1300"}],"declarations":[]}]
+        });
+        let plan = super::request(&input.to_string()).unwrap();
+        assert_eq!(plan["section"], "Tailscale");
+        assert_eq!(plan["name"], "test");
+        assert_eq!(plan["documents"][0]["original"], original);
+        assert!(
+            plan["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("mtu = 1300\n")
+        );
+        let mut invalid = input;
+        invalid["mutation"]["expected_raw_line"] = serde_json::json!("stale");
+        assert!(super::request(&invalid.to_string()).is_err());
+    }
     #[test]
     fn proxy_header_editor_roundtrip_preserves_templates_and_rejects_injection() {
         let headers = super::request(r#"{"command":"parse_proxy_headers","value":"X-Token:mock:first;X-Token:mock:second;X-Padding:<random-string(4-8)>"}"#).unwrap();
