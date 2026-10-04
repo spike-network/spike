@@ -35,6 +35,7 @@ pub struct EditorDraftConfiguration {
     script_binding: blake3::Hash,
     policy_path_binding: blake3::Hash,
     ruleset_binding: blake3::Hash,
+    geoip_binding: blake3::Hash,
 }
 
 #[cfg(unix)]
@@ -169,6 +170,9 @@ impl ControlPlane {
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
+        let geoip_binding =
+            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?;
+        self.verify_editor_test_inputs(&inputs).await?;
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -202,6 +206,10 @@ impl ControlPlane {
         ensure!(
             snapshot.ruleset_content_binding == ruleset_binding,
             "Editor rule sources changed; reload the sources"
+        );
+        ensure!(
+            snapshot.geoip.editor_source_binding() == Some(geoip_binding),
+            "Editor geodata sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
@@ -237,6 +245,12 @@ impl ControlPlane {
             "Editor rule sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
+        ensure!(
+            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
+                == geoip_binding,
+            "Editor geodata sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         Ok(EditorDraftConfiguration {
             inputs,
@@ -246,6 +260,7 @@ impl ControlPlane {
             script_binding,
             policy_path_binding,
             ruleset_binding,
+            geoip_binding,
         })
     }
 
@@ -301,6 +316,12 @@ impl ControlPlane {
             .await?
                 == draft.ruleset_binding,
             "Editor rule sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        ensure!(
+            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
+                == draft.geoip_binding,
+            "Editor geodata sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
@@ -909,6 +930,146 @@ mod tests {
         assert!(!error.contains("http://"));
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_text);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_geodata_tracks_process_overrides_without_mutating_active_readers() {
+        const CHILD: &str = "SPIKE_TEST_EDITOR_GEODATA_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let fixture = Fixture::new();
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+            let country = fixture.root.join("Country.mmdb");
+            let asn = fixture.root.join("ASN.mmdb");
+            std::fs::copy(fixtures.join("GeoLite2-Country-Test.mmdb"), &country).unwrap();
+            std::fs::copy(fixtures.join("GeoLite2-ASN-Test.mmdb"), &asn).unwrap();
+            // Environment overrides belong only to this owned child, never to
+            // the parallel test runner or the user's process environment.
+            tokio::task::spawn_blocking(move || {
+                struct Child(std::process::Child);
+                impl Drop for Child {
+                    fn drop(&mut self) {
+                        if self.0.try_wait().ok().flatten().is_none() { let _ = self.0.kill(); }
+                        let _ = self.0.wait();
+                    }
+                }
+                let _fixture = fixture;
+                let mut child = Child(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "runtime::control::editor_test::tests::editor_draft_geodata_tracks_process_overrides_without_mutating_active_readers", "--nocapture"])
+                    .env(CHILD, "1").env("SPIKE_GEOIP_DB", country).env("SPIKE_ASN_DB", asn)
+                    .spawn().unwrap());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                loop {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        assert!(status.success(), "geodata override child failed: {status}");
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "geodata override child timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }).await.unwrap();
+            return;
+        }
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let country = crate::runtime::geoip::db_path(&fixture.directories.cache_dir);
+        let asn = crate::runtime::geoip::asn_db_path(&fixture.directories.cache_dir);
+        assert!(!country.starts_with(&fixture.root));
+        assert!(!asn.starts_with(&fixture.root));
+        let country_bytes = std::fs::read(&country).unwrap();
+        let asn_bytes = std::fs::read(&asn).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/database?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let original = format!(
+            "[General]\ngeoip-maxmind-url = {url}\nasn-maxmind-url = {url}\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        let captured = draft.snapshot.geoip.editor_source_binding();
+        assert!(!Arc::ptr_eq(&draft.snapshot.geoip, &plane.current().geoip));
+        std::fs::write(&country, &asn_bytes).unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            draft.snapshot.geoip.database_info().unwrap().0,
+            "GeoLite2-Country"
+        );
+        assert_eq!(
+            plane.current().geoip.database_info().unwrap().0,
+            "GeoLite2-Country"
+        );
+        std::fs::write(&country, &country_bytes).unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(&asn, &country_bytes).unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            draft.snapshot.geoip.asn_database_info().unwrap().0,
+            "GeoLite2-ASN"
+        );
+        assert_eq!(
+            plane.current().geoip.asn_database_info().unwrap().0,
+            "GeoLite2-ASN"
+        );
+        std::fs::write(&asn, b"invalid MMDB mock-secret").unwrap();
+        let error = plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains(&asn.display().to_string()));
+        std::fs::remove_file(&asn).unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        std::fs::write(&asn, &asn_bytes).unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        assert_eq!(draft.snapshot.geoip.editor_source_binding(), captured);
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
+        assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await

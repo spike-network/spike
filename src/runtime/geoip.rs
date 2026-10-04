@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use maxminddb::geoip2;
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
     asn_reader: Option<maxminddb::Reader<Vec<u8>>>,
+    editor_source_binding: Option<blake3::Hash>,
 }
 
 impl GeoDb {
@@ -26,6 +28,7 @@ impl GeoDb {
         Arc::new(Self {
             reader: None,
             asn_reader: None,
+            editor_source_binding: None,
         })
     }
 
@@ -57,7 +60,12 @@ impl GeoDb {
         Ok(Arc::new(Self {
             reader: Some(reader),
             asn_reader: None,
+            editor_source_binding: None,
         }))
+    }
+
+    pub(crate) fn editor_source_binding(&self) -> Option<blake3::Hash> {
+        self.editor_source_binding
     }
 
     fn with_asn_path(mut db: Arc<Self>, path: &Path) -> Arc<Self> {
@@ -149,6 +157,99 @@ pub fn asn_db_path(cache_root: &Path) -> PathBuf {
         warn!("ignoring relative SPIKE_ASN_DB; file override must be absolute");
     }
     cache_root.join("GeoLite2-ASN.mmdb")
+}
+
+const MAX_EDITOR_DATABASE_BYTES: usize = 100 * 1024 * 1024;
+
+fn load_editor_geoip_paths(country: &Path, asn: &Path) -> Result<Arc<GeoDb>> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"spike-editor-geodata-v1");
+    let mut readers = Vec::with_capacity(2);
+    for path in [country, asn] {
+        let logical = path.as_os_str().as_encoded_bytes();
+        hash.update(&(logical.len() as u64).to_le_bytes());
+        hash.update(logical);
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(&[0]);
+                readers.push(None);
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                let canonical = path.canonicalize()?;
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+                }
+                let file = options.open(&canonical)?;
+                let metadata = file.metadata()?;
+                anyhow::ensure!(
+                    metadata.is_file() && metadata.len() <= MAX_EDITOR_DATABASE_BYTES as u64,
+                    "Editor geodata source is invalid or exceeds the size limit"
+                );
+                let mut bytes = Vec::with_capacity(64 * 1024);
+                file.take(MAX_EDITOR_DATABASE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes.len() <= MAX_EDITOR_DATABASE_BYTES,
+                    "Editor geodata source exceeds the size limit"
+                );
+                anyhow::ensure!(
+                    path.canonicalize()? == canonical,
+                    "Editor geodata sources changed; reload the sources"
+                );
+                hash.update(&[1]);
+                let physical = canonical.as_os_str().as_encoded_bytes();
+                hash.update(&(physical.len() as u64).to_le_bytes());
+                hash.update(physical);
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(blake3::hash(&bytes).as_bytes());
+                readers.push(Some(maxminddb::Reader::from_source(bytes)?));
+            }
+        }
+    }
+    let mut readers = readers.into_iter();
+    Ok(Arc::new(GeoDb {
+        reader: readers.next().flatten(),
+        asn_reader: readers.next().flatten(),
+        editor_source_binding: Some(hash.finalize()),
+    }))
+}
+
+/// Load exact local bytes without downloads, cache writes or silent parse fallback.
+pub(crate) async fn load_editor_geoip(cache_root: &Path) -> Result<Arc<GeoDb>> {
+    let country = db_path(cache_root);
+    let asn = asn_db_path(cache_root);
+    let expected_country = country.clone();
+    let expected_asn = asn.clone();
+    let database = tokio::task::spawn_blocking(move || load_editor_geoip_paths(&country, &asn))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Editor geodata sources are unavailable or invalid; reload the sources")
+        })?
+        .map_err(|_| {
+            anyhow::anyhow!("Editor geodata sources are unavailable or invalid; reload the sources")
+        })?;
+    anyhow::ensure!(
+        db_path(cache_root) == expected_country && asn_db_path(cache_root) == expected_asn,
+        "Editor geodata sources changed; reload the sources"
+    );
+    Ok(database)
+}
+
+pub(crate) async fn read_editor_geoip_binding(cache_root: &Path) -> Result<blake3::Hash> {
+    let first = load_editor_geoip(cache_root).await?.editor_source_binding();
+    let second = load_editor_geoip(cache_root).await?.editor_source_binding();
+    anyhow::ensure!(
+        first == second,
+        "Editor geodata sources changed; reload the sources"
+    );
+    first.ok_or_else(|| {
+        anyhow::anyhow!("Editor geodata sources are unavailable; reload the sources")
+    })
 }
 
 /// Load geoip: env path → cache path → optional download from URL.
@@ -286,6 +387,111 @@ mod tests {
     fn private_no_country() {
         let db = GeoDb::empty();
         assert!(db.country_code("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn editor_geodata_binds_absence_raw_contents_and_rejects_invalid_or_oversized_files() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-editor-geodata-{:032x}",
+            rand::random::<u128>()
+        )));
+        crate::runtime::directories::ensure_private_directory(&fixture.0).unwrap();
+        let country = fixture.0.join("Country.mmdb");
+        let asn = fixture.0.join("ASN.mmdb");
+        let absent = load_editor_geoip_paths(&country, &asn).unwrap();
+        assert!(!absent.loaded());
+        assert!(absent.asn_database_info().is_none());
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country_bytes = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn_bytes = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        std::fs::write(&country, &country_bytes).unwrap();
+        std::fs::write(&asn, &asn_bytes).unwrap();
+        let loaded = load_editor_geoip_paths(&country, &asn).unwrap();
+        assert_ne!(
+            loaded.editor_source_binding(),
+            absent.editor_source_binding()
+        );
+        assert_eq!(loaded.database_info().unwrap().0, "GeoLite2-Country");
+        assert_eq!(loaded.asn_database_info().unwrap().0, "GeoLite2-ASN");
+        std::fs::write(&country, &asn_bytes).unwrap();
+        let changed = load_editor_geoip_paths(&country, &asn).unwrap();
+        assert_ne!(
+            changed.editor_source_binding(),
+            loaded.editor_source_binding()
+        );
+        assert_eq!(loaded.database_info().unwrap().0, "GeoLite2-Country");
+        std::fs::write(&country, &country_bytes).unwrap();
+        std::fs::write(&asn, b"invalid MMDB mock-secret").unwrap();
+        assert!(load_editor_geoip_paths(&country, &asn).is_err());
+        let ordinary = GeoDb::with_asn_path(GeoDb::open(&country).unwrap(), &asn);
+        assert!(ordinary.asn_database_info().is_none());
+        assert_eq!(ordinary.database_info().unwrap().0, "GeoLite2-Country");
+        let file = std::fs::File::create(&asn).unwrap();
+        file.set_len(MAX_EDITOR_DATABASE_BYTES as u64 + 1).unwrap();
+        assert!(
+            load_editor_geoip_paths(&country, &asn)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("size limit")
+        );
+        assert_eq!(
+            std::fs::metadata(&asn).unwrap().len(),
+            MAX_EDITOR_DATABASE_BYTES as u64 + 1
+        );
+        assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_geodata_binds_symlink_destinations_and_rejects_non_files() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-editor-geo-paths-{:032x}",
+            rand::random::<u128>()
+        )));
+        crate::runtime::directories::ensure_private_directory(&fixture.0).unwrap();
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/fixtures/GeoLite2-Country-Test.mmdb"),
+        )
+        .unwrap();
+        let first = fixture.0.join("First.mmdb");
+        let second = fixture.0.join("Second.mmdb");
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&second, &bytes).unwrap();
+        let alias = fixture.0.join("Alias.mmdb");
+        let asn = fixture.0.join("Missing.mmdb");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let before = load_editor_geoip_paths(&alias, &asn).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        let after = load_editor_geoip_paths(&alias, &asn).unwrap();
+        assert_ne!(
+            before.editor_source_binding(),
+            after.editor_source_binding()
+        );
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&asn, &alias).unwrap();
+        assert!(load_editor_geoip_paths(&alias, &asn).is_err());
+        assert!(load_editor_geoip_paths(&fixture.0, &asn).is_err());
+        let fifo = fixture.0.join("Pipe.mmdb");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(load_editor_geoip_paths(&fifo, &asn).is_err());
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_eq!(std::fs::read(&second).unwrap(), bytes);
     }
 
     #[test]

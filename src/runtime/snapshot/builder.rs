@@ -479,6 +479,9 @@ async fn load_snapshot_inner(
 
     let geoip = match options.reuse_geoip {
         Some(geoip) => Arc::clone(geoip),
+        None if options.editor_source_directories.is_some() => {
+            geoip::load_editor_geoip(&source_directories.cache_dir).await?
+        }
         None => {
             geoip::load_geoip(
                 general.geoip_maxmind_url.as_deref(),
