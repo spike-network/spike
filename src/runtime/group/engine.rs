@@ -112,12 +112,25 @@ impl PolicyEngine {
             .fork_proxy_editor_draft(definition, profile, storage.directories().clone())
             .await?;
         storage.verify()?;
-        result
-            .0
-            .editor_storage
-            .set(storage)
-            .map_err(|_| anyhow::anyhow!("Editor storage already configured"))?;
+        result.0.bind_editor_storage(storage)?;
         Ok(result)
+    }
+
+    /// Bind ownership before a source-built private graph can admit workers.
+    /// A lease for another private graph must never authorize this engine.
+    #[cfg(unix)]
+    pub(crate) fn bind_editor_storage(
+        &self,
+        storage: crate::runtime::ProxyEditorStorageLease,
+    ) -> Result<()> {
+        storage.verify()?;
+        anyhow::ensure!(
+            self.runtime_directories() == storage.directories(),
+            "Editor storage does not belong to this policy engine"
+        );
+        self.editor_storage
+            .set(storage)
+            .map_err(|_| anyhow::anyhow!("Editor storage already configured"))
     }
 
     #[cfg(unix)]

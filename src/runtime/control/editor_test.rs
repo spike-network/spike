@@ -198,6 +198,7 @@ impl ControlPlane {
                 "Editor draft dependencies are unavailable or invalid; reload the sources"
             )
         })?;
+        snapshot.engine.bind_editor_storage(storage.clone())?;
         ensure!(
             serde_json::to_value(snapshot.profile.as_ref())?
                 == serde_json::to_value(inputs.profile())?,
@@ -660,6 +661,57 @@ mod tests {
         assert!(engine.upgrade().is_none());
         assert!(dns.upgrade().is_none());
         storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_graph_retains_its_own_storage_until_last_dependency_release() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let mut storage = draft_storage(&fixture);
+        let mut foreign = draft_storage(&fixture);
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        let engine = Arc::clone(&draft.snapshot.engine);
+        let dns = Arc::clone(&draft.snapshot.dns);
+        assert!(
+            engine
+                .bind_editor_storage(foreign.lease().unwrap())
+                .is_err()
+        );
+        foreign.cleanup().unwrap();
+        assert!(
+            engine
+                .bind_editor_storage(storage.lease().unwrap())
+                .is_err()
+        );
+        assert!(plane.current().engine.editor_storage_lease().is_none());
+        assert!(
+            plane
+                .current()
+                .engine
+                .bind_editor_storage(storage.lease().unwrap())
+                .is_err()
+        );
+        let root = storage.lease().unwrap().directories().runtime_dir.clone();
+        drop(draft);
+        assert!(storage.cleanup().is_err());
+        engine.editor_storage_lease().unwrap().verify().unwrap();
+        drop(engine);
+        // The resolver owns its outbound engine even after the root draft and
+        // direct engine references have been released.
+        assert!(storage.cleanup().is_err());
+        assert!(root.is_dir());
+        drop(dns);
+        storage.cleanup().unwrap();
+        assert!(!root.exists());
     }
 
     #[cfg(unix)]
