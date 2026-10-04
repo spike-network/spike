@@ -695,12 +695,55 @@ fn local_wireguard_copy_seed(
     }
     let fragment = profile::materialize_wireguard_profile_fragment(
         &profile,
-        &snapshot.documents,
+        &local_copy_documents(snapshot, &profile, original_name)?,
         original_name,
         &snapshot.name,
     )
     .map_err(|_| anyhow!("Copy origin requires fully materialized tunnel declarations"))?;
     append_copy_fragment(snapshot, &fragment)
+}
+
+fn local_copy_documents(
+    snapshot: &NamedTunnelProxySources,
+    profile: &profile::Profile,
+    original_name: &str,
+) -> Result<Vec<PolicyFileEdit>> {
+    let mut origins = BTreeSet::new();
+    for block in profile
+        .sections_named("WireGuard")
+        .filter(|block| block.arg.as_deref() == Some(original_name))
+    {
+        origins.extend(block.file.iter().cloned());
+        origins.extend(
+            block
+                .entries
+                .iter()
+                .filter_map(|entry| entry.file())
+                .cloned(),
+        );
+    }
+    ensure!(
+        origins.len() <= 128,
+        "Copy sources exceed the document limit"
+    );
+    origins
+        .into_iter()
+        .map(|origin| {
+            let canonical = origin
+                .canonicalize()
+                .map_err(|_| anyhow!("Copy source path is unavailable"))?;
+            let bound = snapshot
+                .documents
+                .iter()
+                .find(|document| document.path == canonical)
+                .ok_or_else(|| anyhow!("Copy source no longer belongs to this configuration"))?;
+            Ok(PolicyFileEdit {
+                path: origin,
+                original: bound.original.clone(),
+                source: bound.original.clone(),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn validate_copy_namespace(
@@ -947,6 +990,49 @@ mod tests {
                 .source,
             prepared.source
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn independent_copy_preserves_annotations_through_logical_source_aliases() {
+        let fixture = Fixture::new();
+        let original = "[Proxy]\r\nOriginal = wireguard, section-name=shared\r\n[WireGuard shared] # root annotation\r\nmtu = 1280 # root field\r\n#!include Fields.dconf\r\n";
+        let root = fixture.write("Example.conf", original);
+        let child_source = "[WireGuard shared]\r\n# child comment\r\nprefer-ipv6 = true #!MACOS-ONLY\r\nunknown = # empty\r\n";
+        let child = fixture.write("Fields.dconf", child_source);
+        let alias = fixture.0.join("Access");
+        std::os::unix::fs::symlink(&fixture.0, &alias).unwrap();
+        let logical_root = alias.join("Example.conf");
+        let definition = profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0)
+            .definition
+            .unwrap();
+        let prepared = prepare_copied_named_tunnel_proxy(
+            &logical_root,
+            &logical_root,
+            &fixture.0.join("cache"),
+            None,
+            definition,
+        )
+        .await
+        .unwrap();
+        assert!(prepared.source.contains("# root annotation\r\n"));
+        assert!(prepared.source.contains("mtu = 1280 # root field\r\n"));
+        assert!(prepared.source.contains(
+            "# child comment\r\nprefer-ipv6 = true #!MACOS-ONLY\r\nunknown = # empty\r\n"
+        ));
+        let snapshot = prepared.draft.sources.as_ref().unwrap();
+        let plan = plan_bound_copied_named_tunnel_proxy_edit(
+            independent_copy_request(snapshot, &prepared.draft.definition, vec![]),
+            "shared",
+        )
+        .unwrap();
+        assert!(plan.documents.iter().any(|document| document.path == root
+            && document.source.contains("mtu = 1280 # root field\r\n")));
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        std::fs::remove_file(&alias).unwrap();
+        assert!(verify_named_tunnel_proxy_edit_sources(&plan, None).is_err());
     }
 
     #[tokio::test]
