@@ -803,6 +803,157 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn editor_protocol_total_deadline_includes_source_loading() {
+        use tokio::io::AsyncReadExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let before = std::fs::read(&fixture.edited).unwrap();
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let definition = crate::profile::parse_proxy_definition(&format!(
+                "http,127.0.0.1,{},test-url=http://probe.example.test/check,test-timeout=10",
+                endpoint.local_addr().unwrap().port()
+            ))
+            .unwrap();
+            let storage = draft_storage(&fixture);
+            let lease = storage.lease().unwrap();
+            let root = lease
+                .directories()
+                .state_dir
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            drop(lease);
+            let mut session = EditorDraftTestSession::unprepared(storage);
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            });
+            ready.await.unwrap();
+            let (requested, mut observed) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = endpoint.accept().await.unwrap();
+                session_request(&mut stream).await;
+                requested.send(()).unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            });
+            tokio::time::pause();
+            let mut running = Box::pin(session.test_protocol_from_source(
+                &plane,
+                EditorDraftTestSource {
+                    path: &fixture.edited,
+                    expected_binding: None,
+                    expected_revision: 7,
+                },
+                &definition,
+                std::time::Duration::from_secs(5),
+                &cancellation,
+            ));
+            assert!(futures_util::poll!(running.as_mut()).is_pending());
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+            release.send(()).unwrap();
+            // Keep the paused clock fixed while real filesystem work finishes.
+            // Otherwise Tokio's idle auto-advance could expire the whole test.
+            let wall_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                assert!(futures_util::poll!(running.as_mut()).is_pending());
+                if observed.try_recv().is_ok() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < wall_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            tokio::time::resume();
+            let error = running.await.unwrap_err();
+            assert!(error.to_string().contains("Editor test timed out"));
+            assert!(!root.exists());
+            assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
+            blocker.await.unwrap();
+            server.await.unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_protocol_from_source_rejects_invalid_budgets_without_consuming_session() {
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = crate::profile::parse_proxy_definition(&format!(
+            "http,127.0.0.1,{},test-url=http://probe.example.test/check",
+            endpoint.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let storage = draft_storage(&fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        drop(lease);
+        let mut session = EditorDraftTestSession::unprepared(storage);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        for timeout in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(61),
+        ] {
+            let error = session
+                .test_protocol_from_source(
+                    &plane,
+                    EditorDraftTestSource {
+                        path: &fixture.edited,
+                        expected_binding: None,
+                        expected_revision: 7,
+                    },
+                    &definition,
+                    timeout,
+                    &cancellation,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("timeout must be"));
+            assert!(root.exists());
+        }
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            for _ in 0..2 {
+                session_request(&mut stream).await;
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+            }
+        });
+        let result = session
+            .test_protocol_from_source(
+                &plane,
+                EditorDraftTestSource {
+                    path: &fixture.edited,
+                    expected_binding: None,
+                    expected_revision: 7,
+                },
+                &definition,
+                std::time::Duration::from_secs(5),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(result.ok);
+        assert!(!root.exists());
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
     async fn prepared_protocol_session(
         fixture: &Fixture,
         plane: &ControlPlane,

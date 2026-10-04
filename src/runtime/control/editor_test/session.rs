@@ -104,16 +104,55 @@ impl EditorDraftTestSession {
         cancellation: &CancellationToken,
     ) -> Result<()> {
         ensure!(
-            self.phase == Phase::Unprepared,
-            "Editor test session already prepared"
-        );
-        ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(60),
             "Editor preparation timeout must be in (0, 60s]"
         );
+        self.prepare_until(
+            control,
+            source,
+            definition,
+            tokio::time::Instant::now() + timeout,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Read, build and probe one unsaved target under a shared deadline.
+    /// Retirement uses its own bounded grace period after root cancellation;
+    /// callers retain this owner when cleanup fails or the future is dropped.
+    pub async fn test_protocol_from_source(
+        &mut self,
+        control: &ControlPlane,
+        source: EditorDraftTestSource<'_>,
+        definition: &crate::profile::ProxyDefinition,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<EditorProtocolProbeResult> {
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(60),
+            "Editor test timeout must be in (0, 60s]"
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.prepare_until(control, source, definition, deadline, cancellation)
+            .await?;
+        self.run_protocol_until(control, deadline, cancellation)
+            .await
+    }
+
+    async fn prepare_until(
+        &mut self,
+        control: &ControlPlane,
+        source: EditorDraftTestSource<'_>,
+        definition: &crate::profile::ProxyDefinition,
+        deadline: tokio::time::Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Unprepared,
+            "Editor test session already prepared"
+        );
         let storage = self.storage.lease()?;
         self.phase = Phase::Building;
-        let deadline = tokio::time::Instant::now() + timeout;
         let outcome = {
             let operation = async {
                 let inputs = control
@@ -160,17 +199,26 @@ impl EditorDraftTestSession {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<EditorHttpProbeResult> {
-        self.run_probe(control, timeout, cancellation, async |draft| {
-            let (status, latency_ms, _) = crate::runtime::group::http_probe_once(
-                &draft.snapshot.engine,
-                &draft.target,
-                url,
-                Arc::clone(&draft.snapshot.dns),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("Editor HTTP probe failed"))?;
-            Ok(EditorHttpProbeResult { status, latency_ms })
-        })
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(60),
+            "Editor test timeout must be in (0, 60s]"
+        );
+        self.run_probe(
+            control,
+            tokio::time::Instant::now() + timeout,
+            cancellation,
+            async |draft| {
+                let (status, latency_ms, _) = crate::runtime::group::http_probe_once(
+                    &draft.snapshot.engine,
+                    &draft.target,
+                    url,
+                    Arc::clone(&draft.snapshot.dns),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Editor HTTP probe failed"))?;
+                Ok(EditorHttpProbeResult { status, latency_ms })
+            },
+        )
         .await
     }
 
@@ -183,7 +231,21 @@ impl EditorDraftTestSession {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
-        self.run_probe(control, timeout, cancellation, async |draft| {
+        ensure!(
+            !timeout.is_zero() && timeout <= Duration::from_secs(60),
+            "Editor test timeout must be in (0, 60s]"
+        );
+        self.run_protocol_until(control, tokio::time::Instant::now() + timeout, cancellation)
+            .await
+    }
+
+    async fn run_protocol_until(
+        &mut self,
+        control: &ControlPlane,
+        deadline: tokio::time::Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<EditorProtocolProbeResult> {
+        self.run_probe(control, deadline, cancellation, async |draft| {
             let result = draft
                 .snapshot
                 .engine
@@ -209,7 +271,7 @@ impl EditorDraftTestSession {
     async fn run_probe<T>(
         &mut self,
         control: &ControlPlane,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
         probe: impl AsyncFnOnce(&EditorDraftConfiguration) -> Result<T>,
     ) -> Result<T> {
@@ -217,12 +279,7 @@ impl EditorDraftTestSession {
             self.phase == Phase::Ready,
             "Editor test session already used"
         );
-        ensure!(
-            !timeout.is_zero() && timeout <= Duration::from_secs(60),
-            "Editor test timeout must be in (0, 60s]"
-        );
         self.phase = Phase::Running;
-        let deadline = tokio::time::Instant::now() + timeout;
         let outcome = {
             let draft = self.draft.as_ref().expect("ready editor draft");
             let operation = async {
