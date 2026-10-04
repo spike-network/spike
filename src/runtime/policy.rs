@@ -328,6 +328,7 @@ pub struct PolicyTable {
     pub(crate) udp_policy_not_supported_behaviour:
         crate::runtime::general::UdpPolicyNotSupportedBehaviour,
     keystore: KeystoreStore,
+    policy_path_binding: blake3::Hash,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,6 +694,7 @@ impl PolicyTable {
             proxy_test_udp,
             udp_policy_not_supported_behaviour,
             keystore,
+            policy_path_binding: policy_path_content_binding(&BTreeMap::new()),
         };
         table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
@@ -797,6 +799,30 @@ impl PolicyTable {
         fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
         progress: Option<&ProviderRefreshProgress>,
     ) -> Result<PolicyPathReport> {
+        self.load_policy_paths_inner(opts, fetch_policy, progress, false)
+            .await
+    }
+
+    pub(crate) async fn load_editor_policy_paths(
+        &mut self,
+        opts: crate::runtime::provider::policy_path::PolicyPathLoadOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    ) -> Result<PolicyPathReport> {
+        self.load_policy_paths_inner(opts, fetch_policy, None, true)
+            .await
+    }
+
+    pub(crate) fn policy_path_content_binding(&self) -> blake3::Hash {
+        self.policy_path_binding
+    }
+
+    async fn load_policy_paths_inner(
+        &mut self,
+        opts: crate::runtime::provider::policy_path::PolicyPathLoadOptions,
+        fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+        progress: Option<&ProviderRefreshProgress>,
+        editor: bool,
+    ) -> Result<PolicyPathReport> {
         use crate::runtime::provider::policy_path::{
             apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
             parse_policy_list, policy_list_is_malformed, uniquify_name,
@@ -812,8 +838,12 @@ impl PolicyTable {
             .map(|(n, g)| (n.clone(), g.clone()))
             .collect();
 
+        if editor && to_load.len() > 512 {
+            bail!("Editor policy sources exceed the count limit");
+        }
+
         let load_opts = &opts;
-        let loads = stream::iter(to_load.into_iter().filter_map(move |(group_name, gdef)| {
+        let mut pending = stream::iter(to_load.into_iter().filter_map(move |(group_name, gdef)| {
             let path = gdef.policy_path.clone()?;
             Some(async move {
                 let display_path = if remote_cache::looks_like_url(&path) {
@@ -853,9 +883,19 @@ impl PolicyTable {
                 (group_name, gdef, display_path, result)
             })
         }))
-        .buffered(POLICY_PATH_LOAD_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+        .buffered(POLICY_PATH_LOAD_CONCURRENCY);
+        let mut loads = Vec::new();
+        let mut source_bytes = 0usize;
+        while let Some(load) = pending.next().await {
+            if editor && let Ok((text, _)) = &load.3 {
+                source_bytes = source_bytes.saturating_add(text.len());
+                if source_bytes > 64 * 1024 * 1024 {
+                    bail!("Editor policy sources exceed the size limit");
+                }
+            }
+            loads.push(load);
+        }
+        let mut contents = BTreeMap::new();
 
         let mut known_names: HashSet<String> = self
             .leaves
@@ -882,6 +922,10 @@ impl PolicyTable {
         for (group_name, gdef, display_path, result) in loads {
             match result {
                 Ok((text, source)) => {
+                    contents.insert(
+                        group_name.clone(),
+                        (blake3::hash(text.as_bytes()), text.len()),
+                    );
                     let list = parse_policy_list(&text);
                     if list.is_empty() && policy_list_is_malformed(&text) {
                         report.errors.push(format!(
@@ -958,6 +1002,8 @@ impl PolicyTable {
                 }
             }
         }
+
+        self.policy_path_binding = policy_path_content_binding(&contents);
 
         // Keep dynamic provider injection under the same global namespace
         // invariant as statically configured leaves and groups.
@@ -1299,6 +1345,20 @@ fn expand_group_members(
     stack.pop();
     expanded.insert(canonical_name.clone(), members.clone());
     Ok(members)
+}
+
+// Canonical group ordering avoids HashMap iteration affecting observations.
+fn policy_path_content_binding(contents: &BTreeMap<String, (blake3::Hash, usize)>) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"spike-editor-policy-path-v1");
+    hash.update(&(contents.len() as u64).to_le_bytes());
+    for (name, (content, bytes)) in contents {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(content.as_bytes());
+        hash.update(&(*bytes as u64).to_le_bytes());
+    }
+    hash.finalize()
 }
 
 /// Summary of policy-path loading.

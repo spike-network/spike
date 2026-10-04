@@ -33,6 +33,7 @@ pub struct EditorDraftConfiguration {
     target: String,
     storage: crate::runtime::ProxyEditorStorageLease,
     script_binding: blake3::Hash,
+    policy_path_binding: blake3::Hash,
 }
 
 #[cfg(unix)]
@@ -152,6 +153,14 @@ impl ControlPlane {
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
+        let policy_path_binding =
+            crate::runtime::provider::policy_path::read_editor_policy_path_binding(
+                inputs.profile(),
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?;
+        self.verify_editor_test_inputs(&inputs).await?;
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -178,6 +187,10 @@ impl ControlPlane {
             snapshot.scripts.source_content_binding() == script_binding,
             "Editor script sources changed; reload the sources"
         );
+        ensure!(
+            snapshot.engine.table().policy_path_content_binding() == policy_path_binding,
+            "Editor policy sources changed; reload the sources"
+        );
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
             crate::runtime::script::read_editor_script_binding(
@@ -190,6 +203,17 @@ impl ControlPlane {
             "Editor script sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
+        ensure!(
+            crate::runtime::provider::policy_path::read_editor_policy_path_binding(
+                inputs.profile(),
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == policy_path_binding,
+            "Editor policy sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         Ok(EditorDraftConfiguration {
             inputs,
@@ -197,6 +221,7 @@ impl ControlPlane {
             target,
             storage,
             script_binding,
+            policy_path_binding,
         })
     }
 
@@ -221,6 +246,22 @@ impl ControlPlane {
             .await?
                 == draft.script_binding,
             "Editor script sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        draft.storage.verify()?;
+        ensure!(
+            crate::runtime::provider::policy_path::read_editor_policy_path_binding(
+                draft.inputs.profile(),
+                draft
+                    .snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == draft.policy_path_binding,
+            "Editor policy sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
@@ -643,6 +684,108 @@ mod tests {
             .to_string();
         assert!(!error.contains("mock-secret"));
         assert!(!error.contains("http://"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_configuration_binds_loaded_local_and_cached_policy_lists() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/policies?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let local = fixture.root.join("Local.list");
+        let local_text = "LocalNode = http, local.example.test, 8080\n";
+        let remote_text = "RemoteNode = http, remote.example.test, 8081\n";
+        std::fs::write(&local, local_text).unwrap();
+        std::fs::create_dir_all(fixture.directories.cache_dir.join("policy-path")).unwrap();
+        let remote = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir.join("policy-path"),
+            "",
+            &url,
+        );
+        std::fs::write(&remote, remote_text).unwrap();
+        let original = format!(
+            "[Proxy Group]\nLocal = select, policy-path=Local.list\nRemote = select, policy-path={url}\n[Rule]\nFINAL,Local\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition(
+            "http, draft.example.test, 8082, underlying-proxy=Remote",
+        )
+        .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        let captured = draft.snapshot.engine.table().policy_path_content_binding();
+        for _ in 0..3 {
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .unwrap();
+        }
+        assert!(draft.snapshot.engine.table().has_policy("LocalNode"));
+        assert!(draft.snapshot.engine.table().has_policy("RemoteNode"));
+        assert!(!plane.current().engine.table().has_policy("RemoteNode"));
+        // A raw text change counts even when it leaves parsed endpoints unchanged.
+        std::fs::write(&local, format!("{local_text}\n")).unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        std::fs::write(&local, local_text).unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(&remote, "RemoteNode = http, changed.example.test, 8083\n").unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            draft.snapshot.engine.table().policy_path_content_binding(),
+            captured
+        );
+        assert!(matches!(
+            draft
+                .snapshot
+                .engine
+                .table()
+                .find_leaf("RemoteNode")
+                .unwrap()
+                .outbound,
+            crate::runtime::outbound::Outbound::Http { port: 8081, .. }
+        ));
+        std::fs::remove_file(&remote).unwrap();
+        let error = plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("http://"));
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), local_text);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await

@@ -363,15 +363,21 @@ async fn load_snapshot_inner(
         cache_only: options.policy_path_cache_only,
         ..Default::default()
     };
-    let report = table
-        .load_policy_paths_with_policy(
-            &profile,
-            load_opts,
-            &fetch_policy,
-            options.provider_refresh_progress,
-        )
-        .await
-        .context("load policy-path")?;
+    let report = if options.editor_source_directories.is_some() {
+        table
+            .load_editor_policy_paths(load_opts, &fetch_policy)
+            .await
+    } else {
+        table
+            .load_policy_paths_with_policy(
+                &profile,
+                load_opts,
+                &fetch_policy,
+                options.provider_refresh_progress,
+            )
+            .await
+    }
+    .context("load policy-path")?;
     for e in &report.errors {
         error!(%e, "policy-path error");
     }

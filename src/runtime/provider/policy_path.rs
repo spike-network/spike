@@ -273,6 +273,48 @@ pub(crate) async fn load_policy_path_text_with_policy(
     .await
 }
 
+/// Cache-only observations through the same loader and compiler as the draft.
+/// Keep the generation pinned across both reads; no runtime is constructed.
+pub(crate) async fn read_editor_policy_path_binding(
+    profile: &crate::profile::Profile,
+    base_dir: &std::path::Path,
+    cache_root: &std::path::Path,
+) -> Result<blake3::Hash> {
+    let unavailable =
+        || anyhow::anyhow!("Editor policy sources are unavailable or invalid; reload the sources");
+    let lease = super::cache_generation::CacheRead::open(cache_root)
+        .await
+        .map_err(|_| unavailable())?;
+    let opts = PolicyPathLoadOptions {
+        base_dir: base_dir.to_owned(),
+        cache_dir: lease.root.join("policy-path"),
+        cache_only: true,
+        allow_stale_on_error: false,
+        ..Default::default()
+    };
+    let mut policy = remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let mut bindings = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let mut table = crate::runtime::policy::PolicyTable::from_profile(profile)
+            .map_err(|_| unavailable())?;
+        let report = table
+            .load_editor_policy_paths(opts.clone(), &policy)
+            .await
+            .map_err(|_| unavailable())?;
+        anyhow::ensure!(
+            report.ok() && report.skipped_lines == 0,
+            "Editor policy sources are unavailable or invalid; reload the sources"
+        );
+        bindings.push(table.policy_path_content_binding());
+    }
+    anyhow::ensure!(
+        bindings[0] == bindings[1],
+        "Editor policy sources changed; reload the sources"
+    );
+    Ok(bindings[0])
+}
+
 /// Unique leaf name if collision.
 pub fn uniquify_name(
     base: &str,
@@ -295,6 +337,77 @@ pub fn uniquify_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_policy_lists_bound_count_and_aggregate_text_without_changing_normal_loading() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-policy-binding-{:032x}",
+            rand::random::<u128>()
+        )));
+        crate::runtime::directories::ensure_private_directory(&fixture.0).unwrap();
+        let path = fixture.0.join("List.txt");
+        std::fs::write(&path, "# empty provider\n").unwrap();
+        let opts = PolicyPathLoadOptions {
+            base_dir: fixture.0.clone(),
+            cache_dir: fixture.0.join("cache/policy-path"),
+            cache_only: true,
+            allow_stale_on_error: false,
+            ..Default::default()
+        };
+        let policy = remote_cache::RemoteFetchPolicy::default();
+        let declarations = (0..513)
+            .map(|index| format!("Group{index} = select, policy-path=List.txt\n"))
+            .collect::<String>();
+        let profile = parse_str(
+            &format!("[Proxy Group]\n{declarations}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        assert!(
+            table
+                .load_editor_policy_paths(opts.clone(), &policy)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("count limit")
+        );
+        let report = table
+            .load_policy_paths_with_policy(&profile, opts.clone(), &policy, None)
+            .await
+            .unwrap();
+        assert!(report.ok());
+        assert_eq!(report.groups_loaded, 513);
+        let content = " ".repeat(8 * 1024 * 1024);
+        std::fs::write(&path, &content).unwrap();
+        let declarations = (0..9)
+            .map(|index| format!("Group{index} = select, policy-path=List.txt\n"))
+            .collect::<String>();
+        let profile = parse_str(
+            &format!("[Proxy Group]\n{declarations}"),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        assert!(
+            table
+                .load_editor_policy_paths(opts, &policy)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("size limit")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
+        assert!(!fixture.0.join("cache").exists());
+    }
 
     #[test]
     fn parse_spp_style_lines() {
