@@ -1389,13 +1389,6 @@ pub(super) async fn cached_wireguard_copy_seed(
     for declaration in modules.sources {
         let path = declaration.source.path;
         let canonical = path.canonicalize()?;
-        let matching: Vec<_> = origins
-            .iter()
-            .filter(|origin| **origin == path || **origin == canonical)
-            .collect();
-        if matching.is_empty() {
-            continue;
-        }
         let text = String::from_utf8(super::profile_import::read_file(&path)?)?;
         let expanded = crate::profile::expand_module_source_arguments(
             &text,
@@ -1403,6 +1396,14 @@ pub(super) async fn cached_wireguard_copy_seed(
             &options,
             &declaration.arguments,
         )?;
+        let instance_origins = [
+            crate::profile::module_editor_source_origin(&path, &expanded),
+            crate::profile::module_editor_source_origin(&canonical, &expanded),
+        ];
+        let matching: Vec<_> = origins
+            .iter()
+            .filter(|origin| instance_origins.contains(origin))
+            .collect();
         for origin in matching {
             module_bytes = module_bytes.saturating_add(expanded.len());
             ensure!(
@@ -1412,7 +1413,7 @@ pub(super) async fn cached_wireguard_copy_seed(
             if let Some(previous) = module_texts.insert(origin.clone(), expanded.clone()) {
                 ensure!(
                     previous == expanded,
-                    "Copy module instances require distinct source provenance"
+                    "Copy module source identity changed during materialization"
                 );
             }
         }
@@ -1428,6 +1429,10 @@ pub(super) async fn cached_wireguard_copy_seed(
         {
             document.text.to_string()
         } else {
+            ensure!(
+                !path.to_string_lossy().starts_with("<module-editor:"),
+                "Copy module instance is no longer bound to its source"
+            );
             String::from_utf8(
                 super::profile_import::read_file(&path)
                     .map_err(|_| anyhow!("Copy source is unavailable"))?,
@@ -4526,7 +4531,7 @@ mod tests {
         let modules = fixture.0.join("modules");
         fs::create_dir(&modules).unwrap();
         let module = modules.join("Feature.sgmodule");
-        let module_source = "#!arguments=mtu=1320\r\n[WireGuard shared]\r\n# module comment\r\n  mtu = %mtu% # module MTU\r\ndns-server = %APPEND% 192.0.2.54 # merged DNS\r\n";
+        let module_source = "#!arguments=mtu=1320&dns=192.0.2.54&label=default\r\n[WireGuard shared]\r\n# module comment %label%\r\n  mtu = %mtu% # module MTU %label%\r\ndns-server = %APPEND% %dns% # merged DNS %label%\r\n";
         fs::write(&module, module_source).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -4535,7 +4540,7 @@ mod tests {
         );
         let key = "01".repeat(32);
         let original = format!(
-            "[Proxy]\r\nOriginal = wireguard, section-name=shared\r\n[WireGuard shared] # root header\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\r\n#!include {url}\r\n[Module]\r\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340\r\n[Rule]\r\nFINAL,DIRECT\r\n"
+            "[Proxy]\r\nOriginal = wireguard, section-name=shared\r\n[WireGuard shared] # root header\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\r\n#!include {url}\r\n[Module]\r\nFeature = https://modules.example.test/feature.sgmodule,mtu=1340,label=first\r\nLocal = modules/Feature.sgmodule,mtu=1360,dns=192.0.2.55,label=second\r\n[Rule]\r\nFINAL,DIRECT\r\n"
         );
         fs::write(&root, &original).unwrap();
         let root = root.canonicalize().unwrap();
@@ -4551,14 +4556,19 @@ mod tests {
         let snapshot = prepared.draft.cached_sources.as_ref().unwrap();
         assert!(prepared.draft.sources.is_none());
         assert!(prepared.source.starts_with(&original));
-        assert!(prepared.source.contains("  mtu = 1340 # module MTU\r\n"));
         assert!(
             prepared
                 .source
-                .contains("dns-server = 192.0.2.53, 192.0.2.54 # merged DNS\r\n")
+                .contains("  mtu = 1360 # module MTU second\r\n")
+        );
+        assert!(
+            prepared.source.contains(
+                "dns-server = 192.0.2.53, 192.0.2.54, 192.0.2.55 # merged DNS second\r\n"
+            )
         );
         assert!(prepared.source.contains("# remote comment\r\n"));
-        assert!(prepared.source.contains("# module comment\r\n"));
+        assert!(prepared.source.contains("# module comment first\r\n"));
+        assert!(prepared.source.contains("# module comment second\r\n"));
         let copied_entries =
             crate::profile::wireguard_profile_entries(&prepared.source, &snapshot.sources.name)
                 .unwrap();

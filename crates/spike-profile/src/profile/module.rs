@@ -322,12 +322,13 @@ pub fn parse_module_source_with_arguments(
         },
     )
     .map_err(|error| module_parse_error(path, error))?;
-    // Editor loads retain physical provenance for annotations. Default runtime
-    // loads keep their existing AST and binding representation unchanged.
+    // Editor loads distinguish expansions of the same physical module. Default
+    // runtime loads keep their existing AST and binding representation unchanged.
     if options.keep_comments {
+        let origin = module_editor_source_origin(path, &expanded);
         for section in &mut module.sections {
             if section.file.as_deref() == Some(Path::new("<string>")) {
-                section.file = Some(path.to_path_buf());
+                section.file = Some(origin.clone());
             }
             for entry in &mut section.entries {
                 let file = match entry {
@@ -338,13 +339,36 @@ pub fn parse_module_source_with_arguments(
                     | Entry::Comment { file, .. } => file,
                 };
                 if file.as_deref() == Some(Path::new("<string>")) {
-                    *file = Some(path.to_path_buf());
+                    *file = Some(origin.clone());
                 }
             }
         }
     }
     validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
     Ok(module)
+}
+
+/// Opaque, editor-only provenance for one expanded module document. This is not
+/// a filesystem path: callers must bind it to the expanded text, never read it.
+/// Identical expansions share an origin; differing values or annotations do not.
+pub fn module_editor_source_origin(path: &Path, expanded: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    digest.update((path_bytes.len() as u64).to_be_bytes());
+    digest.update(path_bytes);
+    digest.update(expanded.as_bytes());
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .flat_map(|byte| {
+            [
+                char::from(b"0123456789abcdef"[(byte >> 4) as usize]),
+                char::from(b"0123456789abcdef"[(byte & 15) as usize]),
+            ]
+        })
+        .collect();
+    PathBuf::from(format!("<module-editor:{hex}>"))
 }
 
 /// Expand metadata defaults and explicit overrides without loading includes.
@@ -1413,6 +1437,64 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn editor_module_origins_distinguish_equal_values_with_different_annotations() {
+        let path = Path::new("Feature.sgmodule");
+        let text = "#!arguments=label=default\r\n[WireGuard shared]\r\nmtu = 1340 # %label%\r\n";
+        let options = ParseOptions {
+            keep_comments: true,
+            expand_includes: false,
+            ..Default::default()
+        };
+        let mut origins = Vec::new();
+        let mut documents = Vec::new();
+        let mut merged = parse_str("[WireGuard shared]\r\nmtu = 1280\r\n", &options).unwrap();
+        for label in ["first", "second"] {
+            let arguments = BTreeMap::from([("label".into(), label.into())]);
+            let expanded =
+                expand_module_source_arguments(text, path, &options, &arguments).unwrap();
+            let parsed =
+                parse_module_source_with_arguments(text, path, &options, &arguments).unwrap();
+            let origin = module_editor_source_origin(path, &expanded);
+            let section = parsed.first_section("WireGuard").unwrap();
+            assert_eq!(section.file.as_ref(), Some(&origin));
+            assert!(
+                section
+                    .entries
+                    .iter()
+                    .all(|entry| entry.file() == Some(&origin))
+            );
+            let runtime = parse_module_source_with_arguments(
+                text,
+                path,
+                &ParseOptions::default(),
+                &arguments,
+            )
+            .unwrap();
+            assert_eq!(
+                runtime.first_section("WireGuard").unwrap().file.as_deref(),
+                Some(Path::new("<string>"))
+            );
+            origins.push(origin.clone());
+            documents.push(super::super::PolicyFileEdit {
+                path: origin,
+                original: expanded.clone(),
+                source: expanded,
+            });
+            merge_module(&mut merged, parsed).unwrap();
+        }
+        assert_ne!(origins[0], origins[1]);
+        let copy = super::super::materialize_wireguard_profile_fragment(
+            &merged,
+            &documents,
+            "shared",
+            "Independent",
+        )
+        .unwrap();
+        assert!(copy.contains("mtu = 1340 # second\r\n"));
+        assert!(!copy.contains("# first"));
     }
 
     #[test]
