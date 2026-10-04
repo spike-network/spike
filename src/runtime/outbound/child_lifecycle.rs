@@ -33,7 +33,8 @@ impl ChildExitCleanup {
     }
 
     fn run(mut self) -> bool {
-        let result = self.action.take().expect("owned child cleanup")();
+        let action = self.action.take().expect("owned child cleanup");
+        let result = self.execute(action);
         if let Err(error) = result {
             if let Some(owner) = &self.owner {
                 owner.mark_failed();
@@ -44,13 +45,20 @@ impl ChildExitCleanup {
             true
         }
     }
+
+    fn execute(&self, action: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(owner) = &self.owner {
+            owner.verify_storage()?;
+        }
+        action()
+    }
 }
 
 impl Drop for ChildExitCleanup {
     fn drop(&mut self) {
         if self.unstarted
             && let Some(action) = self.action.take()
-            && let Err(error) = action()
+            && let Err(error) = self.execute(action)
         {
             if let Some(owner) = &self.owner {
                 owner.mark_failed();
@@ -79,15 +87,41 @@ struct ExitState {
 pub(crate) struct ChildExitTracker {
     state: Mutex<ExitState>,
     changed: Notify,
+    #[cfg(unix)]
+    storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
 
 impl ChildExitTracker {
+    fn verify_storage(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Some(storage) = &self.storage {
+            storage.verify_paths().map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
+        Self {
+            storage,
+            ..Self::default()
+        }
+    }
+
     fn mark_failed(&self) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+        #[cfg(unix)]
+        if let Some(storage) = &self.storage {
+            storage.mark_failed();
+        }
         self.changed.notify_waiters();
     }
 
     fn register(self: &Arc<Self>) -> Result<ChildLease> {
+        #[cfg(unix)]
+        if let Some(storage) = &self.storage {
+            storage.verify()?;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!state.closed, "Editor child process scope is closed");
         ensure!(
@@ -153,6 +187,9 @@ impl ChildLease {
         state.active -= 1;
         state.failed |= !acknowledged;
         drop(state);
+        if !acknowledged {
+            self.tracker.mark_failed();
+        }
         self.tracker.changed.notify_waiters();
     }
 }
@@ -295,6 +332,102 @@ impl ManagedCommandExt for Command {
 mod tests {
     use super::*;
     use crate::runtime::dns::ConnectorDnsContext;
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_storage_cleanup_failure_still_runs_other_owned_actions() {
+        use crate::runtime::ProxyEditorStorage;
+        use crate::runtime::editor_storage::tests::Fixture;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = Fixture::new();
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let context = ConnectorDnsContext::new_with_storage(None, Some(owner.lease().unwrap()));
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&cleaned);
+        context.scope_blocking(|| {
+            let actions = vec![
+                ChildExitCleanup::new(|| Err(std::io::Error::other("mock cleanup failure"))),
+                ChildExitCleanup::new(move || {
+                    observed.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            ];
+            assert!(!finish_child_cleanups(actions));
+        });
+        assert!(cleaned.load(Ordering::Acquire));
+        drop(context);
+        assert!(owner.cleanup().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_storage_child_cleanup_preserves_a_replaced_path() {
+        use crate::runtime::ProxyEditorStorage;
+        use crate::runtime::editor_storage::tests::Fixture;
+        let fixture = Fixture::new();
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = owner.lease().unwrap();
+        let cache = lease.directories().cache_dir.clone();
+        let context = ConnectorDnsContext::new_with_storage(None, Some(lease));
+        let sentinel = cache.join("mock-resource");
+        let cleanup_path = sentinel.clone();
+        let cleanup = context
+            .scope_blocking(|| ChildExitCleanup::new(move || std::fs::remove_file(&cleanup_path)));
+        let moved = cache.with_file_name("held-cache");
+        std::fs::rename(&cache, &moved).unwrap();
+        crate::runtime::directories::ensure_private_directory(&cache).unwrap();
+        std::fs::write(&sentinel, b"preserve-foreign").unwrap();
+        assert!(context.children.register().is_err());
+        drop(cleanup);
+        drop(context);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve-foreign");
+        assert!(owner.cleanup().is_err());
+        assert!(owner.lease().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_storage_child_tracker_retains_lease_until_exit_acknowledgement() {
+        use crate::runtime::ProxyEditorStorage;
+        use crate::runtime::editor_storage::tests::Fixture;
+        let fixture = Fixture::new();
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let context = ConnectorDnsContext::new_with_storage(None, Some(owner.lease().unwrap()));
+        let tracker = Arc::clone(&context.children);
+        let child = context
+            .scope(async {
+                let mut command = Command::new("/bin/sh");
+                command.arg("-c").arg("read mock_input");
+                command.stdin(std::process::Stdio::piped());
+                ManagedChild::spawn(&mut command, false).unwrap()
+            })
+            .await;
+        drop(context);
+        assert!(owner.cleanup().is_err());
+        drop(child);
+        tracker
+            .close_and_wait(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(owner.cleanup().is_err());
+        drop(tracker);
+        owner.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_storage_lost_child_receipt_permanently_prevents_cleanup() {
+        use crate::runtime::ProxyEditorStorage;
+        use crate::runtime::editor_storage::tests::Fixture;
+        let fixture = Fixture::new();
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let tracker = Arc::new(ChildExitTracker::with_storage(Some(owner.lease().unwrap())));
+        let receipt = tracker.register().unwrap();
+        drop(receipt);
+        drop(tracker);
+        assert!(owner.cleanup().is_err());
+        assert!(owner.lease().is_err());
+    }
 
     #[tokio::test]
     async fn cleanup_failure_does_not_skip_remaining_resources() {

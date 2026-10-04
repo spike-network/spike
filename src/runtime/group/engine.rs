@@ -73,6 +73,8 @@ pub struct PolicyEngine {
     pub(in crate::runtime::group) udp_policy_not_supported_behaviour:
         UdpPolicyNotSupportedBehaviour,
     pub(in crate::runtime::group) directories: crate::runtime::RuntimeDirectories,
+    #[cfg(unix)]
+    editor_storage: std::sync::OnceLock<crate::runtime::ProxyEditorStorageLease>,
     pub(in crate::runtime::group) metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table used by explicit active-route retests.
     pub(in crate::runtime::group) connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
@@ -96,6 +98,33 @@ pub(crate) async fn with_dial_deadline<T>(
 }
 
 impl PolicyEngine {
+    /// Retain directory ownership in addition to constructing the draft engine.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn fork_proxy_editor_draft_with_storage(
+        self: &Arc<Self>,
+        definition: &crate::profile::ProxyDefinition,
+        profile: &crate::profile::Profile,
+        storage: crate::runtime::ProxyEditorStorageLease,
+    ) -> Result<(Arc<Self>, String)> {
+        storage.verify()?;
+        let result = self
+            .fork_proxy_editor_draft(definition, profile, storage.directories().clone())
+            .await?;
+        storage.verify()?;
+        result
+            .0
+            .editor_storage
+            .set(storage)
+            .map_err(|_| anyhow::anyhow!("Editor storage already configured"))?;
+        Ok(result)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease> {
+        self.editor_storage.get()
+    }
+
     /// Build an independent draft engine using a copy of current dependency
     /// decisions. The caller owns stable private test directories and must
     /// verify editor source/revision bindings and manage execution/teardown.
@@ -222,6 +251,8 @@ impl PolicyEngine {
             capture_interface: ArcSwapOption::from(capture_interface),
             udp_policy_not_supported_behaviour,
             directories,
+            #[cfg(unix)]
+            editor_storage: std::sync::OnceLock::new(),
             metrics,
             connection_log: StdMutex::new(None),
             runtime_router: StdMutex::new(None),

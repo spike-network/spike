@@ -46,6 +46,95 @@ impl Drop for EditorDnsFixture {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes() {
+    use crate::runtime::ProxyEditorStorage;
+    use crate::runtime::editor_storage::tests::Fixture;
+    let fixture = Fixture::new();
+    let profile = parse_str(
+        "[Proxy]\nSaved = direct\n[Rule]\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let active = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.clone(),
+    );
+    let sentinel = fixture.active.state_dir.join("mock-active-state");
+    std::fs::write(&sentinel, b"preserve-active").unwrap();
+    let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+    let lease = owner.lease().unwrap();
+    let cache = lease.directories().cache_dir.clone();
+    let root = cache.parent().unwrap().to_path_buf();
+    let (engine, _) = active
+        .fork_proxy_editor_draft_with_storage(
+            &crate::profile::parse_proxy_definition("direct").unwrap(),
+            &profile,
+            lease,
+        )
+        .await
+        .unwrap();
+    let source = DnsResolver::new_with_outbound(
+        DnsConfig::default(),
+        Arc::new(Router::from_profile(&profile, fixture.parent.clone())),
+        active,
+        GeoDb::empty(),
+    );
+    let (router, resolver) = source
+        .fork_proxy_editor_context(Arc::clone(&engine))
+        .unwrap();
+    let moved = cache.with_file_name("held-cache");
+    std::fs::rename(&cache, &moved).unwrap();
+    crate::runtime::directories::ensure_private_directory(&cache).unwrap();
+    let mut executed = false;
+    assert!(
+        resolver
+            .scope_proxy_editor_connectors(async { executed = true })
+            .await
+            .is_err()
+    );
+    assert!(!executed);
+    assert!(
+        source
+            .fork_proxy_editor_context(Arc::clone(&engine))
+            .is_err()
+    );
+    std::fs::remove_dir(&cache).unwrap();
+    std::fs::rename(&moved, &cache).unwrap();
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let worker = resolver
+        .scope_proxy_editor_connectors(async move {
+            super::editor_tasks::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    wait.await.unwrap();
+    assert!(
+        resolver
+            .retire_proxy_editor_tasks(Duration::from_millis(1))
+            .await
+            .is_err()
+    );
+    drop(engine);
+    drop(resolver);
+    drop(router);
+    assert!(owner.cleanup().is_err());
+    assert!(root.exists());
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    owner.cleanup().unwrap();
+    assert!(!root.exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve-active");
+}
+
 #[tokio::test]
 async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fake_state() {
     let profile = parse_str(

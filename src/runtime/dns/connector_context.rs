@@ -14,6 +14,8 @@ pub(crate) struct ConnectorDnsContext {
     pub(super) interfaces: EndpointCache,
     pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
     pub(super) tasks: Arc<super::editor_tasks::EditorTasks>,
+    #[cfg(unix)]
+    storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
 
 tokio::task_local! {
@@ -37,6 +39,10 @@ impl Drop for Restore {
 
 impl spike_transport::tasks::WorkerScope for ConnectorDnsContext {
     fn reserve(self: Arc<Self>) -> anyhow::Result<Arc<dyn spike_transport::tasks::WorkerReceipt>> {
+        #[cfg(unix)]
+        if let Some(storage) = &self.storage {
+            storage.verify()?;
+        }
         Ok(Arc::new(self.tasks.reserve()?))
     }
 
@@ -47,11 +53,38 @@ impl spike_transport::tasks::WorkerScope for ConnectorDnsContext {
 
 impl ConnectorDnsContext {
     pub(crate) fn new(capture: Option<Arc<CaptureDnsContext>>) -> Arc<Self> {
+        #[cfg(unix)]
+        {
+            Self::new_with_storage(capture, None)
+        }
+        #[cfg(not(unix))]
+        {
+            Arc::new(Self {
+                capture,
+                interfaces: EndpointCache::default(),
+                children: Arc::default(),
+                tasks: Arc::default(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn new_with_storage(
+        capture: Option<Arc<CaptureDnsContext>>,
+        storage: Option<crate::runtime::ProxyEditorStorageLease>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             capture,
             interfaces: EndpointCache::default(),
-            children: Arc::default(),
-            tasks: Arc::default(),
+            children: Arc::new(
+                crate::runtime::outbound::child_lifecycle::ChildExitTracker::with_storage(
+                    storage.clone(),
+                ),
+            ),
+            tasks: Arc::new(super::editor_tasks::EditorTasks::with_storage(
+                storage.clone(),
+            )),
+            storage,
         })
     }
 

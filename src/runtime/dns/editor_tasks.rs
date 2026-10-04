@@ -24,14 +24,28 @@ struct State {
 pub(super) struct EditorTasks {
     state: Mutex<State>,
     changed: Notify,
+    #[cfg(unix)]
+    storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
 
 impl EditorTasks {
+    #[cfg(unix)]
+    pub(super) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
+        Self {
+            storage,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reserve(self: &Arc<Self>) -> Result<Receipt> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(!state.closed, "Editor task scope is closed");
         if state.active.len() >= MAX_EDITOR_TASKS || state.next == u64::MAX {
             state.failed = true;
+            #[cfg(unix)]
+            if let Some(storage) = &self.storage {
+                storage.mark_failed();
+            }
             anyhow::bail!("Editor task scope capacity exceeded");
         }
         let id = state.next;
@@ -157,6 +171,24 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_storage_task_admission_failure_survives_tracker_destruction() {
+        use crate::runtime::ProxyEditorStorage;
+        use crate::runtime::editor_storage::tests::Fixture;
+        let fixture = Fixture::new();
+        let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let tracker = Arc::new(EditorTasks::with_storage(Some(owner.lease().unwrap())));
+        let receipts = (0..MAX_EDITOR_TASKS)
+            .map(|_| tracker.reserve().unwrap())
+            .collect::<Vec<_>>();
+        assert!(tracker.reserve().is_err());
+        drop(receipts);
+        drop(tracker);
+        assert!(owner.cleanup().is_err());
+        assert!(owner.lease().is_err());
+    }
 
     #[tokio::test]
     async fn cross_crate_anytls_workers_retire_with_session_and_stream_retained() {

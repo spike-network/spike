@@ -180,6 +180,14 @@ impl DnsResolver {
             .editor_connector_dns
             .get()
             .context("Connector scope requires an editor DNS context")?;
+        #[cfg(unix)]
+        if let Some(storage) = self
+            .outbound
+            .as_ref()
+            .and_then(|outbound| outbound.engine.editor_storage_lease())
+        {
+            storage.verify()?;
+        }
         Ok(context.scope(future).await)
     }
 
@@ -203,6 +211,12 @@ impl DnsResolver {
         engine
             .runtime_directories()
             .validate_editor_isolation(source.engine.runtime_directories())?;
+        #[cfg(unix)]
+        let storage = engine.editor_storage_lease().cloned();
+        #[cfg(unix)]
+        if let Some(storage) = &storage {
+            storage.verify()?;
+        }
         let router = Arc::new(source.router.fork_proxy_editor_context());
         let mut cfg = self.cfg.clone();
         cfg.reject_tracker = Arc::new(self.cfg.reject_tracker.fork_for_editor());
@@ -213,9 +227,19 @@ impl DnsResolver {
             .map(|context| Arc::new(context.fork_for_editor()));
         let resolver =
             Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
+        #[cfg(unix)]
+        let context = match storage {
+            Some(storage) => ConnectorDnsContext::new_with_storage(
+                resolver.cfg.capture_dns.clone(),
+                Some(storage),
+            ),
+            None => ConnectorDnsContext::new(resolver.cfg.capture_dns.clone()),
+        };
+        #[cfg(not(unix))]
+        let context = ConnectorDnsContext::new(resolver.cfg.capture_dns.clone());
         resolver
             .editor_connector_dns
-            .set(ConnectorDnsContext::new(resolver.cfg.capture_dns.clone()))
+            .set(context)
             .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))?;
         Ok((router, resolver))
     }

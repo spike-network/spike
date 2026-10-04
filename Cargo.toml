@@ -92,6 +92,7 @@ spike-trojan = { path = "crates/spike-trojan" }
 spike-anytls = { path = "crates/spike-anytls" }
 spike-quic = { path = "crates/spike-quic" }
 anyhow = "1"
+cap-std = "4.0.3"
 axum = "0.8.9"
 base64 = "0.22"
 futures-util = "0.3"
