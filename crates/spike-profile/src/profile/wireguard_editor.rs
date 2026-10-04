@@ -4,6 +4,70 @@
 use super::{Entry, ParseOptions, parse_str};
 use serde::Serialize;
 
+#[derive(Serialize)]
+pub struct WireGuardEditorBlock {
+    pub header_line: usize,
+    pub header_raw: String,
+    pub source: String,
+    #[serde(skip)]
+    pub start: usize,
+    #[serde(skip)]
+    pub end: usize,
+}
+
+/// Isolated physical blocks for private editors. Sources may contain keys and
+/// must not be logged. Byte ranges only apply to the supplied source snapshot.
+pub fn wireguard_editor_blocks(
+    source: &str,
+    name: &str,
+    fragment: bool,
+) -> Result<Vec<WireGuardEditorBlock>, String> {
+    if source.len() > 8 * 1024 * 1024 || name.len() > 8 * 1024 * 1024 {
+        return Err("WireGuard source exceeds the size limit".into());
+    }
+    check_named_editor_target("", "WireGuard", name, true)?;
+    let parsed = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "Invalid WireGuard source syntax")?;
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    offsets.push(0);
+    for line in &lines {
+        offsets.push(offsets.last().unwrap() + line.len());
+    }
+    let mut blocks = Vec::new();
+    for (index, section) in parsed.sections.iter().enumerate() {
+        if section.name != "WireGuard" || section.arg.as_deref() != Some(name) {
+            continue;
+        }
+        if blocks.len() == 128 {
+            return Err("WireGuard blocks exceed the section limit".into());
+        }
+        let start = offsets[section.line - 1];
+        let end = parsed
+            .sections
+            .get(index + 1)
+            .map_or(source.len(), |next| offsets[next.line - 1]);
+        let block = &source[start..end];
+        check_named_editor_target(block, "WireGuard", name, fragment)?;
+        blocks.push(WireGuardEditorBlock {
+            header_line: section.line,
+            header_raw: lines[section.line - 1]
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+            source: block.to_string(),
+            start,
+            end,
+        });
+    }
+    Ok(blocks)
+}
+
 /// Materialize the expanded declarations, retaining block boundaries and raw
 /// annotations. The caller supplies the bound source texts; this performs no I/O.
 pub fn materialize_wireguard_profile_fragment(
@@ -415,6 +479,30 @@ pub(super) fn check_named_editor_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_blocks_preserve_physical_boundaries_and_detached_guards() {
+        let source = "# keep\r\n[WireGuard shared] # first\r\nmtu = 1280\r\n[General]\r\nloglevel = info\r\n[WireGuard other]\r\nmtu = 1200\r\n[WireGuard shared] # second\r\n#!include Missing.conf\r\n";
+        let blocks = wireguard_editor_blocks(source, "shared", true).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].header_line, 2);
+        assert_eq!(blocks[1].header_line, 8);
+        assert_eq!(blocks[0].header_raw, "[WireGuard shared] # first");
+        assert_eq!(
+            blocks[0].source,
+            "[WireGuard shared] # first\r\nmtu = 1280\r\n"
+        );
+        for block in blocks {
+            assert_eq!(block.source, source[block.start..block.end]);
+        }
+        assert!(wireguard_editor_blocks(source, "shared", false).is_err());
+        assert!(wireguard_editor_blocks(source, "bad]\n[General", true).is_err());
+        assert!(
+            wireguard_editor_blocks("", "shared", true)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn materialization_keeps_block_boundaries_annotations_and_merged_values() {

@@ -205,6 +205,108 @@ pub fn update_wireguard_editor_fragment(
     update_wireguard_editor_source_impl(source, name, changes, declarations, false)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardBlockChange {
+    pub header_line: usize,
+    pub expected_header_raw: String,
+    pub changes: Vec<ProfileValueChange>,
+    pub declarations: Vec<ProfileEntryValueChange>,
+}
+
+pub fn update_wireguard_editor_draft(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+    declarations: &[ProfileEntryValueChange],
+    blocks: &[WireGuardBlockChange],
+    fragment: bool,
+) -> Result<String> {
+    ensure!(
+        blocks.is_empty() || (changes.is_empty() && declarations.is_empty()),
+        "WireGuard block and whole-section edits cannot be mixed"
+    );
+    if !blocks.is_empty()
+        || (changes.is_empty()
+            && declarations.is_empty()
+            && profile::wireguard_editor_blocks(source, name, fragment)
+                .map_err(anyhow::Error::msg)?
+                .len()
+                > 1)
+    {
+        update_wireguard_editor_blocks(source, name, blocks, fragment)
+    } else {
+        update_wireguard_editor_source_impl(source, name, changes, declarations, !fragment)
+    }
+}
+
+/// Preconditions and declaration lines refer to isolated original blocks. Apply
+/// replacements backwards so insertions cannot relocate another block's draft.
+pub fn update_wireguard_editor_blocks(
+    source: &str,
+    name: &str,
+    changes: &[WireGuardBlockChange],
+    fragment: bool,
+) -> Result<String> {
+    ensure!(changes.len() <= 128, "Too many WireGuard block edits");
+    let blocks =
+        profile::wireguard_editor_blocks(source, name, fragment).map_err(|error| anyhow!(error))?;
+    let mut edited = std::collections::BTreeSet::new();
+    let mut replacements = Vec::new();
+    for change in changes {
+        ensure!(
+            edited.insert(change.header_line),
+            "WireGuard block may only be edited once"
+        );
+        let block = blocks
+            .iter()
+            .find(|block| {
+                block.header_line == change.header_line
+                    && block.header_raw == change.expected_header_raw
+            })
+            .ok_or_else(|| anyhow!("WireGuard block changed; reopen the editor"))?;
+        let updated = update_wireguard_editor_fragment(
+            &block.source,
+            name,
+            &change.changes,
+            &change.declarations,
+        )?;
+        replacements.push((block.start, block.end, updated));
+    }
+    replacements.sort_by_key(|replacement| std::cmp::Reverse(replacement.0));
+    let final_bytes = replacements
+        .iter()
+        .try_fold(source.len(), |length, (start, end, replacement)| {
+            length
+                .checked_sub(end - start)?
+                .checked_add(replacement.len())
+        })
+        .ok_or_else(|| anyhow!("WireGuard draft size overflow"))?;
+    ensure!(
+        final_bytes <= 8 * 1024 * 1024,
+        "WireGuard draft exceeds the size limit"
+    );
+    let mut updated = source.to_string();
+    for (start, end, replacement) in replacements {
+        updated.replace_range(start..end, &replacement);
+    }
+    profile::validate_profile_source_edit(source, &updated).map_err(anyhow::Error::msg)?;
+    ensure!(
+        updated.len() <= 8 * 1024 * 1024,
+        "WireGuard draft exceeds the size limit"
+    );
+    // The runtime intentionally uses the first matching block. Later blocks are
+    // preserved independently, not flattened into that active configuration.
+    let after = profile::wireguard_editor_blocks(&updated, name, fragment)
+        .map_err(|error| anyhow!(error))?;
+    if let Some(first) = after.first() {
+        validate_wireguard_editor_source_impl(&first.source, name, !fragment)?;
+    } else {
+        return Err(anyhow!("Missing WireGuard section"));
+    }
+    Ok(updated)
+}
+
 fn update_wireguard_editor_source_impl(
     source: &str,
     name: &str,
@@ -248,6 +350,101 @@ fn update_wireguard_editor_source_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_edits_keep_headers_preconditions_and_first_block_runtime_semantics() {
+        let key = "01".repeat(32);
+        let source = format!(
+            "# keep\r\n[WireGuard shared] # first\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\nmtu = 1280 # original\r\npeer = (public-key={key},endpoint=wg.example.test:51820,allowed-ips=192.0.2.0/24)\r\n[General]\r\nloglevel = info\r\n[WireGuard shared] # second\r\nmtu = 1400 //!REQUIREMENT mock\r\n[WireGuard shared] # preserved\r\nunknown ="
+        );
+        let blocks = profile::wireguard_editor_blocks(&source, "shared", false).unwrap();
+        assert_eq!(blocks.len(), 3);
+        let first = WireGuardBlockChange {
+            header_line: blocks[0].header_line,
+            expected_header_raw: blocks[0].header_raw.clone(),
+            changes: vec![
+                ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1280".into(),
+                    value: None,
+                },
+                ProfileValueChange {
+                    key: "dns-server".into(),
+                    expected_value: "".into(),
+                    value: Some("192.0.2.53".into()),
+                },
+            ],
+            declarations: vec![],
+        };
+        let second = WireGuardBlockChange {
+            header_line: blocks[1].header_line,
+            expected_header_raw: blocks[1].header_raw.clone(),
+            changes: vec![],
+            declarations: vec![ProfileEntryValueChange {
+                line: 2,
+                expected_raw_line: "mtu = 1400 //!REQUIREMENT mock\r\n".into(),
+                value: "1420".into(),
+            }],
+        };
+        let updated =
+            update_wireguard_editor_blocks(&source, "shared", &[first, second], false).unwrap();
+        let after = profile::wireguard_editor_blocks(&updated, "shared", false).unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[1].source, blocks[1].source.replace("1400", "1420"));
+        assert_eq!(after[2].source, blocks[2].source);
+        assert!(updated.contains("[General]\r\nloglevel = info\r\n"));
+        let parsed = profile::parse_str(&updated, &ParseOptions::default()).unwrap();
+        let runtime = config_from_profile(&parsed, "shared").unwrap();
+        assert_ne!(runtime.mtu, 1420);
+        assert_eq!(
+            update_wireguard_editor_blocks(&source, "shared", &[], false).unwrap(),
+            source
+        );
+    }
+
+    #[test]
+    fn block_edits_reject_changed_headers_duplicate_targets_and_foreign_declarations() {
+        let source =
+            "[WireGuard shared] # first\nmtu = 1280\n[WireGuard shared] # second\nmtu = 1400\n";
+        let make = || WireGuardBlockChange {
+            header_line: 1,
+            expected_header_raw: "[WireGuard shared] # first".into(),
+            changes: vec![],
+            declarations: vec![ProfileEntryValueChange {
+                line: 4,
+                expected_raw_line: "mtu = 1400\n".into(),
+                value: "1420".into(),
+            }],
+        };
+        assert!(update_wireguard_editor_blocks(source, "shared", &[make()], true).is_err());
+        let mut changed = make();
+        changed.expected_header_raw = "[WireGuard shared] # replaced".into();
+        changed.declarations.clear();
+        assert!(update_wireguard_editor_blocks(source, "shared", &[changed], true).is_err());
+        let mut first = make();
+        first.declarations.clear();
+        let mut duplicate = make();
+        duplicate.declarations.clear();
+        assert!(
+            update_wireguard_editor_blocks(source, "shared", &[first, duplicate], true).is_err()
+        );
+        assert!(update_wireguard_editor_blocks(source, "other", &[make()], true).is_err());
+        let managed = format!("#!MANAGED-CONFIG https://config.example.test/profile\n{source}");
+        let mut change = make();
+        change.header_line = 2;
+        change.declarations.clear();
+        change.changes.push(ProfileValueChange {
+            key: "mtu".into(),
+            expected_value: "1280".into(),
+            value: Some("1300".into()),
+        });
+        assert!(
+            update_wireguard_editor_blocks(&managed, "shared", &[change], true)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+    }
 
     #[test]
     fn fragment_updates_preserve_detached_content_without_approving_complete_source() {

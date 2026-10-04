@@ -225,6 +225,12 @@ enum Request {
         #[serde(default)]
         fragment: bool,
     },
+    WireguardBlocks {
+        source: String,
+        name: String,
+        #[serde(default)]
+        fragment: bool,
+    },
     ParseWireguardPeers {
         value: String,
     },
@@ -236,6 +242,8 @@ enum Request {
         name: String,
         changes: Vec<spike_core::profile::ProfileValueChange>,
         declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+        #[serde(default)]
+        blocks: Vec<spike_core::runtime::WireGuardBlockChange>,
         #[serde(default)]
         fragment: bool,
     },
@@ -1326,6 +1334,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             "entries": (if fragment { spike_core::profile::wireguard_fragment_entries(&source, &name) }
                 else { spike_core::profile::wireguard_profile_entries(&source, &name) }).map_err(|error| anyhow!(error))?
         })),
+        Request::WireguardBlocks { source, name, fragment } => Ok(json!({
+            "blocks": spike_core::profile::wireguard_editor_blocks(&source, &name, fragment).map_err(|error| anyhow!(error))?
+        })),
         Request::ParseWireguardPeers { value } => Ok(json!({
             "peers": spike_core::runtime::parse_wireguard_editor_peers(&value)?
         })),
@@ -1337,13 +1348,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
             name,
             changes,
             declarations,
+            blocks,
             fragment,
         } => Ok(json!({
-            "source": if fragment {
-                spike_core::runtime::update_wireguard_editor_fragment(&source, &name, &changes, &declarations)?
-            } else {
-                spike_core::runtime::update_wireguard_editor_source(&source, &name, &changes, &declarations)?
-            }
+            "source": spike_core::runtime::update_wireguard_editor_draft(&source, &name,
+                &changes, &declarations, &blocks, fragment)?
         })),
         Request::ValidateWireguardFile { path, name } => {
             spike_core::runtime::validate_wireguard_editor_file(
@@ -4558,6 +4567,27 @@ mod tests {
         )
         .unwrap();
         assert!(result["settings"].is_null());
+    }
+
+    #[test]
+    fn wireguard_block_requests_keep_edits_scoped_and_reject_mixed_forms() {
+        let source = "[WireGuard shared] # first\r\nmtu = 1280\r\n[WireGuard shared] # second\r\nmtu = 1400\r\n";
+        let read = request(&json!({"command":"wireguard_blocks", "source":source, "name":"shared", "fragment":true}).to_string()).unwrap();
+        assert_eq!(read["blocks"].as_array().unwrap().len(), 2);
+        assert_eq!(read["blocks"][1]["header_line"], 3);
+        assert!(read["blocks"][0].get("start").is_none());
+        let mut update = json!({"command":"update_wireguard_source", "source":source, "name":"shared", "fragment":true, "changes":[], "declarations":[], "blocks":[{
+            "header_line":3, "expected_header_raw":read["blocks"][1]["header_raw"], "changes":[{"key":"mtu", "expected_value":"1400", "value":"1420"}], "declarations":[]
+        }]});
+        assert_eq!(
+            request(&update.to_string()).unwrap()["source"],
+            source.replace("1400", "1420")
+        );
+        update["changes"] = json!([{"key":"mtu", "expected_value":"1280", "value":"1300"}]);
+        assert!(request(&update.to_string()).is_err());
+        update["changes"] = json!([]);
+        update["blocks"][0]["source"] = json!("client-supplied-source");
+        assert!(request(&update.to_string()).is_err());
     }
 
     #[test]

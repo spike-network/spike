@@ -4793,6 +4793,7 @@ mod tests {
                 },
                 tunnel_sources: vec![
                     super::super::named_tunnel_proxy_editor::NamedTunnelSourceDraft {
+                        blocks: vec![],
                         path: local.canonicalize().unwrap(),
                         section: "WireGuard".into(),
                         name: "shared".into(),
@@ -5093,6 +5094,7 @@ mod tests {
                     definition,
                 },
                 tunnel_sources: vec![NamedTunnelSourceDraft {
+                    blocks: vec![],
                     path: tunnel.canonicalize().unwrap(),
                     section: "Tailscale".into(),
                     name: "shared".into(),
@@ -5398,6 +5400,7 @@ mod tests {
                 },
                 tunnel_sources: vec![
                     super::super::named_tunnel_proxy_editor::NamedTunnelSourceDraft {
+                        blocks: vec![],
                         path,
                         section: "Tailscale".into(),
                         name: "shared".into(),

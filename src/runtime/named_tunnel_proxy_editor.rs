@@ -48,6 +48,8 @@ pub struct NamedTunnelSourceDraft {
     pub name: String,
     pub changes: Vec<ProfileValueChange>,
     pub declarations: Vec<ProfileEntryValueChange>,
+    #[serde(default)]
+    pub blocks: Vec<super::WireGuardBlockChange>,
 }
 
 #[derive(Deserialize)]
@@ -184,13 +186,16 @@ pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
             .find(|document| document.path == tunnel.path)
             .ok_or_else(|| anyhow!("Tunnel source is missing from the draft"))?;
         document.source = if section == "WireGuard" {
-            super::update_wireguard_editor_fragment(
+            super::update_wireguard_editor_draft(
                 &document.source,
                 &name,
                 &tunnel.changes,
                 &tunnel.declarations,
+                &tunnel.blocks,
+                true,
             )?
         } else {
+            ensure!(tunnel.blocks.is_empty(), "Block edits require WireGuard");
             super::update_tailscale_editor_source(
                 &document.source,
                 &name,
@@ -295,6 +300,7 @@ mod tests {
                 definition,
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: "/mock/Example.conf".into(),
                 section: "Tailscale".into(),
                 name: "test".into(),
@@ -329,6 +335,7 @@ mod tests {
                 definition: entry.definition.unwrap(),
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: "/mock/tunnel.conf".into(),
                 section: "WireGuard".into(),
                 name: "test".into(),
@@ -362,6 +369,7 @@ mod tests {
                 definition: definition.clone(),
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: "/mock/root.conf".into(),
                 section: "Tailscale".into(),
                 name: "test".into(),
@@ -405,6 +413,7 @@ mod tests {
                 definition: entry.definition.unwrap(),
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: "/mock/root.conf".into(),
                 section: "Tailscale".into(),
                 name: "test".into(),

@@ -929,6 +929,7 @@ mod tests {
                 snapshot,
                 &prepared.draft.definition,
                 vec![NamedTunnelSourceDraft {
+                    blocks: vec![],
                     path: root.clone(),
                     section: "WireGuard".into(),
                     name: snapshot.name.clone(),
@@ -1485,6 +1486,7 @@ mod tests {
                 definition,
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: tunnel.into(),
                 section: "Tailscale".into(),
                 name: "shared".into(),
@@ -1627,6 +1629,7 @@ mod tests {
                 definition,
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
+                blocks: vec![],
                 path: root.clone(),
                 section: "Tailscale".into(),
                 name: "new".into(),

@@ -217,6 +217,7 @@ pub use testing_editor::{
 pub use validate::{ValidateOptions, validate};
 pub use websocket_headers::{parse_websocket_headers, serialize_websocket_headers};
 pub use wireguard_editor::{
-    WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec, copy_wireguard_profile_fragment,
-    materialize_wireguard_profile_fragment,
+    WIREGUARD_EDITOR_KEYS, WireGuardEditorBlock, WireGuardEditorKeySpec,
+    copy_wireguard_profile_fragment, materialize_wireguard_profile_fragment,
+    wireguard_editor_blocks,
 };
