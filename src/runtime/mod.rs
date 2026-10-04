@@ -27,6 +27,8 @@ pub(crate) mod modules;
 mod mtproto_editor;
 #[doc(hidden)]
 pub mod named_tunnel_proxy_editor;
+#[doc(hidden)]
+pub mod named_tunnel_proxy_sources;
 mod network;
 mod network_change;
 mod outbound;

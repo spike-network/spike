@@ -31,7 +31,7 @@ pub enum ProxyDraftMutation {
 }
 
 impl ProxyDraftMutation {
-    fn definition(&self) -> &ProxyDefinition {
+    pub(super) fn definition(&self) -> &ProxyDefinition {
         match self {
             Self::Add { definition, .. }
             | Self::Update { definition, .. }

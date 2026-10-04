@@ -17,6 +17,16 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    NamedTunnelProxySources {
+        profile_path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        definition: ProxyDefinition,
+        installed_dir: Option<std::path::PathBuf>,
+    },
+    PlanBoundNamedTunnelProxyEdit {
+        #[serde(flatten)]
+        request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    },
     PlanNamedTunnelProxyEdit {
         #[serde(flatten)]
         request: spike_core::runtime::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
@@ -783,6 +793,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
+        Request::PlanBoundNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::DomainSetEntries { .. }
         | Request::EditDomainSetEntry { .. }
@@ -1998,6 +2009,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
             Ok(json!({"names": spike_core::runtime::dns_script_names(&profile)}))
         }
+        Request::NamedTunnelProxySources {
+            profile_path,
+            proxy_path,
+            definition,
+            installed_dir,
+        } => Ok(serde_json::to_value(
+            spike_core::runtime::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
+                &profile_path,
+                &proxy_path,
+                &definition,
+                installed_dir.as_deref(),
+            )?,
+        )?),
+        Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
+            spike_core::runtime::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
+                request,
+            )?,
+        )?),
         Request::PlanNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
         )?),
@@ -2500,6 +2529,55 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_tunnel_proxy_source_requests_bind_disk_and_reject_old_snapshots() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-tunnel-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let cleanup = Cleanup(directory.canonicalize().unwrap());
+        let path = cleanup.0.join("Example.conf");
+        let source = "[Tailscale test]\nauth-key = mock-secret\nmtu = 1280\n[Proxy]\nExample = Tailscale, section-name=test\n";
+        std::fs::write(&path, source).unwrap();
+        let entry = spike_core::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let snapshot = super::request(
+            &serde_json::json!({"command":"named_tunnel_proxy_sources",
+            "profile_path":path,"proxy_path":path,"definition":entry.definition})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(snapshot["references_complete"], true);
+        assert_eq!(snapshot["proxy_read_only"], false);
+        assert_eq!(snapshot["shared_nodes"].as_array().unwrap().len(), 1);
+        let input = serde_json::json!({"command":"plan_bound_named_tunnel_proxy_edit",
+            "profile_path":path,"proxy_path":path,"expected_binding":snapshot["binding"],
+            "mutation":{"kind":"update","line":entry.line,"expected_raw_line":entry.raw_line,"definition":entry.definition},
+            "tunnel_sources":[{"path":path,"section":"Tailscale","name":"test","changes":[{"key":"mtu","expected_value":"1280","value":"1300"}],"declarations":[]}]});
+        let plan = super::request(&input.to_string()).unwrap();
+        assert!(
+            plan["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("mtu = 1300\n")
+        );
+        assert!(!plan["fingerprints"].as_array().unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        std::fs::write(&path, format!("{source}# changed\n")).unwrap();
+        assert!(super::request(&input.to_string()).is_err());
+    }
     #[test]
     fn named_tunnel_proxy_plan_composes_drafts_without_file_access() {
         let original = "[Tailscale test]\nauth-key = mock-secret\n[Proxy]\nExample = Tailscale, section-name=test\n";
