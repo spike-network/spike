@@ -65,6 +65,7 @@ pub(crate) struct RemoteIncludeResource {
     pub(crate) update_interval: Duration,
 }
 
+#[derive(Clone)]
 pub(crate) struct ProfileWithDocuments {
     pub(crate) profile: Profile,
     pub(crate) remote_documents: RemoteProfileDocuments,

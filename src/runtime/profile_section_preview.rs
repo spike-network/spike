@@ -1801,6 +1801,11 @@ pub struct EditorTestSources {
 
 impl EditorTestSources {
     #[cfg(unix)]
+    pub(crate) fn namespace(&self) -> &remote_include::ProfileWithDocuments {
+        &self.loaded
+    }
+
+    #[cfg(unix)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

@@ -169,12 +169,14 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         options,
         None,
         None,
+        None,
     )
     .await?
     .0)
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
     profile_path: &Path,
     revision: u64,
@@ -183,6 +185,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
     options: SnapshotLoadOptions<'_>,
     definition: &crate::profile::ProxyDefinition,
     physical: &crate::runtime::dns::EditorPhysicalNetwork,
+    namespace: &crate::runtime::provider::remote_include::ProfileWithDocuments,
 ) -> Result<(Arc<RuntimeSnapshot>, String)> {
     anyhow::ensure!(
         options.editor_source_directories.is_some(),
@@ -200,6 +203,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         options,
         Some(definition),
         Some(physical),
+        Some(namespace),
     )
     .await?;
     Ok((snapshot, target.context("Editor draft target is missing")?))
@@ -218,7 +222,13 @@ async fn load_snapshot_inner(
     options: SnapshotLoadOptions<'_>,
     draft: Option<&crate::profile::ProxyDefinition>,
     editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
+    editor_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
 ) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
+    anyhow::ensure!(
+        editor_namespace.is_none()
+            || (options.editor_source_directories.is_some() && draft.is_some()),
+        "Pinned editor namespace requires private draft construction"
+    );
     anyhow::ensure!(
         editor_physical.is_none() || options.editor_source_directories.is_some(),
         "Editor physical networking requires private source construction"
@@ -278,24 +288,28 @@ async fn load_snapshot_inner(
         .installed_modules_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| source_directories.state_dir.join("modules"));
-    let loaded = crate::runtime::provider::remote_include::load_profile_documents(
-        profile_path,
-        &ParseOptions {
-            expand_includes: true,
-            ..Default::default()
-        },
-        cache_root,
-        options.remote_cache_only,
-        options.remote_cache_writes,
-        &fetch_policy,
-        Some(installed_dir.as_path()),
-        options.module_source_overrides,
-        options.retain_profile_documents,
-        options.force_provider_refresh,
-        options.allow_stale_on_error,
-    )
-    .await
-    .with_context(|| format!("load {}", profile_path.display()))?;
+    let loaded = if let Some(namespace) = editor_namespace {
+        namespace.clone()
+    } else {
+        crate::runtime::provider::remote_include::load_profile_documents(
+            profile_path,
+            &ParseOptions {
+                expand_includes: true,
+                ..Default::default()
+            },
+            cache_root,
+            options.remote_cache_only,
+            options.remote_cache_writes,
+            &fetch_policy,
+            Some(installed_dir.as_path()),
+            options.module_source_overrides,
+            options.retain_profile_documents,
+            options.force_provider_refresh,
+            options.allow_stale_on_error,
+        )
+        .await
+        .with_context(|| format!("load {}", profile_path.display()))?
+    };
     let profile = loaded.profile;
 
     if options.activate_runtime_state
@@ -1058,6 +1072,15 @@ mod tests {
         let security = ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let namespace = crate::runtime::provider::remote_include::ProfileWithDocuments {
+            profile: crate::profile::parse_file(&path, &ParseOptions::default()).unwrap(),
+            remote_documents: Default::default(),
+            remote_resources: Vec::new(),
+        };
+        // The low-level assembler consumes the pinned namespace. Its caller
+        // still rejects changed physical sources before publishing a result.
+        let replacement = "[General]\nipv6 = false\n[Host]\ndraft.example.test = 192.0.2.99\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, replacement).unwrap();
         let (snapshot, _) = load_editor_snapshot_with_draft(
             &path,
             1,
@@ -1066,6 +1089,7 @@ mod tests {
             editor_options(&source, &security, &metrics),
             &definition,
             &physical,
+            &namespace,
         )
         .await
         .unwrap();
@@ -1084,12 +1108,17 @@ mod tests {
             ["192.0.2.20".parse::<std::net::IpAddr>().unwrap()]
         );
         assert!(active_dns.config().static_hosts.is_empty());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         for invalid in [
             "[General]\ndns-server = 198.18.0.2\n[Rule]\nFINAL,DIRECT\n",
             "[Host]\n*.example.test = server:198.18.0.2\n[Rule]\nFINAL,DIRECT\n",
         ] {
             std::fs::write(&path, invalid).unwrap();
+            let namespace = crate::runtime::provider::remote_include::ProfileWithDocuments {
+                profile: crate::profile::parse_file(&path, &ParseOptions::default()).unwrap(),
+                remote_documents: Default::default(),
+                remote_resources: Vec::new(),
+            };
             assert!(
                 load_editor_snapshot_with_draft(
                     &path,
@@ -1098,7 +1127,8 @@ mod tests {
                     lease.directories(),
                     editor_options(&source, &security, &metrics),
                     &definition,
-                    &physical
+                    &physical,
+                    &namespace,
                 )
                 .await
                 .is_err()

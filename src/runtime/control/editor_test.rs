@@ -240,6 +240,7 @@ impl ControlPlane {
             SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics),
             definition,
             &physical,
+            inputs.sources.namespace(),
         )
         .await
         .map_err(|_| {
