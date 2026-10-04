@@ -168,6 +168,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         directories,
         options,
         None,
+        None,
     )
     .await?
     .0)
@@ -181,6 +182,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
     definition: &crate::profile::ProxyDefinition,
+    physical: &crate::runtime::dns::EditorPhysicalNetwork,
 ) -> Result<(Arc<RuntimeSnapshot>, String)> {
     anyhow::ensure!(
         options.editor_source_directories.is_some(),
@@ -197,6 +199,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         directories,
         options,
         Some(definition),
+        Some(physical),
     )
     .await?;
     Ok((snapshot, target.context("Editor draft target is missing")?))
@@ -214,7 +217,12 @@ async fn load_snapshot_inner(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
     draft: Option<&crate::profile::ProxyDefinition>,
+    editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
 ) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
+    anyhow::ensure!(
+        editor_physical.is_none() || options.editor_source_directories.is_some(),
+        "Editor physical networking requires private source construction"
+    );
     if let Some(source) = options.editor_source_directories {
         directories.validate_editor_isolation(source)?;
         anyhow::ensure!(
@@ -403,9 +411,14 @@ async fn load_snapshot_inner(
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
-            interface: options
-                .gateway_config
-                .and_then(GatewayRuntimeConfig::outbound_interface),
+            interface: editor_physical.map_or_else(
+                || {
+                    options
+                        .gateway_config
+                        .and_then(GatewayRuntimeConfig::outbound_interface)
+                },
+                |physical| physical.interface(),
+            ),
             ..Default::default()
         },
         Arc::clone(options.runtime_metrics),
@@ -521,6 +534,9 @@ async fn load_snapshot_inner(
         dns_cfg.with_host_set_mappings(&profile, base_dir, &ruleset_texts)
     }
     .context("load [Host] rule-set bindings")?;
+    if let Some(physical) = editor_physical {
+        physical.configure_dns(&mut dns_cfg)?;
+    }
     if let Some(config) = options.gateway_config
         && let Some(plan) = config.helper_tun_plan()
     {
@@ -999,6 +1015,97 @@ mod tests {
         assert!(router.upgrade().is_none());
         assert!(dns.upgrade().is_none());
         drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_snapshot_preserves_edited_dns_with_frozen_helper_and_rejects_stub_upstreams() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap();
+        let helper = Arc::new(crate::runtime::dns::CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 192.0.2.53\n",
+        ));
+        let interface =
+            crate::runtime::outbound::InterfaceBinding::new("en0", false, false).unwrap();
+        let engine = PolicyEngine::with_runtime_context(
+            PolicyTable::from_profile(&profile).unwrap(),
+            crate::runtime::outbound::DialOptions {
+                interface: Some(interface),
+                ..Default::default()
+            },
+            crate::runtime::stats::RuntimeMetrics::new(),
+            source.clone(),
+        );
+        let active_dns = DnsResolver::new_with_outbound(
+            DnsConfig {
+                capture_dns: Some(Arc::clone(&helper)),
+                ..Default::default()
+            },
+            Arc::new(Router::from_profile(&profile, fixture.0.clone())),
+            Arc::clone(&engine),
+            GeoDb::empty(),
+        );
+        let physical = active_dns.capture_editor_physical_network(&engine).unwrap();
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let path = fixture.0.join("Edited.conf");
+        let original = "[General]\nipv6 = true\nread-etc-hosts = false\ndns-server = 203.0.113.53\n[Host]\ndraft.example.test = 192.0.2.20\n[Rule]\nFINAL,REJECT\n";
+        std::fs::write(&path, original).unwrap();
+        let stores = RuntimeStores::open_for_reload(&path, &lease.directories().state_dir).await;
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let (snapshot, _) = load_editor_snapshot_with_draft(
+            &path,
+            1,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.engine.dial_options().interface, Some(interface));
+        assert!(snapshot.engine.dial_options().ipv6);
+        assert!(!snapshot.engine.dial_options().read_etc_hosts);
+        assert_eq!(
+            snapshot.dns.config().servers,
+            ["203.0.113.53:53".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        let private = snapshot.dns.config().capture_dns.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(private, &helper));
+        assert!(private.has_system_upstream());
+        assert_eq!(
+            snapshot.dns.resolve("draft.example.test").await,
+            ["192.0.2.20".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(active_dns.config().static_hosts.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        for invalid in [
+            "[General]\ndns-server = 198.18.0.2\n[Rule]\nFINAL,DIRECT\n",
+            "[Host]\n*.example.test = server:198.18.0.2\n[Rule]\nFINAL,DIRECT\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                load_editor_snapshot_with_draft(
+                    &path,
+                    1,
+                    &stores,
+                    lease.directories(),
+                    editor_options(&source, &security, &metrics),
+                    &definition,
+                    &physical
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+        drop(snapshot);
         drop(lease);
         storage.cleanup().unwrap();
     }

@@ -48,6 +48,88 @@ impl Drop for EditorDnsFixture {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn editor_physical_network_freezes_helper_view_and_rejects_incoherent_inputs() {
+    let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+    let fixture = EditorDnsFixture::new(&profile);
+    let helper = Arc::new(CaptureDnsContext::from_test_snapshot(
+        "resolver #1\n nameserver[0] : 192.0.2.53\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.0.2.53\n if_index : 1 (en0)\n",
+    ));
+    let source = DnsResolver::new_with_outbound(
+        DnsConfig {
+            capture_dns: Some(Arc::clone(&helper)),
+            ..Default::default()
+        },
+        Arc::new(Router::from_profile(&profile, fixture.root.clone())),
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+    );
+    assert!(
+        source
+            .capture_editor_physical_network(&fixture.editor)
+            .is_err()
+    );
+    assert!(
+        source
+            .capture_editor_physical_network(&fixture.active)
+            .is_err()
+    );
+    let interface = crate::runtime::outbound::InterfaceBinding::new("en0", false, false).unwrap();
+    fixture.active.update_capture_interface(Some(interface));
+    let physical = source
+        .capture_editor_physical_network(&fixture.active)
+        .unwrap();
+    let mut cfg = DnsConfig {
+        servers: vec!["203.0.113.53:53".parse().unwrap()],
+        ..Default::default()
+    };
+    physical.configure_dns(&mut cfg).unwrap();
+    let frozen = cfg.capture_dns.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(&helper, frozen));
+    assert_eq!(
+        cfg.servers,
+        ["203.0.113.53:53".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(physical.interface(), Some(interface));
+    physical.verify_source(&source, &fixture.active).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        assert!(helper.rebind(CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 203.0.113.53\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 203.0.113.53\n if_index : 1 (en0)\n"
+        )));
+        assert!(physical.verify_source(&source, &fixture.active).is_err());
+        let changed = source
+            .capture_editor_physical_network(&fixture.active)
+            .unwrap();
+        changed.verify_source(&source, &fixture.active).unwrap();
+    }
+    let without_helper = DnsResolver::new_with_outbound(
+        DnsConfig::default(),
+        Arc::new(Router::from_profile(&profile, fixture.root.clone())),
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+    );
+    assert!(
+        physical
+            .verify_source(&without_helper, &fixture.active)
+            .is_err()
+    );
+    let plain = without_helper
+        .capture_editor_physical_network(&fixture.active)
+        .unwrap();
+    assert!(plain.verify_source(&source, &fixture.active).is_err());
+    let source_weak = Arc::downgrade(&source);
+    drop(source);
+    assert!(source_weak.upgrade().is_none());
+    let context = ConnectorDnsContext::new(cfg.capture_dns.clone());
+    context
+        .scope(async {
+            assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), frozen));
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_exit() {
     use crate::runtime::ProxyEditorStorage;
     use crate::runtime::outbound::child_lifecycle::ManagedChild;

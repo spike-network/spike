@@ -52,6 +52,7 @@ pub use config::{
 #[allow(unused_imports)] // Preserve crate-local paths used by sibling runtime modules.
 pub(crate) use config::{DnsHijackRule, HostMapping, has_wildcard_hijack_binds};
 pub use resolver::DnsResolver;
+pub(crate) use resolver::EditorPhysicalNetwork;
 
 pub(crate) struct DnsUpstreamProbe {
     pub server: String,

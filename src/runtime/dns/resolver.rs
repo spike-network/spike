@@ -1,5 +1,58 @@
 use super::*;
 
+/// Frozen runtime networking inputs, without the active graph or its policy
+/// configuration. Absence of helper DNS is also part of this binding.
+pub(crate) struct EditorPhysicalNetwork {
+    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    capture: Option<Arc<CaptureDnsContext>>,
+}
+
+impl EditorPhysicalNetwork {
+    pub(crate) fn interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {
+        self.interface
+    }
+
+    pub(crate) fn configure_dns(&self, cfg: &mut DnsConfig) -> Result<()> {
+        cfg.capture_dns = self.capture.clone();
+        if let Some(capture) = &self.capture {
+            cfg.validate_capture_dns_endpoints()?;
+            anyhow::ensure!(
+                !cfg.use_system_resolvers
+                    || !cfg.servers.is_empty()
+                    || !cfg.encrypted.is_empty()
+                    || capture.has_system_upstream(),
+                "Editor physical network has no usable DNS resolver"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_source(
+        &self,
+        dns: &DnsResolver,
+        engine: &Arc<PolicyEngine>,
+    ) -> Result<()> {
+        let outbound = dns
+            .outbound
+            .as_ref()
+            .context("Editor physical network requires outbound dependencies")?;
+        anyhow::ensure!(
+            Arc::ptr_eq(engine, &outbound.engine),
+            "Editor physical network requires a coherent runtime graph"
+        );
+        let same_capture = match (&self.capture, &dns.cfg.capture_dns) {
+            (Some(frozen), Some(current)) => frozen.same_physical_path(current),
+            (None, None) => true,
+            _ => false,
+        };
+        anyhow::ensure!(
+            self.interface == engine.dial_options().interface && same_capture,
+            "Editor physical network changed; retry the test"
+        );
+        Ok(())
+    }
+}
+
 pub struct DnsResolver {
     weak_self: Weak<DnsResolver>,
     pub(super) cfg: DnsConfig,
@@ -146,6 +199,46 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    pub(crate) fn capture_editor_physical_network(
+        &self,
+        engine: &Arc<PolicyEngine>,
+    ) -> Result<EditorPhysicalNetwork> {
+        let network = EditorPhysicalNetwork {
+            interface: engine.dial_options().interface,
+            capture: self
+                .cfg
+                .capture_dns
+                .as_ref()
+                .map(|capture| Arc::new(capture.fork_for_editor())),
+        };
+        network.verify_source(self, engine)?;
+        if let Some(capture) = &network.capture {
+            anyhow::ensure!(
+                network.interface == Some(capture.physical_interface()),
+                "Editor physical interface and helper DNS are inconsistent"
+            );
+        }
+        Ok(network)
+    }
+
+    /// Configure the source-built resolver in place, preserving its router,
+    /// Host mappings and weak script bindings. No operation is started here.
+    #[cfg(unix)]
+    pub(crate) fn configure_source_editor_connectors(&self) -> Result<()> {
+        let storage = self
+            .outbound
+            .as_ref()
+            .and_then(|outbound| outbound.engine.editor_storage_lease())
+            .context("Source editor connectors require owned storage")?;
+        storage.verify()?;
+        self.editor_connector_dns
+            .set(ConnectorDnsContext::new_with_storage(
+                self.cfg.capture_dns.clone(),
+                Some(storage.clone()),
+            ))
+            .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))
+    }
+
     /// Stop admission, release this editor engine's pooled transports and await
     /// task / child acknowledgement. Owners must first stop root operations and
     /// must release returned references before cleaning private storage.
@@ -259,11 +352,8 @@ impl DnsResolver {
         let router = Arc::new(source.router.fork_proxy_editor_context());
         let mut cfg = self.cfg.clone();
         cfg.reject_tracker = Arc::new(self.cfg.reject_tracker.fork_for_editor());
-        cfg.capture_dns = self
-            .cfg
-            .capture_dns
-            .as_ref()
-            .map(|context| Arc::new(context.fork_for_editor()));
+        self.capture_editor_physical_network(&source.engine)?
+            .configure_dns(&mut cfg)?;
         let resolver =
             Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
         #[cfg(unix)]

@@ -23,8 +23,8 @@ pub struct EditorTestInputs {
 }
 
 /// Owned, unactivated draft configuration. This cannot start a probe or expose
-/// runtime graph references. A test session must still configure connector
-/// ownership, resource-byte bindings, physical networking and cancellation.
+/// runtime graph references. A test session must still own root cancellation,
+/// retirement, result publication and release of the complete dependency graph.
 #[cfg(unix)]
 #[doc(hidden)]
 pub struct EditorDraftConfiguration {
@@ -32,6 +32,7 @@ pub struct EditorDraftConfiguration {
     snapshot: Arc<RuntimeSnapshot>,
     target: String,
     storage: crate::runtime::ProxyEditorStorageLease,
+    physical: crate::runtime::dns::EditorPhysicalNetwork,
     script_binding: blake3::Hash,
     policy_path_binding: blake3::Hash,
     ruleset_binding: blake3::Hash,
@@ -184,6 +185,11 @@ impl ControlPlane {
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let runtime = self.read_editor_test_runtime_snapshot(&inputs)?;
+        let physical = runtime
+            .dns
+            .capture_editor_physical_network(&runtime.engine)?;
+        drop(runtime);
         let (snapshot, target) = load_editor_snapshot_with_draft(
             &path,
             inputs.runtime_revision(),
@@ -191,6 +197,7 @@ impl ControlPlane {
             storage.directories(),
             SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics),
             definition,
+            &physical,
         )
         .await
         .map_err(|_| {
@@ -199,6 +206,7 @@ impl ControlPlane {
             )
         })?;
         snapshot.engine.bind_editor_storage(storage.clone())?;
+        snapshot.dns.configure_source_editor_connectors()?;
         ensure!(
             serde_json::to_value(snapshot.profile.as_ref())?
                 == serde_json::to_value(inputs.profile())?,
@@ -276,11 +284,14 @@ impl ControlPlane {
         );
         self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
+        let runtime = self.read_editor_test_runtime_snapshot(&inputs)?;
+        physical.verify_source(&runtime.dns, &runtime.engine)?;
         Ok(EditorDraftConfiguration {
             inputs,
             snapshot,
             target,
             storage,
+            physical,
             script_binding,
             policy_path_binding,
             ruleset_binding,
@@ -297,6 +308,11 @@ impl ControlPlane {
     ) -> Result<()> {
         draft.storage.verify()?;
         self.verify_editor_test_inputs(&draft.inputs).await?;
+        let runtime = self.read_editor_test_runtime_snapshot(&draft.inputs)?;
+        draft
+            .physical
+            .verify_source(&runtime.dns, &runtime.engine)?;
+        drop(runtime);
         ensure!(
             crate::runtime::script::read_editor_script_binding(
                 draft.inputs.profile(),
@@ -365,6 +381,10 @@ impl ControlPlane {
         );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
+        let runtime = self.read_editor_test_runtime_snapshot(&draft.inputs)?;
+        draft
+            .physical
+            .verify_source(&runtime.dns, &runtime.engine)?;
         Ok(())
     }
 
@@ -712,6 +732,200 @@ mod tests {
         drop(dns);
         storage.cleanup().unwrap();
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_editor_connectors_probe_unsaved_endpoint_and_retire_private_workers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let source = plane.current();
+        source
+            .router
+            .set_outbound_mode(crate::runtime::router::OutboundMode::Direct, None);
+        let edited = "[General]\nipv6 = true\nread-etc-hosts = false\ndns-server = 203.0.113.53\n[Host]\ndraft.example.test = 192.0.2.20\n[Rule]\nFINAL,REJECT\n";
+        std::fs::write(&fixture.edited, edited).unwrap();
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let definition = crate::profile::parse_proxy_definition(&format!(
+            "http, 127.0.0.1, {}, username=mock-user, password=mock-pass",
+            endpoint.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            draft.snapshot.router.outbound_mode().0,
+            crate::runtime::router::OutboundMode::Rule
+        );
+        assert_eq!(
+            draft.snapshot.dns.config().servers,
+            ["203.0.113.53:53".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        assert!(draft.snapshot.engine.dial_options().ipv6);
+        assert!(!draft.snapshot.engine.dial_options().read_etc_hosts);
+        assert_eq!(
+            draft.snapshot.dns.resolve("draft.example.test").await,
+            ["192.0.2.20".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(source.dns.config().static_hosts.is_empty());
+        assert!(source.dns.configure_source_editor_connectors().is_err());
+        assert!(
+            draft
+                .snapshot
+                .dns
+                .configure_source_editor_connectors()
+                .is_err()
+        );
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(async move {
+            let (mut stream, _) = endpoint.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut bytes = [0; 1024];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0 && request.len() + count <= 8192);
+                request.extend_from_slice(&bytes[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("HEAD http://probe.example.test/check HTTP/1.1\r\n"));
+            let expected = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                "mock-user:mock-pass",
+            );
+            assert!(request.lines().any(|line| line.split_once(':').is_some_and(
+                |(name, value)| name.eq_ignore_ascii_case("Proxy-Authorization")
+                    && value.trim() == format!("Basic {expected}")
+            )));
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let probe = draft.snapshot.dns.scope_proxy_editor_connectors(
+            crate::runtime::group::http_probe_once(
+                &draft.snapshot.engine,
+                draft.target_policy(),
+                "http://probe.example.test/check",
+                Arc::clone(&draft.snapshot.dns),
+            ),
+        );
+        let (status, _, _) = tokio::time::timeout(std::time::Duration::from_secs(3), probe)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 204);
+        tokio::time::timeout(std::time::Duration::from_secs(3), workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        draft
+            .snapshot
+            .dns
+            .scope_proxy_editor_connectors(async {
+                crate::runtime::dns::spawn_connector_task_in(
+                    &mut workers,
+                    std::future::pending::<()>(),
+                );
+            })
+            .await
+            .unwrap();
+        draft
+            .snapshot
+            .dns
+            .retire_proxy_editor_context(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(
+            workers
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        let mut entered = false;
+        assert!(
+            draft
+                .snapshot
+                .dns
+                .scope_proxy_editor_connectors(async { entered = true })
+                .await
+                .is_err()
+        );
+        assert!(!entered);
+        assert!(
+            source
+                .dns
+                .retire_proxy_editor_context(std::time::Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), edited);
+        assert_eq!(
+            source.router.outbound_mode().0,
+            crate::runtime::router::OutboundMode::Direct
+        );
+        assert!(storage.cleanup().is_err());
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_editor_draft_binds_interface_without_inheriting_active_general_settings() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let source = plane.current();
+        let first = crate::runtime::outbound::InterfaceBinding::new("mock0", false, true).unwrap();
+        let next = crate::runtime::outbound::InterfaceBinding::new("mock1", false, true).unwrap();
+        source.engine.update_capture_interface(Some(first));
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("direct").unwrap(),
+                storage.lease().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(draft.snapshot.engine.dial_options().interface, Some(first));
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        // Deliberately bypass the event tracker: the physical binding itself
+        // must detect an observed runtime mutation with the same revision.
+        source.engine.update_capture_interface(Some(next));
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(draft.snapshot.engine.dial_options().interface, Some(first));
+        source.engine.update_capture_interface(Some(first));
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        drop(draft);
+        storage.cleanup().unwrap();
     }
 
     #[cfg(unix)]

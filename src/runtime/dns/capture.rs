@@ -45,6 +45,14 @@ impl CaptureDnsContext {
         }
     }
 
+    pub(super) fn same_physical_path(&self, other: &Self) -> bool {
+        self.path() == other.path()
+    }
+
+    pub(super) fn physical_interface(&self) -> InterfaceBinding {
+        self.path().physical
+    }
+
     fn path(&self) -> CaptureDnsPath {
         self.updated
             .load_full()
@@ -141,7 +149,7 @@ impl CaptureDnsContext {
     }
 
     #[cfg(test)]
-    fn from_test_snapshot(text: &str) -> Self {
+    pub(crate) fn from_test_snapshot(text: &str) -> Self {
         Self {
             system: Arc::new(SystemDnsSnapshot::parse(text).unwrap()),
             physical: InterfaceBinding::new("en0", false, false).unwrap(),
