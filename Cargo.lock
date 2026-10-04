@@ -3438,10 +3438,9 @@ dependencies = [
 [[package]]
 name = "russh-util"
 version = "0.52.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6"
 dependencies = [
  "chrono",
+ "spike-transport",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",

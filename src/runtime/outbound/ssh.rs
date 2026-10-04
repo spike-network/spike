@@ -518,6 +518,325 @@ pub(crate) async fn dial_ssh_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::dns::ConnectorDnsContext;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    struct ObservedStream {
+        inner: tokio::io::DuplexStream,
+        _ownership: Arc<()>,
+    }
+
+    impl AsyncRead for ObservedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buffer)
+        }
+    }
+
+    impl AsyncWrite for ObservedStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buffer)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn observed_pair() -> (AnyStream, tokio::io::DuplexStream, Weak<()>) {
+        let (inner, peer) = tokio::io::duplex(65536);
+        let ownership = Arc::new(());
+        let weak = Arc::downgrade(&ownership);
+        (
+            AnyStream::new(ObservedStream {
+                inner,
+                _ownership: ownership,
+            }),
+            peer,
+            weak,
+        )
+    }
+
+    fn mock_config() -> SshConfig {
+        SshConfig {
+            server: "ssh.example.test".into(),
+            port: 22,
+            username: "mock-user".into(),
+            auth: SshAuth::Password("mock-pass".into()),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            server_fingerprints: Vec::new(),
+        }
+    }
+
+    #[derive(Default)]
+    struct MockServer {
+        channels: Vec<russh::Channel<russh::server::Msg>>,
+    }
+
+    impl russh::server::Handler for MockServer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            assert_eq!(user, "mock-user");
+            assert_eq!(password, "mock-pass");
+            Ok(russh::server::Auth::Accept)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            host: &str,
+            port: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            assert_eq!(host, "target.example.test");
+            assert_eq!(port, 443);
+            self.channels.push(channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> std::result::Result<(), Self::Error> {
+            session.data(channel, data.to_vec())?;
+            Ok(())
+        }
+    }
+
+    fn start_mock_server(
+        peer: tokio::io::DuplexStream,
+    ) -> (
+        SshConfig,
+        tokio::task::JoinHandle<std::result::Result<(), russh::Error>>,
+    ) {
+        let key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let mut config = mock_config();
+        config.server_fingerprints = vec![canonical_public_key(key.public_key())];
+        let server_config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            preferred: russh::Preferred {
+                cipher: Cow::Borrowed(SURGE_CIPHERS),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move {
+            russh::server::run_stream(server_config, peer, MockServer::default())
+                .await
+                .unwrap()
+                .await
+        });
+        (config, server)
+    }
+
+    async fn echo_mock_payload(stream: &mut AnyStream) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            stream.write_all(b"mock-payload").await.unwrap();
+            let mut echoed = [0; 12];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"mock-payload");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_ssh_worker_retires_with_authenticated_session_retained() {
+        let context = ConnectorDnsContext::new(None);
+        let (stream, peer, weak) = observed_pair();
+        let (config, server) = start_mock_server(peer);
+        let session = context
+            .scope(SshSession::connect(stream, &config, Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert!(!session.is_closed());
+        assert!(weak.upgrade().is_some());
+        let mut channel = session
+            .open_channel("target.example.test", 443, Duration::from_secs(1))
+            .await
+            .unwrap();
+        echo_mock_payload(&mut channel).await;
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(session.is_closed());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), channel.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(
+            session
+                .open_channel("target.example.test", 443, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn editor_ssh_retirement_preserves_unscoped_traffic() {
+        let context = ConnectorDnsContext::new(None);
+        let (draft_stream, draft_peer, draft_weak) = observed_pair();
+        let (draft_config, draft_server) = start_mock_server(draft_peer);
+        let draft = context
+            .scope(SshSession::connect(
+                draft_stream,
+                &draft_config,
+                Duration::from_secs(5),
+            ))
+            .await
+            .unwrap();
+        let (active_stream, active_peer, active_weak) = observed_pair();
+        let (active_config, active_server) = start_mock_server(active_peer);
+        let active = SshSession::connect(active_stream, &active_config, Duration::from_secs(5))
+            .await
+            .unwrap();
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(draft_weak.upgrade().is_none());
+        assert!(active_weak.upgrade().is_some());
+        assert!(!active.is_closed());
+        let mut channel = active
+            .open_channel("target.example.test", 443, Duration::from_secs(1))
+            .await
+            .unwrap();
+        echo_mock_payload(&mut channel).await;
+        active
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "mock shutdown", "en")
+            .await
+            .unwrap();
+        for server in [draft_server, active_server] {
+            let _ = tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while active_weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(channel);
+        drop(active);
+        drop(draft);
+    }
+
+    async fn abandoned_handshake_retires(timeout: bool) {
+        let context = ConnectorDnsContext::new(None);
+        let (stream, peer, weak) = observed_pair();
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut peer = tokio::io::BufReader::new(peer);
+            let mut banner = String::new();
+            peer.read_line(&mut banner).await.unwrap();
+            assert!(banner.starts_with("SSH-2.0-"));
+            let mut peer = peer.into_inner();
+            peer.write_all(b"SSH-2.0-mock-server\r\n").await.unwrap();
+            // Receiving KEX bytes proves connect_stream has spawned its worker.
+            assert!(peer.read(&mut [0; 1024]).await.unwrap() > 0);
+            started.send(()).unwrap();
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).await.unwrap();
+        });
+        let config = mock_config();
+        let mut connect =
+            Box::pin(context.scope(SshSession::connect(stream, &config, Duration::from_secs(5))));
+        tokio::select! {
+            result = &mut connect => panic!("stalled handshake completed: {}", result.is_ok()),
+            ready = wait => ready.unwrap(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("KEX worker did not start"),
+        }
+        if timeout {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), connect)
+                    .await
+                    .is_err()
+            );
+        } else {
+            drop(connect);
+        }
+        // The handle was never returned; the library still owns physical I/O.
+        assert!(weak.upgrade().is_some());
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_ssh_cancelled_handshake_worker_is_acknowledged() {
+        abandoned_handshake_retires(false).await;
+    }
+
+    #[tokio::test]
+    async fn editor_ssh_timed_out_handshake_worker_is_acknowledged() {
+        abandoned_handshake_retires(true).await;
+    }
+
+    #[tokio::test]
+    async fn editor_ssh_closed_scope_rejects_internal_handshake_worker() {
+        let context = ConnectorDnsContext::new(None);
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        let (stream, mut peer, weak) = observed_pair();
+        let server = tokio::spawn(async move {
+            peer.write_all(b"SSH-2.0-mock-server\r\n").await.unwrap();
+            let mut data = Vec::new();
+            peer.read_to_end(&mut data).await.unwrap();
+            assert!(data.starts_with(b"SSH-2.0-"));
+        });
+        assert!(
+            context
+                .scope(SshSession::connect(
+                    stream,
+                    &mock_config(),
+                    Duration::from_secs(1),
+                ))
+                .await
+                .is_err()
+        );
+        assert!(weak.upgrade().is_none());
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn fingerprints_are_canonicalized_and_deduplicated() {

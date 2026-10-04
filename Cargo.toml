@@ -25,6 +25,7 @@ members = [
   "crates/spike-quic",
   "crates/spike-app",
   "crates/spike-ffi",
+  "vendor/russh-util",
 ]
 # spike-ffi is omitted: nothing in the CLI depends on it, and its staticlib
 # target relinks every upstream rlib. Build it explicitly with `-p spike-ffi`.
@@ -215,6 +216,7 @@ spike-transport = { path = "crates/spike-transport", features = ["test-support"]
 tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]
+russh-util = { path = "vendor/russh-util" }
 # h3 0.0.8 incorrectly emits :scheme and :path for ordinary CONNECT. Pin the
 # upstream RFC 9114 fix until it is included in a crates.io release.
 h3 = { git = "https://github.com/hyperium/h3.git", rev = "e07e69412876f7e26f026bd75a48b2704d8c8283" }
