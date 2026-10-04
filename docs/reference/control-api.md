@@ -88,6 +88,14 @@ remote origins contributing declarations to that section. Opaque origin IDs
 and numbered host labels distinguish remote sources without URL credentials or
 query strings in menu labels. Conditions are preserved and remain unevaluated.
 
+Private loaded and cached section views also include `policy_choices`, an array
+of `{name, kind}` objects for editor menus. Kinds are `builtin`, `proxy`, `group`,
+or `ambiguous` when a name occupies both declaration categories. The existing
+`policies` name list remains unchanged. The static `file_policy_names` command
+returns the same additional metadata for its local parsed namespace. Categories
+do not change name resolution, validation, or routing; clients must retain
+unknown kinds and existing references rather than guessing their type.
+
 These projections are editor input, not writable source documents or a linked
 override layer. Comments discarded during runtime parsing, unused sections,
 and empty remote origins are not reconstructed. Raw declarations may contain

@@ -343,7 +343,7 @@ pub(crate) fn loaded_section_view(
         );
     }
     let value = json!({"kind":"loaded","profile_path":path,"revision":revision,"section":section,"arg":arg,
-        "source":source,"policies":profile.all_policy_names(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
+        "source":source,"policies":profile.all_policy_names(),"policy_choices":profile.policy_editor_choices(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
     ensure!(
         serde_json::to_vec(&value)?.len() <= 60 * 1024 * 1024,
         "Loaded section view exceeds the size limit"
@@ -390,7 +390,7 @@ mod tests {
             std::env::temp_dir().join(format!("spike-loaded-section-{}", rand::random::<u64>()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("Profile.conf");
-        std::fs::write(&path, "[Host]\nlocal.example.test = 192.0.2.1\n#!include https://config.example.test/main?token=mock-secret\nlast.example.test = 192.0.2.4\n").unwrap();
+        std::fs::write(&path, "[Host]\nlocal.example.test = 192.0.2.1\n#!include https://config.example.test/main?token=mock-secret\nlast.example.test = 192.0.2.4\n[Proxy]\nLeaf = direct\n[Proxy Group]\nRelay = select,Leaf\n").unwrap();
         let profile = parse_file_with_remote_includes(&path, &ParseOptions::default(), HashMap::from([
             ("https://config.example.test/main?token=mock-secret".into(), RemoteIncludeDocument {
                 source: PathBuf::from("https://config.example.test/main?token=mock-secret"),
@@ -406,6 +406,11 @@ mod tests {
         let result =
             loaded_section_view(&profile, &path, 7, "Host", None, &Default::default()).unwrap();
         assert_eq!(result["revision"], 7);
+        let choices = result["policy_choices"].as_array().unwrap();
+        for (name, kind) in [("Leaf", "proxy"), ("Relay", "group"), ("DIRECT", "builtin")] {
+            assert!(choices.contains(&serde_json::json!({"name": name, "kind": kind})));
+        }
+        assert!(!choices.iter().any(|choice| choice["name"] == "Unused"));
         assert_eq!(
             result["source"],
             "[Host]\nlocal.example.test = 192.0.2.1\nfirst.example.test = 192.0.2.2 #!MACOS-ONLY\nnested.example.test = 192.0.2.3\nlast.example.test = 192.0.2.4\n"

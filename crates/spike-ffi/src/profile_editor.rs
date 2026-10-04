@@ -2074,7 +2074,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         }),
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            Ok(json!({ "policies": profile.all_policy_names() }))
+            Ok(json!({ "policies": profile.all_policy_names(), "policy_choices": profile.policy_editor_choices() }))
         }
         Request::FileClientCertificateNames { ref path }
         | Request::FileSshPrivateKeyNames { ref path } => {
@@ -4156,6 +4156,14 @@ mod tests {
         let policies = catalog["policies"].as_array().unwrap();
         for name in ["RootOnly", "Example", "Group", "DIRECT", "REJECT"] {
             assert!(policies.contains(&json!(name)));
+        }
+        let choices = catalog["policy_choices"].as_array().unwrap();
+        for (name, kind) in [
+            ("Example", "proxy"),
+            ("Group", "group"),
+            ("DIRECT", "builtin"),
+        ] {
+            assert!(choices.contains(&json!({"name": name, "kind": kind})));
         }
         let rename = request(
             &json!({ "command": "plan_file_policy_rename", "path": path, "source_path": nodes,

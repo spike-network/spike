@@ -32,6 +32,13 @@ pub struct Profile {
     pub expanded_includes: Vec<PathBuf>,
 }
 
+/// Editor-only policy categories; names and routing semantics remain unchanged.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyEditorChoice {
+    pub name: String,
+    pub kind: &'static str,
+}
+
 /// Module-style metadata directive.
 #[derive(Debug, Clone, Serialize)]
 pub struct Meta {
@@ -226,6 +233,26 @@ impl Profile {
         out.extend(self.group_names().into_keys());
         out
     }
+
+    pub fn policy_editor_choices(&self) -> Vec<PolicyEditorChoice> {
+        let proxies = self.proxy_names();
+        let groups = self.group_names();
+        self.all_policy_names()
+            .into_iter()
+            .map(|name| {
+                let kind = if BUILTIN_POLICIES.contains(&name.as_str()) {
+                    "builtin"
+                } else {
+                    match (proxies.contains_key(&name), groups.contains_key(&name)) {
+                        (true, false) => "proxy",
+                        (false, true) => "group",
+                        _ => "ambiguous",
+                    }
+                };
+                PolicyEditorChoice { name, kind }
+            })
+            .collect()
+    }
 }
 
 /// Classify a section name (case-insensitive).
@@ -327,6 +354,37 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod split_section_header_tests {
     use super::split_section_header;
+
+    #[test]
+    fn policy_editor_choices_preserve_names_and_expose_ambiguous_declarations() {
+        let profile = crate::profile::parse_str(
+            "[Proxy]\nLeaf = direct\nShared = direct\n[Proxy Group]\nGroup = select,Leaf\nShared = select,Leaf\n",
+            &crate::profile::ParseOptions::default(),
+        ).unwrap();
+        let choices = profile.policy_editor_choices();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            profile.all_policy_names()
+        );
+        for (name, kind) in [
+            ("Leaf", "proxy"),
+            ("Group", "group"),
+            ("DIRECT", "builtin"),
+            ("Shared", "ambiguous"),
+        ] {
+            assert_eq!(
+                choices
+                    .iter()
+                    .find(|choice| choice.name == name)
+                    .unwrap()
+                    .kind,
+                kind
+            );
+        }
+    }
 
     #[test]
     fn non_ascii_header_does_not_split_at_an_invalid_utf8_boundary() {
