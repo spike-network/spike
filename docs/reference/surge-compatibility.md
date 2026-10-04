@@ -234,6 +234,8 @@ Keystore 本地编辑接口复用运行时的条目解析、参数名大小写�
 
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。
 
+Profile 库的 `copy_wireguard_profile_fragment` 在内存中复制指定命名段，仅改写 section header 的身份，保留正文中的重复声明、多个 peer、条件、未知字段、显式空值、注释及原始行尾。重复同名块按源顺序保留；已有目标名（大小写不敏感）、同名复制、非法名称、缺失段和超过 8 MiB 的源、名称或输出草稿明确拒绝。含 detached include 的片段须先由绑定完整来源的调用方展开，不能直接生成仍共享 include 的“独立”副本。这是独立复制草稿的底层能力，尚未接入 Mac 复制入口或发布事务，不代表完整复制功能已经对齐；它不访问文件、下载资源或启动隧道，完整命名空间避让、来源身份、可写目标及事务校验仍由上层负责。
+
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
