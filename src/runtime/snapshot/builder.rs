@@ -109,6 +109,42 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
 }
 
+impl<'a> SnapshotLoadOptions<'a> {
+    #[cfg(unix)]
+    pub(in crate::runtime) fn for_editor(
+        source: &'a crate::runtime::RuntimeDirectories,
+        security: &'a ListenerSecurityConfig,
+        metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    ) -> Self {
+        Self {
+            gateway_config: None,
+            listener_security: Some(security),
+            candidate_listener_security: None,
+            mtproto_port: None,
+            disable_skip_proxy: false,
+            transparent_hijack_port: None,
+            allow_stale_on_error: false,
+            force_provider_refresh: false,
+            policy_path_cache_only: true,
+            remote_cache_only: true,
+            remote_cache_writes: false,
+            editor_source_directories: Some(source),
+            retain_profile_documents: true,
+            refresh_geoip: false,
+            cache_generation: None,
+            provider_refresh_progress: None,
+            require_complete_policy_paths: true,
+            activate_runtime_state: false,
+            activate_selection_state: false,
+            remote_policy: None,
+            reuse_geoip: None,
+            installed_modules_dir: None,
+            module_source_overrides: None,
+            runtime_metrics: metrics,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn load_snapshot_at_revision(
     profile_path: &Path,
@@ -121,6 +157,64 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    Ok(load_snapshot_inner(
+        profile_path,
+        selects,
+        revision,
+        selection_store,
+        group_runtime_store,
+        fake_ip_store,
+        device_store,
+        directories,
+        options,
+        None,
+    )
+    .await?
+    .0)
+}
+
+#[cfg(unix)]
+pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
+    profile_path: &Path,
+    revision: u64,
+    stores: &RuntimeStores,
+    directories: &crate::runtime::RuntimeDirectories,
+    options: SnapshotLoadOptions<'_>,
+    definition: &crate::profile::ProxyDefinition,
+) -> Result<(Arc<RuntimeSnapshot>, String)> {
+    anyhow::ensure!(
+        options.editor_source_directories.is_some(),
+        "Editor draft requires private source construction"
+    );
+    let (snapshot, target) = load_snapshot_inner(
+        profile_path,
+        Vec::new(),
+        revision,
+        &stores.selection,
+        &stores.group_runtime,
+        &stores.fake_ip,
+        &stores.device,
+        directories,
+        options,
+        Some(definition),
+    )
+    .await?;
+    Ok((snapshot, target.context("Editor draft target is missing")?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_snapshot_inner(
+    profile_path: &Path,
+    selects: Vec<(String, String)>,
+    revision: u64,
+    selection_store: &SelectionStore,
+    group_runtime_store: &GroupRuntimeStore,
+    fake_ip_store: &Arc<FakeIpStore>,
+    device_store: &DeviceStore,
+    directories: &crate::runtime::RuntimeDirectories,
+    options: SnapshotLoadOptions<'_>,
+    draft: Option<&crate::profile::ProxyDefinition>,
+) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
     if let Some(source) = options.editor_source_directories {
         directories.validate_editor_isolation(source)?;
         anyhow::ensure!(
@@ -291,6 +385,13 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         );
     }
 
+    let editor_target = if let Some(definition) = draft {
+        let (draft_table, target) = table.with_proxy_editor_draft(definition, &profile)?;
+        table = draft_table;
+        Some(target)
+    } else {
+        None
+    };
     let engine = PolicyEngine::with_runtime_context(
         table,
         crate::runtime::outbound::DialOptions {
@@ -511,7 +612,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         HijackServers::empty()
     };
 
-    Ok(Arc::new(RuntimeSnapshot {
+    let snapshot = Arc::new(RuntimeSnapshot {
         remote_include_resources: loaded.remote_resources,
         cache_generation,
         revision,
@@ -548,7 +649,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         http_inspect,
         scripts,
         reload_facts: std::sync::OnceLock::new(),
-    }))
+    });
+    Ok((snapshot, editor_target))
 }
 
 pub(in crate::runtime) async fn apply_group_selections(
@@ -655,32 +757,7 @@ mod tests {
         security: &'a ListenerSecurityConfig,
         metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
     ) -> SnapshotLoadOptions<'a> {
-        SnapshotLoadOptions {
-            gateway_config: None,
-            listener_security: Some(security),
-            candidate_listener_security: None,
-            mtproto_port: None,
-            disable_skip_proxy: false,
-            transparent_hijack_port: None,
-            allow_stale_on_error: false,
-            force_provider_refresh: false,
-            policy_path_cache_only: true,
-            remote_cache_only: true,
-            remote_cache_writes: false,
-            editor_source_directories: Some(source),
-            retain_profile_documents: true,
-            refresh_geoip: false,
-            cache_generation: None,
-            provider_refresh_progress: None,
-            require_complete_policy_paths: true,
-            activate_runtime_state: false,
-            activate_selection_state: false,
-            remote_policy: None,
-            reuse_geoip: None,
-            installed_modules_dir: None,
-            module_source_overrides: None,
-            runtime_metrics: metrics,
-        }
+        SnapshotLoadOptions::for_editor(source, security, metrics)
     }
 
     #[cfg(unix)]

@@ -3,6 +3,9 @@
 mod builder;
 mod facts;
 
+#[cfg(unix)]
+pub(super) use builder::load_editor_snapshot_with_draft;
+
 pub(super) use builder::{
     SnapshotLoadOptions, apply_group_selections, load_snapshot, load_snapshot_at_revision,
     log_selection_warning_entries, log_selection_warnings,

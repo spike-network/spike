@@ -22,6 +22,31 @@ pub struct EditorTestInputs {
     network: EditorNetworkRevision,
 }
 
+/// Owned, unactivated draft configuration. This cannot start a probe or expose
+/// runtime graph references. A test session must still configure connector
+/// ownership, resource-byte bindings, physical networking and cancellation.
+#[cfg(unix)]
+#[doc(hidden)]
+pub struct EditorDraftConfiguration {
+    inputs: EditorTestInputs,
+    snapshot: Arc<RuntimeSnapshot>,
+    target: String,
+    storage: crate::runtime::ProxyEditorStorageLease,
+}
+
+#[cfg(unix)]
+impl EditorDraftConfiguration {
+    pub fn target_policy(&self) -> &str {
+        &self.target
+    }
+
+    /// Source declarations remain unchanged; only the private policy table
+    /// contains the additional test target.
+    pub fn profile(&self) -> &Profile {
+        &self.snapshot.profile
+    }
+}
+
 impl EditorTestInputs {
     async fn load(
         state: &ArcSwap<RuntimeSnapshot>,
@@ -99,6 +124,70 @@ impl EditorTestInputs {
 }
 
 impl ControlPlane {
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn build_editor_draft_configuration(
+        &self,
+        inputs: EditorTestInputs,
+        definition: &crate::profile::ProxyDefinition,
+        storage: crate::runtime::ProxyEditorStorageLease,
+    ) -> Result<EditorDraftConfiguration> {
+        use crate::runtime::snapshot::{
+            RuntimeStores, SnapshotLoadOptions, load_editor_snapshot_with_draft,
+        };
+        self.verify_editor_test_inputs(&inputs).await?;
+        storage.verify()?;
+        storage
+            .directories()
+            .validate_editor_isolation(&self.directories)?;
+        let path = inputs.sources.path().canonicalize().map_err(|_| {
+            anyhow::anyhow!("Editor configuration is unavailable; reload the sources")
+        })?;
+        let stores = RuntimeStores::open_for_reload(&path, &storage.directories().state_dir).await;
+        let security =
+            crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let (snapshot, target) = load_editor_snapshot_with_draft(
+            &path,
+            inputs.runtime_revision(),
+            &stores,
+            storage.directories(),
+            SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics),
+            definition,
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Editor draft dependencies are unavailable or invalid; reload the sources"
+            )
+        })?;
+        ensure!(
+            serde_json::to_value(snapshot.profile.as_ref())?
+                == serde_json::to_value(inputs.profile())?,
+            "Editor configuration sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
+        storage.verify()?;
+        Ok(EditorDraftConfiguration {
+            inputs,
+            snapshot,
+            target,
+            storage,
+        })
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn verify_editor_draft_configuration(
+        &self,
+        draft: &EditorDraftConfiguration,
+    ) -> Result<()> {
+        draft.storage.verify()?;
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        draft.storage.verify()?;
+        Ok(())
+    }
+
     /// Capture the editor source namespace together with the observed runtime
     /// and network version. This neither saves the draft nor starts connectors.
     #[doc(hidden)]
@@ -300,6 +389,151 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    fn draft_storage(fixture: &Fixture) -> crate::runtime::ProxyEditorStorage {
+        let parent = fixture.root.join("drafts");
+        crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+        crate::runtime::ProxyEditorStorage::create(&parent, &fixture.directories).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_configuration_compiles_unsaved_parameters_and_owns_storage() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let original = "[Proxy]\nOriginal = http, saved.example.test, 8000\n__spike_editor_draft_0 = direct\n[Proxy Group]\nDependency = select, __spike_editor_draft_0\n[Rule]\nFINAL,Original\n";
+        std::fs::write(&fixture.edited, original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let definition = crate::profile::parse_proxy_definition(
+            "http, draft.example.test, 8080, username=mock-user, password=mock-pass, underlying-proxy=Dependency",
+        ).unwrap();
+        let mut storage = draft_storage(&fixture);
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        assert_eq!(draft.target_policy(), "__spike_editor_draft_1");
+        let leaf = draft
+            .snapshot
+            .engine
+            .table()
+            .find_leaf(draft.target_policy())
+            .unwrap();
+        assert_eq!(leaf.underlying.as_deref(), Some("Dependency"));
+        match &leaf.outbound {
+            crate::runtime::outbound::Outbound::Http {
+                server,
+                port,
+                username,
+                password,
+                ..
+            } => {
+                assert_eq!(server, "draft.example.test");
+                assert_eq!(*port, 8080);
+                assert_eq!(username.as_deref(), Some("mock-user"));
+                assert_eq!(password.as_deref(), Some("mock-pass"));
+            }
+            _ => panic!("draft did not compile an HTTP outbound"),
+        }
+        assert!(matches!(
+            draft
+                .snapshot
+                .engine
+                .table()
+                .find_leaf("Original")
+                .unwrap()
+                .outbound,
+            crate::runtime::outbound::Outbound::Http { port: 8000, .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(draft.profile()).unwrap(),
+            serde_json::to_value(draft.inputs.profile()).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert!(
+            !plane
+                .current()
+                .engine
+                .table()
+                .has_policy(draft.target_policy())
+        );
+        assert!(!plane.current().engine.table().has_policy("Dependency"));
+        assert!(storage.cleanup().is_err());
+        let engine = Arc::downgrade(&draft.snapshot.engine);
+        let dns = Arc::downgrade(&draft.snapshot.dns);
+        std::fs::write(&fixture.edited, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        drop(draft);
+        assert!(engine.upgrade().is_none());
+        assert!(dns.upgrade().is_none());
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_configuration_rejects_invalid_dependencies_and_retired_inputs() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let mut storage = draft_storage(&fixture);
+        let invalid = crate::profile::parse_proxy_definition(
+            "http, draft.example.test, 8080, password=mock-secret, underlying-proxy=Missing",
+        )
+        .unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let error = plane
+            .build_editor_draft_configuration(inputs, &invalid, storage.lease().unwrap())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("draft.example.test"));
+        let valid = crate::profile::parse_proxy_definition("direct").unwrap();
+        let old = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        plane.state.store(fixture.snapshot(7).await);
+        assert!(
+            plane
+                .build_editor_draft_configuration(old, &valid, storage.lease().unwrap())
+                .await
+                .is_err()
+        );
+        let current = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(current, &valid, storage.lease().unwrap())
+            .await
+            .unwrap();
+        plane.stop_token.cancel();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
     }
 
     #[tokio::test]

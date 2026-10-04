@@ -1800,6 +1800,11 @@ pub struct EditorTestSources {
 }
 
 impl EditorTestSources {
+    #[cfg(unix)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Load an immutable namespace without downloading missing includes.
     /// The cache read lease is released before returning, so a network test
     /// cannot block resource updates. Revalidation detects subsequent changes.
