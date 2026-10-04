@@ -124,6 +124,41 @@ impl EmbeddedConfig {
     }
 }
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorDraftProbeRequest {
+    path: PathBuf,
+    expected_binding: Option<String>,
+    expected_revision: u64,
+    definition: spike_core::profile::ProxyDefinition,
+    timeout_ms: u64,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for EditorDraftProbeRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EditorDraftProbeRequest")
+            .field("expected_revision", &self.expected_revision)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+impl EditorDraftProbeRequest {
+    fn into_core(self) -> spike_core::runtime::EditorDraftTestRequest {
+        spike_core::runtime::EditorDraftTestRequest {
+            path: self.path,
+            expected_binding: self.expected_binding,
+            expected_revision: self.expected_revision,
+            definition: self.definition,
+            timeout: Duration::from_millis(self.timeout_ms),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum RuntimeRequest {
@@ -208,6 +243,22 @@ enum RuntimeRequest {
     },
     GroupTest {
         id: u64,
+    },
+    #[cfg(unix)]
+    StartEditorProtocolTest {
+        request: EditorDraftProbeRequest,
+    },
+    #[cfg(unix)]
+    EditorProtocolTest {
+        id: String,
+    },
+    #[cfg(unix)]
+    CancelEditorProtocolTest {
+        id: String,
+    },
+    #[cfg(unix)]
+    RetryEditorTestCleanup {
+        id: String,
     },
     StartProviderRefresh {
         id: Option<String>,
@@ -604,6 +655,30 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown group test task {id}"))?,
                 )
                 .context("serialize group test"),
+                #[cfg(unix)]
+                RuntimeRequest::StartEditorProtocolTest { request } => serde_json::to_value(
+                    plane.start_editor_protocol_test_in_temporary_storage(request.into_core())?,
+                )
+                .context("serialize editor protocol test"),
+                #[cfg(unix)]
+                RuntimeRequest::EditorProtocolTest { id } => serde_json::to_value(
+                    plane
+                        .editor_protocol_test(&id)
+                        .context("Editor test not found")?,
+                )
+                .context("serialize editor protocol test"),
+                #[cfg(unix)]
+                RuntimeRequest::CancelEditorProtocolTest { id } => serde_json::to_value(
+                    plane
+                        .cancel_editor_protocol_test(&id)
+                        .context("Editor test not found")?,
+                )
+                .context("serialize cancelled editor protocol test"),
+                #[cfg(unix)]
+                RuntimeRequest::RetryEditorTestCleanup { id } => {
+                    serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
+                        .context("serialize editor test cleanup")
+                }
                 RuntimeRequest::StartProviderRefresh { id } => {
                     serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
                         .context("serialize external resource refresh task")
@@ -1273,6 +1348,160 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_protocol_request_contract_keeps_private_fields_out_of_debug() {
+        let definition = spike_core::profile::parse_proxy_definition(
+            "http,proxy.example.test,8080,username=mock-user,password=mock-secret",
+        )
+        .unwrap();
+        let request = json!({
+            "path":"/mock-private/profile.conf", "expected_binding":"mock-binding",
+            "expected_revision":7, "definition":definition, "timeout_ms":5000
+        });
+        let parsed: EditorDraftProbeRequest = serde_json::from_value(request.clone()).unwrap();
+        let debug = format!("{parsed:?}");
+        for private in [
+            "mock-private",
+            "mock-binding",
+            "proxy.example.test",
+            "mock-secret",
+        ] {
+            assert!(!debug.contains(private));
+        }
+        for required in ["expected_revision", "timeout_ms"] {
+            let mut missing = request.clone();
+            missing.as_object_mut().unwrap().remove(required);
+            assert!(serde_json::from_value::<EditorDraftProbeRequest>(missing).is_err());
+        }
+        let mut unknown = request.clone();
+        unknown["storage_parent"] = json!("/mock-private/storage");
+        assert!(serde_json::from_value::<EditorDraftProbeRequest>(unknown).is_err());
+        serde_json::from_value::<RuntimeRequest>(json!({
+            "command":"start_editor_protocol_test", "request":request
+        }))
+        .unwrap();
+        for command in [
+            "editor_protocol_test",
+            "cancel_editor_protocol_test",
+            "retry_editor_test_cleanup",
+        ] {
+            serde_json::from_value::<RuntimeRequest>(json!({"command":command,"id":"mock-id"}))
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn abi_request(runtime: &mut SpikeRuntime, request: serde_json::Value) -> serde_json::Value {
+        let input = CString::new(request.to_string()).unwrap();
+        // Both pointers remain live throughout the synchronous ABI call.
+        let output = unsafe { spike_runtime_request(runtime, input.as_ptr()) };
+        assert!(!output.is_null());
+        let text = unsafe { CStr::from_ptr(output) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { spike_string_free(output) };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn wait_editor_task(runtime: &mut SpikeRuntime, id: &serde_json::Value) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = abi_request(runtime, json!({"command":"editor_protocol_test","id":id}));
+            assert_eq!(response["ok"], true, "{response}");
+            if !matches!(
+                response["result"]["status"].as_str(),
+                Some("running" | "cancelling")
+            ) {
+                return response;
+            }
+            assert!(Instant::now() < deadline, "editor task did not settle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_protocol_tasks_cross_c_abi_without_mutating_source() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let status = abi_request(&mut runtime, json!({"command":"status"}))["result"].clone();
+        let before = std::fs::read(root.join("profile.conf")).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started, observed) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for cancelled in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                for _ in 0..if cancelled { 1 } else { 2 } {
+                    let mut header = Vec::new();
+                    while !header.ends_with(b"\r\n\r\n") {
+                        assert!(header.len() < 8192);
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        header.push(byte[0]);
+                    }
+                    assert!(header.starts_with(b"HEAD http://probe.example.test/check "));
+                    if cancelled {
+                        started.send(()).unwrap();
+                        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    } else {
+                        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\nSet-Cookie: mock-secret\r\n\r\n").unwrap();
+                    }
+                }
+            }
+        });
+        let definition = spike_core::profile::parse_proxy_definition(&format!(
+            "http,127.0.0.1,{port},username=mock-user,password=mock-secret,test-url=http://probe.example.test/check"
+        )).unwrap();
+        let request = json!({"command":"start_editor_protocol_test","request":{
+            "path":status["profile"], "expected_revision":status["revision"],
+            "definition":definition, "timeout_ms":5000
+        }});
+        let first = abi_request(&mut runtime, request.clone());
+        assert_eq!(first["ok"], true, "{first}");
+        let completed = wait_editor_task(&mut runtime, &first["result"]["id"]);
+        assert_eq!(completed["result"]["status"], "succeeded", "{completed}");
+        assert_eq!(completed["result"]["result"]["ok"], true);
+        let second = abi_request(&mut runtime, request);
+        assert_eq!(second["ok"], true, "{second}");
+        observed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let cancelled = abi_request(
+            &mut runtime,
+            json!({
+                "command":"cancel_editor_protocol_test", "id":second["result"]["id"]
+            }),
+        );
+        assert_eq!(cancelled["ok"], true);
+        let settled = wait_editor_task(&mut runtime, &second["result"]["id"]);
+        assert_eq!(settled["result"]["status"], "cancelled", "{settled}");
+        for command in [
+            "editor_protocol_test",
+            "cancel_editor_protocol_test",
+            "retry_editor_test_cleanup",
+        ] {
+            let unknown = abi_request(&mut runtime, json!({"command":command,"id":"mock-secret"}));
+            assert_eq!(unknown["ok"], false);
+            assert!(!unknown.to_string().contains("mock-secret"));
+        }
+        for response in [first, completed, second, cancelled, settled] {
+            for private in ["mock-secret", "probe.example.test", "mock-user"] {
+                assert!(!response.to_string().contains(private));
+            }
+        }
+        assert_eq!(std::fs::read(root.join("profile.conf")).unwrap(), before);
+        let after = abi_request(&mut runtime, json!({"command":"status"}));
+        assert_eq!(after["result"]["revision"], status["revision"]);
+        runtime.control.shutdown();
+        runtime.join();
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn removed_packet_socket_is_rejected_before_profile_or_directory_access() {

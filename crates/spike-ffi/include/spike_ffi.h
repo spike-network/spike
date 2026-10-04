@@ -370,6 +370,19 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
 /* reload {expected_profile?} and switch_profile {name,expected_profile?} check
  * the expected active path while holding the reload lock. Omission preserves
  * existing behavior. A mismatch fails without changing the runtime snapshot. */
+/* Unix-only private editor tasks:
+ * start_editor_protocol_test {request:{path,expected_binding?,expected_revision,
+ * definition,timeout_ms}} tests an unsaved ProxyDefinition using a Core-owned
+ * temporary namespace. timeout_ms is required, 1..60000, and covers preparation
+ * plus probing; retirement has a separate bounded grace period. Makes real
+ * network requests without saving the draft or changing active policy selection.
+ * editor_protocol_test {id}, cancel_editor_protocol_test {id}, and
+ * retry_editor_test_cleanup {id} return {id,status,result,error} in the standard
+ * envelope. Status is running/cancelling/succeeded/failed/cancelled/
+ * cleanup_required/retiring. Cleanup retry never publishes an old result.
+ * At most two sessions including pending cleanup; no queue. Source and draft
+ * credentials are private input and must not be logged or exposed via Control API.
+ */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,
