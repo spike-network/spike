@@ -1,6 +1,298 @@
 use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
+#[tokio::test]
+async fn proxy_editor_draft_probe_uses_edited_endpoint_and_credentials() {
+    use futures_util::FutureExt as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let saved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edited = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let saved_port = saved.local_addr().unwrap().port();
+    let edited_port = edited.local_addr().unwrap().port();
+    let profile = parse_str(
+        &format!("[Proxy]\nSaved = http, 127.0.0.1, {saved_port}\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let definition = crate::profile::parse_proxy_definition(&format!(
+        "http, 127.0.0.1, {edited_port}, username=mock-user, password=mock-pass"
+    ))
+    .unwrap();
+    let (draft, target) = table
+        .with_proxy_editor_draft(&definition, &profile)
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "spike-draft-compile-probe-{}-{}",
+        std::process::id(),
+        edited_port
+    ));
+    assert!(!root.exists());
+    let engine = crate::runtime::PolicyEngine::with_runtime_context(
+        draft,
+        crate::runtime::outbound::DialOptions::default(),
+        crate::runtime::stats::RuntimeMetrics::new(),
+        crate::runtime::RuntimeDirectories {
+            cache_dir: root.join("cache"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("runtime"),
+        },
+    );
+    let resolver = crate::runtime::dns::DnsResolver::new(crate::runtime::dns::DnsConfig {
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let mut servers = tokio::task::JoinSet::new();
+    servers.spawn(async move {
+        let (mut stream, _) = edited.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let length = stream.read(&mut chunk).await.unwrap();
+            assert!(length > 0 && request.len() + length <= 8192);
+            request.extend_from_slice(&chunk[..length]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with("HEAD http://probe.example.test/check HTTP/1.1\r\n"));
+        let auth = base64::engine::general_purpose::STANDARD.encode("mock-user:mock-pass");
+        let authorization = request
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Proxy-Authorization"))
+            .map(|(_, value)| value.trim());
+        assert_eq!(authorization, Some(format!("Basic {auth}").as_str()));
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let (status, _, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::runtime::group::http_probe_once(
+            &engine,
+            &target,
+            "http://probe.example.test/check",
+            resolver,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status, 204);
+    servers.join_next().await.unwrap().unwrap();
+    assert!(
+        saved.accept().now_or_never().is_none(),
+        "saved endpoint must not receive the draft probe"
+    );
+    drop(engine);
+    assert!(
+        !root.exists(),
+        "HTTP draft compile/probe must not create persistence directories"
+    );
+    assert!(!table.has_policy(&target));
+}
+
+#[test]
+fn proxy_editor_draft_keeps_saved_dependencies_and_complete_leaf_settings() {
+    let profile = parse_str(
+        "[Proxy]\nSaved = http, saved.example.test, 8080\n__SPIKE_EDITOR_DRAFT_0 = direct\n[Proxy Group]\n__spike_editor_draft_1 = select,DIRECT\nRelay = select,Saved,include-all-proxies=true\n",
+        &ParseOptions { expand_includes: false, ..Default::default() },
+    ).unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let definition = crate::profile::parse_proxy_definition(
+        "http, draft.example.test, 9090, underlying-proxy=Relay, interface=en1, allow-other-interface=true, dns-follow-interface=true, ip-version=v4-only, tfo=true, tos=16, test-url=https://probe.example.test/, test-timeout=7, test-udp=dns.example.test@203.0.113.1",
+    ).unwrap();
+    let (draft, target) = table
+        .with_proxy_editor_draft(&definition, &profile)
+        .unwrap();
+    assert_eq!(target, "__spike_editor_draft_2");
+    assert!(!table.has_policy(&target));
+    assert_eq!(draft.leaves.len(), table.leaves.len() + 1);
+    assert_eq!(
+        draft.find_group("Relay").unwrap().members,
+        table.find_group("Relay").unwrap().members
+    );
+    assert!(!draft.find_group("Relay").unwrap().members.contains(&target));
+    assert!(matches!(&draft.find_leaf("Saved").unwrap().outbound,
+        Outbound::Http { server, port: 8080, .. } if server == "saved.example.test"));
+    let leaf = draft.find_leaf(&target.to_ascii_uppercase()).unwrap();
+    assert!(matches!(&leaf.outbound,
+        Outbound::Http { server, port: 9090, .. } if server == "draft.example.test"));
+    assert_eq!(leaf.underlying.as_deref(), Some("Relay"));
+    let interface = leaf.interface.unwrap();
+    assert_eq!(interface.name(), "en1");
+    assert!(interface.allow_other());
+    assert!(interface.dns_follow());
+    assert!(leaf.tfo);
+    assert_eq!(leaf.tos, Some(16));
+    assert_eq!(leaf.ip_version, crate::runtime::outbound::IpVersion::V4Only);
+    assert_eq!(
+        leaf.test_url.as_deref(),
+        Some("https://probe.example.test/")
+    );
+    assert_eq!(leaf.test_timeout, Some(Duration::from_secs(7)));
+    assert!(leaf.test_udp.is_some());
+}
+
+#[test]
+fn proxy_editor_draft_rejects_invalid_chains_and_fields_without_mutating_base() {
+    let profile = parse_str("[Proxy]\nSaved = direct\n", &ParseOptions::default()).unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    for body in [
+        "http, draft.example.test, 8080, underlying-proxy=Missing",
+        "http, draft.example.test, 8080, underlying-proxy=__spike_editor_draft_0",
+        "direct, dns-follow-interface=true",
+        "hysteria2, draft.example.test, 443, password=mock-secret, port-hopping=8443;9443, underlying-proxy=Saved",
+        "wireguard, section-name=Missing",
+    ] {
+        let definition = crate::profile::parse_proxy_definition(body).unwrap();
+        assert!(
+            table
+                .with_proxy_editor_draft(&definition, &profile)
+                .is_err(),
+            "{body}"
+        );
+        assert!(!table.has_policy("__spike_editor_draft_0"));
+        assert!(matches!(
+            table.find_leaf("Saved").unwrap().outbound,
+            Outbound::Direct
+        ));
+    }
+}
+
+#[test]
+fn proxy_editor_draft_compiles_named_tunnel_fields_from_draft_context() {
+    let base = parse_str("[Proxy]\nSaved = direct\n", &ParseOptions::default()).unwrap();
+    let table = PolicyTable::from_profile(&base).unwrap();
+    let profile = parse_str(
+        "[Tailscale mock-tailnet]\nauth-key=mock-secret\nmtu=1280\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\nmtu=1280\npeer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint=203.0.113.2:51820)\n",
+        &ParseOptions::default(),
+    ).unwrap();
+    for (protocol, section) in [("wireguard", "mock-tunnel"), ("tailscale", "mock-tailnet")] {
+        let definition =
+            crate::profile::parse_proxy_definition(&format!("{protocol}, section-name={section}"))
+                .unwrap();
+        let (draft, target) = table
+            .with_proxy_editor_draft(&definition, &profile)
+            .unwrap();
+        let outbound = &draft.find_leaf(&target).unwrap().outbound;
+        assert!(matches!(
+            (protocol, outbound),
+            ("wireguard", Outbound::WireGuard(_)) | ("tailscale", Outbound::Tailscale(_))
+        ));
+        let edited = parse_str(
+            "[Tailscale mock-tailnet]\nauth-key=mock-secret\nmtu=1400\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\nmtu=1400\npeer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint=203.0.113.2:51820)\n",
+            &ParseOptions::default(),
+        ).unwrap();
+        let (changed, changed_target) =
+            table.with_proxy_editor_draft(&definition, &edited).unwrap();
+        assert_ne!(
+            outbound.history_fingerprint().unwrap(),
+            changed
+                .find_leaf(&changed_target)
+                .unwrap()
+                .outbound
+                .history_fingerprint()
+                .unwrap()
+        );
+        assert!(!table.has_policy(&target));
+    }
+}
+
+#[tokio::test]
+async fn proxy_editor_draft_preserves_loaded_provider_dependencies_without_reloading() {
+    let profile = parse_str(
+        "[Proxy Group]\nProvider = select, policy-path=policy-path/nodes.list\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: fixtures,
+                cache_dir: std::env::temp_dir().join("spike-editor-unused-provider-cache"),
+                cache_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(report.ok());
+    assert!(table.has_policy("NodeA"));
+    let definition = crate::profile::parse_proxy_definition(
+        "http, draft.example.test, 8080, underlying-proxy=Provider",
+    )
+    .unwrap();
+    let context = parse_str(
+        "[Proxy Group]\nProvider = select, policy-path=missing.example.test\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let (draft, target) = table
+        .with_proxy_editor_draft(&definition, &context)
+        .unwrap();
+    assert!(draft.has_policy("NodeA"));
+    assert_eq!(
+        draft.find_group("Provider").unwrap().members,
+        table.find_group("Provider").unwrap().members
+    );
+    assert_eq!(
+        draft
+            .find_leaf("NodeA")
+            .unwrap()
+            .outbound
+            .history_fingerprint(),
+        table
+            .find_leaf("NodeA")
+            .unwrap()
+            .outbound
+            .history_fingerprint()
+    );
+    assert_eq!(
+        draft.find_leaf(&target).unwrap().underlying.as_deref(),
+        Some("Provider")
+    );
+    assert!(!table.has_policy(&target));
+}
+
+#[test]
+fn proxy_editor_draft_loads_its_own_keystore_context() {
+    let base = parse_str("[Proxy]\nSaved = direct\n", &ParseOptions::default()).unwrap();
+    let table = PolicyTable::from_profile(&base).unwrap();
+    let encoded = test_client_pkcs12("mock-pass");
+    let profile = parse_str(
+        &format!("[Keystore]\nDraft Identity = base64={encoded}, password=mock-pass\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let definition = crate::profile::parse_proxy_definition(
+        "https, draft.example.test, 443, client-cert=Draft Identity",
+    )
+    .unwrap();
+    assert!(table.with_proxy_editor_draft(&definition, &base).is_err());
+    let (draft, target) = table
+        .with_proxy_editor_draft(&definition, &profile)
+        .unwrap();
+    assert!(matches!(
+        &draft.find_leaf(&target).unwrap().outbound,
+        Outbound::Http {
+            client_identity: Some(_),
+            ..
+        }
+    ));
+    assert!(!table.has_policy(&target));
+}
+
 #[test]
 fn keystore_import_validates_material_and_bounds_local_files() {
     let directory = std::env::temp_dir().join(format!(

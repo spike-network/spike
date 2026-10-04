@@ -1,0 +1,11 @@
+# Profile editor draft testing
+
+`PolicyTable::with_proxy_editor_draft` compiles a node editor's unsaved definition into an independent target in a cloned, already-loaded policy namespace. It returns the temporary table and its collision-free internal target name. It does not save a profile, reload a runtime, start a test, load providers or create runtime storage.
+
+The compiler uses the normal complete `LeafPolicy` construction path: protocol credentials and TLS settings, interface binding, IP version, socket settings, ShadowTLS, underlying policies and per-node probe settings are retained. Keystore and named WireGuard / Tailscale sections come from the supplied effective draft Profile. Runtime protocol limitations remain explicit errors.
+
+Existing saved policies, imported provider policies and group memberships remain the dependency namespace. The draft target does not replace a saved node by name and is not added to `include-all-proxies` groups. Underlying references resolve in that existing namespace and use the normal chain validator. A caller must verify that the effective Profile and loaded policy table belong to the intended editor source / runtime revision before compilation.
+
+This is a compilation primitive, not a complete editor test operation. The returned table must not be published as an active snapshot. A production test session still needs bounded execution and cancellation, source / revision checks, independent health and selection state, isolated writable directories and scoped session cleanup. In particular, default engine directories are inappropriate for a draft that can start a Tailscale backend. Cloning the table alone does not establish those lifecycle guarantees.
+
+Regression tests cover loaded provider dependencies without reloading resources, complete leaf options, case-insensitive target collisions, invalid references, draft Keystore and named tunnel fields. A loopback HTTP fixture verifies the compiled draft reaches its edited endpoint with its edited credentials while the saved endpoint receives no connection; the fixture uses an isolated engine and disabled system DNS. It does not establish production session support or WireGuard / Tailscale network interoperability.

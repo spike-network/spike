@@ -705,6 +705,42 @@ impl PolicyTable {
         self.find_leaf(name).is_some() || self.find_group(name).is_some()
     }
 
+    /// Compile an independent editor target in this already-loaded namespace.
+    ///
+    /// `profile` supplies the bound effective Keystore and named-tunnel draft
+    /// sections. The caller must verify its source/revision binding. Existing
+    /// policies, provider members and group membership remain the dependency
+    /// namespace; the draft is never substituted for a saved same-name node or
+    /// inserted into include-all-proxies groups. No resources are loaded and
+    /// no engine, network session or writable runtime directory is created.
+    /// The returned table still requires an isolated test-session lifecycle;
+    /// it must not be published as a runtime snapshot.
+    pub fn with_proxy_editor_draft(
+        &self,
+        definition: &crate::profile::ProxyDefinition,
+        profile: &Profile,
+    ) -> Result<(Self, String)> {
+        let body = crate::profile::serialize_proxy_definition(definition)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let keystore = KeystoreStore::from_profile(profile)?;
+        let leaf = leaf_from_proxy_body_with_keystore(&body, &keystore, Some(profile))?;
+        let mut ordinal = 0usize;
+        let name = loop {
+            let candidate = format!("__spike_editor_draft_{ordinal}");
+            if !self.has_policy(&candidate) {
+                break candidate;
+            }
+            ordinal += 1;
+        };
+        let mut table = self.clone();
+        table
+            .leaf_names_folded
+            .insert(name.to_ascii_lowercase(), name.clone());
+        table.leaves.insert(name.clone(), leaf);
+        table.validate_underlying_path(&name, None, false, false, false, &mut Vec::new())?;
+        Ok((table, name))
+    }
+
     /// Return the profile spelling for a case-insensitive policy lookup.
     pub(crate) fn canonical_policy_name(&self, name: &str) -> Option<String> {
         if let Some(group) = self.find_group(name) {
