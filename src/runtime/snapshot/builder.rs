@@ -56,6 +56,7 @@ pub(crate) async fn load_snapshot(
             policy_path_cache_only: true,
             remote_cache_only: false,
             remote_cache_writes: true,
+            editor_source_directories: None,
             retain_profile_documents,
             refresh_geoip: false,
             cache_generation: None,
@@ -89,6 +90,10 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) policy_path_cache_only: bool,
     pub(in crate::runtime) remote_cache_only: bool,
     pub(in crate::runtime) remote_cache_writes: bool,
+    /// Editor construction reads dependencies here while runtime state remains
+    /// in isolated `directories`. Only cache-only, non-activating builds qualify.
+    pub(in crate::runtime) editor_source_directories:
+        Option<&'a crate::runtime::RuntimeDirectories>,
     pub(in crate::runtime) retain_profile_documents: bool,
     pub(in crate::runtime) refresh_geoip: bool,
     pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
@@ -116,6 +121,25 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    if let Some(source) = options.editor_source_directories {
+        directories.validate_editor_isolation(source)?;
+        anyhow::ensure!(
+            options.remote_cache_only
+                && options.policy_path_cache_only
+                && options.require_complete_policy_paths
+                && !options.remote_cache_writes
+                && options.cache_generation.is_none()
+                && !options.force_provider_refresh
+                && !options.refresh_geoip
+                && !options.activate_runtime_state
+                && !options.activate_selection_state
+                && options.gateway_config.is_none()
+                && options.remote_policy.is_none()
+                && options.reuse_geoip.is_none(),
+            "Editor source directories require isolated cache-only construction"
+        );
+    }
+    let source_directories = options.editor_source_directories.unwrap_or(directories);
     let cache_generation = if let Some(generation) = options.cache_generation {
         Some(Arc::clone(generation))
     } else if options.remote_cache_writes {
@@ -126,7 +150,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         None
     };
     let cache_read = if cache_generation.is_none() {
-        Some(CacheRead::open(&directories.cache_dir).await?)
+        Some(CacheRead::open(&source_directories.cache_dir).await?)
     } else {
         None
     };
@@ -151,7 +175,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     let installed_dir = options
         .installed_modules_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| directories.state_dir.join("modules"));
+        .unwrap_or_else(|| source_directories.state_dir.join("modules"));
     let loaded = crate::runtime::provider::remote_include::load_profile_documents(
         profile_path,
         &ParseOptions {
@@ -339,7 +363,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
                 general.geoip_maxmind_url.as_deref(),
                 general.asn_maxmind_url.as_deref(),
                 general.disable_geoip_db_auto_update,
-                &directories.cache_dir,
+                &source_directories.cache_dir,
                 options.refresh_geoip,
                 options.force_provider_refresh,
                 &fetch_policy,
@@ -454,15 +478,24 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     )
     .await
     .context("load [Script]")?;
+    let scripts = if options.editor_source_directories.is_some() {
+        scripts.fork_for_editor()
+    } else {
+        scripts
+    };
     router.attach_scripts(Arc::clone(&scripts));
-    scripts.attach(
-        Arc::clone(&router),
-        Arc::clone(&engine),
-        Arc::clone(&dns),
-        Arc::clone(&geoip),
-        crate::runtime::control::events::RuntimeEventLog::new(256),
-        None,
-    );
+    if options.editor_source_directories.is_some() {
+        scripts.attach_for_editor(&router, &engine, &dns, Arc::clone(&geoip));
+    } else {
+        scripts.attach(
+            Arc::clone(&router),
+            Arc::clone(&engine),
+            Arc::clone(&dns),
+            Arc::clone(&geoip),
+            crate::runtime::control::events::RuntimeEventLog::new(256),
+            None,
+        );
+    }
 
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -615,6 +648,276 @@ fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport)
 mod tests {
     use super::*;
     use crate::profile::parse_str;
+
+    #[cfg(unix)]
+    fn editor_options<'a>(
+        source: &'a crate::runtime::RuntimeDirectories,
+        security: &'a ListenerSecurityConfig,
+        metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    ) -> SnapshotLoadOptions<'a> {
+        SnapshotLoadOptions {
+            gateway_config: None,
+            listener_security: Some(security),
+            candidate_listener_security: None,
+            mtproto_port: None,
+            disable_skip_proxy: false,
+            transparent_hijack_port: None,
+            allow_stale_on_error: false,
+            force_provider_refresh: false,
+            policy_path_cache_only: true,
+            remote_cache_only: true,
+            remote_cache_writes: false,
+            editor_source_directories: Some(source),
+            retain_profile_documents: true,
+            refresh_geoip: false,
+            cache_generation: None,
+            provider_refresh_progress: None,
+            require_complete_policy_paths: true,
+            activate_runtime_state: false,
+            activate_selection_state: false,
+            remote_policy: None,
+            reuse_geoip: None,
+            installed_modules_dir: None,
+            module_source_overrides: None,
+            runtime_metrics: metrics,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn build_editor_fixture(
+        path: &Path,
+        stores: &RuntimeStores,
+        directories: &crate::runtime::RuntimeDirectories,
+        options: SnapshotLoadOptions<'_>,
+    ) -> Result<Arc<RuntimeSnapshot>> {
+        load_snapshot_at_revision(
+            path,
+            Vec::new(),
+            1,
+            &stores.selection,
+            &stores.group_runtime,
+            &stores.fake_ip,
+            &stores.device,
+            directories,
+            options,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    struct EditorFixture(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl EditorFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "spike-editor-snapshot-{:032x}",
+                rand::random::<u128>()
+            ));
+            crate::runtime::directories::ensure_private_directory(&root).unwrap();
+            Self(root)
+        }
+
+        fn source(&self) -> crate::runtime::RuntimeDirectories {
+            let root = self.0.join("source");
+            crate::runtime::directories::ensure_private_directory(&root).unwrap();
+            let directories = crate::runtime::RuntimeDirectories {
+                cache_dir: root.join("cache"),
+                state_dir: root.join("state"),
+                runtime_dir: root.join("run"),
+            };
+            directories.prepare().unwrap();
+            directories
+        }
+
+        fn storage(
+            &self,
+            source: &crate::runtime::RuntimeDirectories,
+        ) -> crate::runtime::ProxyEditorStorage {
+            let parent = self.0.join("private");
+            crate::runtime::directories::ensure_private_directory(&parent).unwrap();
+            crate::runtime::ProxyEditorStorage::create(&parent, source).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EditorFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn tree_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        let mut result = BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                result.insert(path.clone(), None);
+                result.extend(tree_bytes(&path));
+            } else {
+                result.insert(path.clone(), Some(std::fs::read(path).unwrap()));
+            }
+        }
+        result
+    }
+
+    #[cfg(all(unix, feature = "scripting"))]
+    #[tokio::test]
+    async fn editor_snapshot_reads_source_dependencies_with_private_runtime_directories() {
+        use crate::runtime::provider::remote_cache::cache_file;
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let include = format!("{base}/profile");
+        let rules = format!("{base}/rules");
+        let script = format!("{base}/script");
+        for (namespace, url, body) in [
+            ("include", &include, "[Proxy]\nCached = direct\n"),
+            ("ruleset", &rules, "DOMAIN,hit.example.test\n"),
+            ("scripts", &script, "$done({});\n"),
+        ] {
+            std::fs::create_dir_all(source.cache_dir.join(namespace)).unwrap();
+            std::fs::write(cache_file(&source.cache_dir, namespace, url), body).unwrap();
+        }
+        let modules = crate::runtime::modules::ModuleCatalog::at(source.state_dir.join("modules"));
+        modules
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nread-etc-hosts = false\n",
+            )
+            .unwrap();
+        let path = source.cache_dir.parent().unwrap().join("Edited.conf");
+        std::fs::write(&path, format!("[General]\ndns-server = 192.0.2.53\nipv6 = true\n[Proxy]\n#!include {include}\n[Script]\nCachedScript = type=generic,script-path={script}\n[Rule]\nRULE-SET,{rules},DIRECT\nFINAL,Cached\n")).unwrap();
+        let source_before = tree_bytes(source.cache_dir.parent().unwrap());
+        let stores = RuntimeStores::open_for_reload(&path, &lease.directories().state_dir).await;
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let options = editor_options(&source, &security, &metrics);
+        let snapshot = build_editor_fixture(&path, &stores, lease.directories(), options)
+            .await
+            .unwrap();
+        assert!(snapshot.engine.table().has_policy("Cached"));
+        let draft = crate::profile::parse_proxy_definition(
+            "http, draft.example.test, 8080, underlying-proxy=Cached",
+        )
+        .unwrap();
+        let (draft_table, target) = snapshot
+            .engine
+            .table()
+            .with_proxy_editor_draft(&draft, &snapshot.profile)
+            .unwrap();
+        assert!(draft_table.has_policy(&target));
+        assert!(!snapshot.engine.table().has_policy(&target));
+        assert!(!snapshot.general.read_etc_hosts);
+        assert!(snapshot.scripts.find("CachedScript").is_some());
+        assert!(snapshot.general.ipv6);
+        assert_eq!(snapshot.router.rule_count(), 2);
+        assert_eq!(
+            snapshot.engine.runtime_directories().state_dir,
+            lease.directories().state_dir
+        );
+        assert_eq!(
+            snapshot.engine.runtime_directories().cache_dir,
+            lease.directories().cache_dir
+        );
+        assert!(snapshot.cache_generation.is_none());
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            source_before
+        );
+        std::fs::remove_file(cache_file(&source.cache_dir, "scripts", &script)).unwrap();
+        let missing_before = tree_bytes(source.cache_dir.parent().unwrap());
+        assert!(
+            build_editor_fixture(&path, &stores, lease.directories(), options)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            missing_before
+        );
+        std::fs::write(&path, format!("[Proxy Group]\nExternal = select, policy-path={base}/nodes\n[Rule]\nFINAL,External\n")).unwrap();
+        let incomplete_before = tree_bytes(source.cache_dir.parent().unwrap());
+        let error = build_editor_fixture(&path, &stores, lease.directories(), options)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("policy-path"));
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            incomplete_before
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        let engine = Arc::downgrade(&snapshot.engine);
+        let router = Arc::downgrade(&snapshot.router);
+        let dns = Arc::downgrade(&snapshot.dns);
+        drop(snapshot);
+        assert!(engine.upgrade().is_none());
+        assert!(router.upgrade().is_none());
+        assert!(dns.upgrade().is_none());
+        drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_snapshot_rejects_writable_or_activating_source_modes() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let path = fixture.0.join("Missing.conf");
+        let stores = RuntimeStores::open_for_reload(&path, &lease.directories().state_dir).await;
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let before = tree_bytes(&fixture.0);
+        for mode in 0..8 {
+            let mut options = editor_options(&source, &security, &metrics);
+            match mode {
+                0 => options.remote_cache_writes = true,
+                1 => options.remote_cache_only = false,
+                2 => options.policy_path_cache_only = false,
+                3 => options.force_provider_refresh = true,
+                4 => options.refresh_geoip = true,
+                5 => options.activate_runtime_state = true,
+                6 => options.activate_selection_state = true,
+                7 => options.require_complete_policy_paths = false,
+                _ => unreachable!(),
+            }
+            let error = build_editor_fixture(&path, &stores, lease.directories(), options)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("isolated cache-only"));
+            assert_eq!(tree_bytes(&fixture.0), before);
+        }
+        assert!(
+            build_editor_fixture(
+                &path,
+                &stores,
+                &source,
+                editor_options(&source, &security, &metrics)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(tree_bytes(&fixture.0), before);
+        drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
 
     fn table_with_external_group() -> PolicyTable {
         let profile = parse_str(

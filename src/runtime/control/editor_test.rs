@@ -231,6 +231,7 @@ mod tests {
                     policy_path_cache_only: true,
                     remote_cache_only: true,
                     remote_cache_writes: false,
+                    editor_source_directories: None,
                     retain_profile_documents: true,
                     refresh_geoip: false,
                     cache_generation: None,
