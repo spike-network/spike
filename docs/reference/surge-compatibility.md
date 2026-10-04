@@ -236,6 +236,8 @@ WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {so
 
 Profile 库的 `copy_wireguard_profile_fragment` 在内存中复制指定命名段，仅改写 section header 的身份，保留正文中的重复声明、多个 peer、条件、未知字段、显式空值、注释及原始行尾。重复同名块按源顺序保留；已有目标名（大小写不敏感）、同名复制、非法名称、缺失段和超过 8 MiB 的源、名称或输出草稿明确拒绝。含 detached include 的片段须先由绑定完整来源的调用方展开，不能直接生成仍共享 include 的“独立”副本。这是独立复制草稿的底层能力，尚未接入 Mac 复制入口或发布事务，不代表完整复制功能已经对齐；它不访问文件、下载资源或启动隧道，完整命名空间避让、来源身份、可写目标及事务校验仍由上层负责。
 
+私有 `prepare_copied_named_tunnel_proxy` 使用完整命名空间分配新引用，返回原引用身份、实际目标路径和同窗表单所需的虚拟目标正文；预览不写文件。`plan_bound_copied_named_tunnel_proxy_edit` 只接受重复节点的原始行、绑定、原引用和字段增量，由 Core 重新读取原节点及来源，再生成独立 section 和节点的同一文档批次；不接受客户端提供的复制正文。无字段修改也复制整个片段；有修改时原始行前置条件针对虚拟正文，真实文件 fingerprint 仍针对未修改原文。副本目标不得已有 section 或其他节点引用，大小写不敏感的冲突同样拒绝；原节点与隧道身份、正文或 namespace 改变会拒绝旧草稿。计划沿用来源验证和守护回滚重绑定，完整配置业务校验、活动重载及事务发布仍是调用方职责。这一阶段支持本地单个已物化片段，包含节点与隧道位于不同物理文件、根文件仅 include 隧道片段的情况；多来源字段合并、片段内进一步 include、远程及模块来源明确要求完整复制物化而拒绝，不静默沿用共享引用。响应含敏感隧道材料，仅供私有原生编辑器使用，不能写入日志。Mac 复制按钮尚未接线，完整复制功能与真实 GUI 验收仍未完成。
+
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。

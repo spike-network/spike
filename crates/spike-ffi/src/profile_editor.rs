@@ -17,6 +17,17 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PrepareCopiedNamedTunnelProxy {
+        path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: ProxyDefinition,
+    },
+    PlanBoundCopiedNamedTunnelProxyEdit {
+        original_name: String,
+        request: spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    },
     PrepareNewNamedTunnelProxy {
         path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
@@ -856,7 +867,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
-        Request::PlanBoundNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
+        Request::PlanBoundNamedTunnelProxyEdit { .. }
+        | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::PlanCachedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEditPublication { .. }
@@ -2132,6 +2144,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 spike_core::runtime::profile_section_preview::verify_cached_named_tunnel_proxy_edit_publication(
                     &envelope, &published).await
             }),
+        Request::PlanBoundCopiedNamedTunnelProxyEdit { original_name, request } => Ok(serde_json::to_value(
+            spike_core::runtime::named_tunnel_proxy_sources::plan_bound_copied_named_tunnel_proxy_edit(request, &original_name)?,
+        )?),
         Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
             spike_core::runtime::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
                 request,
@@ -2301,6 +2316,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )
             .await
         }),
+        Request::PrepareCopiedNamedTunnelProxy { path, proxy_path, cache_dir, installed_dir, definition } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+                    &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
+                ).await?)?)
+            }),
         Request::PrepareNewNamedTunnelProxy { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
                 Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::prepare_new_named_tunnel_proxy(
@@ -2664,6 +2685,61 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_copy_requests_bind_the_original_node_and_reject_client_seed_text() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-copy-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory.canonicalize().unwrap());
+        let path = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[WireGuard shared]\r\nmtu = 1280 # keep\r\n[Proxy]\r\nOriginal = wireguard, section-name=shared";
+        std::fs::write(&path, source).unwrap();
+        let entry = spike_core::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let prepared = super::request(
+            &serde_json::json!({"command":"prepare_copied_named_tunnel_proxy",
+            "path":path,"proxy_path":path,"cache_dir":cache,"definition":entry.definition})
+            .to_string(),
+        )
+        .unwrap();
+        let definition = prepared["draft"]["definition"].clone();
+        let mut input = serde_json::json!({"command":"plan_bound_copied_named_tunnel_proxy_edit",
+            "original_name":prepared["original_name"], "request": {
+                "profile_path":path,"proxy_path":path,"expected_binding":prepared["draft"]["sources"]["binding"],
+                "mutation":{"kind":"duplicate","line":entry.line,"expected_raw_line":entry.raw_line,
+                    "name":"Independent","definition":definition}, "tunnel_sources":[] }});
+        let plan = super::request(&input.to_string()).unwrap();
+        assert_eq!(plan["documents"][0]["original"], source);
+        assert!(
+            plan["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("[WireGuard WireGuard]")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+        input["request"]["source"] = serde_json::json!("[General]\nallow-lan=true\n");
+        assert!(super::request(&input.to_string()).is_err());
+        input["request"].as_object_mut().unwrap().remove("source");
+        input["request"]["mutation"]["expected_raw_line"] = serde_json::json!("Original = DIRECT");
+        assert!(super::request(&input.to_string()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
     #[test]
     fn new_named_tunnel_drafts_allocate_without_writes_and_bind_all_sources() {
         struct Cleanup(std::path::PathBuf);

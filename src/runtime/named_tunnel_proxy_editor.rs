@@ -70,7 +70,14 @@ pub struct NamedTunnelProxyEditPlan {
 /// edits first, then relocate the proxy by its structural ordinal and raw line;
 /// tunnel insertions must not invalidate the user's original proxy line number.
 pub fn plan_named_tunnel_proxy_edit(
+    draft: NamedTunnelProxyDraft,
+) -> Result<NamedTunnelProxyEditPlan> {
+    plan_named_tunnel_proxy_edit_with_seed(draft, None)
+}
+
+pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
     mut draft: NamedTunnelProxyDraft,
+    seed: Option<PolicyFileEdit>,
 ) -> Result<NamedTunnelProxyEditPlan> {
     ensure!(
         draft.documents.len() <= 128,
@@ -134,6 +141,33 @@ pub fn plan_named_tunnel_proxy_edit(
                 .ok_or_else(|| anyhow!("Node declaration changed; reopen the editor"))?,
         ),
     };
+    let extends_final_proxy_line = seed
+        .as_ref()
+        .is_some_and(|seed| seed.path == draft.proxy_path && !seed.original.ends_with('\n'));
+    if let Some(seed) = seed {
+        ensure!(
+            section == "WireGuard",
+            "Only WireGuard copy seeds are supported"
+        );
+        ensure!(
+            matches!(draft.mutation, ProxyDraftMutation::Duplicate { .. }),
+            "A copy seed requires a duplicated node"
+        );
+        let target = draft
+            .documents
+            .iter_mut()
+            .find(|document| document.path == seed.path)
+            .ok_or_else(|| anyhow!("Copy destination is missing from the draft"))?;
+        ensure!(
+            target.original == seed.original && seed.source.starts_with(&seed.original),
+            "Copy destination precondition does not match its source"
+        );
+        ensure!(
+            seed.source.len() <= 8 * 1024 * 1024,
+            "Copy destination exceeds the size limit"
+        );
+        target.source = seed.source;
+    }
     let mut edited_paths = BTreeSet::new();
     for tunnel in draft.tunnel_sources {
         ensure!(
@@ -151,14 +185,14 @@ pub fn plan_named_tunnel_proxy_edit(
             .ok_or_else(|| anyhow!("Tunnel source is missing from the draft"))?;
         document.source = if section == "WireGuard" {
             super::update_wireguard_editor_fragment(
-                &document.original,
+                &document.source,
                 &name,
                 &tunnel.changes,
                 &tunnel.declarations,
             )?
         } else {
             super::update_tailscale_editor_source(
-                &document.original,
+                &document.source,
                 &name,
                 &tunnel.changes,
                 &tunnel.declarations,
@@ -179,7 +213,11 @@ pub fn plan_named_tunnel_proxy_edit(
             .nth(ordinal)
             .ok_or_else(|| anyhow!("Node declaration is missing"))?;
         ensure!(
-            entry.raw_line == original_entries[ordinal].raw_line,
+            entry.raw_line == original_entries[ordinal].raw_line
+                || (extends_final_proxy_line
+                    && !original_entries[ordinal].raw_line.ends_with('\n')
+                    && entry.raw_line.trim_end_matches(['\r', '\n'])
+                        == original_entries[ordinal].raw_line),
             "Tunnel edit changed the node declaration"
         );
         Some(entry)
