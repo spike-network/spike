@@ -83,8 +83,9 @@ pub use general_editor::{
     update_general_profile_values, update_mitm_profile_entry_values, update_mitm_profile_values,
     update_mtproto_profile_entry_values, update_mtproto_profile_values,
     update_tailscale_profile_entry_values, update_tailscale_profile_values,
+    update_wireguard_fragment_entry_values, update_wireguard_fragment_values,
     update_wireguard_profile_entry_values, update_wireguard_profile_values,
-    wireguard_profile_entries,
+    wireguard_fragment_entries, wireguard_profile_entries,
 };
 pub use general_editor::{
     testing_profile_entries, update_testing_profile_entry_values, update_testing_profile_values,

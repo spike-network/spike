@@ -114,9 +114,14 @@ pub fn validate_wireguard_editor_source(source: &str, name: &str) -> Result<()> 
 }
 
 fn validate_wireguard_editor_source_impl(source: &str, name: &str, complete: bool) -> Result<()> {
-    // Also reject ambiguous headers and unresolved includes before the runtime
-    // parser selects its first matching section.
-    profile::wireguard_profile_entries(source, name).map_err(|error| anyhow!(error))?;
+    // Complete sources reject unresolved includes; fragments retain them for
+    // validation against the bound, expanded configuration at publication.
+    if complete {
+        profile::wireguard_profile_entries(source, name)
+    } else {
+        profile::wireguard_fragment_entries(source, name)
+    }
+    .map_err(|error| anyhow!(error))?;
     let parsed = profile::parse_str(
         source,
         &ParseOptions {
@@ -207,8 +212,12 @@ fn update_wireguard_editor_source_impl(
     declarations: &[ProfileEntryValueChange],
     complete: bool,
 ) -> Result<String> {
-    let before =
-        profile::wireguard_profile_entries(source, name).map_err(|error| anyhow!(error))?;
+    let before = if complete {
+        profile::wireguard_profile_entries(source, name)
+    } else {
+        profile::wireguard_fragment_entries(source, name)
+    }
+    .map_err(|error| anyhow!(error))?;
     ensure!(
         !changes
             .iter()
@@ -220,10 +229,18 @@ fn update_wireguard_editor_source_impl(
     );
     // Declaration edits retain line counts; flat edits can remove lines or add
     // new fields, so apply them afterwards.
-    let updated = profile::update_wireguard_profile_entry_values(source, name, declarations)
-        .map_err(|error| anyhow!(error))?;
-    let updated = profile::update_wireguard_profile_values(&updated, name, changes)
-        .map_err(|error| anyhow!(error))?;
+    let updated = if complete {
+        profile::update_wireguard_profile_entry_values(source, name, declarations)
+    } else {
+        profile::update_wireguard_fragment_entry_values(source, name, declarations)
+    }
+    .map_err(|error| anyhow!(error))?;
+    let updated = if complete {
+        profile::update_wireguard_profile_values(&updated, name, changes)
+    } else {
+        profile::update_wireguard_fragment_values(&updated, name, changes)
+    }
+    .map_err(|error| anyhow!(error))?;
     validate_wireguard_editor_source_impl(&updated, name, complete)?;
     Ok(updated)
 }
@@ -231,6 +248,37 @@ fn update_wireguard_editor_source_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_updates_preserve_detached_content_without_approving_complete_source() {
+        let source = "[WireGuard test]\r\nmtu = 1280 # keep\r\n#!include https://nodes.example.test/tunnel\r\n";
+        let changes = [ProfileValueChange {
+            key: "mtu".into(),
+            expected_value: "1280".into(),
+            value: Some("1300".into()),
+        }];
+        let updated = update_wireguard_editor_fragment(source, "test", &changes, &[]).unwrap();
+        assert_eq!(updated, source.replace("1280", "1300"));
+        assert!(update_wireguard_editor_source(source, "test", &changes, &[]).is_err());
+        assert!(validate_wireguard_editor_source(&updated, "test").is_err());
+        assert!(
+            update_wireguard_editor_fragment(
+                source,
+                "test",
+                &[ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1280".into(),
+                    value: Some("invalid".into())
+                }],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            profile::wireguard_fragment_entries(&format!("{source}[WireGuard test]\n"), "test")
+                .is_err()
+        );
+    }
 
     #[test]
     fn fragment_edits_validate_fields_and_complete_files_validate_merged_sources() {

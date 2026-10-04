@@ -192,6 +192,8 @@ enum Request {
     WireguardEntries {
         source: String,
         name: String,
+        #[serde(default)]
+        fragment: bool,
     },
     ParseWireguardPeers {
         value: String,
@@ -1284,8 +1286,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 {"key":"client-id","kind":"string","sensitive":false,"required":false}
             ]
         })),
-        Request::WireguardEntries { source, name } => Ok(json!({
-            "entries": spike_core::profile::wireguard_profile_entries(&source, &name).map_err(|error| anyhow!(error))?
+        Request::WireguardEntries { source, name, fragment } => Ok(json!({
+            "entries": (if fragment { spike_core::profile::wireguard_fragment_entries(&source, &name) }
+                else { spike_core::profile::wireguard_profile_entries(&source, &name) }).map_err(|error| anyhow!(error))?
         })),
         Request::ParseWireguardPeers { value } => Ok(json!({
             "peers": spike_core::runtime::parse_wireguard_editor_peers(&value)?
@@ -4301,6 +4304,20 @@ mod tests {
 
     #[test]
     fn wireguard_form_requests_validate_runtime_parameters_and_keep_source_boundaries() {
+        let detached =
+            "[WireGuard test]\nmtu = 1280\n#!include https://nodes.example.test/tunnel\n";
+        assert!(
+            request(
+                &json!({"command":"wireguard_entries","source":detached,"name":"test"}).to_string()
+            )
+            .is_err()
+        );
+        let fragment = request(
+            &json!({"command":"wireguard_entries","source":detached,"name":"test","fragment":true})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fragment["entries"].as_array().unwrap().len(), 1);
         let key = "01".repeat(32);
         let source = format!(
             "[WireGuard first]\r\nmtu = 1200\r\n[WireGuard test]\r\nprivate-key = {key}\r\nself-ip = 192.0.2.2\r\nmtu = 1280 # keep\r\npeer = (public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820) #!MACOS-ONLY\r\n[Rule]\r\nFINAL,DIRECT"

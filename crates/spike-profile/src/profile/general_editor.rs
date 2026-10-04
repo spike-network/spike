@@ -306,6 +306,32 @@ pub fn wireguard_profile_entries(
     key_value_entries(source, EditableSection::WireGuard(name))
 }
 
+pub fn wireguard_fragment_entries(
+    source: &str,
+    name: &str,
+) -> Result<Vec<ProfileKeyValueEntry>, String> {
+    super::wireguard_editor::check_named_editor_target(source, "WireGuard", name, true)?;
+    key_value_entries(source, EditableSection::WireGuard(name))
+}
+
+pub fn update_wireguard_fragment_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_named_editor_target(source, "WireGuard", name, true)?;
+    update_values(source, changes, EditableSection::WireGuard(name))
+}
+
+pub fn update_wireguard_fragment_entry_values(
+    source: &str,
+    name: &str,
+    changes: &[ProfileEntryValueChange],
+) -> Result<String, String> {
+    super::wireguard_editor::check_named_editor_target(source, "WireGuard", name, true)?;
+    update_entry_values(source, changes, EditableSection::WireGuard(name))
+}
+
 pub fn tailscale_profile_entries(
     source: &str,
     name: &str,
