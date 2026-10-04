@@ -374,7 +374,7 @@ impl ScriptRuntime {
         }
         let result = tokio::time::timeout(
             timeout,
-            spawn_blocking_with_permit(permit, move || run_session(runtime, script, input)),
+            spawn_blocking_with_permit(permit, move || run_session(runtime, script, input))?,
         )
         .await;
         match result {
@@ -388,18 +388,14 @@ impl ScriptRuntime {
 fn spawn_blocking_with_permit<T, F>(
     permit: tokio::sync::OwnedSemaphorePermit,
     task: F,
-) -> tokio::task::JoinHandle<T>
+) -> Result<tokio::task::JoinHandle<T>>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let context = crate::runtime::dns::ConnectorDnsContext::current();
-    tokio::task::spawn_blocking(move || {
+    crate::runtime::dns::spawn_connector_blocking(move || {
         let _permit = permit;
-        match context {
-            Some(context) => context.scope_blocking(task),
-            None => task(),
-        }
+        task()
     })
 }
 
@@ -1556,23 +1552,28 @@ mod permit_tests {
         let mut worker = None;
         context
             .scope(async {
-                worker = Some(spawn_blocking_with_permit(permit, move || {
-                    assert!(Arc::ptr_eq(
-                        &ConnectorDnsContext::current().unwrap(),
-                        &expected
-                    ));
-                    handle.block_on(async {
-                        let expected = Arc::clone(&expected);
-                        tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                            assert!(Arc::ptr_eq(
-                                &ConnectorDnsContext::current().unwrap(),
-                                &expected
-                            ));
-                        }))
-                        .await
-                        .unwrap();
-                    });
-                }));
+                worker = Some(
+                    spawn_blocking_with_permit(permit, move || {
+                        assert!(Arc::ptr_eq(
+                            &ConnectorDnsContext::current().unwrap(),
+                            &expected
+                        ));
+                        handle.block_on(async {
+                            let expected = Arc::clone(&expected);
+                            crate::runtime::dns::spawn_connector_task(
+                                crate::runtime::dns::inherit_connector_dns(async move {
+                                    assert!(Arc::ptr_eq(
+                                        &ConnectorDnsContext::current().unwrap(),
+                                        &expected
+                                    ));
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        });
+                    })
+                    .unwrap(),
+                );
             })
             .await;
         worker.unwrap().await.unwrap();
@@ -1593,7 +1594,8 @@ mod permit_tests {
         let worker = spawn_blocking_with_permit(permit, move || {
             let _ = started_tx.send(());
             release_rx.recv().unwrap();
-        });
+        })
+        .unwrap();
         started_rx.await.unwrap();
 
         assert!(

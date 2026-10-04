@@ -5,11 +5,13 @@ use super::endpoint_cache::EndpointCache;
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) struct ConnectorDnsContext {
     pub(super) capture: Option<Arc<CaptureDnsContext>>,
     pub(super) interfaces: EndpointCache,
     pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
+    pub(super) tasks: Arc<super::editor_tasks::EditorTasks>,
 }
 
 tokio::task_local! {
@@ -26,6 +28,7 @@ impl ConnectorDnsContext {
             capture,
             interfaces: EndpointCache::default(),
             children: Arc::default(),
+            tasks: Arc::default(),
         })
     }
 
@@ -34,6 +37,10 @@ impl ConnectorDnsContext {
             .try_with(Arc::clone)
             .ok()
             .or_else(|| BLOCKING.with(|slot| slot.borrow().clone()))
+    }
+
+    pub(crate) async fn retire_tasks(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.tasks.close_and_wait(timeout).await
     }
 
     pub(crate) async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {

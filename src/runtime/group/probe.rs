@@ -530,34 +530,37 @@ fn spawn_indexed_probe(
 ) {
     let engine = Arc::clone(engine);
     let group = Arc::clone(group);
-    probes.spawn(crate::runtime::dns::inherit_connector_dns(async move {
-        let started = Instant::now();
-        let (outcome, udp) = engine
-            .probe_target_health(group.as_ref(), &target, resolver)
-            .await;
-        let member = target.member;
-        let result = match outcome {
-            Ok(latency_ms) => GroupProbeResult {
-                member,
-                paths: target.paths,
-                underlying: target.leaf.underlying,
-                ok: true,
-                latency_ms: Some(latency_ms),
-                error: None,
-                udp,
-            },
-            Err(error) => GroupProbeResult {
-                member,
-                paths: target.paths,
-                underlying: target.leaf.underlying,
-                ok: false,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                error: Some(probe_error_detail(&error)),
-                udp,
-            },
-        };
-        (index, result)
-    }));
+    crate::runtime::dns::spawn_connector_task_in(
+        probes,
+        crate::runtime::dns::inherit_connector_dns(async move {
+            let started = Instant::now();
+            let (outcome, udp) = engine
+                .probe_target_health(group.as_ref(), &target, resolver)
+                .await;
+            let member = target.member;
+            let result = match outcome {
+                Ok(latency_ms) => GroupProbeResult {
+                    member,
+                    paths: target.paths,
+                    underlying: target.leaf.underlying,
+                    ok: true,
+                    latency_ms: Some(latency_ms),
+                    error: None,
+                    udp,
+                },
+                Err(error) => GroupProbeResult {
+                    member,
+                    paths: target.paths,
+                    underlying: target.leaf.underlying,
+                    ok: false,
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    error: Some(probe_error_detail(&error)),
+                    udp,
+                },
+            };
+            (index, result)
+        }),
+    );
 }
 
 pub(super) fn probe_error_detail(error: &anyhow::Error) -> String {
@@ -935,7 +938,7 @@ pub(super) async fn fetch_policy_external_ip(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .context("external IP HTTP handshake")?;
-    let _connection = AbortHttpConnection(tokio::spawn(async move {
+    let _connection = AbortHttpConnection(crate::runtime::dns::spawn_connector_task(async move {
         let _ = connection.await;
     }));
     let response = sender

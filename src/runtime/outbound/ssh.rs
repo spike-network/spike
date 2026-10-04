@@ -414,7 +414,7 @@ fn store_session(key: PoolKey, session: Arc<SshSession>) {
         sync_pool_metrics(&pool);
     }
     let session = Arc::downgrade(&session);
-    tokio::spawn(async move {
+    crate::runtime::dns::spawn_connector_task(async move {
         loop {
             tokio::time::sleep(key.idle_timeout).await;
             let Some(session) = session.upgrade() else {

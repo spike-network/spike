@@ -199,7 +199,7 @@ async fn start_plugin(key: &PluginKey) -> Result<PluginInstance> {
             .context("bind SIP003 underlying bridge")?;
         let bridge_port = listener.local_addr()?.port();
         let (streams, receiver) = mpsc::channel(BRIDGE_QUEUE_CAPACITY);
-        let task = tokio::spawn(run_bridge(listener, receiver));
+        let task = crate::runtime::dns::spawn_connector_task(run_bridge(listener, receiver));
         (
             Ipv4Addr::LOCALHOST.to_string(),
             bridge_port,
@@ -273,10 +273,59 @@ async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream
         let Some(mut underlying) = streams.recv().await else {
             return;
         };
-        tokio::spawn(async move {
+        crate::runtime::dns::spawn_connector_task(async move {
             if let Err(error) = tokio::io::copy_bidirectional(&mut plugin, &mut underlying).await {
                 debug!(%error, "SIP003 underlying bridge closed");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn editor_retirement_closes_bridge_and_its_established_relays() {
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (streams, receiver) = mpsc::channel(BRIDGE_QUEUE_CAPACITY);
+        let mut worker = None;
+        context
+            .scope(async {
+                worker = Some(crate::runtime::dns::spawn_connector_task(run_bridge(
+                    listener, receiver,
+                )));
+            })
+            .await;
+        let (underlying, mut peer) = tokio::io::duplex(4096);
+        streams.send(AnyStream::new(underlying)).await.unwrap();
+        let mut plugin = TcpStream::connect(address).await.unwrap();
+        plugin.write_all(b"mock").await.unwrap();
+        let mut received = [0_u8; 4];
+        tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, b"mock");
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(worker.unwrap().await.unwrap_err().is_cancelled());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), plugin.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(streams.is_closed());
     }
 }

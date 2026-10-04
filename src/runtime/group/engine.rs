@@ -701,13 +701,15 @@ impl PolicyEngine {
             let engine = Arc::clone(self);
             let group = Arc::new(group);
             let resolver = resolver.clone();
-            tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                let mut stamp = engine.probe_flight_stamp(&group.name).await;
-                if engine.group_probe_due(group.as_ref()).await {
-                    stamp = engine.run_probe_batch(group, resolver).await;
-                }
-                flight_guard.complete(stamp);
-            }));
+            crate::runtime::dns::spawn_connector_task(crate::runtime::dns::inherit_connector_dns(
+                async move {
+                    let mut stamp = engine.probe_flight_stamp(&group.name).await;
+                    if engine.group_probe_due(group.as_ref()).await {
+                        stamp = engine.run_probe_batch(group, resolver).await;
+                    }
+                    flight_guard.complete(stamp);
+                },
+            ));
         }
     }
 
@@ -4607,7 +4609,7 @@ impl PolicyEngine {
     }
 
     pub(in crate::runtime::group) fn start_smart_feedback_worker(self: &Arc<Self>) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Ok(_runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let receiver = self
@@ -4619,7 +4621,7 @@ impl PolicyEngine {
             return;
         };
         let engine = Arc::downgrade(self);
-        let worker = runtime.spawn(async move {
+        let worker = crate::runtime::dns::spawn_connector_task(async move {
             while let Some(feedback) = receiver.recv().await {
                 let Some(engine) = engine.upgrade() else {
                     break;
@@ -4959,13 +4961,15 @@ impl PolicyEngine {
         };
         let engine = Arc::clone(self);
         let group = Arc::new(group.clone());
-        tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-            let mut stamp = engine.probe_flight_stamp(&group.name).await;
-            if engine.group_probe_due(group.as_ref()).await {
-                stamp = engine.run_probe_batch(group, resolver).await;
-            }
-            flight_guard.complete(stamp);
-        }));
+        crate::runtime::dns::spawn_connector_task(crate::runtime::dns::inherit_connector_dns(
+            async move {
+                let mut stamp = engine.probe_flight_stamp(&group.name).await;
+                if engine.group_probe_due(group.as_ref()).await {
+                    stamp = engine.run_probe_batch(group, resolver).await;
+                }
+                flight_guard.complete(stamp);
+            },
+        ));
     }
 
     pub(in crate::runtime::group) fn begin_probe_flight(
@@ -5103,11 +5107,14 @@ impl PolicyEngine {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
                 let resolver = resolver.clone();
-                set.spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                    #[cfg(test)]
-                    eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
-                }));
+                crate::runtime::dns::spawn_connector_task_in(
+                    &mut set,
+                    crate::runtime::dns::inherit_connector_dns(async move {
+                        #[cfg(test)]
+                        eng.record_probe_group_instance(&group);
+                        let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
+                    }),
+                );
             }
         }
         while set.join_next().await.is_some() {
@@ -5115,11 +5122,14 @@ impl PolicyEngine {
                 let eng = Arc::clone(self);
                 let group = Arc::clone(&group);
                 let resolver = resolver.clone();
-                set.spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                    #[cfg(test)]
-                    eng.record_probe_group_instance(&group);
-                    let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
-                }));
+                crate::runtime::dns::spawn_connector_task_in(
+                    &mut set,
+                    crate::runtime::dns::inherit_connector_dns(async move {
+                        #[cfg(test)]
+                        eng.record_probe_group_instance(&group);
+                        let _ = eng.probe_target_health(group.as_ref(), &m, resolver).await;
+                    }),
+                );
             }
         }
         self.finalize_probe_batch(group.as_ref(), &coverage).await;

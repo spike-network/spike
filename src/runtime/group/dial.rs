@@ -47,27 +47,30 @@ pub(super) fn spawn_smart_dial(
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
-    attempts.spawn(ProbeAdmission::inherit(async move {
-        let started = Instant::now();
-        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
-            timeout(
-                attempt_timeout,
-                engine.dial_group_member(
-                    &member,
-                    underlying.as_deref(),
-                    &target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                ),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
-            .and_then(|result| result)
-        })
-        .await;
-        (member, started.elapsed(), result, telemetry)
-    }));
+    crate::runtime::dns::spawn_connector_task_in(
+        attempts,
+        ProbeAdmission::inherit(async move {
+            let started = Instant::now();
+            let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+                timeout(
+                    attempt_timeout,
+                    engine.dial_group_member(
+                        &member,
+                        underlying.as_deref(),
+                        &target_host,
+                        target_port,
+                        chain,
+                        dial_context,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("smart connector timed out after {attempt_timeout:?}"))
+                .and_then(|result| result)
+            })
+            .await;
+            (member, started.elapsed(), result, telemetry)
+        }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,34 +87,37 @@ pub(super) fn spawn_smart_http_dial(
 ) {
     let engine = Arc::clone(engine);
     let target_host = target_host.to_string();
-    attempts.spawn(ProbeAdmission::inherit(async move {
-        let started = Instant::now();
-        let (result, telemetry) = outbound::tcp_retransmission::collect(async {
-            match engine.table.find_leaf(&member) {
-                Some(_) => timeout(
-                    attempt_timeout,
-                    engine.dial_http_group_member(
-                        &member,
-                        underlying.as_deref(),
-                        &target_host,
-                        target_port,
-                        chain,
-                        dial_context,
-                    ),
-                )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
-                })
-                .and_then(|result| result),
-                None => Err(anyhow::anyhow!(
-                    "smart group member `{member}` is not a leaf policy"
-                )),
-            }
-        })
-        .await;
-        (member, started.elapsed(), result, telemetry)
-    }));
+    crate::runtime::dns::spawn_connector_task_in(
+        attempts,
+        ProbeAdmission::inherit(async move {
+            let started = Instant::now();
+            let (result, telemetry) = outbound::tcp_retransmission::collect(async {
+                match engine.table.find_leaf(&member) {
+                    Some(_) => timeout(
+                        attempt_timeout,
+                        engine.dial_http_group_member(
+                            &member,
+                            underlying.as_deref(),
+                            &target_host,
+                            target_port,
+                            chain,
+                            dial_context,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("smart HTTP connector timed out after {attempt_timeout:?}")
+                    })
+                    .and_then(|result| result),
+                    None => Err(anyhow::anyhow!(
+                        "smart group member `{member}` is not a leaf policy"
+                    )),
+                }
+            })
+            .await;
+            (member, started.elapsed(), result, telemetry)
+        }),
+    );
 }
 
 pub(super) fn push_unique_member(

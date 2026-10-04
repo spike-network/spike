@@ -18,6 +18,7 @@ mod cache;
 mod capture;
 mod config;
 mod connector_context;
+mod editor_tasks;
 mod endpoint_cache;
 mod hijack;
 mod resolver;
@@ -26,6 +27,10 @@ mod transports;
 
 pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration, active_capture_dns};
 pub(crate) use connector_context::{ConnectorDnsContext, inherit as inherit_connector_dns};
+pub(crate) use editor_tasks::ConnectorExecutor;
+#[cfg(any(feature = "scripting", test))]
+pub(crate) use editor_tasks::spawn_blocking as spawn_connector_blocking;
+pub(crate) use editor_tasks::{spawn as spawn_connector_task, spawn_in as spawn_connector_task_in};
 pub(crate) use hijack::*;
 pub(crate) use transports::*;
 
@@ -79,7 +84,9 @@ use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+#[cfg(test)]
+use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::TokioIo;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

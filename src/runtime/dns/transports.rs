@@ -153,7 +153,7 @@ pub(crate) async fn doh_handshake_over_stream(
             let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
                 .await
                 .context("start DoH HTTP/1.1 connection")?;
-            tokio::spawn(async move {
+            spawn_connector_task(async move {
                 if let Err(error) = connection.await {
                     debug!(%error, "DoH HTTP/1.1 connection ended with an error");
                 }
@@ -161,11 +161,13 @@ pub(crate) async fn doh_handshake_over_stream(
             DohSender::Http1(sender)
         }
         DohHttpProtocol::Http2 => {
-            let (sender, connection) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                    .await
-                    .context("start DoH HTTP/2 connection")?;
-            tokio::spawn(async move {
+            let (sender, connection) = hyper::client::conn::http2::handshake(
+                ConnectorExecutor::new(),
+                TokioIo::new(stream),
+            )
+            .await
+            .context("start DoH HTTP/2 connection")?;
+            spawn_connector_task(async move {
                 if let Err(error) = connection.await {
                     debug!(%error, "DoH HTTP/2 connection ended with an error");
                 }
@@ -525,7 +527,7 @@ pub(crate) async fn connect_doh3_session(
         h3::client::new(h3_quinn::Connection::new(session.connection.clone()))
             .await
             .context("initialize HTTP/3 client")?;
-    let driver_task = tokio::spawn(async move {
+    let driver_task = spawn_connector_task(async move {
         let error = std::future::poll_fn(|context| driver.poll_close(context)).await;
         debug!(%error, "DoH3 connection driver stopped");
     });

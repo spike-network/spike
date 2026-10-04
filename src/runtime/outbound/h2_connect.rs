@@ -451,7 +451,7 @@ impl H2Session {
         let (sender, conn) = h2::client::handshake(io).await.context("h2 handshake")?;
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
-        let driver = tokio::spawn(async move {
+        let driver = crate::runtime::dns::spawn_connector_task(async move {
             let result = conn.await;
             driver_dead.store(true, std::sync::atomic::Ordering::Release);
             if let Err(e) = result {

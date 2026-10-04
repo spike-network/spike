@@ -514,32 +514,36 @@ impl PolicyHttpProxy {
         let address = listener
             .local_addr()
             .context("read Tailscale policy proxy address")?;
-        let task = tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-            loop {
-                let (stream, peer) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        debug!(%error, "Tailscale policy proxy accept stopped");
-                        return;
-                    }
-                };
-                let derp_dial = Arc::clone(&derp_dial);
-                let control_dial = Arc::clone(&control_dial);
-                let control_host = control_host.clone();
-                tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                    if let Err(error) = serve_policy_proxy_connection(
-                        stream,
-                        derp_dial,
-                        control_dial,
-                        &control_host,
-                    )
-                    .await
-                    {
-                        debug!(%peer, %error, "Tailscale policy proxy connection failed");
-                    }
-                }));
-            }
-        }));
+        let task = crate::runtime::dns::spawn_connector_task(
+            crate::runtime::dns::inherit_connector_dns(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            debug!(%error, "Tailscale policy proxy accept stopped");
+                            return;
+                        }
+                    };
+                    let derp_dial = Arc::clone(&derp_dial);
+                    let control_dial = Arc::clone(&control_dial);
+                    let control_host = control_host.clone();
+                    crate::runtime::dns::spawn_connector_task(
+                        crate::runtime::dns::inherit_connector_dns(async move {
+                            if let Err(error) = serve_policy_proxy_connection(
+                                stream,
+                                derp_dial,
+                                control_dial,
+                                &control_host,
+                            )
+                            .await
+                            {
+                                debug!(%peer, %error, "Tailscale policy proxy connection failed");
+                            }
+                        }),
+                    );
+                }
+            }),
+        );
         Ok(Self { address, task })
     }
 }
@@ -881,7 +885,7 @@ impl TailscaleSession {
         })?;
 
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(async move {
+            crate::runtime::dns::spawn_connector_task(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     debug!(source = "tailscaled-stdout", message = %line, "Tailscale runtime log");
@@ -990,7 +994,7 @@ impl TailscaleSession {
             return;
         };
         let session = Arc::downgrade(self);
-        tokio::spawn(async move {
+        crate::runtime::dns::spawn_connector_task(async move {
             let interval = idle_keepalive.min(Duration::from_secs(1));
             loop {
                 tokio::time::sleep(interval).await;
@@ -1139,9 +1143,12 @@ impl TailscaleSession {
             for target in targets.into_iter().take(4) {
                 let binary = binaries.tailscale.clone();
                 let socket_path = self.runtime_socket.path.clone();
-                probes.spawn(crate::runtime::dns::inherit_connector_dns(async move {
-                    run_peer_probe(&binary, &socket_path, &target, timeout).await
-                }));
+                crate::runtime::dns::spawn_connector_task_in(
+                    &mut probes,
+                    crate::runtime::dns::inherit_connector_dns(async move {
+                        run_peer_probe(&binary, &socket_path, &target, timeout).await
+                    }),
+                );
             }
             let mut failures = Vec::new();
             while let Some(result) = probes.join_next().await {
@@ -2164,7 +2171,7 @@ async fn wait_for_socks_listener(
         match tokio::time::timeout(DAEMON_POLL_INTERVAL, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some(address) = parse_socks_listener(&line) {
-                    tokio::spawn(async move {
+                    crate::runtime::dns::spawn_connector_task(async move {
                         while let Ok(Some(line)) = lines.next_line().await {
                             debug!(source = "tailscaled-stderr", message = %line, "Tailscale runtime log");
                         }
@@ -2625,39 +2632,41 @@ fn spawn_dynamic_route_monitor(
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
-    tokio::spawn(crate::runtime::dns::inherit_connector_dns(async move {
-        let mut interval = tokio::time::interval(DYNAMIC_ROUTE_POLL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
+    crate::runtime::dns::spawn_connector_task(crate::runtime::dns::inherit_connector_dns(
+        async move {
+            let mut interval = tokio::time::interval(DYNAMIC_ROUTE_POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
-            let Some(session) = session.upgrade() else {
-                return;
-            };
-            if session.is_closed() {
-                if let Some(sink) = sink.as_ref() {
-                    sink.clear();
+            loop {
+                interval.tick().await;
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if session.is_closed() {
+                    if let Some(sink) = sink.as_ref() {
+                        sink.clear();
+                    }
+                    return;
                 }
-                return;
+                drop(session);
+                if let Err(error) = refresh_dynamic_routes(
+                    &binaries,
+                    &socket_path,
+                    sink.as_deref(),
+                    &magic_dns,
+                    timeout,
+                )
+                .await
+                {
+                    warn!(
+                        policy = sink.as_ref().map_or("", |sink| sink.policy.as_str()),
+                        error = %format!("{error:#}"),
+                        "refresh Tailscale dynamic policy routes failed; retaining previous routes"
+                    );
+                }
             }
-            drop(session);
-            if let Err(error) = refresh_dynamic_routes(
-                &binaries,
-                &socket_path,
-                sink.as_deref(),
-                &magic_dns,
-                timeout,
-            )
-            .await
-            {
-                warn!(
-                    policy = sink.as_ref().map_or("", |sink| sink.policy.as_str()),
-                    error = %format!("{error:#}"),
-                    "refresh Tailscale dynamic policy routes failed; retaining previous routes"
-                );
-            }
-        }
-    }));
+        },
+    ));
 }
 
 fn dynamic_routes_from_status(

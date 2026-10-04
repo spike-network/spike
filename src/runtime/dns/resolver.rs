@@ -146,6 +146,17 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
+    /// Close worker admission, cancel asynchronous workers, and await capture
+    /// release. Running blocking work retains ownership until it returns.
+    #[doc(hidden)]
+    pub async fn retire_proxy_editor_tasks(&self, timeout: Duration) -> Result<()> {
+        self.editor_connector_dns
+            .get()
+            .context("Task retirement requires an editor DNS context")?
+            .retire_tasks(timeout)
+            .await
+    }
+
     /// Close child admission and await acknowledged exit before deleting any
     /// editor storage. The caller must first stop operations and release sessions.
     #[doc(hidden)]
@@ -1530,7 +1541,7 @@ impl DnsResolver {
                 .remove(&host);
             return;
         };
-        tokio::spawn(inherit_connector_dns(async move {
+        spawn_connector_task(inherit_connector_dns(async move {
             let _cleanup = RefreshCleanup {
                 refreshing: Arc::clone(&resolver.refreshing),
                 host: host.clone(),

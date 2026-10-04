@@ -236,7 +236,7 @@ async fn exchange(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .context("$httpClient HTTP handshake")?;
-    let _connection = AbortOnDrop(tokio::spawn(async move {
+    let _connection = AbortOnDrop(crate::runtime::dns::spawn_connector_task(async move {
         let _ = connection.await;
     }));
     let response = sender
@@ -383,7 +383,7 @@ mod timeout_tests {
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-        let driver = AbortOnDrop(tokio::spawn(async move {
+        let driver = AbortOnDrop(crate::runtime::dns::spawn_connector_task(async move {
             let _signal = DropSignal(Some(dropped_tx));
             let _ = started_tx.send(());
             std::future::pending::<()>().await;
