@@ -516,6 +516,55 @@ fn advanced_host_resolvers_are_parsed_atomically() {
 }
 
 #[test]
+fn editor_host_sets_use_loaded_contents_and_reject_unknown_local_sources() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "spike-host-binding-{:032x}",
+        rand::random::<u128>()
+    )));
+    crate::runtime::directories::ensure_private_directory(&fixture.0).unwrap();
+    let path = fixture.0.join("Hosts.list");
+    std::fs::write(&path, "changed.example.test\n").unwrap();
+    let profile = parse_str(
+        "[Host]\nDOMAIN-SET:Hosts.list = 192.0.2.5\n",
+        &Default::default(),
+    )
+    .unwrap();
+    let local = HashMap::from([(
+        path.canonicalize().unwrap(),
+        Arc::<str>::from("frozen.example.test\n"),
+    )]);
+    let config = DnsConfig::from_profile(&profile, false, false, None)
+        .with_loaded_host_set_mappings(&profile, fixture.0.clone(), &HashMap::new(), &local)
+        .unwrap();
+    assert_eq!(config.host_mappings.len(), 1);
+    assert_eq!(config.host_mappings[0].pattern, "frozen.example.test");
+    assert!(
+        DnsConfig::from_profile(&profile, false, false, None)
+            .with_loaded_host_set_mappings(
+                &profile,
+                fixture.0.clone(),
+                &HashMap::new(),
+                &HashMap::new()
+            )
+            .is_err()
+    );
+    let ordinary = DnsConfig::from_profile(&profile, false, false, None)
+        .with_host_set_mappings(&profile, fixture.0.clone(), &HashMap::new())
+        .unwrap();
+    assert_eq!(ordinary.host_mappings[0].pattern, "changed.example.test");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "changed.example.test\n"
+    );
+}
+
+#[test]
 fn host_sets_expand_domain_rules_in_declaration_order() {
     let profile = parse_str(
         "[Ruleset Local]\n\

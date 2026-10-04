@@ -34,6 +34,7 @@ pub struct EditorDraftConfiguration {
     storage: crate::runtime::ProxyEditorStorageLease,
     script_binding: blake3::Hash,
     policy_path_binding: blake3::Hash,
+    ruleset_binding: blake3::Hash,
 }
 
 #[cfg(unix)]
@@ -161,6 +162,13 @@ impl ControlPlane {
             )
             .await?;
         self.verify_editor_test_inputs(&inputs).await?;
+        let ruleset_binding = crate::runtime::router::read_editor_ruleset_binding(
+            inputs.profile(),
+            path.parent().unwrap_or_else(|| Path::new(".")),
+            &self.directories.cache_dir,
+        )
+        .await?;
+        self.verify_editor_test_inputs(&inputs).await?;
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -191,6 +199,10 @@ impl ControlPlane {
             snapshot.engine.table().policy_path_content_binding() == policy_path_binding,
             "Editor policy sources changed; reload the sources"
         );
+        ensure!(
+            snapshot.ruleset_content_binding == ruleset_binding,
+            "Editor rule sources changed; reload the sources"
+        );
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
             crate::runtime::script::read_editor_script_binding(
@@ -214,6 +226,17 @@ impl ControlPlane {
             "Editor policy sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
+        ensure!(
+            crate::runtime::router::read_editor_ruleset_binding(
+                inputs.profile(),
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == ruleset_binding,
+            "Editor rule sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         Ok(EditorDraftConfiguration {
             inputs,
@@ -222,6 +245,7 @@ impl ControlPlane {
             storage,
             script_binding,
             policy_path_binding,
+            ruleset_binding,
         })
     }
 
@@ -262,6 +286,21 @@ impl ControlPlane {
             .await?
                 == draft.policy_path_binding,
             "Editor policy sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        ensure!(
+            crate::runtime::router::read_editor_ruleset_binding(
+                draft.inputs.profile(),
+                draft
+                    .snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == draft.ruleset_binding,
+            "Editor rule sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
@@ -786,6 +825,90 @@ mod tests {
         assert!(!error.contains("http://"));
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&local).unwrap(), local_text);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_draft_binds_nested_rule_sources_and_host_only_sets() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/rules?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let root = fixture.root.join("Root.list");
+        let child = fixture.root.join("Child.list");
+        let host = fixture.root.join("Host.list");
+        std::fs::write(&root, "RULE-SET,Child.list\n").unwrap();
+        let child_text = "DOMAIN,nested.example.test\n";
+        std::fs::write(&child, child_text).unwrap();
+        let host_text = "host.example.test\n";
+        std::fs::write(&host, host_text).unwrap();
+        std::fs::create_dir_all(fixture.directories.cache_dir.join("ruleset")).unwrap();
+        let remote = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "ruleset",
+            &url,
+        );
+        let remote_text = "DOMAIN,remote.example.test\n";
+        std::fs::write(&remote, remote_text).unwrap();
+        let original = format!(
+            "[Host]\nDOMAIN-SET:Host.list = 192.0.2.5\n[Rule]\nRULE-SET,Root.list,REJECT\nRULE-SET,{url},REJECT\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        let captured = draft.snapshot.ruleset_content_binding;
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        for (path, original_text) in [
+            (&child, child_text),
+            (&host, host_text),
+            (&remote, remote_text),
+        ] {
+            std::fs::write(path, format!("{original_text}\n")).unwrap();
+            assert!(
+                plane
+                    .verify_editor_draft_configuration(&draft)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(draft.snapshot.ruleset_content_binding, captured);
+            std::fs::write(path, original_text).unwrap();
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_file(&remote).unwrap();
+        let error = plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("http://"));
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_text);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await

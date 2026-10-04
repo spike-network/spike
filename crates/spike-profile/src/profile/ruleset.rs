@@ -100,6 +100,10 @@ pub struct ExpandOptions {
     pub remote_update_interval: Duration,
     /// Read-only candidate contents keyed by canonical local file path.
     pub local_texts: HashMap<PathBuf, String>,
+    /// Refuse filesystem reads not represented in the supplied candidate map.
+    pub local_texts_only: bool,
+    /// Keep actual loaded local source contents in the expansion report.
+    pub retain_local_texts: bool,
     /// Maximum bytes accepted from one local or pre-fetched remote set.
     pub max_source_bytes: usize,
     /// Maximum aggregate bytes accepted from unique set sources.
@@ -119,6 +123,8 @@ impl Default for ExpandOptions {
             remote_texts: HashMap::new(),
             remote_update_interval: DEFAULT_RULESET_UPDATE_INTERVAL,
             local_texts: HashMap::new(),
+            local_texts_only: false,
+            retain_local_texts: false,
             max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
             max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
@@ -147,6 +153,8 @@ pub struct ExpandReport {
     pub remote_rulesets: Vec<RemoteRuleset>,
     /// Local files successfully loaded.
     pub loaded_files: Vec<PathBuf>,
+    /// Actual local UTF-8 contents read during this expansion, keyed by canonical path.
+    pub loaded_local_texts: HashMap<PathBuf, Arc<str>>,
 }
 
 #[derive(Default)]
@@ -194,6 +202,9 @@ pub fn expand_set_reference(
         None,
         &[],
     );
+    if options.retain_local_texts {
+        report.loaded_local_texts = state.local_sources;
+    }
     report
 }
 
@@ -258,6 +269,9 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
         }
     }
 
+    if options.retain_local_texts {
+        report.loaded_local_texts = state.local_sources;
+    }
     report
 }
 
@@ -607,6 +621,9 @@ fn expand_one(
             Some(text) if text.len() <= options.max_source_bytes => Ok(text.clone()),
             Some(_) => Err(std::io::Error::other(
                 "local candidate exceeds source size limit",
+            )),
+            None if options.local_texts_only => Err(std::io::Error::other(
+                "local source is absent from the loaded candidate contents",
             )),
             None => read_bounded_text(&path, options.max_source_bytes),
         };

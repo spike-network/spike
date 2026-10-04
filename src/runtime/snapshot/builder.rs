@@ -446,16 +446,30 @@ async fn load_snapshot_inner(
             && !options.remote_cache_only,
         ..remote_opts.clone()
     };
-    let (router, ruleset_sources, rulesets_loaded) = Router::from_profile_async_with_resources(
-        &profile,
-        base_dir.clone(),
-        ruleset_opts,
-        RULESET_REFRESH_INTERVAL,
-        &fetch_policy,
-        options.provider_refresh_progress,
-    )
-    .await
+    let (router, ruleset_sources, rulesets_loaded) = if options.editor_source_directories.is_some()
+    {
+        Router::from_profile_async_for_editor(
+            &profile,
+            base_dir.clone(),
+            ruleset_opts,
+            RULESET_REFRESH_INTERVAL,
+            &fetch_policy,
+        )
+        .await
+    } else {
+        Router::from_profile_async_with_resources(
+            &profile,
+            base_dir.clone(),
+            ruleset_opts,
+            RULESET_REFRESH_INTERVAL,
+            &fetch_policy,
+            options.provider_refresh_progress,
+        )
+        .await
+    }
     .context("load rulesets")?;
+    let ruleset_content_binding = ruleset_sources.content_binding();
+    let local_ruleset_texts = ruleset_sources.local_texts;
     let ruleset_texts = ruleset_sources.texts;
     let ruleset_resources = ruleset_sources.resources;
     let router = Arc::new(router);
@@ -492,9 +506,18 @@ async fn load_snapshot_inner(
     .with_remote_includes(&loaded.remote_resources, cache_root);
     engine.attach_runtime_router(&router, &geoip);
 
-    let mut dns_cfg = DnsConfig::from_general(&profile, &general)
-        .with_host_set_mappings(&profile, base_dir, &ruleset_texts)
-        .context("load [Host] rule-set bindings")?;
+    let dns_cfg = DnsConfig::from_general(&profile, &general);
+    let mut dns_cfg = if options.editor_source_directories.is_some() {
+        dns_cfg.with_loaded_host_set_mappings(
+            &profile,
+            base_dir,
+            &ruleset_texts,
+            &local_ruleset_texts,
+        )
+    } else {
+        dns_cfg.with_host_set_mappings(&profile, base_dir, &ruleset_texts)
+    }
+    .context("load [Host] rule-set bindings")?;
     if let Some(config) = options.gateway_config
         && let Some(plan) = config.helper_tun_plan()
     {
@@ -637,6 +660,7 @@ async fn load_snapshot_inner(
         revision,
         profile: Arc::new(profile),
         ruleset_resources,
+        ruleset_content_binding,
         remote_profile_documents: loaded.remote_documents,
         remote_rule_documents: super::super::domain_set_editor::retain_remote_rule_documents(
             ruleset_texts,

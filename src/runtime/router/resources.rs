@@ -21,7 +21,31 @@ const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
 const MAX_REMOTE_RULESET_DOCUMENTS: usize = 128;
 const MAX_REMOTE_RULESET_BYTES: usize = 64 * 1024 * 1024;
 
-fn expand_resources(profile: &Profile, options: &ExpandOptions) -> ExpandReport {
+fn check_editor_sources(
+    local: &HashMap<PathBuf, std::sync::Arc<str>>,
+    remote: &HashMap<String, String>,
+) -> Result<()> {
+    anyhow::ensure!(
+        local.len().saturating_add(remote.len()) <= 512,
+        "Editor rule sources exceed the document limit"
+    );
+    let bytes = local
+        .values()
+        .map(|text| text.len())
+        .chain(remote.values().map(String::len))
+        .fold(0usize, usize::saturating_add);
+    anyhow::ensure!(
+        bytes <= MAX_REMOTE_RULESET_BYTES,
+        "Editor rule sources exceed the size limit"
+    );
+    Ok(())
+}
+
+fn expand_resources(
+    profile: &Profile,
+    options: &ExpandOptions,
+    editor: bool,
+) -> Result<ExpandReport> {
     let mut report = expand_profile_rules(profile, options);
     for section in profile.sections_named("Host") {
         for entry in &section.entries {
@@ -41,6 +65,18 @@ fn expand_resources(profile: &Profile, options: &ExpandOptions) -> ExpandReport 
                 continue;
             };
             let host = expand_set_reference(profile, kind, reference, line, file, options);
+            for (path, text) in host.loaded_local_texts {
+                if editor && let Some(previous) = report.loaded_local_texts.get(&path) {
+                    anyhow::ensure!(
+                        previous.as_ref() == text.as_ref(),
+                        "Editor rule sources changed; reload the sources"
+                    );
+                }
+                report.loaded_local_texts.insert(path, text);
+            }
+            if editor {
+                check_editor_sources(&report.loaded_local_texts, &options.remote_texts)?;
+            }
             report.diagnostics.extend(host.diagnostics);
             report.remote_refs.extend(host.remote_refs);
             for resource in host.remote_rulesets {
@@ -52,7 +88,10 @@ fn expand_resources(profile: &Profile, options: &ExpandOptions) -> ExpandReport 
             }
         }
     }
-    report
+    if editor {
+        check_editor_sources(&report.loaded_local_texts, &options.remote_texts)?;
+    }
+    Ok(report)
 }
 
 /// The synchronous construction path retains its existing permissive expansion.
@@ -77,9 +116,51 @@ pub(super) async fn load(
     fetch_policy: &remote_cache::RemoteFetchPolicy,
     progress: Option<&ProviderRefreshProgress>,
 ) -> Result<(ExpandReport, LoadedRulesetSources, usize)> {
+    load_inner(
+        profile,
+        base_dir,
+        remote_opts,
+        update_interval,
+        fetch_policy,
+        progress,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn load_editor(
+    profile: &Profile,
+    base_dir: PathBuf,
+    remote_opts: RemoteCacheOptions,
+    update_interval: Duration,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
+) -> Result<(ExpandReport, LoadedRulesetSources, usize)> {
+    load_inner(
+        profile,
+        base_dir,
+        remote_opts,
+        update_interval,
+        fetch_policy,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_inner(
+    profile: &Profile,
+    base_dir: PathBuf,
+    remote_opts: RemoteCacheOptions,
+    update_interval: Duration,
+    fetch_policy: &remote_cache::RemoteFetchPolicy,
+    progress: Option<&ProviderRefreshProgress>,
+    editor: bool,
+) -> Result<(ExpandReport, LoadedRulesetSources, usize)> {
     let mut options = ExpandOptions {
         base_dir: base_dir.clone(),
         remote_update_interval: update_interval,
+        retain_local_texts: editor,
         ..Default::default()
     };
     let mut load_errors = Vec::new();
@@ -88,7 +169,12 @@ pub(super) async fn load(
     // Expansion discovers references using the same named/local precedence and
     // depth checks as compilation. Each wave fetches only new dependencies.
     let report = loop {
-        let report = expand_resources(profile, &options);
+        let report = expand_resources(profile, &options, editor)?;
+        if editor {
+            for (path, text) in &report.loaded_local_texts {
+                options.local_texts.insert(path.clone(), text.to_string());
+            }
+        }
         if report
             .diagnostics
             .iter()
@@ -228,6 +314,7 @@ pub(super) async fn load(
     let sources = LoadedRulesetSources {
         texts: options.remote_texts,
         resources: report.remote_rulesets.clone(),
+        local_texts: report.loaded_local_texts.clone(),
     };
     Ok((report, sources, loaded))
 }
@@ -246,4 +333,92 @@ pub(super) fn collect_scripts(profile: &Profile) -> HashMap<String, String> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "spike-rule-binding-{:032x}",
+                rand::random::<u128>()
+            ));
+            crate::runtime::directories::ensure_private_directory(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_rule_loading_bounds_combined_host_sources_without_changing_normal_loading() {
+        let fixture = Fixture::new();
+        let mut declarations = String::from("[Host]\n");
+        for index in 0..513 {
+            let name = format!("Host{index}.list");
+            std::fs::write(fixture.0.join(&name), "host.example.test\n").unwrap();
+            declarations.push_str(&format!("DOMAIN-SET:{name} = 192.0.2.5\n"));
+        }
+        let profile = crate::profile::parse_str(&declarations, &Default::default()).unwrap();
+        let options = RemoteCacheOptions {
+            cache_dir: fixture.0.join("cache"),
+            cache_only: true,
+            cache_writes: false,
+            ..Default::default()
+        };
+        let policy = remote_cache::RemoteFetchPolicy::default();
+        assert!(
+            load_editor(
+                &profile,
+                fixture.0.clone(),
+                options.clone(),
+                Duration::MAX,
+                &policy
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("document limit")
+        );
+        let (_, sources, _) = load(
+            &profile,
+            fixture.0.clone(),
+            options.clone(),
+            Duration::MAX,
+            &policy,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sources.local_texts.is_empty());
+        drop(sources);
+        let content = " ".repeat(8 * 1024 * 1024);
+        let mut declarations = String::from("[Host]\n");
+        for index in 0..9 {
+            let name = format!("Large{index}.list");
+            std::fs::write(fixture.0.join(&name), &content).unwrap();
+            declarations.push_str(&format!("DOMAIN-SET:{name} = 192.0.2.5\n"));
+        }
+        let profile = crate::profile::parse_str(&declarations, &Default::default()).unwrap();
+        assert!(
+            load_editor(&profile, fixture.0.clone(), options, Duration::MAX, &policy)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("size limit")
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("Large0.list")).unwrap(),
+            content.as_bytes()
+        );
+        assert!(!fixture.0.join("cache").exists());
+    }
 }

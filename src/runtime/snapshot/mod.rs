@@ -30,6 +30,7 @@ pub struct RuntimeSnapshot {
     pub revision: u64,
     pub profile: Arc<crate::profile::Profile>,
     pub(crate) ruleset_resources: Vec<crate::profile::RemoteRuleset>,
+    pub(crate) ruleset_content_binding: blake3::Hash,
     pub(crate) remote_profile_documents:
         crate::runtime::provider::remote_include::RemoteProfileDocuments,
     pub(crate) remote_rule_documents: Option<std::collections::HashMap<String, String>>,

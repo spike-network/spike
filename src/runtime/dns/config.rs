@@ -166,6 +166,29 @@ impl DnsConfig {
         Ok(self)
     }
 
+    pub(crate) fn with_loaded_host_set_mappings(
+        mut self,
+        profile: &Profile,
+        base_dir: std::path::PathBuf,
+        remote_texts: &HashMap<String, String>,
+        local_texts: &HashMap<std::path::PathBuf, std::sync::Arc<str>>,
+    ) -> Result<Self> {
+        self.host_mappings = expand_host_set_mappings_inner(
+            profile,
+            ExpandOptions {
+                base_dir,
+                remote_texts: remote_texts.clone(),
+                local_texts: local_texts
+                    .iter()
+                    .map(|(path, text)| (path.clone(), text.to_string()))
+                    .collect(),
+                local_texts_only: true,
+                ..Default::default()
+            },
+        )?;
+        Ok(self)
+    }
+
     pub fn enhanced_mode(&self) -> &'static str {
         if self.hijack_rules.is_empty() {
             "disabled"
@@ -848,6 +871,13 @@ pub(super) fn expand_host_set_mappings(
         remote_texts: remote_texts.clone(),
         ..Default::default()
     };
+    expand_host_set_mappings_inner(profile, options)
+}
+
+fn expand_host_set_mappings_inner(
+    profile: &Profile,
+    options: ExpandOptions,
+) -> Result<Vec<HostMapping>> {
     let mut expanded_bindings = Vec::new();
     for binding in collect_host_set_bindings(profile) {
         if binding.reference.is_empty()
@@ -892,7 +922,7 @@ pub(super) fn expand_host_set_mappings(
         if report
             .remote_refs
             .iter()
-            .any(|reference| !remote_texts.contains_key(reference))
+            .any(|reference| !options.remote_texts.contains_key(reference))
         {
             bail!("[Host] {} remote source is unavailable", binding.set_type);
         }

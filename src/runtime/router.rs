@@ -17,6 +17,72 @@ use anyhow::Result;
 pub(crate) struct LoadedRulesetSources {
     pub(crate) texts: HashMap<String, String>,
     pub(crate) resources: Vec<crate::profile::RemoteRuleset>,
+    pub(crate) local_texts: HashMap<PathBuf, Arc<str>>,
+}
+
+impl LoadedRulesetSources {
+    pub(crate) fn content_binding(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"spike-editor-rule-sources-v1");
+        let field = |hash: &mut blake3::Hasher, bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        for (path, text) in self.local_texts.iter().collect::<BTreeMap<_, _>>() {
+            hash.update(&[0]);
+            field(&mut hash, path.as_os_str().as_encoded_bytes());
+            field(&mut hash, text.as_bytes());
+        }
+        for (url, text) in self.texts.iter().collect::<BTreeMap<_, _>>() {
+            hash.update(&[1]);
+            field(&mut hash, url.as_bytes());
+            field(&mut hash, text.as_bytes());
+        }
+        hash.finalize()
+    }
+}
+
+pub(crate) async fn read_editor_ruleset_binding(
+    profile: &Profile,
+    base_dir: &std::path::Path,
+    cache_root: &std::path::Path,
+) -> Result<blake3::Hash> {
+    let unavailable =
+        || anyhow::anyhow!("Editor rule sources are unavailable or invalid; reload the sources");
+    let lease = crate::runtime::provider::cache_generation::CacheRead::open(cache_root)
+        .await
+        .map_err(|_| unavailable())?;
+    let options = RemoteCacheOptions {
+        cache_dir: lease.root.clone(),
+        cache_only: true,
+        cache_writes: false,
+        allow_stale_on_error: false,
+        redact_resource_urls: true,
+        ..Default::default()
+    };
+    let mut policy = remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let mut binding = None;
+    for _ in 0..2 {
+        let (_, sources, _) = resources::load_editor(
+            profile,
+            base_dir.to_owned(),
+            options.clone(),
+            Duration::from_secs(24 * 60 * 60),
+            &policy,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        let current = sources.content_binding();
+        if let Some(previous) = binding {
+            anyhow::ensure!(
+                previous == current,
+                "Editor rule sources changed; reload the sources"
+            );
+        }
+        binding = Some(current);
+    }
+    Ok(binding.expect("two rule source reads"))
 }
 
 impl std::fmt::Debug for LoadedRulesetSources {
@@ -24,6 +90,7 @@ impl std::fmt::Debug for LoadedRulesetSources {
         f.debug_struct("LoadedRulesetSources")
             .field("documents", &self.texts.len())
             .field("resources", &self.resources.len())
+            .field("local_documents", &self.local_texts.len())
             .finish()
     }
 }
@@ -197,6 +264,24 @@ impl Router {
             remote_texts,
             loaded,
         ))
+    }
+
+    pub(crate) async fn from_profile_async_for_editor(
+        profile: &Profile,
+        base_dir: PathBuf,
+        remote_opts: RemoteCacheOptions,
+        update_interval: Duration,
+        fetch_policy: &remote_cache::RemoteFetchPolicy,
+    ) -> Result<(Self, LoadedRulesetSources, usize)> {
+        let (report, sources, loaded) = resources::load_editor(
+            profile,
+            base_dir,
+            remote_opts,
+            update_interval,
+            fetch_policy,
+        )
+        .await?;
+        Ok((Self::from_expand_report(report, profile), sources, loaded))
     }
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
