@@ -46,6 +46,27 @@ pub struct EditorDraftConfiguration {
 }
 
 #[cfg(unix)]
+struct EditorDraftBuildGraph(Option<Arc<RuntimeSnapshot>>);
+
+#[cfg(unix)]
+impl std::ops::Deref for EditorDraftBuildGraph {
+    type Target = RuntimeSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().expect("editor graph under construction")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EditorDraftBuildGraph {
+    fn drop(&mut self) {
+        if let Some(snapshot) = &self.0 {
+            let _ = snapshot.dns.close_proxy_editor_admission();
+        }
+    }
+}
+
+#[cfg(unix)]
 impl EditorDraftConfiguration {
     /// Transfer the complete graph and its sole cleanup authority together.
     /// This is a low-level session, not the native editor's test API.
@@ -219,6 +240,9 @@ impl ControlPlane {
                 "Editor draft dependencies are unavailable or invalid; reload the sources"
             )
         })?;
+        // Keep admission owned while asynchronous source checks can fail or
+        // be dropped. Only a fully verified draft receives the graph.
+        let mut snapshot = EditorDraftBuildGraph(Some(snapshot));
         snapshot.engine.bind_editor_storage(storage.clone())?;
         snapshot.dns.configure_source_editor_connectors()?;
         ensure!(
@@ -302,7 +326,7 @@ impl ControlPlane {
         physical.verify_source(&runtime.dns, &runtime.engine)?;
         Ok(EditorDraftConfiguration {
             inputs,
-            snapshot,
+            snapshot: snapshot.0.take().expect("verified editor graph"),
             target,
             storage,
             physical,
@@ -639,6 +663,78 @@ mod tests {
             .unwrap();
         let graph = Arc::downgrade(&draft.snapshot);
         (draft.into_test_session(storage).unwrap(), root, graph)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_build_graph_failure_and_dropped_validation_close_admission() {
+        for dropped in [false, true] {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let mut storage = draft_storage(&fixture);
+            let lease = storage.lease().unwrap();
+            let root = lease
+                .directories()
+                .state_dir
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let inputs = plane
+                .read_editor_test_inputs(&fixture.edited, None, 7)
+                .await
+                .unwrap();
+            let draft = plane
+                .build_editor_draft_configuration(
+                    inputs,
+                    &crate::profile::parse_proxy_definition("direct").unwrap(),
+                    lease,
+                )
+                .await
+                .unwrap();
+            let dns = Arc::clone(&draft.snapshot.dns);
+            let graph = Arc::downgrade(&draft.snapshot);
+            let guard = EditorDraftBuildGraph(Some(Arc::clone(&draft.snapshot)));
+            drop(draft);
+            let mut workers = tokio::task::JoinSet::new();
+            dns.scope_proxy_editor_connectors(async {
+                crate::runtime::dns::spawn_connector_task_in(
+                    &mut workers,
+                    std::future::pending::<()>(),
+                );
+            })
+            .await
+            .unwrap();
+            let validation = async move {
+                let _guard = guard;
+                if dropped {
+                    std::future::pending::<()>().await;
+                }
+                Err::<(), anyhow::Error>(anyhow::anyhow!("Editor source validation failed"))
+            };
+            if dropped {
+                tokio::pin!(validation);
+                assert!(futures_util::poll!(&mut validation).is_pending());
+            } else {
+                assert!(validation.await.is_err());
+            }
+            assert!(graph.upgrade().is_none());
+            assert!(dns.scope_proxy_editor_connectors(async {}).await.is_err());
+            assert!(root.is_dir());
+            assert!(
+                workers
+                    .join_next()
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            dns.retire_proxy_editor_context(std::time::Duration::from_secs(2))
+                .await
+                .unwrap();
+            drop(dns);
+            storage.cleanup().unwrap();
+            assert!(!root.exists());
+        }
     }
 
     #[cfg(unix)]
