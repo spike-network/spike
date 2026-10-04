@@ -409,6 +409,55 @@ pub(crate) struct GroupSelectionSnapshot {
 }
 
 impl GroupRuntimeState {
+    pub(super) fn fork_for_editor(&self) -> Self {
+        let decision_only = |health: &MemberHealth| MemberHealth {
+            decision: health.decision.clone(),
+            displayed_test: DisplayedTestResult::default(),
+        };
+        Self {
+            network_epoch: self.network_epoch,
+            selected: self.selected.clone(),
+            health: self
+                .health
+                .iter()
+                .map(|(key, health)| (key.clone(), decision_only(health)))
+                .collect(),
+            probe_health: self
+                .probe_health
+                .iter()
+                .map(|(key, health)| (key.clone(), decision_only(health)))
+                .collect(),
+            probe_transport_revisions: self.probe_transport_revisions.clone(),
+            automatic_probe_transport_revisions: self.automatic_probe_transport_revisions.clone(),
+            last_eval: self.last_eval.clone(),
+            url_test_winner: self.url_test_winner.clone(),
+            sticky: self
+                .sticky
+                .iter()
+                .map(|(key, affinity)| {
+                    (
+                        key.clone(),
+                        StickyAffinity {
+                            member: affinity.member.clone(),
+                            last_access: AtomicU64::new(
+                                affinity.last_access.load(Ordering::Relaxed),
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+            smart_sites: self.smart_sites.clone(),
+            smart_sites_by_age: self.smart_sites_by_age.clone(),
+            last_smart_site_cleanup: self.last_smart_site_cleanup,
+            smart_cursor: self
+                .smart_cursor
+                .iter()
+                .map(|(key, cursor)| (key.clone(), AtomicU64::new(cursor.load(Ordering::Relaxed))))
+                .collect(),
+            smart_last_selected: self.smart_last_selected.clone(),
+        }
+    }
+
     pub(super) fn automatic_probe_route_revision(&self, route: &ProbeRouteIdentity) -> u64 {
         route
             .underlying_entry

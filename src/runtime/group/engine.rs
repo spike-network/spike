@@ -96,6 +96,51 @@ pub(crate) async fn with_dial_deadline<T>(
 }
 
 impl PolicyEngine {
+    /// Build an independent draft engine using a copy of current dependency
+    /// decisions. The caller owns stable private test directories and must
+    /// verify editor source/revision bindings and manage execution/teardown.
+    /// This does not start probes or publish a snapshot. Live router, per-engine metrics,
+    /// connection-log attachments, probe flights and transport pools are not
+    /// shared; displayed test results are not inherited.
+    #[doc(hidden)]
+    pub async fn fork_proxy_editor_draft(
+        self: &Arc<Self>,
+        definition: &crate::profile::ProxyDefinition,
+        profile: &crate::profile::Profile,
+        directories: crate::runtime::RuntimeDirectories,
+    ) -> Result<(Arc<Self>, String)> {
+        directories.validate_editor_isolation(&self.directories)?;
+        let (table, target) = self.table.with_proxy_editor_draft(definition, profile)?;
+        let engine = Self::with_runtime_context(
+            table,
+            self.dial_options(),
+            RuntimeMetrics::new(),
+            directories,
+        );
+        let state = self.state.read().await.fork_for_editor();
+        let oldest = state
+            .sticky
+            .iter()
+            .map(|(key, affinity)| {
+                std::cmp::Reverse((affinity.last_access.load(Ordering::Relaxed), key.clone()))
+            })
+            .collect();
+        let clock = state
+            .sticky
+            .values()
+            .map(|affinity| affinity.last_access.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        engine.sticky_clock.store(clock, Ordering::Relaxed);
+        *engine
+            .sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = StickyEvictionIndex { oldest };
+        *engine.state.write().await = state;
+        Ok((engine, target))
+    }
+
     pub fn new(table: PolicyTable) -> Arc<Self> {
         Self::with_dial_opts(table, outbound::DialOptions::default())
     }

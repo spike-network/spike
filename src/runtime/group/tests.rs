@@ -9,6 +9,250 @@ mod history;
 mod probe_paths;
 mod projection;
 
+struct EditorForkFixture {
+    root: PathBuf,
+    active: crate::runtime::RuntimeDirectories,
+    editor: crate::runtime::RuntimeDirectories,
+}
+
+impl EditorForkFixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "spike-editor-fork-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let directories = |name: &str| crate::runtime::RuntimeDirectories {
+            cache_dir: root.join(format!("{name}-cache")),
+            state_dir: root.join(format!("{name}-state")),
+            runtime_dir: root.join(format!("{name}-runtime")),
+        };
+        let active = directories("active");
+        let editor = directories("editor");
+        active.prepare().unwrap();
+        editor.prepare().unwrap();
+        Self {
+            root,
+            active,
+            editor,
+        }
+    }
+}
+
+impl Drop for EditorForkFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn proxy_editor_fork_preserves_dependency_decisions_without_shared_state() {
+    let fixture = EditorForkFixture::new();
+    let profile = parse_str(
+        "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,interval=600\nSmart = smart,A,B\nSticky = load-balance,A,B,persistent=true\n",
+        &ParseOptions::default(),
+    ).unwrap();
+    let source = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        outbound::DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.clone(),
+    );
+    source.select_member("Manual", "B").await.unwrap();
+    source.mark_alive("Auto", "A", Some(42)).await;
+    let group = source.table().find_group("Auto").unwrap().clone();
+    source
+        .record_probe_snapshot(
+            &group,
+            "A",
+            GroupProbeSnapshot {
+                ok: true,
+                latency_ms: Some(42),
+                checked_at_unix_ms: unix_time_ms(),
+            },
+        )
+        .await;
+    {
+        let mut state = source.state.write().await;
+        state.network_epoch = 5;
+        state.url_test_winner.insert("Auto".into(), "A".into());
+        state.last_eval.insert("Auto".into(), Instant::now());
+        state
+            .smart_cursor
+            .get("Smart")
+            .unwrap()
+            .store(7, Ordering::Relaxed);
+        state.sticky.insert(
+            "Sticky\\0probe.example.test".into(),
+            StickyAffinity {
+                member: "A".into(),
+                last_access: AtomicU64::new(11),
+            },
+        );
+    }
+    let sentinel = fixture.active.state_dir.join("untouched");
+    std::fs::write(&sentinel, "mock-state").unwrap();
+    let definition = crate::profile::parse_proxy_definition(
+        "http, draft.example.test, 8080, underlying-proxy=Manual",
+    )
+    .unwrap();
+    let (fork, target) = source
+        .fork_proxy_editor_draft(&definition, &profile, fixture.editor.clone())
+        .await
+        .unwrap();
+    assert!(!source.table().has_policy(&target));
+    assert_eq!(fork.current_selection("Manual").await.as_deref(), Some("B"));
+    assert!(!Arc::ptr_eq(&source.metrics, &fork.metrics));
+    assert!(fork.connection_log.lock().unwrap().is_none());
+    assert!(fork.runtime_router.lock().unwrap().is_none());
+    assert_ne!(
+        source.reusable_transport_scope("A", None),
+        fork.reusable_transport_scope("A", None)
+    );
+    {
+        let state = fork.state.read().await;
+        assert_eq!(state.network_epoch, 5);
+        assert_eq!(
+            state.url_test_winner.get("Auto").map(String::as_str),
+            Some("A")
+        );
+        assert!(state.last_eval.contains_key("Auto"));
+        let health = state.health.get(&health_key("Auto", "A")).unwrap();
+        assert_eq!(health.rtt_ms, Some(42));
+        assert!(health.displayed_test.tcp.is_none());
+        assert_eq!(
+            state
+                .smart_cursor
+                .get("Smart")
+                .unwrap()
+                .load(Ordering::Relaxed),
+            7
+        );
+        assert_eq!(
+            state
+                .sticky
+                .get("Sticky\\0probe.example.test")
+                .unwrap()
+                .last_access
+                .load(Ordering::Relaxed),
+            11
+        );
+    }
+    fork.select_member("Manual", "A").await.unwrap();
+    fork.mark_dead("Auto", "A").await;
+    {
+        let state = fork.state.read().await;
+        state
+            .smart_cursor
+            .get("Smart")
+            .unwrap()
+            .store(99, Ordering::Relaxed);
+        state
+            .sticky
+            .get("Sticky\\0probe.example.test")
+            .unwrap()
+            .last_access
+            .store(20, Ordering::Relaxed);
+    }
+    assert_eq!(
+        source.current_selection("Manual").await.as_deref(),
+        Some("B")
+    );
+    let state = source.state.read().await;
+    let health = state.health.get(&health_key("Auto", "A")).unwrap();
+    assert!(health.alive);
+    assert_eq!(health.fail_streak, 0);
+    assert!(health.displayed_test.tcp.is_some());
+    assert_eq!(
+        state
+            .smart_cursor
+            .get("Smart")
+            .unwrap()
+            .load(Ordering::Relaxed),
+        7
+    );
+    assert_eq!(
+        state
+            .sticky
+            .get("Sticky\\0probe.example.test")
+            .unwrap()
+            .last_access
+            .load(Ordering::Relaxed),
+        11
+    );
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "mock-state");
+    drop(state);
+    drop(fork);
+    drop(source);
+}
+
+#[tokio::test]
+async fn proxy_editor_fork_rejects_overlapping_or_unavailable_storage() {
+    let fixture = EditorForkFixture::new();
+    let profile = parse_str("[Proxy]\nA = direct\n", &ParseOptions::default()).unwrap();
+    let source = PolicyEngine::with_runtime_context(
+        PolicyTable::from_profile(&profile).unwrap(),
+        outbound::DialOptions::default(),
+        RuntimeMetrics::new(),
+        fixture.active.clone(),
+    );
+    let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+    let mut overlapping = fixture.editor.clone();
+    overlapping.state_dir = fixture.active.cache_dir.clone();
+    assert!(
+        source
+            .fork_proxy_editor_draft(&definition, &profile, overlapping)
+            .await
+            .is_err()
+    );
+    let mut nested = fixture.editor.clone();
+    nested.state_dir = fixture.active.state_dir.join("nested");
+    crate::runtime::directories::ensure_private_directory(&nested.state_dir).unwrap();
+    assert!(
+        source
+            .fork_proxy_editor_draft(&definition, &profile, nested)
+            .await
+            .is_err()
+    );
+    let mut unavailable = fixture.editor.clone();
+    unavailable.cache_dir = fixture.root.join("absent");
+    assert!(
+        source
+            .fork_proxy_editor_draft(&definition, &profile, unavailable)
+            .await
+            .is_err()
+    );
+    assert!(!fixture.root.join("absent").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut alias = fixture.editor.clone();
+        alias.cache_dir = fixture.root.join("alias");
+        symlink(&fixture.active.cache_dir, &alias.cache_dir).unwrap();
+        assert!(
+            source
+                .fork_proxy_editor_draft(&definition, &profile, alias)
+                .await
+                .is_err()
+        );
+        std::fs::set_permissions(
+            &fixture.editor.state_dir,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(
+            source
+                .fork_proxy_editor_draft(&definition, &profile, fixture.editor.clone())
+                .await
+                .is_err()
+        );
+    }
+}
+
 fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
     let profile = parse_str(
         source,

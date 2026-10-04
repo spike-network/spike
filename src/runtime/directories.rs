@@ -18,6 +18,53 @@ pub struct RuntimeDirectories {
 }
 
 impl RuntimeDirectories {
+    /// The session owner must retain these directories until scoped children
+    /// have exited. Validation is not a filesystem lease against later changes.
+    pub(crate) fn validate_editor_isolation(&self, active: &Self) -> Result<()> {
+        fn roots(directories: &RuntimeDirectories) -> Result<Vec<PathBuf>> {
+            [
+                &directories.cache_dir,
+                &directories.state_dir,
+                &directories.runtime_dir,
+            ]
+            .into_iter()
+            .map(|path| {
+                anyhow::ensure!(
+                    path.is_absolute(),
+                    "Editor runtime directories must be absolute"
+                );
+                path.canonicalize()
+                    .context("Runtime directory is unavailable")
+            })
+            .collect()
+        }
+        let active = roots(active)?;
+        let isolated = roots(self)?;
+        for (index, path) in isolated.iter().enumerate() {
+            let metadata =
+                std::fs::metadata(path).context("Editor runtime directory is unavailable")?;
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "Editor runtime storage must be directories"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                anyhow::ensure!(
+                    metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() },
+                    "Editor runtime directories must be private and owned by the current user"
+                );
+            }
+            for other in active.iter().chain(isolated[..index].iter()) {
+                anyhow::ensure!(
+                    !path.starts_with(other) && !other.starts_with(path),
+                    "Editor runtime directories must not overlap active or other editor storage"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve(overrides: DirectoryOverrides) -> Result<Self> {
         Ok(Self {
             cache_dir: explicit_or_default(overrides.cache_dir, default_cache_dir, "cache")?,
