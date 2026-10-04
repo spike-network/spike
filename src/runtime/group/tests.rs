@@ -17,14 +17,8 @@ struct EditorForkFixture {
 
 impl EditorForkFixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-editor-fork-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("spike-editor-fork-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&root).unwrap();
         let directories = |name: &str| crate::runtime::RuntimeDirectories {
             cache_dir: root.join(format!("{name}-cache")),
