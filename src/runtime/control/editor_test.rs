@@ -32,6 +32,7 @@ pub struct EditorDraftConfiguration {
     snapshot: Arc<RuntimeSnapshot>,
     target: String,
     storage: crate::runtime::ProxyEditorStorageLease,
+    script_binding: blake3::Hash,
 }
 
 #[cfg(unix)]
@@ -144,6 +145,13 @@ impl ControlPlane {
             anyhow::anyhow!("Editor configuration is unavailable; reload the sources")
         })?;
         let stores = RuntimeStores::open_for_reload(&path, &storage.directories().state_dir).await;
+        let script_binding = crate::runtime::script::read_editor_script_binding(
+            inputs.profile(),
+            path.parent().unwrap_or_else(|| Path::new(".")),
+            &self.directories.cache_dir,
+        )
+        .await?;
+        self.verify_editor_test_inputs(&inputs).await?;
         let security =
             crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
         let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -166,6 +174,21 @@ impl ControlPlane {
                 == serde_json::to_value(inputs.profile())?,
             "Editor configuration sources changed; reload the sources"
         );
+        ensure!(
+            snapshot.scripts.source_content_binding() == script_binding,
+            "Editor script sources changed; reload the sources"
+        );
+        self.verify_editor_test_inputs(&inputs).await?;
+        ensure!(
+            crate::runtime::script::read_editor_script_binding(
+                inputs.profile(),
+                path.parent().unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == script_binding,
+            "Editor script sources changed; reload the sources"
+        );
         self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         Ok(EditorDraftConfiguration {
@@ -173,6 +196,7 @@ impl ControlPlane {
             snapshot,
             target,
             storage,
+            script_binding,
         })
     }
 
@@ -183,6 +207,21 @@ impl ControlPlane {
         draft: &EditorDraftConfiguration,
     ) -> Result<()> {
         draft.storage.verify()?;
+        self.verify_editor_test_inputs(&draft.inputs).await?;
+        ensure!(
+            crate::runtime::script::read_editor_script_binding(
+                draft.inputs.profile(),
+                draft
+                    .snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+                &self.directories.cache_dir,
+            )
+            .await?
+                == draft.script_binding,
+            "Editor script sources changed; reload the sources"
+        );
         self.verify_editor_test_inputs(&draft.inputs).await?;
         draft.storage.verify()?;
         Ok(())
@@ -529,6 +568,83 @@ mod tests {
         assert!(
             plane
                 .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "scripting"))]
+    #[tokio::test]
+    async fn editor_draft_configuration_rejects_changed_local_and_cached_script_contents() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/script?token=mock-secret",
+            listener.local_addr().unwrap()
+        );
+        let local = fixture.root.join("Local.js");
+        std::fs::write(&local, "true\n").unwrap();
+        std::fs::create_dir_all(fixture.directories.cache_dir.join("scripts")).unwrap();
+        let remote = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "scripts",
+            &url,
+        );
+        std::fs::write(&remote, "$done({});\n").unwrap();
+        let original = format!(
+            "[Proxy]\nDraft = reject\n[Script]\nLocal = type=generic,script-path=Local.js\nRemote = type=generic,script-path={url}\n[Rule]\nFINAL,Draft\n"
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        let captured = draft.snapshot.scripts.source_content_binding();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(&local, " true \n").unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        std::fs::write(&local, "true\n").unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(&remote, "$done({changed: true});\n").unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(draft.snapshot.scripts.source_content_binding(), captured);
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        std::fs::remove_file(&remote).unwrap();
+        let error = plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(!error.contains("http://"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
                 .await
                 .is_err()
         );

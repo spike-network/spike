@@ -10,7 +10,9 @@ mod engine;
 mod http_client;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod parse;
+mod source_binding;
 mod source_editor;
+pub(crate) use source_binding::read_editor_script_binding;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod store;
 
@@ -85,6 +87,47 @@ impl ScriptRuntime {
         fetch_policy: &RemoteFetchPolicy,
         generation: u64,
     ) -> Result<Arc<Self>> {
+        Self::load_with_mode(
+            profile,
+            base_dir,
+            store,
+            cache_opts,
+            fetch_policy,
+            generation,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn load_for_editor(
+        profile: &Profile,
+        base_dir: &Path,
+        store: Arc<ScriptStore>,
+        cache_opts: &RemoteCacheOptions,
+        fetch_policy: &RemoteFetchPolicy,
+        generation: u64,
+    ) -> Result<Arc<Self>> {
+        Self::load_with_mode(
+            profile,
+            base_dir,
+            store,
+            cache_opts,
+            fetch_policy,
+            generation,
+            true,
+        )
+        .await
+    }
+
+    async fn load_with_mode(
+        profile: &Profile,
+        base_dir: &Path,
+        store: Arc<ScriptStore>,
+        cache_opts: &RemoteCacheOptions,
+        fetch_policy: &RemoteFetchPolicy,
+        generation: u64,
+        editor: bool,
+    ) -> Result<Arc<Self>> {
         #[cfg(not(feature = "scripting"))]
         if profile.sections.iter().any(|section| {
             (section.name.eq_ignore_ascii_case("Script")
@@ -93,7 +136,11 @@ impl ScriptRuntime {
         }) {
             bail!("JavaScript scripting support is disabled in this build");
         }
-        let scripts = load_scripts(profile, base_dir, cache_opts, fetch_policy).await?;
+        let scripts = if editor {
+            parse::load_editor_scripts(profile, base_dir, cache_opts, fetch_policy).await?
+        } else {
+            load_scripts(profile, base_dir, cache_opts, fetch_policy).await?
+        };
         Ok(Arc::new(Self::new(scripts, store, generation)))
     }
 

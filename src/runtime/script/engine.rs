@@ -221,6 +221,10 @@ impl std::fmt::Debug for ScriptRuntime {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn source_content_binding(&self) -> blake3::Hash {
+        super::source_binding::loaded_script_binding(self.scripts.as_slice())
+    }
+
     pub(crate) fn new(
         scripts: Vec<super::parse::ScriptDefinition>,
         store: Arc<ScriptStore>,

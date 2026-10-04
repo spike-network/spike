@@ -228,6 +228,12 @@ pub(crate) enum ScriptBody {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ScriptSourceContent {
+    pub hash: blake3::Hash,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ScriptDefinition {
     pub name: String,
     pub kind: ScriptKind,
@@ -247,6 +253,7 @@ pub(crate) struct ScriptDefinition {
     pub event_name: Option<String>,
     #[allow(dead_code)]
     pub local_path: Option<PathBuf>,
+    pub source_content: Option<ScriptSourceContent>,
 }
 
 impl ScriptDefinition {
@@ -277,6 +284,7 @@ impl ScriptDefinition {
             cronexp: (kind == ScriptKind::Cron).then(|| "* * * * *".into()),
             event_name: None,
             local_path: None,
+            source_content: None,
         })
     }
 
@@ -293,7 +301,27 @@ pub(crate) async fn load_scripts(
     cache_opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<Vec<ScriptDefinition>> {
+    load_scripts_inner(profile, base_dir, cache_opts, fetch_policy, false).await
+}
+
+pub(crate) async fn load_editor_scripts(
+    profile: &Profile,
+    base_dir: &Path,
+    cache_opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<Vec<ScriptDefinition>> {
+    load_scripts_inner(profile, base_dir, cache_opts, fetch_policy, true).await
+}
+
+async fn load_scripts_inner(
+    profile: &Profile,
+    base_dir: &Path,
+    cache_opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+    editor: bool,
+) -> Result<Vec<ScriptDefinition>> {
     let mut scripts = Vec::new();
+    let mut total_bytes = 0usize;
     for section in profile.sections.iter().filter(|section| {
         section.name.eq_ignore_ascii_case("Script")
             || section.name.eq_ignore_ascii_case("Scripting")
@@ -308,11 +336,26 @@ pub(crate) async fn load_scripts(
             if name.trim().is_empty() {
                 continue;
             }
-            scripts.push(
-                load_definition(name, body, base_dir, cache_opts, fetch_policy)
-                    .await
-                    .with_context(|| format!("script `{name}` on line {line}"))?,
-            );
+            if editor {
+                anyhow::ensure!(scripts.len() < 512, "Editor scripts exceed the count limit");
+            }
+            let definition = load_definition(name, body, base_dir, cache_opts, fetch_policy)
+                .await
+                .with_context(|| format!("script `{name}` on line {line}"))?;
+            if editor {
+                let bytes = definition
+                    .source_content
+                    .as_ref()
+                    .map_or(body.len(), |source| source.bytes);
+                total_bytes = total_bytes
+                    .checked_add(bytes)
+                    .context("Editor script size overflow")?;
+                anyhow::ensure!(
+                    total_bytes <= 64 * 1024 * 1024,
+                    "Editor scripts exceed the size limit"
+                );
+            }
+            scripts.push(definition);
         }
     }
     Ok(scripts)
@@ -346,6 +389,7 @@ async fn load_definition(
             cronexp: None,
             event_name: None,
             local_path: None,
+            source_content: None,
         });
     }
 
@@ -366,7 +410,7 @@ async fn load_definition(
         pattern,
     } = parse_script_options(raw)?;
 
-    let (body, local_path) = if let Some(path) = params.get("script-path") {
+    let (body, local_path, source_content) = if let Some(path) = params.get("script-path") {
         load_script_source(path, base_dir, update_interval, cache_opts, fetch_policy).await?
     } else if looks_like_javascript(raw) {
         (
@@ -374,6 +418,7 @@ async fn load_definition(
                 source: raw.to_string(),
                 origin: format!("inline:{name}"),
             },
+            None,
             None,
         )
     } else {
@@ -396,6 +441,7 @@ async fn load_definition(
         cronexp,
         event_name,
         local_path,
+        source_content,
     })
 }
 
@@ -484,7 +530,7 @@ async fn load_script_source(
     update_interval: Duration,
     cache_opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
-) -> Result<(ScriptBody, Option<PathBuf>)> {
+) -> Result<(ScriptBody, Option<PathBuf>, Option<ScriptSourceContent>)> {
     let (source, resolved) = remote_cache::load_text_with_policy(
         path,
         base_dir,
@@ -505,8 +551,12 @@ async fn load_script_source(
             format!("load script `{path}`")
         }
     })?;
+    let content = Some(ScriptSourceContent {
+        hash: blake3::hash(source.as_bytes()),
+        bytes: source.len(),
+    });
     if let Some(body) = constant_body(source.trim()) {
-        return Ok((body, (!looks_like_url(path)).then_some(resolved)));
+        return Ok((body, (!looks_like_url(path)).then_some(resolved), content));
     }
     Ok((
         ScriptBody::JavaScript {
@@ -518,6 +568,7 @@ async fn load_script_source(
             },
         },
         (!looks_like_url(path)).then_some(resolved),
+        content,
     ))
 }
 

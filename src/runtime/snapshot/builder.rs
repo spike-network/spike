@@ -569,15 +569,28 @@ async fn load_snapshot_inner(
     )
     .await
     .context("load [Map Local]")?;
-    let scripts = crate::runtime::script::ScriptRuntime::load(
-        &profile,
-        profile_path.parent().unwrap_or_else(|| Path::new(".")),
-        crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
-        &remote_opts,
-        &fetch_policy,
-        revision,
-    )
-    .await
+    let script_store = crate::runtime::script::ScriptStore::open(&directories.state_dir)?;
+    let scripts = if options.editor_source_directories.is_some() {
+        crate::runtime::script::ScriptRuntime::load_for_editor(
+            &profile,
+            profile_path.parent().unwrap_or_else(|| Path::new(".")),
+            script_store,
+            &remote_opts,
+            &fetch_policy,
+            revision,
+        )
+        .await
+    } else {
+        crate::runtime::script::ScriptRuntime::load(
+            &profile,
+            profile_path.parent().unwrap_or_else(|| Path::new(".")),
+            script_store,
+            &remote_opts,
+            &fetch_policy,
+            revision,
+        )
+        .await
+    }
     .context("load [Script]")?;
     let scripts = if options.editor_source_directories.is_some() {
         scripts.fork_for_editor()
