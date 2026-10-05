@@ -114,7 +114,7 @@ pub use keystore_editor::{
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
     linked_profile_copy, linked_profile_edit_copy, linked_profile_edit_plan,
-    linked_profile_sections,
+    linked_profile_sections, unlink_materialized_profile_section,
 };
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;

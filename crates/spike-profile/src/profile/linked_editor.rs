@@ -131,6 +131,88 @@ pub fn linked_profile_sections(source: &str) -> Result<Vec<LinkedProfileSection>
         .collect())
 }
 
+/// Replace one synchronized section with its complete bound materialization.
+/// This source-only step performs no I/O and must not be published until the
+/// caller verifies dependency identities, resource paths and runtime semantics.
+/// The fragment must include local declarations and annotations, not just the
+/// inherited declarations. Other physical sections remain byte-for-byte intact.
+pub fn unlink_materialized_profile_section(
+    source: &str,
+    target: &LinkedProfileSection,
+    fragment: &str,
+) -> Result<String, String> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    if source.len().saturating_add(fragment.len()) > LIMIT {
+        return Err("Unlinked configuration exceeds the size limit".into());
+    }
+    let parsed =
+        parse_str(source, &options()).map_err(|_| "Cannot inspect the linked configuration")?;
+    if parsed.meta.iter().any(|meta| meta.key == "MANAGED-CONFIG") {
+        return Err("Convert the managed configuration before unlinking a section".into());
+    }
+    let materialized =
+        parse_str(fragment, &options()).map_err(|_| "Cannot inspect the materialized section")?;
+    let matches = |block: &super::Section| block.name == target.name && block.arg == target.arg;
+    if !materialized.meta.is_empty()
+        || materialized.sections.is_empty()
+        || materialized.sections.iter().any(|block| {
+            !matches(block)
+                || block
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Include { .. }))
+        })
+    {
+        return Err("Materialization must contain only the complete unlinked section".into());
+    }
+    if !parsed
+        .sections
+        .iter()
+        .filter(|block| matches(block))
+        .any(|block| {
+            block
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Include { .. }))
+        })
+    {
+        return Err("The selected section is no longer synchronized".into());
+    }
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let ending = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut result = String::new();
+    let mut cursor = 0;
+    let mut inserted = false;
+    for (index, block) in parsed.sections.iter().enumerate() {
+        let start = block.line - 1;
+        let end = parsed
+            .sections
+            .get(index + 1)
+            .map_or(lines.len(), |next| next.line - 1);
+        result.extend(lines[cursor..start].iter().copied());
+        if matches(block) {
+            if !inserted {
+                result.push_str(fragment);
+                if !result.ends_with('\n') && end < lines.len() {
+                    result.push_str(ending);
+                }
+                inserted = true;
+            }
+        } else {
+            result.extend(lines[start..end].iter().copied());
+        }
+        cursor = end;
+    }
+    result.extend(lines[cursor..].iter().copied());
+    parse_str(&result, &options())
+        .map_err(|_| "Unlinked configuration could not be serialized safely")?;
+    Ok(result)
+}
+
 /// Retain selected sections as references and copy other sections independently.
 /// The caller must bind the original file and keep the copy in the same folder
 /// so copied relative resource paths retain their meaning.
@@ -233,6 +315,68 @@ mod tests {
         LinkedProfileSection {
             name: name.into(),
             arg: arg.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn unlink_preserves_other_sections_and_complete_materialized_order() {
+        let source = "# profile\r\n[General]\r\nloglevel = info\r\n[Rule]\r\n#!include Original.conf\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nFINAL,One\r\n[Host]\r\nmock.example.test = 127.0.0.1";
+        let fragment = "[Rule]\r\n# inherited annotation\r\nDOMAIN,mock.example.test,One #!MACOS-ONLY\r\n[Rule]\r\nFINAL,One";
+        let result =
+            unlink_materialized_profile_section(source, &section("Rule", None), fragment).unwrap();
+        assert_eq!(
+            result,
+            format!(
+                "# profile\r\n[General]\r\nloglevel = info\r\n{fragment}\r\n[Proxy]\r\nOne = direct\r\n[Host]\r\nmock.example.test = 127.0.0.1"
+            )
+        );
+        assert!(!result.contains("#!include"));
+    }
+
+    #[test]
+    fn unlink_named_section_keeps_other_named_sources_synchronized() {
+        let source = "[WireGuard first]\n#!include Original.conf\n[WireGuard second]\n#!include Original.conf\n";
+        let fragment = "[WireGuard first]\n# empty bound section\n";
+        assert_eq!(
+            unlink_materialized_profile_section(
+                source,
+                &section("WireGuard", Some("first")),
+                fragment
+            )
+            .unwrap(),
+            format!("{fragment}[WireGuard second]\n#!include Original.conf\n")
+        );
+    }
+
+    #[test]
+    fn unlink_rejects_incomplete_or_foreign_materialization_without_values_in_errors() {
+        let source = "[Rule]\n#!include Original.conf\n";
+        for fragment in [
+            "",
+            "[Proxy]\nmock-secret = direct\n",
+            "[Rule]\n#!include https://config.example.test/mock-secret\n",
+            "[Rule]\n#!include Original.conf #!MACOS-ONLY\n",
+            "#!MANAGED-CONFIG https://config.example.test/mock-secret\n[Rule]\nFINAL,DIRECT\n",
+            "[Rule]\nFINAL,DIRECT\n[General]\nloglevel = info\n",
+        ] {
+            let error =
+                unlink_materialized_profile_section(source, &section("Rule", None), fragment)
+                    .unwrap_err();
+            assert!(!error.contains("mock-secret"));
+        }
+        for source in [
+            "[Rule]\nFINAL,DIRECT\n",
+            "[Proxy]\n#!include Original.conf\n",
+            "#!MANAGED-CONFIG https://config.example.test/mock-secret\n[Rule]\n#!include Original.conf\n",
+        ] {
+            assert!(
+                unlink_materialized_profile_section(
+                    source,
+                    &section("Rule", None),
+                    "[Rule]\nFINAL,DIRECT\n"
+                )
+                .is_err()
+            );
         }
     }
 
