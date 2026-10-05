@@ -11,10 +11,10 @@ use std::path::Path;
 const MAX_IDENTITY_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
-struct IdentityScope([u8; 32]);
+pub(super) struct IdentityScope(pub(super) [u8; 32]);
 
 impl IdentityScope {
-    fn new(owner: &Path, config: &TailscaleConfig) -> Result<Self> {
+    pub(super) fn new(owner: &Path, config: &TailscaleConfig) -> Result<Self> {
         let owner = owner
             .canonicalize()
             .map_err(|_| anyhow::anyhow!("Identity configuration is unavailable"))?;

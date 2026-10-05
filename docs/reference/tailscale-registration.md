@@ -147,6 +147,45 @@ Machine approval may remain in that state without a URL. Closing an owner is
 idempotent and permanently rejects late starts; existing records remain queryable
 without URLs so cleanup can be observed or retried.
 
+Runtime snapshot construction now has a read-only versioned identity binding
+step for interactive-login policies. It uses the canonical root configuration,
+exact section and normalized control realm, independent of the physical source
+containing that section. A private `tailscale/registry-v1/<scope>.json` record
+contains only version 1, a 64-character scope digest and a lowercase 32-character
+identity ID. Unknown fields, unsupported versions and invalid IDs are rejected.
+Records are limited to 1 KiB; official state remains in the separate private
+`tailscale/registered-v1/<id>/tailscaled.state`, limited to 16 MiB at startup.
+Lookup does not create directories or publish records. Absent records preserve
+the existing legacy identity directory, connection-pool key and health key.
+Auth-key policies continue to use their existing identity path.
+
+Registered bindings retain directory handles and inode/content guards for the
+registry record. Daemon startup rechecks the private current-user directories,
+record and state file using no-follow opens; missing or unsafe registered state
+does not fall back to legacy login. Official state may be updated by its daemon,
+so the runtime guard does not pin its contents after authorization. Replacing a
+registry record or directory invalidates an already compiled binding. Registered
+scope and ID participate in both the session-pool key and health fingerprint;
+multiple nodes using the same section share one compiled binding. These checks
+are not an atomic filesystem transaction or protection against all concurrent
+path changes during an external daemon's lifetime.
+
+Starting a registered daemon also takes a nonblocking exclusive file lock in
+its identity directory. The private, no-follow lock descriptor is retained in
+acknowledged child-exit cleanup, including startup failure and dropped owners.
+Independent compiled bindings cannot start simultaneous writers for the same
+registered state; an incompatible live session reports identity-in-use instead.
+This is a host-owned lease, not proof of orphan cleanup after a host crash on
+macOS: the current parent-death syscall setup is Linux-only. Durable publication
+and crash recovery must address that lifecycle before claiming restart safety.
+
+Isolated editor snapshots skip the registered runtime binding step. Registered
+configurations cannot start a draft authorization or use another runtime storage
+root; protected draft identity seeding remains unimplemented. Tests cover scoped
+lookup, corrupt/unsafe records, key changes, snapshot isolation and a mock daemon's
+actual state argument. No production registry writer, saved authorization or
+crash recovery has been added by this read-only integration.
+
 Typed failure categories, durable identity publication/recovery, and the native
 login UI are still pending. There is no new public Control API or automatic
 login when opening an editor. Tests use temporary profiles and mock binaries

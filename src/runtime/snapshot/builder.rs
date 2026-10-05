@@ -413,6 +413,17 @@ async fn load_snapshot_inner(
         );
     }
 
+    #[cfg(unix)]
+    if options.editor_source_directories.is_none() {
+        let owner = profile_path.to_path_buf();
+        let state_root = directories.state_dir.clone();
+        table = tokio::task::spawn_blocking(move || -> Result<_> {
+            table.bind_registered_tailscale_identities(&owner, &state_root)?;
+            Ok(table)
+        })
+        .await??;
+    }
+
     let editor_target = if let Some(definition) = draft {
         let (draft_table, target) = table.with_proxy_editor_draft(definition, &profile)?;
         table = draft_table;
@@ -923,6 +934,71 @@ mod tests {
             }
         }
         result
+    }
+
+    #[cfg(all(unix, feature = "scripting"))]
+    #[tokio::test]
+    async fn snapshot_binds_registered_identity_by_owner_without_seeding_editor_storage() {
+        use crate::runtime::outbound::{Outbound, tailscale};
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let text = "[General]\nipv6=false\n[Proxy]\nmock-one=tailscale,section-name=mock-tailnet\nmock-two=tailscale,section-name=mock-tailnet\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, text).unwrap();
+        let profile = parse_str(text, &ParseOptions::default()).unwrap();
+        let baseline = tailscale::config_from_profile(&profile, "mock-tailnet").unwrap();
+        tailscale::install_mock_registered_identity(
+            &path,
+            &baseline,
+            &source.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut runtime_options = editor_options(&source, &security, &metrics);
+        runtime_options.editor_source_directories = None;
+        let runtime = build_editor_fixture(&path, &stores, &source, runtime_options)
+            .await
+            .unwrap();
+        let table = runtime.engine.table();
+        let Outbound::Tailscale(first) = &table.find_leaf("mock-one").unwrap().outbound else {
+            panic!("Tailscale leaf expected")
+        };
+        let Outbound::Tailscale(second) = &table.find_leaf("mock-two").unwrap().outbound else {
+            panic!("Tailscale leaf expected")
+        };
+        assert!(Arc::ptr_eq(first, second));
+        assert_ne!(first.history_fingerprint(), baseline.history_fingerprint());
+        let before = tree_bytes(&source.state_dir);
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let private_stores =
+            RuntimeStores::open_for_editor(&path, &lease.directories().state_dir).await;
+        let editor = build_editor_fixture(
+            &path,
+            &private_stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+        )
+        .await
+        .unwrap();
+        let editor_table = editor.engine.table();
+        let Outbound::Tailscale(editor_config) =
+            &editor_table.find_leaf("mock-one").unwrap().outbound
+        else {
+            panic!("Tailscale leaf expected")
+        };
+        assert_eq!(
+            editor_config.history_fingerprint(),
+            baseline.history_fingerprint()
+        );
+        assert_eq!(tree_bytes(&source.state_dir), before);
+        assert!(!lease.directories().state_dir.join("tailscale").exists());
+        drop(editor);
+        drop(private_stores);
+        drop(lease);
+        storage.cleanup().unwrap();
     }
 
     #[cfg(all(unix, feature = "scripting"))]

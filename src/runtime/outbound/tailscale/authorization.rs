@@ -63,6 +63,10 @@ impl DraftAuthorization {
             config.interactive_login && config.auth_key.is_none(),
             "Draft authorization requires interactive login"
         );
+        ensure!(
+            config.registered_identity.is_none(),
+            "Draft authorization cannot borrow a registered identity"
+        );
         Ok(Self {
             config,
             directories,

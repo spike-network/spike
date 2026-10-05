@@ -1,9 +1,11 @@
 //! Owned userspace daemon before registration or transfer to a policy session.
 
+#[cfg(test)]
+use super::hex_prefix;
 use super::{
     Binaries, ManagedChild, PolicyHttpProxy, PolicyTransportDials, RuntimeDirectories,
     RuntimeSocket, TailscaleConfig, allocate_socket_path, direct_transport_dial,
-    ensure_private_directory, hex_prefix,
+    ensure_private_directory,
 };
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
@@ -30,9 +32,12 @@ impl StartedDaemon {
         dial_options: super::super::DialOptions,
         transport_dials: PolicyTransportDials,
     ) -> Result<Self> {
-        let identity = hex_prefix(&config.identity_digest, 32);
-        let state_directory = directories.state_dir.join("tailscale").join(identity);
-        ensure_private_directory(&state_directory)?;
+        let state_directory = config.state_directory(directories)?;
+        let writer = config
+            .registered_identity
+            .as_ref()
+            .map(|identity| identity.acquire_writer())
+            .transpose()?;
         ensure_private_directory(&directories.runtime_dir)?;
         let mut runtime_socket = allocate_socket_path(&directories.runtime_dir, socket_id)?;
         let socket_path = runtime_socket.path.clone();
@@ -101,11 +106,9 @@ impl StartedDaemon {
                 .env("https_proxy", &value);
         }
         super::super::configure_child_parent_death_signal(&mut command);
-        let mut child = ManagedChild::spawn_with_cleanup(
-            &mut command,
-            false,
-            vec![runtime_socket.defer_cleanup()],
-        )
+        let mut cleanups = vec![runtime_socket.defer_cleanup()];
+        cleanups.extend(writer);
+        let mut child = ManagedChild::spawn_with_cleanup(&mut command, false, cleanups)
         .with_context(|| {
             format!(
                 "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
@@ -170,6 +173,115 @@ mod tests {
             .await
             .unwrap();
         context.retire_tasks(Duration::from_secs(2)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn registered_identity_daemon_uses_published_state_without_touching_legacy_storage() {
+        let fixture = Fixture::new();
+        let owner = fixture.parent.join("Owner.conf");
+        std::fs::write(&owner, "mock-profile").unwrap();
+        let config = config();
+        let (_, identity) = super::super::registry::tests::install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let bound = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        let arguments = fixture.parent.join("mock-arguments");
+        let binaries = mock_binaries(
+            &fixture,
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 10",
+                arguments.display(),
+            ),
+        );
+        let context = ConnectorDnsContext::new_with_storage(None, None);
+        context
+            .scope(async {
+                let mut daemon = StartedDaemon::start(
+                    &bound,
+                    &binaries,
+                    &fixture.active,
+                    "mock-registered",
+                    Default::default(),
+                    PolicyTransportDials {
+                        derp: None,
+                        control: None,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(daemon.state_directory, identity);
+                let fresh = config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .unwrap();
+                assert!(
+                    fresh
+                        .registered_identity
+                        .as_ref()
+                        .unwrap()
+                        .acquire_writer()
+                        .is_err()
+                );
+                let captured = std::fs::read_to_string(&arguments).unwrap();
+                assert!(captured.contains(&format!(
+                    "--state={}\n",
+                    identity.join("tailscaled.state").display()
+                )));
+                assert!(
+                    !fixture
+                        .active
+                        .state_dir
+                        .join("tailscale")
+                        .join(hex_prefix(&config.identity_digest, 32))
+                        .exists()
+                );
+                assert!(!std::path::Path::new(&binaries.tailscale).exists());
+                daemon.child.kill().await.unwrap();
+                daemon.child.wait().await.unwrap();
+            })
+            .await;
+        acknowledge(context).await;
+        let lock = bound
+            .registered_identity
+            .as_ref()
+            .unwrap()
+            .acquire_writer()
+            .unwrap();
+        drop(lock);
+        assert_eq!(
+            std::fs::read(identity.join("tailscaled.state")).unwrap(),
+            b"mock-official-state"
+        );
+        let missing = Binaries {
+            tailscaled: fixture.parent.join("missing-daemon").into_os_string(),
+            tailscale: fixture.parent.join("missing-cli").into_os_string(),
+        };
+        assert!(
+            StartedDaemon::start(
+                &bound,
+                &missing,
+                &fixture.active,
+                "mock-failed",
+                Default::default(),
+                PolicyTransportDials {
+                    derp: None,
+                    control: None
+                },
+            )
+            .await
+            .is_err()
+        );
+        let lock = bound
+            .registered_identity
+            .as_ref()
+            .unwrap()
+            .acquire_writer()
+            .unwrap();
+        drop(lock);
     }
 
     #[tokio::test]

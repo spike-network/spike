@@ -707,6 +707,30 @@ impl PolicyTable {
         self.find_leaf(name).is_some() || self.find_group(name).is_some()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn bind_registered_tailscale_identities(
+        &mut self,
+        owner: &std::path::Path,
+        state_root: &std::path::Path,
+    ) -> Result<()> {
+        let mut bindings = HashMap::new();
+        for leaf in self.leaves.values_mut() {
+            if let Outbound::Tailscale(config) = &mut leaf.outbound {
+                let key = config.history_fingerprint();
+                let bound = match bindings.get(&key) {
+                    Some(bound) => Arc::clone(bound),
+                    None => {
+                        let bound = config.with_registered_identity(owner, state_root)?;
+                        bindings.insert(key, Arc::clone(&bound));
+                        bound
+                    }
+                };
+                *config = bound;
+            }
+        }
+        Ok(())
+    }
+
     /// Compile an independent editor target in this already-loaded namespace.
     ///
     /// `profile` supplies the bound effective Keystore and named-tunnel draft

@@ -1,0 +1,655 @@
+//! Read-only, owner-bound selection of published official identities.
+
+use super::{TailscaleConfig, hex_prefix, identity::IdentityScope};
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::{Dir, MetadataExt, OpenOptionsExt};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+const MAX_RECORD_BYTES: u64 = 1024;
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u32,
+    scope: String,
+    identity: String,
+}
+
+struct Anchor {
+    path: PathBuf,
+    dir: Dir,
+    inode: (u64, u64),
+}
+
+impl Anchor {
+    fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
+        let metadata = file
+            .metadata()
+            .map_err(|_| anyhow!("Identity directory unavailable"))?;
+        ensure!(metadata.is_dir(), "Identity directory is unsafe");
+        Ok(Self {
+            path,
+            inode: (metadata.dev(), metadata.ino()),
+            dir: Dir::from_std_file(file.into_std()),
+        })
+    }
+
+    fn child(&self, name: &str) -> Result<Option<Self>> {
+        match self.dir.open_with(name, &directory_options()) {
+            Ok(file) => Self::from_file(self.path.join(name), file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(anyhow!("Identity directory unavailable or unsafe")),
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.path)
+            .map_err(|_| anyhow!("Identity directory changed"))?;
+        let reopened = Self::from_file(self.path.clone(), cap_std::fs::File::from_std(file))?;
+        ensure!(
+            private(&reopened.dir.dir_metadata()?),
+            "Identity directory is not private"
+        );
+        ensure!(reopened.inode == self.inode, "Identity directory changed");
+        Ok(())
+    }
+}
+
+fn directory_options() -> cap_std::fs::OpenOptions {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options
+}
+
+fn private(metadata: &cap_std::fs::Metadata) -> bool {
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
+}
+
+fn open_private_file(dir: &Dir, name: &str, limit: u64) -> Result<Option<cap_std::fs::File>> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = match dir.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(anyhow!("Identity file unavailable or unsafe")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow!("Identity file unavailable"))?;
+    ensure!(
+        metadata.is_file()
+            && private(&metadata)
+            && metadata.nlink() == 1
+            && metadata.len() > 0
+            && metadata.len() <= limit,
+        "Identity file is unsafe or oversized"
+    );
+    let named = dir
+        .symlink_metadata(name)
+        .map_err(|_| anyhow!("Identity file changed"))?;
+    ensure!(
+        named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
+        "Identity file changed"
+    );
+    Ok(Some(file))
+}
+
+#[derive(PartialEq, Eq)]
+struct RecordFingerprint {
+    inode: (u64, u64),
+    digest: [u8; 32],
+}
+
+fn read_record(dir: &Dir, name: &str) -> Result<Option<(Record, RecordFingerprint)>> {
+    let Some(mut file) = open_private_file(dir, name, MAX_RECORD_BYTES)? else {
+        return Ok(None);
+    };
+    let before = file
+        .metadata()
+        .map_err(|_| anyhow!("Identity registry unavailable"))?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("Identity registry unavailable"))?;
+    let after = file
+        .metadata()
+        .map_err(|_| anyhow!("Identity registry changed"))?;
+    let named = dir
+        .symlink_metadata(name)
+        .map_err(|_| anyhow!("Identity registry changed"))?;
+    ensure!(
+        bytes.len() as u64 == before.len()
+            && before.len() == after.len()
+            && before.modified()? == after.modified()?
+            && private(&after)
+            && after.nlink() == 1
+            && before.mode() == after.mode()
+            && named.is_file()
+            && named.dev() == after.dev()
+            && named.ino() == after.ino(),
+        "Identity registry changed"
+    );
+    let record: Record =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("Identity registry is invalid"))?;
+    ensure!(
+        record.version == 1 && valid_hex(&record.scope, 64) && valid_hex(&record.identity, 32),
+        "Identity registry version or binding is invalid"
+    );
+    Ok(Some((
+        record,
+        RecordFingerprint {
+            inode: (after.dev(), after.ino()),
+            digest: Sha256::digest(&bytes).into(),
+        },
+    )))
+}
+
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Metadata only. Neither identity state nor its path is exposed to clients.
+pub(super) struct RegisteredIdentity {
+    anchors: Vec<Anchor>,
+    record_name: String,
+    record: RecordFingerprint,
+    binding: [u8; 32],
+}
+
+impl RegisteredIdentity {
+    pub(super) fn binding(&self) -> [u8; 32] {
+        self.binding
+    }
+
+    pub(super) fn acquire_writer(&self) -> Result<super::ChildExitCleanup> {
+        let identity = &self.anchors[4];
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let file = identity
+            .dir
+            .open_with("spike-writer.lock", &options)
+            .map_err(|_| anyhow!("Identity writer lock unavailable"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| anyhow!("Identity writer lock unavailable"))?;
+        ensure!(
+            metadata.is_file()
+                && private(&metadata)
+                && metadata.nlink() == 1
+                && metadata.len() == 0,
+            "Identity writer lock is unsafe"
+        );
+        // The descriptor stays in acknowledged child cleanup, including on drop.
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        ensure!(
+            locked == 0,
+            "Registered identity is already in use or cannot be locked"
+        );
+        let named = identity
+            .dir
+            .symlink_metadata("spike-writer.lock")
+            .map_err(|_| anyhow!("Identity writer lock changed"))?;
+        ensure!(
+            named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
+            "Identity writer lock changed"
+        );
+        self.state_directory(&self.anchors[0].path)?;
+        Ok(super::ChildExitCleanup::new(move || {
+            drop(file);
+            Ok(())
+        }))
+    }
+
+    pub(super) fn state_directory(&self, state_root: &Path) -> Result<PathBuf> {
+        ensure!(
+            state_root
+                .canonicalize()
+                .map_err(|_| anyhow!("Identity storage unavailable"))?
+                == self.anchors[0].path,
+            "Registered identity cannot leave its runtime storage"
+        );
+        for anchor in &self.anchors {
+            anchor.verify()?;
+        }
+        let (_, record) = read_record(&self.anchors[2].dir, &self.record_name)?
+            .ok_or_else(|| anyhow!("Identity registry disappeared"))?;
+        ensure!(
+            record == self.record,
+            "Identity registry changed after compilation"
+        );
+        let identity = &self.anchors[4];
+        ensure!(
+            open_private_file(&identity.dir, "tailscaled.state", MAX_STATE_BYTES)?.is_some(),
+            "Registered identity state is missing"
+        );
+        Ok(identity.path.clone())
+    }
+}
+
+pub(super) fn resolve(
+    owner: &Path,
+    config: &TailscaleConfig,
+    state_root: &Path,
+) -> Result<Option<RegisteredIdentity>> {
+    let root = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state_root)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(anyhow!("Identity storage unavailable or unsafe")),
+    };
+    let root_path = state_root
+        .canonicalize()
+        .map_err(|_| anyhow!("Identity storage unavailable"))?;
+    let root = Anchor::from_file(root_path, cap_std::fs::File::from_std(root))?;
+    let Some(tail) = root.child("tailscale")? else {
+        return Ok(None);
+    };
+    let Some(registry) = tail.child("registry-v1")? else {
+        return Ok(None);
+    };
+    let scope = IdentityScope::new(owner, config)?;
+    let scope_name = hex_prefix(&scope.0, 64);
+    let record_name = format!("{scope_name}.json");
+    let Some((record, fingerprint)) = read_record(&registry.dir, &record_name)? else {
+        return Ok(None);
+    };
+    ensure!(
+        record.scope == scope_name,
+        "Identity registry scope mismatch"
+    );
+    let identities = tail
+        .child("registered-v1")?
+        .ok_or_else(|| anyhow!("Registered identities unavailable"))?;
+    let identity = identities
+        .child(&record.identity)?
+        .ok_or_else(|| anyhow!("Registered identity unavailable"))?;
+    let mut digest = Sha256::new();
+    digest.update(b"spike-tailscale-registered-binding-v1\0");
+    digest.update(scope.0);
+    digest.update(record.identity.as_bytes());
+    let result = RegisteredIdentity {
+        anchors: vec![root, tail, registry, identities, identity],
+        record_name,
+        record: fingerprint,
+        binding: digest.finalize().into(),
+    };
+    result.state_directory(state_root)?;
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::runtime::directories::ensure_private_directory;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
+
+    fn config(realm: &str) -> Arc<TailscaleConfig> {
+        let profile = crate::profile::parse_str(
+            &format!("[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url={realm}\n"),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
+    }
+
+    fn private_write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub(crate) fn install_fixture(
+        owner: &Path,
+        config: &TailscaleConfig,
+        state_root: &Path,
+        id: &str,
+    ) -> (PathBuf, PathBuf) {
+        assert!(valid_hex(id, 32));
+        let scope = hex_prefix(&IdentityScope::new(owner, config).unwrap().0, 64);
+        let tail = state_root.join("tailscale");
+        let registry = tail.join("registry-v1");
+        let identity = tail.join("registered-v1").join(id);
+        ensure_private_directory(&registry).unwrap();
+        ensure_private_directory(&identity).unwrap();
+        let record = registry.join(format!("{scope}.json"));
+        private_write(
+            &record,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1, "scope": scope, "identity": id,
+            }))
+            .unwrap(),
+        );
+        private_write(&identity.join("tailscaled.state"), b"mock-official-state");
+        (record, identity)
+    }
+
+    fn owner(fixture: &Fixture, name: &str) -> PathBuf {
+        let path = fixture.parent.join(name);
+        std::fs::write(&path, "mock-profile").unwrap();
+        path
+    }
+
+    #[test]
+    fn registered_identity_absence_preserves_legacy_keys_and_does_not_create_registry() {
+        let fixture = Fixture::new();
+        let owner = owner(&fixture, "Owner.conf");
+        let config = config("https://control.example.test");
+        let bound = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        assert_eq!(config.identity_digest, bound.identity_digest);
+        assert_eq!(config.config_digest, bound.config_digest);
+        assert_eq!(config.history_fingerprint(), bound.history_fingerprint());
+        assert!(bound.registered_identity.is_none());
+        assert!(!fixture.active.state_dir.join("tailscale").exists());
+        std::fs::set_permissions(
+            &fixture.active.state_dir,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(
+            config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap()
+                .registered_identity
+                .is_none()
+        );
+        assert_eq!(
+            bound.state_directory(&fixture.active).unwrap(),
+            fixture
+                .active
+                .state_dir
+                .join("tailscale")
+                .join(hex_prefix(&config.identity_digest, 32))
+        );
+    }
+
+    #[test]
+    fn registered_identity_selects_published_state_and_changes_pool_and_health_keys() {
+        let fixture = Fixture::new();
+        let owner = owner(&fixture, "Owner.conf");
+        let config = config("https://control.example.test");
+        let (record, identity) = install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let bound = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        assert_eq!(bound.state_directory(&fixture.active).unwrap(), identity);
+        assert_eq!(config.identity_digest, bound.identity_digest);
+        assert_ne!(config.config_digest, bound.config_digest);
+        assert_ne!(config.history_fingerprint(), bound.history_fingerprint());
+        assert!(!format!("{bound:?}").contains("11111111111111111111111111111111"));
+        private_write(
+            &identity.join("tailscaled.state"),
+            b"mock-daemon-updated-state",
+        );
+        assert_eq!(bound.state_directory(&fixture.active).unwrap(), identity);
+        install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "22222222222222222222222222222222",
+        );
+        assert!(bound.state_directory(&fixture.active).is_err());
+        let replacement = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        assert_ne!(bound.config_digest, replacement.config_digest);
+        assert_ne!(
+            bound.history_fingerprint(),
+            replacement.history_fingerprint()
+        );
+        assert!(record.exists() && identity.exists());
+        assert!(
+            super::super::authorization::DraftAuthorization::new(
+                bound,
+                fixture.active.clone(),
+                Default::default(),
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn registered_identity_binds_configuration_section_and_control_realm() {
+        let fixture = Fixture::new();
+        let owner = owner(&fixture, "Owner.conf");
+        let config = config("https://control.example.test/service?tenant=mock-a");
+        let (record, _) = install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let alias = fixture.parent.join("Alias.conf");
+        symlink(&owner, &alias).unwrap();
+        assert!(
+            resolve(&alias, &config, &fixture.active.state_dir)
+                .unwrap()
+                .is_some()
+        );
+        let equivalent = self::config("https://CONTROL.example.test:443/service?tenant=mock-a");
+        assert!(
+            resolve(&owner, &equivalent, &fixture.active.state_dir)
+                .unwrap()
+                .is_some()
+        );
+        let other_owner = self::owner(&fixture, "Other.conf");
+        assert!(
+            resolve(&other_owner, &config, &fixture.active.state_dir)
+                .unwrap()
+                .is_none()
+        );
+        let other_realm = self::config("https://control.example.test/service?tenant=mock-b");
+        assert!(
+            resolve(&owner, &other_realm, &fixture.active.state_dir)
+                .unwrap()
+                .is_none()
+        );
+        let mut other_section = (*config).clone();
+        other_section.section_name = "other-tailnet".into();
+        assert!(
+            resolve(&owner, &other_section, &fixture.active.state_dir)
+                .unwrap()
+                .is_none()
+        );
+        let copied_name = hex_prefix(&IdentityScope::new(&other_owner, &config).unwrap().0, 64);
+        private_write(
+            &record.parent().unwrap().join(format!("{copied_name}.json")),
+            &std::fs::read(&record).unwrap(),
+        );
+        assert!(resolve(&other_owner, &config, &fixture.active.state_dir).is_err());
+    }
+
+    #[test]
+    fn registered_identity_rejects_unsafe_records_and_state_without_legacy_fallback() {
+        for kind in [
+            "record-symlink",
+            "record-public",
+            "record-hardlink",
+            "record-empty",
+            "record-oversized",
+            "version",
+            "unknown-field",
+            "traversal",
+            "state-missing",
+            "state-symlink",
+            "state-public",
+            "state-hardlink",
+            "state-empty",
+            "state-oversized",
+            "directory-symlink",
+            "root-public",
+            "registry-public",
+            "identity-public",
+        ] {
+            let fixture = Fixture::new();
+            let owner = owner(&fixture, "Owner.conf");
+            let config = config("https://control.example.test");
+            let (record, identity) = install_fixture(
+                &owner,
+                &config,
+                &fixture.active.state_dir,
+                "11111111111111111111111111111111",
+            );
+            let state = identity.join("tailscaled.state");
+            match kind {
+                "record-symlink" => {
+                    std::fs::remove_file(&record).unwrap();
+                    symlink(&owner, &record).unwrap();
+                }
+                "record-public" => {
+                    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644))
+                        .unwrap()
+                }
+                "record-hardlink" => {
+                    std::fs::hard_link(&record, record.with_extension("alias")).unwrap()
+                }
+                "record-empty" => private_write(&record, b""),
+                "record-oversized" => private_write(&record, &[b' '; 1025]),
+                "version" | "unknown-field" | "traversal" => {
+                    let mut json: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                    match kind {
+                        "version" => json["version"] = 2.into(),
+                        "unknown-field" => json["unexpected"] = true.into(),
+                        _ => json["identity"] = "../mock-state".into(),
+                    }
+                    private_write(&record, &serde_json::to_vec(&json).unwrap());
+                }
+                "state-missing" => std::fs::remove_file(&state).unwrap(),
+                "state-symlink" => {
+                    std::fs::remove_file(&state).unwrap();
+                    symlink(&owner, &state).unwrap();
+                }
+                "state-public" => {
+                    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644))
+                        .unwrap()
+                }
+                "state-hardlink" => {
+                    std::fs::hard_link(&state, identity.join("alias.state")).unwrap()
+                }
+                "state-empty" => private_write(&state, b""),
+                "state-oversized" => std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&state)
+                    .unwrap()
+                    .set_len(MAX_STATE_BYTES + 1)
+                    .unwrap(),
+                "directory-symlink" => {
+                    let moved = fixture.parent.join("moved-identity");
+                    std::fs::rename(&identity, &moved).unwrap();
+                    symlink(moved, &identity).unwrap();
+                }
+                "root-public" => std::fs::set_permissions(
+                    &fixture.active.state_dir,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap(),
+                "registry-public" => std::fs::set_permissions(
+                    record.parent().unwrap(),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap(),
+                "identity-public" => {
+                    std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o755))
+                        .unwrap()
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_err(),
+                "accepted {kind}"
+            );
+            assert!(
+                !fixture
+                    .active
+                    .state_dir
+                    .join("tailscale")
+                    .join(hex_prefix(&config.identity_digest, 32))
+                    .exists()
+            );
+            assert_eq!(std::fs::read_to_string(&owner).unwrap(), "mock-profile");
+        }
+    }
+
+    #[test]
+    fn registered_identity_rejects_compiled_record_directory_replacement_and_editor_storage() {
+        for changed in ["record", "registry", "identity", "root", "editor"] {
+            let fixture = Fixture::new();
+            let owner = owner(&fixture, "Owner.conf");
+            let config = config("https://control.example.test");
+            let (record, identity) = install_fixture(
+                &owner,
+                &config,
+                &fixture.active.state_dir,
+                "11111111111111111111111111111111",
+            );
+            let bound = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            if changed == "editor" {
+                let mut storage =
+                    crate::runtime::ProxyEditorStorage::create(&fixture.parent, &fixture.active)
+                        .unwrap();
+                let lease = storage.lease().unwrap();
+                assert!(bound.state_directory(lease.directories()).is_err());
+                drop(lease);
+                storage.cleanup().unwrap();
+                continue;
+            }
+            let path = match changed {
+                "record" => record,
+                "registry" => record.parent().unwrap().to_path_buf(),
+                "identity" => identity,
+                _ => fixture.active.state_dir.clone(),
+            };
+            let moved = fixture.parent.join("held-entry");
+            std::fs::rename(&path, &moved).unwrap();
+            if changed == "record" {
+                private_write(&path, &std::fs::read(&moved).unwrap());
+            } else {
+                ensure_private_directory(&path).unwrap();
+            }
+            assert!(
+                bound.state_directory(&fixture.active).is_err(),
+                "accepted replaced {changed}"
+            );
+            assert!(moved.exists());
+        }
+    }
+}

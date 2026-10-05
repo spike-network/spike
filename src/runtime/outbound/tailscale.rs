@@ -36,7 +36,11 @@ mod daemon;
 mod daemon_output;
 pub(crate) mod identity;
 mod registration;
+mod registry;
 mod status;
+
+#[cfg(all(test, feature = "scripting"))]
+pub(crate) use registry::tests::install_fixture as install_mock_registered_identity;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_MTU: u16 = 1280;
@@ -130,6 +134,7 @@ pub struct TailscaleConfig {
     mtu: u16,
     identity_digest: [u8; 32],
     config_digest: [u8; 32],
+    registered_identity: Option<Arc<registry::RegisteredIdentity>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,7 +168,7 @@ impl fmt::Debug for TailscaleConfig {
 }
 
 impl TailscaleConfig {
-    pub(super) fn history_fingerprint(&self) -> [u8; 32] {
+    pub(crate) fn history_fingerprint(&self) -> [u8; 32] {
         let Self {
             section_name,
             auth_key,
@@ -179,13 +184,14 @@ impl TailscaleConfig {
             mtu,
             identity_digest: _,
             config_digest: _,
+            registered_identity,
         } = self;
         let exit_node = match exit_node {
             ExitNodeSelector::None => serde_json::json!(["none"]),
             ExitNodeSelector::Auto => serde_json::json!(["auto"]),
             ExitNodeSelector::Explicit(value) => serde_json::json!(["explicit", value]),
         };
-        super::history::digest(serde_json::json!([
+        let legacy = super::history::digest(serde_json::json!([
             section_name,
             auth_key,
             interactive_login,
@@ -198,7 +204,15 @@ impl TailscaleConfig {
             prefer_ipv6,
             dns_servers,
             mtu
-        ]))
+        ]));
+        match registered_identity {
+            Some(identity) => super::history::digest(serde_json::json!([
+                "registered-tailscale-v1",
+                legacy,
+                identity.binding()
+            ])),
+            None => legacy,
+        }
     }
 
     pub(crate) fn auto_add_magic_dns_rule(&self) -> bool {
@@ -207,6 +221,42 @@ impl TailscaleConfig {
 
     pub(crate) fn uses_native_probe(&self) -> bool {
         self.exit_node == ExitNodeSelector::None
+    }
+
+    pub(crate) fn with_registered_identity(
+        &self,
+        owner: &Path,
+        state_root: &Path,
+    ) -> Result<Arc<Self>> {
+        let mut config = self.clone();
+        ensure!(
+            config.registered_identity.is_none(),
+            "Identity already bound"
+        );
+        if config.interactive_login
+            && config.auth_key.is_none()
+            && let Some(identity) = registry::resolve(owner, &config, state_root)?
+        {
+            let mut digest = Sha256::new();
+            digest.update(b"spike-tailscale-registered-config-v1\0");
+            digest.update(config.config_digest);
+            digest.update(identity.binding());
+            config.config_digest = digest.finalize().into();
+            config.registered_identity = Some(Arc::new(identity));
+        }
+        Ok(Arc::new(config))
+    }
+
+    fn state_directory(&self, directories: &RuntimeDirectories) -> Result<PathBuf> {
+        if let Some(identity) = &self.registered_identity {
+            return identity.state_directory(&directories.state_dir);
+        }
+        let path = directories
+            .state_dir
+            .join("tailscale")
+            .join(hex_prefix(&self.identity_digest, 32));
+        ensure_private_directory(&path)?;
+        Ok(path)
     }
 }
 
@@ -327,6 +377,7 @@ pub(crate) fn config_from_profile(
         dns_servers,
         mtu,
         identity_digest,
+        registered_identity: None,
         config_digest,
     }))
 }
