@@ -1799,7 +1799,194 @@ pub struct EditorTestSources {
     binding: String,
 }
 
+/// Sequential Keystore edits against bound physical text, for private tests only.
+/// Deliberately has no Debug implementation: mutations contain key material.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorKeystoreDraft {
+    pub expected_binding: String,
+    pub sources: Vec<EditorKeystoreDraftSource>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorKeystoreDraftSource {
+    pub path: PathBuf,
+    pub original: String,
+    pub mutations: Vec<crate::profile::KeystoreProfileMutation>,
+}
+
 impl EditorTestSources {
+    /// Preview Keystore edits in this bound namespace without changing sources.
+    pub async fn keystore_draft_profile(&self, draft: &EditorKeystoreDraft) -> Result<Profile> {
+        Ok(self.keystore_draft_namespace(draft).await?.profile)
+    }
+
+    /// Build an immutable candidate without publishing, downloading or writing.
+    /// Runtime/network validity and result publication remain the caller's job.
+    pub(crate) async fn keystore_draft_namespace(
+        &self,
+        draft: &EditorKeystoreDraft,
+    ) -> Result<remote_include::ProfileWithDocuments> {
+        ensure!(
+            serde_json::to_vec(draft)?.len() <= 4 * 1024 * 1024
+                && !draft.sources.is_empty()
+                && draft.sources.len() <= 128
+                && draft
+                    .sources
+                    .iter()
+                    .map(|source| source.mutations.len())
+                    .sum::<usize>()
+                    <= 256,
+            "Editor Keystore draft exceeds the input limit"
+        );
+        ensure!(
+            draft.expected_binding == self.binding,
+            "Editor Keystore draft binding changed"
+        );
+        let cached = load_cached_sources(
+            &self.path,
+            &self.cache_root,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        let prepare = || -> Result<remote_include::ProfileWithDocuments> {
+            let catalog =
+                crate::profile::profile_section_source_catalog(&cached.root, "Keystore", None)
+                    .map_err(|_| anyhow!("Keystore sources unavailable"))?;
+            let modules = resolved_module_paths(&cached.root, self.installed_dir.as_deref())?
+                .into_iter()
+                .map(|path| path.canonicalize())
+                .collect::<std::io::Result<BTreeSet<_>>>()?;
+            let protected: Vec<_> = [
+                Some(self.cache_root.as_path()),
+                Some(cached.lease.root.as_path()),
+                self.installed_dir.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+            let editable: BTreeSet<_> = catalog
+                .sources
+                .into_iter()
+                .filter(|source| {
+                    !source.read_only
+                        && !modules.contains(&source.path)
+                        && !protected.iter().any(|root| source.path.starts_with(root))
+                })
+                .map(|source| source.path)
+                .collect();
+            let mut paths = BTreeSet::from([cached.root.clone()]);
+            paths.extend(cached.loaded.profile.expanded_includes.iter().cloned());
+            paths.extend(modules);
+            for section in &cached.loaded.profile.sections {
+                paths.extend(section.file.iter().cloned());
+                paths.extend(
+                    section
+                        .entries
+                        .iter()
+                        .filter_map(|entry| entry.file().cloned()),
+                );
+            }
+            paths.remove(Path::new("<string>"));
+            ensure!(paths.len() <= 256, "Too many Keystore namespace sources");
+            let mut originals = BTreeMap::new();
+            let mut total = 0usize;
+            for path in paths {
+                if remote_cache::looks_like_url(&path.to_string_lossy()) {
+                    continue;
+                }
+                let bytes = super::profile_import::read_file(&path)?;
+                total = total
+                    .checked_add(bytes.len())
+                    .context("Keystore source size overflow")?;
+                ensure!(
+                    total <= 64 * 1024 * 1024,
+                    "Keystore namespace exceeds the size limit"
+                );
+                let text = String::from_utf8(bytes)?;
+                let path = path.canonicalize()?;
+                if let Some(previous) = originals.insert(path, text.clone()) {
+                    ensure!(previous == text, "Keystore source changed");
+                }
+            }
+            let remote: std::collections::HashMap<_, _> = cached
+                .loaded
+                .remote_documents
+                .iter()
+                .map(|(url, document)| {
+                    (
+                        url.clone(),
+                        crate::profile::RemoteIncludeDocument {
+                            source: PathBuf::from(remote_cache::display_remote_resource(url)),
+                            text: document.text.to_string(),
+                        },
+                    )
+                })
+                .collect();
+            let expand = |sources: &BTreeMap<PathBuf, String>| -> Result<Profile> {
+                let parsed = crate::profile::parse_file_with_bound_sources(
+                    &cached.root,
+                    &ParseOptions::default(),
+                    sources
+                        .iter()
+                        .map(|(path, text)| (path.clone(), text.clone()))
+                        .collect(),
+                    remote.clone(),
+                )?;
+                remote_include::apply_loaded_modules(
+                    parsed,
+                    &cached.root,
+                    &ParseOptions::default(),
+                    self.installed_dir.as_deref(),
+                    Some(sources),
+                )
+            };
+            ensure!(
+                serde_json::to_value(expand(&originals)?)?
+                    == serde_json::to_value(&self.loaded.profile)?,
+                "Keystore namespace changed"
+            );
+            let mut edited = originals.clone();
+            let mut selected = BTreeSet::new();
+            for source in &draft.sources {
+                ensure!(
+                    source.path.is_absolute() && std::fs::symlink_metadata(&source.path)?.is_file(),
+                    "Keystore draft requires a regular source"
+                );
+                let path = source.path.canonicalize()?;
+                ensure!(
+                    editable.contains(&path) && selected.insert(path.clone()),
+                    "Keystore draft source is not editable or is repeated"
+                );
+                let text = edited
+                    .get_mut(&path)
+                    .context("Keystore source is not bound")?;
+                ensure!(
+                    *text == source.original && !source.mutations.is_empty(),
+                    "Keystore draft original changed"
+                );
+                for mutation in &source.mutations {
+                    *text = crate::profile::edit_keystore_profile_entry(text, mutation)
+                        .map_err(|_| anyhow!("Invalid Keystore draft mutation"))?;
+                }
+            }
+            Ok(remote_include::ProfileWithDocuments {
+                profile: expand(&edited)?,
+                remote_documents: self.loaded.remote_documents.clone(),
+                remote_resources: self.loaded.remote_resources.clone(),
+            })
+        };
+        // Do not expose declaration names, key material, source paths or URLs.
+        let namespace = prepare().map_err(|_| {
+            anyhow!("Keystore draft is unavailable; check editable sources and reload")
+        })?;
+        self.verify().await?;
+        Ok(namespace)
+    }
+
     #[cfg(unix)]
     pub(crate) async fn named_tunnel_draft_namespace(
         &self,
@@ -3168,6 +3355,204 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keystore_test_draft(binding: &str, path: &Path, original: &str) -> EditorKeystoreDraft {
+        EditorKeystoreDraft {
+            expected_binding: binding.into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: path.to_path_buf(),
+                original: original.into(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Add {
+                    name: "DraftKey".into(),
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=openssh-private-key,base64=bW9jay1rZXk=",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_draft_preserves_bound_remote_modules_and_physical_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let keys = fixture.0.join("Keys.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        let url = "https://profiles.example.test/nodes";
+        let root_text = format!(
+            "[Keystore]\n#!include Keys.conf\n[Proxy]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n"
+        );
+        let key_text = "# keep annotation\r\n[Keystore]\r\nSavedKey = type=openssh-private-key,base64=bW9jay1vbGQ=\r\n[Host]\r\nmock.example.test = 127.0.0.1\r\n";
+        fs::write(&root, &root_text).unwrap();
+        fs::write(&keys, key_text).unwrap();
+        let remote = fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
+        let remote_text = fs::read(&remote).unwrap();
+        super::super::modules::ModuleCatalog::at(&modules)
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = verbose\n",
+            )
+            .unwrap();
+        let sources = EditorTestSources::load(&root, &cache, Some(&modules), None)
+            .await
+            .unwrap();
+        let original_profile = serde_json::to_value(sources.profile()).unwrap();
+        let draft = keystore_test_draft(sources.binding(), &keys, key_text);
+        let candidate = sources.keystore_draft_namespace(&draft).await.unwrap();
+        // Compare every non-Keystore section exactly, including merged modules.
+        let candidate_sections: Vec<_> = candidate
+            .profile
+            .sections
+            .iter()
+            .filter(|section| section.name != "Keystore")
+            .collect();
+        let original_sections: Vec<_> = sources
+            .profile()
+            .sections
+            .iter()
+            .filter(|section| section.name != "Keystore")
+            .collect();
+        assert_eq!(
+            serde_json::to_value(candidate_sections).unwrap(),
+            serde_json::to_value(original_sections).unwrap()
+        );
+        let draft_keys = candidate.profile.sections_named("Keystore").flat_map(|section| &section.entries)
+            .filter(|entry| matches!(entry, crate::profile::Entry::Named {name, ..} if name == "DraftKey")).count();
+        assert_eq!(draft_keys, 1);
+        assert_eq!(
+            serde_json::to_value(sources.profile()).unwrap(),
+            original_profile
+        );
+        assert!(candidate.remote_documents == sources.loaded.remote_documents);
+        assert_eq!(fs::read_to_string(&keys).unwrap(), key_text);
+        assert_eq!(fs::read_to_string(&root).unwrap(), root_text);
+        assert_eq!(fs::read(&remote).unwrap(), remote_text);
+        sources.verify().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_draft_rejects_stale_unrelated_repeated_and_oversized_inputs() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let foreign = fixture.0.join("Foreign.conf");
+        let cache = fixture.0.join("cache");
+        let text = "[Keystore]\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, text).unwrap();
+        fs::write(&foreign, text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let mut draft = keystore_test_draft(sources.binding(), &foreign, text);
+        let error = sources
+            .keystore_draft_namespace(&draft)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            !error.contains("Foreign") && !error.contains("DraftKey") && !error.contains("bW9j")
+        );
+        draft.sources[0].path = root.clone();
+        draft.sources[0].original = "[Keystore]\n# changed\n".into();
+        assert!(sources.keystore_draft_namespace(&draft).await.is_err());
+        draft.sources[0].original = text.into();
+        draft.expected_binding = "stale".into();
+        assert!(sources.keystore_draft_namespace(&draft).await.is_err());
+        draft.expected_binding = sources.binding().into();
+        draft.sources.push(
+            keystore_test_draft(sources.binding(), &root, text)
+                .sources
+                .remove(0),
+        );
+        assert!(sources.keystore_draft_namespace(&draft).await.is_err());
+        draft.sources.pop();
+        draft.sources[0].original = "x".repeat(4 * 1024 * 1024);
+        assert!(sources.keystore_draft_namespace(&draft).await.is_err());
+        draft.sources[0].original = text.into();
+        fs::write(&root, format!("{text}# changed\n")).unwrap();
+        assert!(sources.keystore_draft_namespace(&draft).await.is_err());
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_draft_rejects_managed_cache_module_and_symlink_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let keys = fixture.0.join("Keys.conf");
+        let parent = fixture.0.join("Parent.conf");
+        let cache = fixture.0.join("cache");
+        let text = "[Keystore]\nSavedKey = type=openssh-private-key,base64=bW9jaw==\n";
+        fs::write(&keys, text).unwrap();
+        fs::write(&parent, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Keystore]\n#!include Keys.conf\n").unwrap();
+        fs::write(&root, "[Keystore]\n#!include Parent.conf\n").unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .keystore_draft_profile(&keystore_test_draft(sources.binding(), &keys, text))
+                .await
+                .is_err()
+        );
+        fs::create_dir_all(&cache).unwrap();
+        let owned = cache.join("Owned.conf");
+        fs::write(&owned, text).unwrap();
+        fs::write(&root, "[Keystore]\n#!include cache/Owned.conf\n").unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .keystore_draft_profile(&keystore_test_draft(sources.binding(), &owned, text))
+                .await
+                .is_err()
+        );
+        let modules = fixture.0.join("modules");
+        let module = modules.join("Mock.sgmodule");
+        let module_text = "#!name=Mock\n[General]\nloglevel = verbose\n";
+        super::super::modules::ModuleCatalog::at(&modules)
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                module_text.as_bytes(),
+            )
+            .unwrap();
+        fs::write(&root, "[Keystore]\n#!include Keys.conf\n").unwrap();
+        let sources = EditorTestSources::load(&root, &cache, Some(&modules), None)
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .keystore_draft_profile(&keystore_test_draft(
+                    sources.binding(),
+                    &module,
+                    module_text
+                ))
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&keys, &alias).unwrap();
+            fs::write(&root, "[Keystore]\n#!include Keys.conf\n").unwrap();
+            let sources = EditorTestSources::load(&root, &cache, None, None)
+                .await
+                .unwrap();
+            assert!(
+                sources
+                    .keystore_draft_profile(&keystore_test_draft(sources.binding(), &alias, text))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(&keys).unwrap(), text);
+        assert_eq!(fs::read_to_string(&owned).unwrap(), text);
+        assert_eq!(fs::read_to_string(&module).unwrap(), module_text);
+    }
 
     #[tokio::test]
     async fn editor_test_sources_freeze_namespace_and_reject_dependency_changes() {

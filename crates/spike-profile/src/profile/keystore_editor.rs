@@ -36,7 +36,7 @@ pub struct KeystoreProfileEntry {
     pub error: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KeystoreProfileMutation {
     Update {
