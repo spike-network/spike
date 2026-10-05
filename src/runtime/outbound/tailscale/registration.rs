@@ -71,10 +71,6 @@ fn progress(output: Output) -> Result<Progress> {
                 && url.password().is_none(),
             "Invalid Tailscale authorization address"
         );
-        ensure!(
-            output.backend_state != BackendState::Running,
-            "Unexpected Tailscale authorization address in running state"
-        );
         Some(url)
     };
     Ok(Progress {
@@ -284,7 +280,6 @@ mod tests {
             "{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"javascript:mock-secret\"}",
             "{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"http://login.example.test/mock-secret\"}",
             "{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https:login.example.test/mock-secret\"}",
-            "{\"BackendState\":\"Running\",\"AuthURL\":\"https://login.example.test/mock-secret\"}",
             "{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\\n\"}",
             "{\"BackendState\":\"mock-secret",
             "mock-secret\n",
@@ -296,6 +291,22 @@ mod tests {
                 .unwrap();
             assert!(!format!("{error:#}").contains("mock-secret"));
         }
+    }
+
+    #[tokio::test]
+    async fn authorization_address_survives_running_initial_snapshot() {
+        // Official up.go uses the pre-login status for BrowseToURL events.
+        let input = WAITING.replace("NeedsLogin", "Running");
+        let mut received = None;
+        read_progress(input.as_bytes(), |event| {
+            received = Some(event);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let event = received.unwrap();
+        assert!(event.state == BackendState::Running);
+        assert!(event.auth_url.is_some());
     }
 
     #[tokio::test]

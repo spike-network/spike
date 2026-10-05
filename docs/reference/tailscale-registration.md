@@ -14,6 +14,9 @@ characters; they may use an identity provider different from the control
 server. The reader does not log or retain raw CLI diagnostics, backend error
 messages, or QR data. Each event or diagnostic line is limited to 64 KiB,
 stdout to 1 MiB, and stderr to 64 KiB. Both pipes are drained concurrently.
+The state accompanying an authorization address comes from the CLI's initial
+status snapshot and can still say `Running`. It is preserved without discarding
+the address; it must not be interpreted as proof that this login completed.
 Excess output fails registration and retires the owned child through the
 existing child lifecycle; authentication-file cleanup remains deferred until
 child exit is confirmed.
