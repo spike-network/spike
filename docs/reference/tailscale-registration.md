@@ -175,9 +175,14 @@ its identity directory. The private, no-follow lock descriptor is retained in
 acknowledged child-exit cleanup, including startup failure and dropped owners.
 Independent compiled bindings cannot start simultaneous writers for the same
 registered state; an incompatible live session reports identity-in-use instead.
-This is a host-owned lease, not proof of orphan cleanup after a host crash on
-macOS: the current parent-death syscall setup is Linux-only. Durable publication
-and crash recovery must address that lifecycle before claiming restart safety.
+The daemon also inherits the locked descriptor across exec. Only its forked
+child clears close-on-exec; unrelated children cannot inherit the host lock.
+Closing the host descriptor therefore does not admit a second writer while a
+daemon retaining that descriptor is alive. This is not proof of orphan cleanup
+after a host crash on macOS: the current parent-death syscall setup is Linux-only.
+Durable publication and crash recovery must address that lifecycle before
+claiming restart safety. A daemon that closes inherited descriptors would require
+another ownership mechanism; official-daemon crash interoperability is pending.
 
 Isolated editor snapshots skip the registered runtime binding step. Registered
 configurations cannot start a draft authorization or use another runtime storage

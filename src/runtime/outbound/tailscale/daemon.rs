@@ -107,7 +107,10 @@ impl StartedDaemon {
         }
         super::super::configure_child_parent_death_signal(&mut command);
         let mut cleanups = vec![runtime_socket.defer_cleanup()];
-        cleanups.extend(writer);
+        if let Some(writer) = writer {
+            writer.inherit_in(&mut command);
+            cleanups.push(writer.into_cleanup());
+        }
         let mut child = ManagedChild::spawn_with_cleanup(&mut command, false, cleanups)
         .with_context(|| {
             format!(

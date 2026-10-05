@@ -6,7 +6,7 @@ use cap_std::fs::{Dir, MetadataExt, OpenOptionsExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -173,12 +173,41 @@ pub(super) struct RegisteredIdentity {
     binding: [u8; 32],
 }
 
+pub(super) struct IdentityWriter {
+    file: std::sync::Arc<cap_std::fs::File>,
+}
+
+impl IdentityWriter {
+    pub(super) fn inherit_in(&self, command: &mut tokio::process::Command) {
+        let file = std::sync::Arc::clone(&self.file);
+        // Only the forked daemon clears CLOEXEC. Other concurrently spawned
+        // children must never inherit the host's identity lock descriptor.
+        unsafe {
+            command.pre_exec(move || {
+                let fd = file.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn into_cleanup(self) -> super::ChildExitCleanup {
+        super::ChildExitCleanup::new(move || {
+            drop(self);
+            Ok(())
+        })
+    }
+}
+
 impl RegisteredIdentity {
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
     }
 
-    pub(super) fn acquire_writer(&self) -> Result<super::ChildExitCleanup> {
+    pub(super) fn acquire_writer(&self) -> Result<IdentityWriter> {
         let identity = &self.anchors[4];
         let mut options = cap_std::fs::OpenOptions::new();
         options
@@ -201,7 +230,15 @@ impl RegisteredIdentity {
                 && metadata.len() == 0,
             "Identity writer lock is unsafe"
         );
-        // The descriptor stays in acknowledged child cleanup, including on drop.
+        // Keep the inherited lock outside descriptors remapped for child stdio.
+        let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        ensure!(
+            duplicate >= 3,
+            "Identity writer lock descriptor unavailable"
+        );
+        let descriptor = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let file = cap_std::fs::File::from_std(std::fs::File::from(descriptor));
+        // flock is shared across fork; the daemon keeps the lease if its host dies.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         ensure!(
             locked == 0,
@@ -216,10 +253,9 @@ impl RegisteredIdentity {
             "Identity writer lock changed"
         );
         self.state_directory(&self.anchors[0].path)?;
-        Ok(super::ChildExitCleanup::new(move || {
-            drop(file);
-            Ok(())
-        }))
+        Ok(IdentityWriter {
+            file: std::sync::Arc::new(file),
+        })
     }
 
     pub(super) fn state_directory(&self, state_root: &Path) -> Result<PathBuf> {
@@ -353,6 +389,78 @@ pub(crate) mod tests {
         let path = fixture.parent.join(name);
         std::fs::write(&path, "mock-profile").unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn registered_writer_child_retains_lock_after_host_descriptor_is_closed() {
+        let fixture = Fixture::new();
+        let owner = owner(&fixture, "Owner.conf");
+        let config = config("https://control.example.test");
+        install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let identity = resolve(&owner, &config, &fixture.active.state_dir)
+            .unwrap()
+            .unwrap();
+        let writer = identity.acquire_writer().unwrap();
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("30").kill_on_drop(true);
+        writer.inherit_in(&mut command);
+        drop(writer);
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let mut retained = true;
+        for _ in 0..20 {
+            retained &= identity.acquire_writer().is_err();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        assert!(alive, "mock daemon must still own its inherited descriptor");
+        assert!(retained, "host descriptor close released a live child lock");
+        drop(identity.acquire_writer().unwrap());
+    }
+
+    #[tokio::test]
+    async fn registered_writer_does_not_leak_into_unrelated_children() {
+        let fixture = Fixture::new();
+        let owner = owner(&fixture, "Owner.conf");
+        let config = config("https://control.example.test");
+        install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            "11111111111111111111111111111111",
+        );
+        let identity = resolve(&owner, &config, &fixture.active.state_dir)
+            .unwrap()
+            .unwrap();
+        let writer = identity.acquire_writer().unwrap();
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        drop(writer);
+        // Concurrent tests can fork while our descriptor is still open. Those
+        // children retain it until exec; they must not keep it for their lifetime.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let competing = loop {
+            let result = identity.acquire_writer();
+            if result.is_ok() || tokio::time::Instant::now() >= deadline {
+                break result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        assert!(alive);
+        assert!(competing.is_ok(), "unrelated child inherited the host lock");
     }
 
     #[test]
