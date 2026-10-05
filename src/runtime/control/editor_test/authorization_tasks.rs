@@ -302,6 +302,7 @@ impl EditorTailscaleAuthorizationTasks {
         };
         let worker = executor.spawn(async move {
             let mut guard = guard;
+            let session_owner = Arc::clone(&session);
             let mut session = session.lock().await;
             let preparation = session
                 .prepare_from_source_until(&control, request, &cancel, deadline)
@@ -357,7 +358,9 @@ impl EditorTailscaleAuthorizationTasks {
                 }
                 Err(error) => Err(error),
             };
-            if outcome.is_ok() && session.is_authorized() {
+            let authorized = outcome.is_ok() && session.is_authorized();
+            drop(session);
+            if authorized {
                 {
                     let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
                     let entry = state
@@ -379,7 +382,18 @@ impl EditorTailscaleAuthorizationTasks {
                         _ = control.stop_token.cancelled() => break,
                         _ = tokio::time::sleep_until(deadline) => break,
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                            if session.verify_authorized_until(&control, &cancel, deadline).await.is_err() {
+                            let verification = async {
+                                let session = session_owner.lock().await;
+                                session.verify_authorized_until(&control, &cancel, deadline).await
+                            };
+                            let verified = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => false,
+                                _ = control.stop_token.cancelled() => false,
+                                _ = tokio::time::sleep_until(deadline) => false,
+                                result = verification => result.is_ok(),
+                            };
+                            if !verified {
                                 break;
                             }
                         }
@@ -396,6 +410,7 @@ impl EditorTailscaleAuthorizationTasks {
                 entry.url = None;
                 entry.task.status = EditorTailscaleAuthorizationTaskStatus::Retiring;
             }
+            let mut session = session_owner.lock().await;
             let cleaned = session.discard().await.is_ok() && session.is_cleaned();
             drop(session);
             let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -563,6 +578,30 @@ impl EditorTailscaleAuthorizationTasks {
         }
         storage.take();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_permits(&self) -> usize {
+        self.active.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_owner(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Arc<tokio::sync::Mutex<EditorTailscaleAuthorizationSession>> {
+        Arc::clone(
+            &self
+                .state
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .unwrap()
+                .session,
+        )
     }
 
     #[cfg(test)]

@@ -128,6 +128,15 @@ and support explicit retry. Runtime shutdown joins workers before removing the
 shared temporary namespace. URLs remain separate from serializable summaries
 and disappear before retirement or any terminal result.
 
+After authorization, the worker releases the session mutex between periodic
+source/network/identity checks instead of holding it throughout the remaining
+deadline. Waiting to reacquire it for a check is itself cancellable and bounded
+by the original deadline. Retirement is announced before reacquiring the mutex
+for cleanup; neither storage nor admission is released while another borrower
+holds the session. An interrupted worker still leaves explicit cleanup ownership.
+This prepares access for a future publication transaction; it does not add a
+publication API, transfer an identity or suspend the authorization lifetime.
+
 The private Unix FFI supports creating/closing window owners, starting a task,
 querying it, cancelling it and retrying cleanup. Requests carry the complete
 dependency drafts and selected physical node source; clients cannot choose a

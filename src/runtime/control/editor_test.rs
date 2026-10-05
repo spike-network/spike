@@ -1189,6 +1189,75 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_authorization_tasks_release_idle_identity_lock_and_retain_cleanup_ownership() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        for retirement in ["cancel", "expire", "abort"] {
+            let fixture = Fixture::new();
+            let plane = Arc::new(fixture.plane().await);
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+                1,
+                2,
+                std::time::Duration::from_secs(if retirement == "expire" { 2 } else { 10 }),
+            );
+            let owner = tasks.create_owner().unwrap();
+            let task = tasks
+                .start(
+                    Arc::clone(&plane),
+                    authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await,
+                )
+                .unwrap();
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+            let session = tasks.session_owner(&owner, &task.id);
+            let locked = tokio::time::timeout(std::time::Duration::from_secs(1), session.lock())
+                .await
+                .expect("authorized identity must be accessible between checks");
+            assert!(locked.is_authorized());
+            let root = tasks.storage_root(&task.id);
+            match retirement {
+                "cancel" => {
+                    tasks.cancel(&owner, &task.id).unwrap();
+                }
+                "abort" => tasks.abort_worker(&task.id),
+                _ => {}
+            }
+            let pending = if retirement == "abort" {
+                Status::CleanupRequired
+            } else {
+                Status::Retiring
+            };
+            wait_authorization_task(&tasks, &owner, &task.id, pending).await;
+            assert!(
+                root.exists(),
+                "identity cannot be deleted while the session is borrowed"
+            );
+            assert!(tasks.get(&owner, &task.id).unwrap().auth_url.is_none());
+            assert_eq!(tasks.available_permits(), 0);
+            drop(locked);
+            if retirement == "abort" {
+                tasks.retry_cleanup(&owner, &task.id).await.unwrap();
+            } else {
+                wait_authorization_task(
+                    &tasks,
+                    &owner,
+                    &task.id,
+                    if retirement == "expire" {
+                        Status::Expired
+                    } else {
+                        Status::Cancelled
+                    },
+                )
+                .await;
+            }
+            assert!(!root.exists());
+            tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_authorization_tasks_expire_unpublished_identity_and_bound_terminal_records() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
