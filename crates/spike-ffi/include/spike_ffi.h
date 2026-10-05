@@ -124,6 +124,12 @@ char *spike_tun_prepare(const char *config_json);
  * contain private material and must not be logged or exposed through Control API.
  * preview_editor_keystore_draft {path,cache_dir,installed_dir?,expected_binding?,
  * keystore?} returns the bound certificate/private-key choices without material.
+ * read_editor_keystore_draft {path,cache_dir,installed_dir?,expected_binding,keystore}
+ * returns {namespace_binding,documents} with bound disk originals and candidate text.
+ * plan_editor_keystore_draft_rename {path,cache_dir,installed_dir?,expected_binding,
+ * source_path,line,expected_raw_line,name,keystore?} returns a rename plan plus
+ * namespace_binding. Its originals are candidate text when a draft is supplied;
+ * they are not publication guards. These private documents contain key material.
  * plan_editor_proxy_keystore_edit {path,cache_dir,installed_dir?,expected_binding,
  * node,keystore,acknowledge_shared_references?} composes a bound node/tunnel and
  * Keystore draft into one private batch and reports affected shared consumers.
@@ -414,10 +420,14 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * for an independent duplicate. It requires a dependency draft with a matching
  * duplicate mutation. Core validates the original node and reconstructs the seed
  * from bound sources; the client cannot provide replacement seed text.
- * keystore_draft is {expected_binding,sources:[{path,original,mutations}]}.
+ * keystore_draft is {expected_binding,sources:[{path,original,mutations}],steps?}.
  * Mutations use the structured Keystore editor shape (operation add/update/
  * duplicate/delete) and apply sequentially against original text. At most 128
- * sources and 256 mutations; only bound, editable local Keystore sources qualify.
+ * sources and 256 total mutations/steps; only bound, editable local sources qualify.
+ * Optional steps follow all per-source mutations, in order: {kind:mutation,path,
+ * mutation} or {kind:rename,path,line,expected_raw_line,name}. A rename updates
+ * writable local references and rejects broken read-only references. Empty sources
+ * are permitted with nonempty steps. All row anchors use the preceding draft state.
  * Core composes Keystore and named tunnel edits without writes and rebinds
  * physical row anchors when node/tunnel edits shift lines in the same file.
  * editor_protocol_test {id}, cancel_editor_protocol_test {id}, and

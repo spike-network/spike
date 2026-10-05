@@ -1806,6 +1806,24 @@ pub struct EditorTestSources {
 pub struct EditorKeystoreDraft {
     pub expected_binding: String,
     pub sources: Vec<EditorKeystoreDraftSource>,
+    /// Applied after legacy per-source edits, in the original user action order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<EditorKeystoreDraftStep>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditorKeystoreDraftStep {
+    Mutation {
+        path: PathBuf,
+        mutation: crate::profile::KeystoreProfileMutation,
+    },
+    Rename {
+        path: PathBuf,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1821,7 +1839,7 @@ impl EditorKeystoreDraft {
         ensure!(
             serde_json::to_vec(self)?.len() <= 4 * 1024 * 1024
                 && self.expected_binding.len() <= 1024
-                && !self.sources.is_empty()
+                && (!self.sources.is_empty() || !self.steps.is_empty())
                 && self.sources.len() <= 128
                 && self
                     .sources
@@ -1833,11 +1851,90 @@ impl EditorKeystoreDraft {
                     .iter()
                     .map(|source| source.mutations.len())
                     .sum::<usize>()
+                    .saturating_add(self.steps.len())
                     <= 256,
             "Editor Keystore draft exceeds the input limit"
         );
         Ok(())
     }
+}
+
+fn bound_keystore_draft_entries(
+    baseline: &str,
+    candidate: &str,
+) -> Result<
+    Vec<(
+        crate::profile::KeystoreProfileEntry,
+        crate::profile::KeystoreProfileEntry,
+    )>,
+> {
+    let original_entries = crate::profile::keystore_profile_entries(baseline)
+        .map_err(|_| anyhow!("Invalid Keystore original"))?;
+    let candidate_entries = crate::profile::keystore_profile_entries(candidate)
+        .map_err(|_| anyhow!("Invalid Keystore candidate"))?;
+    ensure!(
+        original_entries.len() == candidate_entries.len(),
+        "Dependency edit changed Keystore declarations"
+    );
+    let pairs: Vec<_> = original_entries
+        .into_iter()
+        .zip(candidate_entries)
+        .collect();
+    ensure!(
+        pairs.iter().all(|(original, candidate)| {
+            original.raw_line == candidate.raw_line
+                || (!baseline.ends_with('\n')
+                    && original.line == baseline.lines().count()
+                    && (candidate.raw_line.strip_suffix("\r\n")
+                        == Some(original.raw_line.as_str())
+                        || candidate.raw_line.strip_suffix('\n')
+                            == Some(original.raw_line.as_str())))
+        }),
+        "Dependency edit changed Keystore declarations"
+    );
+    Ok(pairs)
+}
+
+fn apply_keystore_draft_mutation(
+    baseline: &mut String,
+    candidate: &mut String,
+    mutation: &crate::profile::KeystoreProfileMutation,
+) -> Result<()> {
+    let entries = bound_keystore_draft_entries(baseline, candidate)?;
+    let mut rebased = mutation.clone();
+    use crate::profile::KeystoreProfileMutation;
+    match &mut rebased {
+        KeystoreProfileMutation::Update {
+            line,
+            expected_raw_line,
+            ..
+        }
+        | KeystoreProfileMutation::Duplicate {
+            line,
+            expected_raw_line,
+            ..
+        }
+        | KeystoreProfileMutation::Delete {
+            line,
+            expected_raw_line,
+        } => {
+            let (_, candidate) = entries
+                .iter()
+                .find(|(original, _)| {
+                    original.line == *line && original.raw_line == *expected_raw_line
+                })
+                .context("Keystore draft row changed")?;
+            // Node/tunnel inserts can shift lines but cannot alter key declarations.
+            *line = candidate.line;
+            *expected_raw_line = candidate.raw_line.clone();
+        }
+        KeystoreProfileMutation::Add { .. } => {}
+    }
+    *baseline = crate::profile::edit_keystore_profile_entry(baseline, mutation)
+        .map_err(|_| anyhow!("Invalid Keystore draft mutation"))?;
+    *candidate = crate::profile::edit_keystore_profile_entry(candidate, &rebased)
+        .map_err(|_| anyhow!("Invalid rebased Keystore draft mutation"))?;
+    Ok(())
 }
 
 struct EditorKeystoreCandidate {
@@ -2456,7 +2553,7 @@ impl EditorTestSources {
                 .collect();
             let mut paths = BTreeSet::from([cached.root.clone()]);
             paths.extend(cached.loaded.profile.expanded_includes.iter().cloned());
-            paths.extend(modules);
+            paths.extend(modules.iter().cloned());
             for section in &cached.loaded.profile.sections {
                 paths.extend(section.file.iter().cloned());
                 paths.extend(
@@ -2526,6 +2623,7 @@ impl EditorTestSources {
                 "Keystore namespace changed"
             );
             let mut edited = originals.clone();
+            let mut baseline_sources = originals.clone();
             let mut dependency_paths = BTreeSet::new();
             for document in dependencies {
                 let path = document.path.canonicalize()?;
@@ -2556,59 +2654,103 @@ impl EditorTestSources {
                 );
                 let mut baseline = source.original.clone();
                 for mutation in &source.mutations {
-                    let original_entries = crate::profile::keystore_profile_entries(&baseline)
-                        .map_err(|_| anyhow!("Invalid Keystore original"))?;
-                    let candidate_entries = crate::profile::keystore_profile_entries(text)
-                        .map_err(|_| anyhow!("Invalid Keystore candidate"))?;
-                    ensure!(
-                        original_entries.len() == candidate_entries.len()
-                            && original_entries.iter().zip(&candidate_entries).all(
-                                |(original, candidate)| {
-                                    original.raw_line == candidate.raw_line
-                                        || (!baseline.ends_with('\n')
-                                            && original.line == baseline.lines().count()
-                                            && (candidate.raw_line.strip_suffix("\r\n")
-                                                == Some(original.raw_line.as_str())
-                                                || candidate.raw_line.strip_suffix('\n')
-                                                    == Some(original.raw_line.as_str())))
-                                }
-                            ),
-                        "Dependency edit changed Keystore declarations"
+                    apply_keystore_draft_mutation(&mut baseline, text, mutation)?;
+                }
+                baseline_sources.insert(path, baseline);
+            }
+            let mut rename_writable = BTreeSet::new();
+            if draft
+                .steps
+                .iter()
+                .any(|step| matches!(step, EditorKeystoreDraftStep::Rename { .. }))
+            {
+                let mut readonly = modules.clone();
+                for section in ["Keystore", "Proxy", "MITM"] {
+                    let catalog =
+                        crate::profile::profile_section_source_catalog(&cached.root, section, None)
+                            .map_err(|_| anyhow!("Keystore rename sources unavailable"))?;
+                    readonly.extend(
+                        catalog
+                            .sources
+                            .into_iter()
+                            .filter(|source| source.read_only)
+                            .map(|source| source.path),
                     );
-                    let mut rebased = mutation.clone();
-                    use crate::profile::KeystoreProfileMutation;
-                    match &mut rebased {
-                        KeystoreProfileMutation::Update {
-                            line,
-                            expected_raw_line,
-                            ..
-                        }
-                        | KeystoreProfileMutation::Duplicate {
-                            line,
-                            expected_raw_line,
-                            ..
-                        }
-                        | KeystoreProfileMutation::Delete {
-                            line,
-                            expected_raw_line,
-                        } => {
-                            let index = original_entries
-                                .iter()
-                                .position(|entry| {
-                                    entry.line == *line && entry.raw_line == *expected_raw_line
-                                })
-                                .context("Keystore draft row changed")?;
-                            // Node/tunnel inserts can shift physical line numbers.
-                            // Declaration order and exact raw text must stay bound.
-                            *line = candidate_entries[index].line;
-                            *expected_raw_line = candidate_entries[index].raw_line.clone();
-                        }
-                        KeystoreProfileMutation::Add { .. } => {}
+                    rename_writable
+                        .extend(catalog.documents.into_iter().map(|document| document.path));
+                }
+                rename_writable.retain(|path| {
+                    !readonly.contains(path) && !protected.iter().any(|root| path.starts_with(root))
+                });
+            }
+            for step in &draft.steps {
+                let path = match step {
+                    EditorKeystoreDraftStep::Mutation { path, .. }
+                    | EditorKeystoreDraftStep::Rename { path, .. } => path,
+                };
+                ensure!(
+                    path.is_absolute()
+                        && path.as_os_str().as_encoded_bytes().len() <= 4096
+                        && std::fs::symlink_metadata(path)?.is_file(),
+                    "Keystore step requires a regular local source"
+                );
+                let path = path.canonicalize()?;
+                ensure!(
+                    editable.contains(&path),
+                    "Keystore step source is not editable"
+                );
+                match step {
+                    EditorKeystoreDraftStep::Mutation { mutation, .. } => {
+                        apply_keystore_draft_mutation(
+                            baseline_sources
+                                .get_mut(&path)
+                                .context("Keystore source is not bound")?,
+                            edited
+                                .get_mut(&path)
+                                .context("Keystore source is not bound")?,
+                            mutation,
+                        )?;
                     }
-                    baseline = crate::profile::edit_keystore_profile_entry(&baseline, mutation)
-                        .map_err(|_| anyhow!("Invalid Keystore draft mutation"))?;
-                    *text = crate::profile::edit_keystore_profile_entry(text, &rebased)
-                        .map_err(|_| anyhow!("Invalid rebased Keystore draft mutation"))?;
+                    EditorKeystoreDraftStep::Rename {
+                        line,
+                        expected_raw_line,
+                        name,
+                        ..
+                    } => {
+                        let entries = bound_keystore_draft_entries(
+                            baseline_sources
+                                .get(&path)
+                                .context("Keystore source is not bound")?,
+                            edited.get(&path).context("Keystore source is not bound")?,
+                        )?;
+                        let (_, candidate) = entries
+                            .iter()
+                            .find(|(original, _)| {
+                                original.line == *line && original.raw_line == *expected_raw_line
+                            })
+                            .context("Keystore rename row changed")?;
+                        let rename = |texts: &mut BTreeMap<PathBuf, String>,
+                                      line: usize,
+                                      raw: &str|
+                         -> Result<()> {
+                            let profile = expand(texts)?;
+                            let snapshots = texts
+                                .iter()
+                                .filter(|(path, _)| rename_writable.contains(*path))
+                                .map(|(path, source)| (path.clone(), source.clone()))
+                                .collect();
+                            let plan = crate::profile::plan_resolved_file_entry_rename(
+                                &profile, snapshots, &path, line, raw, name, true,
+                            )
+                            .map_err(|_| anyhow!("Invalid Keystore draft rename"))?;
+                            for document in plan.documents {
+                                texts.insert(document.path, document.source);
+                            }
+                            Ok(())
+                        };
+                        rename(&mut baseline_sources, *line, expected_raw_line)?;
+                        rename(&mut edited, candidate.line, &candidate.raw_line)?;
+                    }
                 }
             }
             let namespace = remote_include::ProfileWithDocuments {
@@ -4019,6 +4161,214 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn editor_keystore_ordered_steps_compose_rename_update_and_node_insertion() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let text = "# keep\r\n[Proxy]\r\nLocal = https,tls.example.test,443,client-cert=CA\r\n[Keystore]\r\nCA = type=p12,base64=bW9jaw==,password=mock-pass\r\n[MITM]\r\nca-keystore-name = CA\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        fs::write(&root, text).unwrap();
+        let root = root.canonicalize().unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let key = crate::profile::keystore_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let material_update = || crate::profile::KeystoreProfileMutation::Update {
+            line: key.line,
+            expected_raw_line: key.raw_line.clone(),
+            definition: crate::profile::parse_keystore_definition(
+                "type=p12,base64=bW9jay1uZXc=,password=mock-pass",
+            )
+            .unwrap(),
+        };
+        for legacy in [false, true] {
+            let mut draft = EditorKeystoreDraft {
+                expected_binding: sources.binding().into(),
+                sources: if legacy {
+                    vec![EditorKeystoreDraftSource {
+                        path: root.clone(),
+                        original: text.into(),
+                        mutations: vec![material_update()],
+                    }]
+                } else {
+                    Vec::new()
+                },
+                steps: if legacy {
+                    Vec::new()
+                } else {
+                    vec![EditorKeystoreDraftStep::Mutation {
+                        path: root.clone(),
+                        mutation: material_update(),
+                    }]
+                },
+            };
+            let candidate = sources.keystore_draft_documents(&draft).await.unwrap();
+            let entry = crate::profile::keystore_profile_entries(
+                &candidate
+                    .iter()
+                    .find(|document| document.path == root)
+                    .unwrap()
+                    .source,
+            )
+            .unwrap()
+            .remove(0);
+            draft.steps.push(EditorKeystoreDraftStep::Rename {
+                path: root.clone(),
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "NewCA".into(),
+            });
+            let candidate = sources.keystore_draft_documents(&draft).await.unwrap();
+            let entry = crate::profile::keystore_profile_entries(
+                &candidate
+                    .iter()
+                    .find(|document| document.path == root)
+                    .unwrap()
+                    .source,
+            )
+            .unwrap()
+            .remove(0);
+            assert_eq!(entry.name, "NewCA");
+            draft.steps.push(EditorKeystoreDraftStep::Mutation {
+                path: root.clone(),
+                mutation: crate::profile::KeystoreProfileMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jay1maW5hbA==,password=mock-pass",
+                    )
+                    .unwrap(),
+                },
+            });
+            let candidate = sources.keystore_draft_documents(&draft).await.unwrap();
+            let entry = crate::profile::keystore_profile_entries(
+                &candidate
+                    .iter()
+                    .find(|document| document.path == root)
+                    .unwrap()
+                    .source,
+            )
+            .unwrap()
+            .remove(0);
+            draft.steps.push(EditorKeystoreDraftStep::Rename {
+                path: root.clone(),
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "FinalCA".into(),
+            });
+            let preview = sources.preview_keystore_draft(Some(&draft)).await.unwrap();
+            assert_eq!(
+                preview["client_certificate_names"],
+                serde_json::json!(["FinalCA"])
+            );
+            let mut definition = crate::profile::proxy_profile_entries(text)
+                .unwrap()
+                .remove(0)
+                .definition
+                .unwrap();
+            definition
+                .parameters
+                .push(("test-timeout".into(), "7".into()));
+            let plan = sources
+                .plan_proxy_keystore_edit(
+                    EditorProxySaveDraft::Proxy {
+                        proxy_path: root.clone(),
+                        mutation: ProxyDraftMutation::Add {
+                            name: "Added".into(),
+                            definition,
+                        },
+                    },
+                    &draft,
+                    true,
+                )
+                .await
+                .unwrap();
+            let document = plan
+                .documents
+                .iter()
+                .find(|document| document.path == root)
+                .unwrap();
+            assert_eq!(document.original, text);
+            let proxies = crate::profile::proxy_profile_entries(&document.source).unwrap();
+            assert_eq!(proxies.len(), 2);
+            for proxy in &proxies {
+                assert!(proxy.raw_line.contains("client-cert=FinalCA"));
+            }
+            assert!(
+                proxies
+                    .iter()
+                    .find(|proxy| proxy.name == "Added")
+                    .unwrap()
+                    .raw_line
+                    .contains("test-timeout=7")
+            );
+            assert!(document.source.contains("ca-keystore-name = FinalCA\r\n"));
+            assert!(document.source.contains("bW9jay1maW5hbA=="));
+            assert!(document.source.starts_with("# keep\r\n"));
+            verify_editor_proxy_keystore_edit(
+                &plan,
+                super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_ordered_rename_only_rejects_readonly_stale_and_oversized_steps() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/shared";
+        let text = format!(
+            "[Proxy]\n#!include {url}\n[Keystore]\nCA = type=p12,base64=bW9jaw==\nOther = type=p12,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &text).unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nRemote = https,tls.example.test,443,client-cert=CA\n",
+        );
+        let remote_bytes = fs::read(&remote).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entries = crate::profile::keystore_profile_entries(&text).unwrap();
+        let step = |entry: &crate::profile::KeystoreProfileEntry, name: &str| {
+            EditorKeystoreDraftStep::Rename {
+                path: root.clone(),
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                name: name.into(),
+            }
+        };
+        let mut draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: Vec::new(),
+            steps: vec![step(&entries[0], "NewCA")],
+        };
+        assert!(sources.keystore_draft_documents(&draft).await.is_err());
+        draft.steps = vec![step(&entries[1], "NewOther")];
+        assert_eq!(
+            sources.preview_keystore_draft(Some(&draft)).await.unwrap()["client_certificate_names"],
+            serde_json::json!(["CA", "NewOther"])
+        );
+        draft.steps.push(step(&entries[1], "Again"));
+        assert!(sources.keystore_draft_documents(&draft).await.is_err());
+        draft.steps = (0..257).map(|_| step(&entries[1], "Other")).collect();
+        assert!(draft.validate_input().is_err());
+        draft.steps = vec![step(&entries[1], "NewOther")];
+        draft.expected_binding = "stale".into();
+        assert!(sources.keystore_draft_documents(&draft).await.is_err());
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        assert_eq!(fs::read(&remote).unwrap(), remote_bytes);
+    }
+
+    #[tokio::test]
     async fn editor_keystore_draft_rename_uses_staged_material_and_local_references() {
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
@@ -4037,6 +4387,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let draft = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: keys.clone(),
@@ -4126,6 +4477,7 @@ mod tests {
             .await
             .unwrap();
         let draft = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: root.clone(),
@@ -4206,6 +4558,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let draft = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: root.clone(),
@@ -4240,6 +4593,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&root).unwrap(), text);
         let mut invalid = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: root.clone(),
@@ -4345,6 +4699,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let draft = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: root.clone(),
@@ -4411,6 +4766,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let draft = EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: sources.binding().into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: root.clone(),
@@ -4702,6 +5058,7 @@ mod tests {
 
     fn keystore_test_draft(binding: &str, path: &Path, original: &str) -> EditorKeystoreDraft {
         EditorKeystoreDraft {
+            steps: Vec::new(),
             expected_binding: binding.into(),
             sources: vec![EditorKeystoreDraftSource {
                 path: path.to_path_buf(),

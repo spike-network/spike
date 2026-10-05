@@ -1043,6 +1043,7 @@ mod tests {
         request.expected_binding = Some(inputs.source_binding().into());
         request.keystore_draft = Some(
             crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                steps: Vec::new(),
                 expected_binding: inputs.source_binding().into(),
                 sources: vec![
                     crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
@@ -1133,6 +1134,7 @@ mod tests {
                 .unwrap();
             let storage = draft_storage(&fixture);
             let keystore = crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                steps: Vec::new(),
                 expected_binding: inputs.source_binding().into(),
                 sources: vec![
                     crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
@@ -1286,6 +1288,7 @@ mod tests {
             let mut request = task_request(&fixture, "direct");
             request.keystore_draft = Some(
                 crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                    steps: Vec::new(),
                     expected_binding: "mock-binding".into(),
                     sources: vec![
                         crate::runtime::profile_section_preview::EditorKeystoreDraftSource {

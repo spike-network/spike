@@ -17,6 +17,24 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ReadEditorKeystoreDraft {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        keystore: Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+    },
+    PlanEditorKeystoreDraftRename {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        source_path: std::path::PathBuf,
+        line: usize,
+        expected_raw_line: String,
+        name: String,
+        keystore: Option<Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>>,
+    },
     PreviewEditorKeystoreDraft {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -931,7 +949,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
-        Request::PreviewEditorKeystoreDraft { .. }
+        Request::ReadEditorKeystoreDraft { .. }
+        | Request::PlanEditorKeystoreDraftRename { .. }
+        | Request::PreviewEditorKeystoreDraft { .. }
         | Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
         Request::PlanBoundNamedTunnelProxyEdit { .. }
         | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
@@ -2239,6 +2259,28 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &plan, published_identity,
                 ).await
             }),
+        Request::ReadEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
+            cached_editor_request(move || async move {
+                let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                let result = json!({"namespace_binding": sources.binding(), "documents": sources.keystore_draft_documents(&keystore).await?});
+                ensure!(serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024, "Keystore draft result exceeds the size limit");
+                Ok(result)
+            }),
+        Request::PlanEditorKeystoreDraftRename {path, cache_dir, installed_dir, expected_binding, source_path, line, expected_raw_line, name, keystore} =>
+            cached_editor_request(move || async move {
+                if let Some(keystore) = keystore {
+                    let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                    let mut result = serde_json::to_value(sources.plan_keystore_draft_rename(&keystore, &source_path, line, &expected_raw_line, &name).await?)?;
+                    result["namespace_binding"] = sources.binding().into();
+                    ensure!(serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024, "Keystore draft rename result exceeds the size limit");
+                    Ok(result)
+                } else {
+                    spike_core::runtime::profile_section_preview::plan_cached_file_entry_rename(&cache_dir, installed_dir.as_deref(),
+                        &spike_core::runtime::profile_section_preview::CachedEntryRenameRequest {
+                            path, source_path, line, expected_raw_line, name, keystore: true, expected_binding: Some(expected_binding),
+                        }).await
+                }
+            }),
         Request::PreviewEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
             cached_editor_request(move || async move {
                 let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref()).await?;
@@ -2830,6 +2872,112 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordered_keystore_draft_requests_plan_read_and_compose_without_writes() {
+        use super::request;
+        use serde_json::json;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-keystore-steps-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory.canonicalize().unwrap());
+        let path = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[Proxy]\r\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Key\r\nOther = ssh,other.example.test,22,username=mock-user,private-key=Key\r\n[Keystore]\r\nKey = type=openssh-private-key,base64=bW9jaw==\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        std::fs::write(&path, source).unwrap();
+        let binding = request(
+            &json!({"command":"preview_editor_keystore_draft","path":path,"cache_dir":cache})
+                .to_string(),
+        )
+        .unwrap()["binding"]
+            .clone();
+        let entry = spike_core::profile::keystore_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let mut rename = json!({"command":"plan_editor_keystore_draft_rename","path":path,"cache_dir":cache,"expected_binding":binding,
+            "source_path":path,"line":entry.line,"expected_raw_line":entry.raw_line,"name":"NewKey"});
+        let first = request(&rename.to_string()).unwrap();
+        assert_eq!(first["namespace_binding"], binding);
+        assert_eq!(first["declarations_changed"], 1);
+        assert_eq!(first["references_changed"], 2);
+        let mut draft = json!({"expected_binding":binding,"sources":[],"steps":[{
+            "kind":"rename","path":path,"line":entry.line,"expected_raw_line":entry.raw_line,"name":"NewKey"}]});
+        let read = |draft: &serde_json::Value| {
+            request(
+                &json!({"command":"read_editor_keystore_draft","path":path,"cache_dir":cache,
+            "expected_binding":binding,"keystore":draft})
+                .to_string(),
+            )
+        };
+        let candidate = read(&draft).unwrap();
+        assert_eq!(candidate["namespace_binding"], binding);
+        assert_eq!(candidate["documents"][0]["original"], source);
+        let entry = spike_core::profile::keystore_profile_entries(
+            candidate["documents"][0]["source"].as_str().unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(entry.name, "NewKey");
+        rename["keystore"] = draft.clone();
+        rename["line"] = entry.line.into();
+        rename["expected_raw_line"] = entry.raw_line.clone().into();
+        rename["name"] = "FinalKey".into();
+        let second = request(&rename.to_string()).unwrap();
+        assert_eq!(second["references_changed"], 2);
+        assert_eq!(
+            second["documents"][0]["original"],
+            candidate["documents"][0]["source"]
+        );
+        draft["steps"].as_array_mut().unwrap().push(json!({"kind":"rename","path":path,"line":entry.line,"expected_raw_line":entry.raw_line,"name":"FinalKey"}));
+        let candidate = read(&draft).unwrap();
+        let entry = spike_core::profile::keystore_profile_entries(
+            candidate["documents"][0]["source"].as_str().unwrap(),
+        )
+        .unwrap()
+        .remove(0);
+        draft["steps"].as_array_mut().unwrap().push(json!({"kind":"mutation","path":path,"mutation":{
+            "operation":"update","line":entry.line,"expected_raw_line":entry.raw_line,"definition":{"parameters":[["type","openssh-private-key"],["base64","bW9jay1uZXc="]]}}}));
+        let candidate = read(&draft).unwrap();
+        assert!(
+            candidate["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("bW9jay1uZXc=")
+        );
+        let node = spike_core::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let combined = request(&json!({"command":"plan_editor_proxy_keystore_edit","path":path,"cache_dir":cache,"expected_binding":binding,
+            "node":{"kind":"proxy","proxy_path":path,"mutation":{"kind":"update","line":node.line,"expected_raw_line":node.raw_line,"definition":node.definition}},
+            "keystore":draft,"acknowledge_shared_references":true}).to_string()).unwrap();
+        assert!(
+            combined["documents"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("private-key=FinalKey")
+        );
+        let choices = request(&json!({"command":"preview_editor_keystore_draft","path":path,"cache_dir":cache,"expected_binding":binding,"keystore":draft}).to_string()).unwrap();
+        assert_eq!(choices["private_key_names"], json!(["FinalKey"]));
+        assert!(!choices.to_string().contains("bW9jay1uZXc="));
+        rename["expected_raw_line"] = "stale".into();
+        assert!(request(&rename.to_string()).is_err());
+        draft["expected_binding"] = "stale".into();
+        assert!(read(&draft).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert!(!cache.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn combined_node_keystore_requests_bind_preview_confirmation_and_restore() {
