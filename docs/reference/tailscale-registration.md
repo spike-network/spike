@@ -27,8 +27,19 @@ including support for an already configured CLI that returns without emitting
 an event. This reader is a prerequisite for native draft authorization, not an
 implementation of its task lifecycle, identity publication, or login UI.
 Existing authorized interactive state and auth-key registration remain the
-supported runtime paths. Official daemon logging is a separate integration
-boundary and is not made private by this progress reader.
+supported runtime paths.
+
+Daemon stdout and stderr diagnostics are discarded through fixed-buffer
+readers rather than forwarded to tracing. Startup retains at most 64 KiB for
+a line, ignores oversized or non-UTF-8 diagnostics, and consumes only the
+typed SOCKS listener address. Oversized lines are skipped through their
+delimiter so a suffix cannot masquerade as a new listener announcement.
+Partial lines survive startup polling timeouts. After listener discovery,
+stderr is drained without line allocation. Child exit, startup deadline,
+registration outcome, and structured runtime status remain observable.
+Control URL diagnostics and configuration Debug use the existing remote URL
+redactor; invalid control/proxy URI errors do not echo the original input.
+The actual control URL sent to the CLI is retained unchanged.
 
 Daemon startup is now a separate owned stage. Its owner holds the userspace
 child, deferred runtime-socket cleanup, and optional control/DERP policy bridge

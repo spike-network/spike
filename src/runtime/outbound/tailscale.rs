@@ -25,15 +25,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 mod daemon;
+mod daemon_output;
 mod registration;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
@@ -144,7 +143,10 @@ impl fmt::Debug for TailscaleConfig {
             .field("section_name", &self.section_name)
             .field("auth_key", &self.auth_key.as_ref().map(|_| "<redacted>"))
             .field("interactive_login", &self.interactive_login)
-            .field("control_url", &self.control_url)
+            .field(
+                "control_url",
+                &crate::runtime::provider::remote_cache::redact_remote_url(&self.control_url),
+            )
             .field("hostname", &self.hostname)
             .field("derp_only", &self.derp_only)
             .field("auto_add_magic_dns_rule", &self.auto_add_magic_dns_rule)
@@ -338,7 +340,7 @@ fn validate_control_url(value: &str) -> Result<String> {
     let value = value.trim().trim_end_matches('/');
     let uri = value
         .parse::<http::Uri>()
-        .with_context(|| format!("invalid Tailscale control-url `{value}`"))?;
+        .context("invalid Tailscale control-url")?;
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some(),
         "Tailscale control-url must be an absolute HTTP(S) URL"
@@ -597,7 +599,7 @@ async fn serve_policy_proxy_connection(
     let (host, port, origin_target) = if connect {
         let authority = target
             .parse::<http::uri::Authority>()
-            .with_context(|| format!("invalid CONNECT authority `{target}`"))?;
+            .context("invalid Tailscale CONNECT authority")?;
         (
             authority.host().to_string(),
             authority.port_u16().unwrap_or(443),
@@ -606,7 +608,7 @@ async fn serve_policy_proxy_connection(
     } else {
         let uri = target
             .parse::<http::Uri>()
-            .with_context(|| format!("invalid absolute proxy URI `{target}`"))?;
+            .context("invalid Tailscale absolute proxy URI")?;
         let authority = uri
             .authority()
             .context("absolute proxy URI has no authority")?;
@@ -848,7 +850,7 @@ impl TailscaleSession {
             .with_context(|| format!("Tailscale SOCKS5 listener {socks_address} timed out"))??;
         debug!(
             section = %config.section_name,
-            control_url = %config.control_url,
+            control_url = %crate::runtime::provider::remote_cache::redact_remote_url(&config.control_url),
             %socks_address,
             "Tailscale policy session ready"
         );
@@ -2090,38 +2092,6 @@ pub(crate) fn shutdown_sessions() {
         .clear();
 }
 
-async fn wait_for_socks_listener(
-    child: &mut Child,
-    stderr: ChildStderr,
-    timeout: Duration,
-) -> Result<SocketAddr> {
-    let deadline = tokio::time::Instant::now() + timeout + INITIALIZATION_ALLOWANCE;
-    let mut lines = BufReader::new(stderr).lines();
-    loop {
-        ensure_daemon_alive(child)?;
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "Tailscale daemon did not publish its userspace SOCKS5 listener"
-        );
-        match tokio::time::timeout(DAEMON_POLL_INTERVAL, lines.next_line()).await {
-            Ok(Ok(Some(line))) => {
-                if let Some(address) = parse_socks_listener(&line) {
-                    crate::runtime::dns::spawn_connector_task(async move {
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            debug!(source = "tailscaled-stderr", message = %line, "Tailscale runtime log");
-                        }
-                    });
-                    return Ok(address);
-                }
-                debug!(source = "tailscaled-stderr", message = %line, "Tailscale startup log");
-            }
-            Ok(Ok(None)) => bail!("Tailscale daemon closed stderr during startup"),
-            Ok(Err(error)) => return Err(error).context("read tailscaled startup log"),
-            Err(_) => {}
-        }
-    }
-}
-
 fn parse_socks_listener(line: &str) -> Option<SocketAddr> {
     let marker = "SOCKS5 listening on ";
     let address = line.split_once(marker)?.1.split_whitespace().next()?;
@@ -3069,6 +3039,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(neither.contains("requires auth-key"));
+    }
+
+    #[test]
+    fn control_url_diagnostics_preserve_runtime_value_without_echoing_private_parts() {
+        let url = "https://control.example.test/mock-secret-path?token=mock-secret-query";
+        let config =
+            parse_config(&format!("interactive-login = true\ncontrol-url = {url}")).unwrap();
+        assert_eq!(config.control_url, url);
+        let debug = format!("{config:?}");
+        assert!(debug.contains("control.example.test"));
+        assert!(!debug.contains("mock-secret"));
+        let error =
+            validate_control_url("https://control.example.test/mock-secret invalid").unwrap_err();
+        assert!(!format!("{error:#}").contains("mock-secret"));
+    }
+
+    #[tokio::test]
+    async fn malformed_policy_proxy_targets_do_not_echo_login_material() {
+        for request in [
+            "GET http://[mock-secret HTTP/1.1\r\n\r\n",
+            "CONNECT [mock-secret HTTP/1.1\r\n\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let fail_dial: UnderlyingDial =
+                Arc::new(|_, _| Box::pin(async { bail!("mock malformed request must not dial") }));
+            let error = serve_policy_proxy_connection(
+                server,
+                Arc::clone(&fail_dial),
+                fail_dial,
+                "control.example.test",
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(format!("{error:#}").contains("invalid Tailscale"));
+            assert!(!format!("{error:#}").contains("mock-secret"));
+        }
     }
 
     #[test]

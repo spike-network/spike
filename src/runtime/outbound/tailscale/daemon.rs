@@ -3,15 +3,13 @@
 use super::{
     Binaries, ManagedChild, PolicyHttpProxy, PolicyTransportDials, RuntimeDirectories,
     RuntimeSocket, TailscaleConfig, allocate_socket_path, direct_transport_dial,
-    ensure_private_directory, hex_prefix, wait_for_socks_listener,
+    ensure_private_directory, hex_prefix,
 };
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tracing::debug;
 
 // The child retains deferred socket cleanup. Keeping the complete owner alive
 // also keeps the control/DERP policy bridge alive while login is pending.
@@ -116,15 +114,13 @@ impl StartedDaemon {
         })?;
         if let Some(stdout) = child.stdout.take() {
             crate::runtime::dns::spawn_connector_task(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!(source = "tailscaled-stdout", message = %line, "Tailscale runtime log");
-                }
+                let _ = super::daemon_output::drain(stdout).await;
             });
         }
         let stderr = child.stderr.take().context("capture tailscaled stderr")?;
         let socks_address =
-            wait_for_socks_listener(&mut child, stderr, dial_options.timeout).await?;
+            super::daemon_output::wait_for_socks_listener(&mut child, stderr, dial_options.timeout)
+                .await?;
         Ok(Self {
             child,
             runtime_socket,
@@ -352,5 +348,67 @@ mod tests {
             drop(lease);
             storage.cleanup().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_startup_does_not_trace_raw_authorization_output() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber;
+
+        struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for TraceBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || TraceBuffer(Arc::clone(&captured)))
+            .finish();
+        let fixture = Fixture::new();
+        let config = config();
+        let binaries = mock_binaries(
+            &fixture,
+            "printf '%s\\n' 'https://login.example.test/mock-secret'\nprintf '%s\\n' 'https://login.example.test/mock-secret' >&2\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 10",
+        );
+        let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = storage.lease().unwrap();
+        let context = ConnectorDnsContext::new_with_storage(None, Some(lease.clone()));
+        context
+            .scope(async {
+                let daemon = StartedDaemon::start(
+                    &config,
+                    &binaries,
+                    lease.directories(),
+                    "mock",
+                    Default::default(),
+                    PolicyTransportDials {
+                        derp: None,
+                        control: None,
+                    },
+                )
+                .await
+                .unwrap();
+                tracing::debug!("mock startup complete");
+                drop(daemon);
+            })
+            .with_subscriber(subscriber)
+            .await;
+        acknowledge(Arc::clone(&context)).await;
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("mock startup complete"));
+        assert!(!logs.contains("mock-secret"));
+        drop(context);
+        drop(lease);
+        storage.cleanup().unwrap();
     }
 }
