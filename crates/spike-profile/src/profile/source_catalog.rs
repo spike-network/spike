@@ -39,6 +39,9 @@ pub struct ProfileSectionSourceCatalog {
     pub sources: Vec<ProfileSectionPhysicalSource>,
     pub has_remote_sources: bool,
     pub documents: Vec<super::PolicyFileEdit>,
+    /// Root ownership permits requesting an unlink plan; preparation still
+    /// validates annotations, cached content and all publication dependencies.
+    pub can_unlink: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +80,7 @@ pub fn profile_section_source_catalog(
         visited: BTreeSet::new(),
         total_bytes: 0,
         has_remote_sources: false,
+        can_unlink: false,
         logical_bindings: BTreeMap::new(),
     };
     visitor.visit(&logical_root, false, 0)?;
@@ -94,6 +98,7 @@ pub fn profile_section_source_catalog(
         }
     }
     Ok(ProfileSectionSourceCatalog {
+        can_unlink: visitor.can_unlink,
         sources: visitor.sources,
         has_remote_sources: visitor.has_remote_sources,
         documents: visitor
@@ -233,6 +238,7 @@ struct Visitor<'a> {
     visited: BTreeSet<(PathBuf, bool)>,
     total_bytes: usize,
     has_remote_sources: bool,
+    can_unlink: bool,
     logical_bindings: BTreeMap<PathBuf, PathBuf>,
 }
 
@@ -304,6 +310,13 @@ impl Visitor<'_> {
             .iter()
             .filter(|block| block.name == self.section && block.arg.as_deref() == self.arg)
             .collect();
+        if depth == 0 {
+            self.can_unlink = !read_only
+                && sections
+                    .iter()
+                    .flat_map(|block| &block.entries)
+                    .any(|entry| matches!(entry, Entry::Include { .. }));
+        }
         if depth > 0 && sections.is_empty() {
             return Err("included document does not contain the requested section".into());
         }
@@ -372,6 +385,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn unlink_availability_follows_root_ownership_and_exact_section_identity() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "Original.conf",
+            "[Proxy]\nOne = direct\n[WireGuard first]\nmtu = 1280\n",
+        );
+        let root = fixture.write("Linked.conf", "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n[WireGuard first]\n#!include Original.conf\n[WireGuard second]\nmtu = 1300\n");
+        assert!(
+            profile_section_source_catalog(&root, "Proxy", None)
+                .unwrap()
+                .can_unlink
+        );
+        assert!(
+            !profile_section_source_catalog(&root, "Rule", None)
+                .unwrap()
+                .can_unlink
+        );
+        assert!(
+            profile_section_source_catalog(&root, "WireGuard", Some("first"))
+                .unwrap()
+                .can_unlink
+        );
+        assert!(
+            !profile_section_source_catalog(&root, "WireGuard", Some("second"))
+                .unwrap()
+                .can_unlink
+        );
+        let managed = fixture.write(
+            "Managed.conf",
+            "#!MANAGED-CONFIG https://config.example.test/mock\n[Proxy]\n#!include Original.conf\n",
+        );
+        assert!(
+            !profile_section_source_catalog(&managed, "Proxy", None)
+                .unwrap()
+                .can_unlink
+        );
+        let remote = fixture.write(
+            "Remote.conf",
+            "[Proxy]\n#!include https://config.example.test/mock\n",
+        );
+        assert!(
+            profile_section_source_catalog(&remote, "Proxy", None)
+                .unwrap()
+                .can_unlink
+        );
     }
 
     #[test]
