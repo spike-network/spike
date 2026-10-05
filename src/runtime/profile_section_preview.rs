@@ -1958,6 +1958,87 @@ pub async fn verify_editor_proxy_keystore_edit(
 }
 
 impl EditorTestSources {
+    /// Plan a rename against staged Keystore contents. Document originals in this
+    /// plan are candidate text, not disk publication guards; callers must retain
+    /// the bound physical originals when composing the eventual save transaction.
+    pub async fn plan_keystore_draft_rename(
+        &self,
+        draft: &EditorKeystoreDraft,
+        source_path: &Path,
+        line: usize,
+        expected_raw_line: &str,
+        name: &str,
+    ) -> Result<crate::profile::PolicyFileRenamePlan> {
+        let candidate = self.keystore_draft_candidate(draft, &[]).await?;
+        let prepare = || -> Result<crate::profile::PolicyFileRenamePlan> {
+            ensure!(
+                source_path.is_absolute() && std::fs::symlink_metadata(source_path)?.is_file(),
+                "Keystore rename requires a regular local source"
+            );
+            let selected = source_path.canonicalize()?;
+            let mut readonly = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
+                .into_iter()
+                .map(|path| path.canonicalize())
+                .collect::<std::io::Result<BTreeSet<_>>>()?;
+            let external_sources =
+                !readonly.is_empty() || !candidate.namespace.remote_documents.is_empty();
+            let mut writable = BTreeSet::new();
+            for section in ["Keystore", "Proxy", "MITM"] {
+                let catalog =
+                    crate::profile::profile_section_source_catalog(&self.path, section, None)
+                        .map_err(|error| anyhow!(error))?;
+                readonly.extend(
+                    catalog
+                        .sources
+                        .into_iter()
+                        .filter(|source| source.read_only)
+                        .map(|source| source.path),
+                );
+                writable.extend(catalog.documents.into_iter().map(|document| document.path));
+            }
+            let protected: Vec<_> = [
+                Some(self.cache_root.as_path()),
+                self.installed_dir.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.canonicalize().ok())
+            .collect();
+            let documents: BTreeMap<_, _> = candidate
+                .documents
+                .into_iter()
+                .filter(|document| {
+                    writable.contains(&document.path)
+                        && !readonly.contains(&document.path)
+                        && !protected.iter().any(|root| document.path.starts_with(root))
+                })
+                .map(|document| (document.path, document.source))
+                .collect();
+            ensure!(
+                documents.contains_key(&selected),
+                "Keystore rename source is read-only or unrelated"
+            );
+            let mut plan = crate::profile::plan_resolved_file_entry_rename(
+                &candidate.namespace.profile,
+                documents,
+                &selected,
+                line,
+                expected_raw_line,
+                name,
+                true,
+            )
+            .map_err(|error| anyhow!(error))?;
+            plan.external_references |= external_sources;
+            Ok(plan)
+        };
+        // Keystore parser errors can contain material, declaration names or URLs.
+        let result = prepare().map_err(|_| anyhow!(
+            "Keystore draft rename is unavailable; check editable sources, name conflicts and read-only references; reload"
+        ))?;
+        self.verify().await?;
+        Ok(result)
+    }
+
     pub async fn preview_keystore_draft(
         &self,
         draft: Option<&EditorKeystoreDraft>,
@@ -3936,6 +4017,157 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_keystore_draft_rename_uses_staged_material_and_local_references() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let keys = fixture.0.join("Keys.dconf");
+        let cache = fixture.0.join("cache");
+        let root_text = "[Proxy]\r\nLocal = https,tls.example.test,443,client-cert=CA\r\n[Keystore]\r\n#!include Keys.dconf\r\n[MITM]\r\nca-keystore-name = CA\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        let key_text = "[Keystore]\r\nCA = type=p12,base64=bW9jaw==,password=mock-pass\r\n";
+        fs::write(&root, root_text).unwrap();
+        fs::write(&keys, key_text).unwrap();
+        let root = root.canonicalize().unwrap();
+        let keys = keys.canonicalize().unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::keystore_profile_entries(key_text)
+            .unwrap()
+            .remove(0);
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: keys.clone(),
+                original: key_text.into(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jay1uZXc=,password=mock-pass",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        };
+        let candidate = sources.keystore_draft_documents(&draft).await.unwrap();
+        let key_candidate = candidate
+            .iter()
+            .find(|document| document.path == keys)
+            .unwrap();
+        let edited = crate::profile::keystore_profile_entries(&key_candidate.source)
+            .unwrap()
+            .remove(0);
+        let plan = sources
+            .plan_keystore_draft_rename(&draft, &keys, edited.line, &edited.raw_line, "NewCA")
+            .await
+            .unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 2);
+        assert!(!plan.external_references);
+        let updated_key = plan
+            .documents
+            .iter()
+            .find(|document| document.path == keys)
+            .unwrap();
+        assert_eq!(updated_key.original, key_candidate.source);
+        let renamed = crate::profile::keystore_profile_entries(&updated_key.source)
+            .unwrap()
+            .remove(0);
+        assert_eq!(renamed.name, "NewCA");
+        assert!(renamed.raw_line.contains("bW9jay1uZXc="));
+        assert_eq!(
+            renamed.raw_line.split_once('=').unwrap().1,
+            edited.raw_line.split_once('=').unwrap().1
+        );
+        let updated_root = plan
+            .documents
+            .iter()
+            .find(|document| document.path == root)
+            .unwrap();
+        assert!(updated_root.source.contains("client-cert=NewCA\r\n"));
+        assert!(updated_root.source.contains("ca-keystore-name = NewCA\r\n"));
+        assert_eq!(fs::read_to_string(&root).unwrap(), root_text);
+        assert_eq!(fs::read_to_string(&keys).unwrap(), key_text);
+        assert!(
+            sources
+                .plan_keystore_draft_rename(&draft, &keys, edited.line, "stale", "NewCA")
+                .await
+                .is_err()
+        );
+        fs::write(&root, format!("{root_text}# external\r\n")).unwrap();
+        assert!(
+            sources
+                .plan_keystore_draft_rename(&draft, &keys, edited.line, &edited.raw_line, "NewCA")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_draft_rename_rejects_readonly_consumers_and_staged_collisions() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/shared";
+        let text = format!(
+            "[Proxy]\n#!include {url}\n[Keystore]\nCA = type=p12,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &text).unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nRemote = https,tls.example.test,443,client-cert=CA\n",
+        );
+        let root = root.canonicalize().unwrap();
+        let original_remote = fs::read(&remote).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: root.clone(),
+                original: text.clone(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Add {
+                    name: "Other".into(),
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jay1uZXc=",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        };
+        let candidate = sources.keystore_draft_documents(&draft).await.unwrap();
+        let document = candidate
+            .iter()
+            .find(|document| document.path == root)
+            .unwrap();
+        let entries = crate::profile::keystore_profile_entries(&document.source).unwrap();
+        let ca = entries.iter().find(|entry| entry.name == "CA").unwrap();
+        for name in ["NewCA", "Other"] {
+            let error = sources
+                .plan_keystore_draft_rename(&draft, &root, ca.line, &ca.raw_line, name)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.to_string(),
+                "Keystore draft rename is unavailable; check editable sources, name conflicts and read-only references; reload"
+            );
+        }
+        let other = entries.iter().find(|entry| entry.name == "Other").unwrap();
+        let plan = sources
+            .plan_keystore_draft_rename(&draft, &root, other.line, &other.raw_line, "NewOther")
+            .await
+            .unwrap();
+        assert!(plan.external_references);
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 0);
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        assert_eq!(fs::read(&remote).unwrap(), original_remote);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
