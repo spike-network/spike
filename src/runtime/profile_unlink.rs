@@ -1,0 +1,502 @@
+//! Materialization for unlink plans. Publication requires a bound transaction.
+
+use crate::profile::{self, Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile};
+use anyhow::{Result, anyhow, ensure};
+use std::path::Path;
+
+/// Materialize include content while retaining the current local rule resources.
+/// The caller supplies the original include graph, before module overlays, with
+/// comments retained. This reads path metadata but neither fetches nor writes.
+/// Resource bytes and file identities still need binding around publication.
+#[doc(hidden)]
+pub fn materialize_unlinked_section(
+    original: &Profile,
+    documents: &[PolicyFileEdit],
+    target: &LinkedProfileSection,
+    root: &Path,
+) -> Result<String> {
+    ensure!(
+        root.is_absolute() && original.path.as_deref() == Some(root),
+        "Unlinking requires the original configuration location"
+    );
+    let fragment = profile::materialize_linked_profile_section(original, documents, target)
+        .map_err(anyhow::Error::msg)?;
+    if !matches!(target.name.as_str(), "Rule" | "Host" | "Ruleset") {
+        return Ok(fragment);
+    }
+    let parsed = profile::parse_str(
+        &fragment,
+        &ParseOptions {
+            expand_includes: false,
+            keep_comments: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Materialized section is invalid"))?;
+    let original_blocks: Vec<_> = original
+        .sections
+        .iter()
+        .filter(|block| block.name == target.name && block.arg == target.arg)
+        .collect();
+    ensure!(
+        original_blocks.len() == parsed.sections.len(),
+        "Materialized section structure changed"
+    );
+    let mut lines: Vec<_> = fragment.split_inclusive('\n').map(str::to_string).collect();
+    for (before, after) in original_blocks.iter().zip(&parsed.sections) {
+        ensure!(
+            before.entries.len() == after.entries.len(),
+            "Materialized section structure changed"
+        );
+        let header = lines[after.line - 1].clone();
+        for (origin, entry) in before.entries.iter().zip(&after.entries) {
+            let index = entry.line() - 1;
+            let source = format!("{header}{}", lines[index]);
+            let updated = match (target.name.as_str(), entry) {
+                ("Rule", Entry::List { .. }) => {
+                    let entries = profile::rule_profile_entries(&source)
+                        .map_err(|_| anyhow!("Unlinked rule is invalid"))?;
+                    let selected = entries
+                        .first()
+                        .filter(|_| entries.len() == 1)
+                        .ok_or_else(|| anyhow!("Unlinked rule is invalid"))?;
+                    let mut definition = selected
+                        .definition
+                        .clone()
+                        .ok_or_else(|| anyhow!("Unlinked rule is invalid"))?;
+                    if !is_set(&definition.rule_type) {
+                        continue;
+                    }
+                    let reference = definition
+                        .value
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("Unlinked rule resource is invalid"))?;
+                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    else {
+                        continue;
+                    };
+                    definition.value = Some(replacement);
+                    profile::update_rule_profile_entry(
+                        &source,
+                        selected.line,
+                        &selected.raw_line,
+                        &definition,
+                    )
+                }
+                ("Ruleset", Entry::List { .. }) => {
+                    let name = target
+                        .arg
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("Unlinked ruleset name is missing"))?;
+                    let entries = profile::ruleset_profile_entries(&source, name)
+                        .map_err(|_| anyhow!("Unlinked ruleset member is invalid"))?;
+                    let selected = entries
+                        .first()
+                        .filter(|_| entries.len() == 1)
+                        .ok_or_else(|| anyhow!("Unlinked ruleset member is invalid"))?;
+                    let mut definition = selected
+                        .definition
+                        .clone()
+                        .ok_or_else(|| anyhow!("Unlinked ruleset member is invalid"))?;
+                    if !is_set(&definition.rule_type) {
+                        continue;
+                    }
+                    let reference = definition
+                        .value
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("Unlinked ruleset resource is invalid"))?;
+                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    else {
+                        continue;
+                    };
+                    definition.value = Some(replacement);
+                    profile::edit_ruleset_profile_entry(
+                        &source,
+                        name,
+                        &profile::RulesetProfileMutation::Update {
+                            line: selected.line,
+                            expected_raw_line: selected.raw_line.clone(),
+                            definition,
+                        },
+                    )
+                }
+                ("Host", Entry::KeyValue { .. } | Entry::Named { .. }) => {
+                    let entries = profile::host_profile_entries(&source)
+                        .map_err(|_| anyhow!("Unlinked host mapping is invalid"))?;
+                    let selected = entries
+                        .first()
+                        .filter(|_| entries.len() == 1)
+                        .ok_or_else(|| anyhow!("Unlinked host mapping is invalid"))?;
+                    let mut definition = selected.definition.clone();
+                    let Some((_, reference)) = profile::host_set_reference(&definition.name) else {
+                        continue;
+                    };
+                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    else {
+                        continue;
+                    };
+                    let (prefix, _) = definition
+                        .name
+                        .split_once(':')
+                        .ok_or_else(|| anyhow!("Unlinked host resource is invalid"))?;
+                    definition.name = format!("{prefix}:{replacement}");
+                    profile::update_host_profile_entry(
+                        &source,
+                        selected.line,
+                        &selected.raw_line,
+                        &definition,
+                    )
+                }
+                _ => continue,
+            }
+            .map_err(|_| {
+                anyhow!("Rule resource path cannot be relocated without changing its declaration")
+            })?;
+            let (_, row) = updated
+                .split_once('\n')
+                .ok_or_else(|| anyhow!("Relocated resource declaration is missing"))?;
+            ensure!(
+                row.split_inclusive('\n').count() == 1,
+                "Relocated resource declaration changed its structure"
+            );
+            lines[index] = row.into();
+        }
+    }
+    let result = lines.concat();
+    ensure!(
+        result.len() <= 8 * 1024 * 1024,
+        "Unlinked section exceeds the size limit"
+    );
+    Ok(result)
+}
+
+fn is_set(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("RULE-SET") || kind.eq_ignore_ascii_case("DOMAIN-SET")
+}
+
+fn relocate_reference(
+    profile: &Profile,
+    root: &Path,
+    origin: &Entry,
+    reference: &str,
+) -> Result<Option<String>> {
+    if super::provider::remote_cache::looks_like_url(reference)
+        || profile::builtin_ruleset(reference).is_some()
+        || profile.sections_named("Ruleset").any(|block| {
+            block
+                .arg
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(reference))
+        })
+        || Path::new(reference).is_absolute()
+    {
+        return Ok(None);
+    }
+    let base = root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let source = origin
+        .file()
+        .ok_or_else(|| anyhow!("Rule resource origin is unavailable"))?;
+    let before = profile::resolve_ruleset_local_path(base, Some(source), reference);
+    let after = profile::resolve_ruleset_local_path(base, Some(root), reference);
+    if before == after {
+        return Ok(None);
+    }
+    ensure!(
+        before.is_absolute() && before.is_file(),
+        "Original rule resource is unavailable"
+    );
+    // Retain the logical path, including symlinks: unlinking the configuration
+    // must not implicitly freeze unrelated resource links to their targets.
+    let relocated = before.strip_prefix(base).unwrap_or(&before);
+    let path = relocated
+        .to_str()
+        .ok_or_else(|| anyhow!("Rule resource path cannot be represented in configuration text"))?;
+    ensure!(
+        !profile.sections_named("Ruleset").any(|block| block
+            .arg
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(path))),
+        "Relocated resource path conflicts with a named ruleset"
+    );
+    Ok(Some(path.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    type RuleSignature = (String, Option<String>, Option<String>, Vec<String>);
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "spike-unlink-resources-{:x}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn target(name: &str, arg: Option<&str>) -> LinkedProfileSection {
+        LinkedProfileSection {
+            name: name.into(),
+            arg: arg.map(str::to_string),
+        }
+    }
+    fn documents(profile: &Profile) -> Vec<PolicyFileEdit> {
+        let mut documents = BTreeMap::new();
+        for block in &profile.sections {
+            for path in block
+                .file
+                .iter()
+                .chain(block.entries.iter().filter_map(Entry::file))
+            {
+                documents.entry(path.clone()).or_insert_with(|| {
+                    let original = std::fs::read_to_string(path).unwrap();
+                    PolicyFileEdit {
+                        path: path.clone(),
+                        source: original.clone(),
+                        original,
+                    }
+                });
+            }
+        }
+        documents.into_values().collect()
+    }
+    fn rules(profile: &Profile, base: &Path) -> Vec<RuleSignature> {
+        let report = profile::expand_profile_rules(
+            profile,
+            &profile::ExpandOptions {
+                base_dir: base.into(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == profile::Severity::Error)
+        );
+        report
+            .rules
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.rule.rtype,
+                    entry.rule.value,
+                    entry.rule.policy,
+                    entry.rule.flags,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unlink_relocates_rules_host_and_inline_members_without_changing_expansion() {
+        let fixture = Fixture::new();
+        let nested = fixture.0.join("Nested Folder");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("rules.list"), "DOMAIN,nested.example.test\n").unwrap();
+        std::fs::write(fixture.0.join("rules.list"), "DOMAIN,wrong.example.test\n").unwrap();
+        std::fs::write(nested.join("domains.list"), "nested.example.test\n").unwrap();
+        std::fs::write(fixture.0.join("domains.list"), "wrong.example.test\n").unwrap();
+        let inherited = "[Rule]\nRULE-SET,rules.list,REJECT #!MACOS-ONLY # keep\n[Host]\nDOMAIN-SET:domains.list = server:127.0.0.1 # keep host\n[Ruleset Inline]\nRULE-SET,rules.list # keep member\n";
+        std::fs::write(nested.join("Original.conf"), inherited).unwrap();
+        let path = fixture.0.join("Linked.conf");
+        let source = "[Rule]\n#!include Nested Folder/Original.conf\nRULE-SET,Inline,DIRECT\nFINAL,DIRECT\n[Host]\n#!include Nested Folder/Original.conf\n[Ruleset Inline]\n#!include Nested Folder/Original.conf\n";
+        std::fs::write(&path, source).unwrap();
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let original = profile::parse_file(&path, &options).unwrap();
+        let bound = documents(&original);
+        let mut candidate = source.to_string();
+        for target in [
+            target("Rule", None),
+            target("Host", None),
+            target("Ruleset", Some("Inline")),
+        ] {
+            let fragment = materialize_unlinked_section(&original, &bound, &target, &path).unwrap();
+            candidate =
+                profile::unlink_materialized_profile_section(&candidate, &target, &fragment)
+                    .unwrap();
+        }
+        assert!(candidate.contains("#!MACOS-ONLY # keep"));
+        assert!(candidate.contains("# keep host"));
+        assert!(candidate.contains("# keep member"));
+        assert!(candidate.contains("RULE-SET,Inline,DIRECT"));
+        assert!(candidate.contains("Nested Folder/rules.list"));
+        assert!(!candidate.contains(fixture.0.to_str().unwrap()));
+        let after = profile::parse_file_with_bound_sources(
+            &path,
+            &options,
+            std::collections::HashMap::from([(path.clone(), candidate)]),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(after.expanded_includes.is_empty());
+        assert_eq!(rules(&original, &fixture.0), rules(&after, &fixture.0));
+        let before_host = profile::expand_set_reference(
+            &original,
+            "DOMAIN-SET",
+            "domains.list",
+            1,
+            Some(&nested.join("Original.conf")),
+            &profile::ExpandOptions {
+                base_dir: fixture.0.clone(),
+                ..Default::default()
+            },
+        );
+        let host = profile::profile_section_view_source(&after, "Host", None, None).unwrap();
+        let definition = &profile::host_profile_entries(&host).unwrap()[0].definition;
+        let (_, reference) = profile::host_set_reference(&definition.name).unwrap();
+        let after_host = profile::expand_set_reference(
+            &after,
+            "DOMAIN-SET",
+            reference,
+            1,
+            Some(&path),
+            &profile::ExpandOptions {
+                base_dir: fixture.0.clone(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            before_host.rules[0].rule.value,
+            after_host.rules[0].rule.value
+        );
+    }
+
+    #[test]
+    fn fallback_builtin_named_and_remote_references_remain_unchanged() {
+        let fixture = Fixture::new();
+        let nested = fixture.0.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            fixture.0.join("fallback.list"),
+            "DOMAIN,mock.example.test\n",
+        )
+        .unwrap();
+        let inherited = "[Rule]\nRULE-SET,fallback.list,DIRECT\nRULE-SET,SYSTEM,DIRECT\nRULE-SET,Inline,DIRECT\nRULE-SET,https://sets.example.test/mock-secret,DIRECT\n";
+        std::fs::write(nested.join("Original.conf"), inherited).unwrap();
+        let path = fixture.0.join("Linked.conf");
+        std::fs::write(
+            &path,
+            "[Rule]\n#!include Nested/Original.conf\n[Ruleset Inline]\nDOMAIN,mock.example.test\n",
+        )
+        .unwrap();
+        let original = profile::parse_file(
+            &path,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            materialize_unlinked_section(
+                &original,
+                &documents(&original),
+                &target("Rule", None),
+                &path
+            )
+            .unwrap(),
+            inherited
+        );
+        let error = materialize_unlinked_section(
+            &original,
+            &documents(&original),
+            &target("Rule", None),
+            Path::new("Other.conf"),
+        )
+        .unwrap_err();
+        assert!(!error.to_string().contains("mock-secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_resource_symlink_keeps_its_logical_path() {
+        let fixture = Fixture::new();
+        let nested = fixture.0.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("Actual.list"), "DOMAIN,mock.example.test\n").unwrap();
+        std::os::unix::fs::symlink("Actual.list", nested.join("Alias.list")).unwrap();
+        std::fs::write(
+            nested.join("Original.conf"),
+            "[Rule]\nRULE-SET,Alias.list,DIRECT\n",
+        )
+        .unwrap();
+        let path = fixture.0.join("Linked.conf");
+        std::fs::write(&path, "[Rule]\n#!include Nested/Original.conf\n").unwrap();
+        let original = profile::parse_file(
+            &path,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fragment = materialize_unlinked_section(
+            &original,
+            &documents(&original),
+            &target("Rule", None),
+            &path,
+        )
+        .unwrap();
+        assert!(fragment.contains("Nested/Alias.list"));
+        assert!(!fragment.contains("Actual.list"));
+    }
+
+    #[test]
+    fn relocated_path_must_not_be_reinterpreted_as_a_named_ruleset() {
+        let fixture = Fixture::new();
+        let nested = fixture.0.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        let resource = nested.join("rules.list");
+        std::fs::write(&resource, "DOMAIN,original.example.test\n").unwrap();
+        std::fs::write(
+            nested.join("Original.conf"),
+            "[Rule]\nRULE-SET,rules.list,DIRECT\n",
+        )
+        .unwrap();
+        let path = fixture.0.join("Linked.conf");
+        std::fs::write(
+            &path,
+            format!(
+                "[Rule]\n#!include Nested/Original.conf\n[Ruleset {}]\nDOMAIN,wrong.example.test\n",
+                "Nested/rules.list"
+            ),
+        )
+        .unwrap();
+        let original = profile::parse_file(
+            &path,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = materialize_unlinked_section(
+            &original,
+            &documents(&original),
+            &target("Rule", None),
+            &path,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Relocated resource path conflicts with a named ruleset"
+        );
+    }
+}
