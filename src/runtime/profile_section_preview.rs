@@ -1840,10 +1840,25 @@ impl EditorKeystoreDraft {
     }
 }
 
+struct EditorKeystoreCandidate {
+    namespace: remote_include::ProfileWithDocuments,
+    documents: Vec<crate::profile::PolicyFileEdit>,
+}
+
 impl EditorTestSources {
     /// Preview Keystore edits in this bound namespace without changing sources.
     pub async fn keystore_draft_profile(&self, draft: &EditorKeystoreDraft) -> Result<Profile> {
         Ok(self.keystore_draft_namespace(draft).await?.profile)
+    }
+
+    /// Return the bound physical originals and proposed Keystore edits without
+    /// publishing. These snapshots are not publication approval: the publisher
+    /// must guard identities, validate shared references and support rollback.
+    pub async fn keystore_draft_documents(
+        &self,
+        draft: &EditorKeystoreDraft,
+    ) -> Result<Vec<crate::profile::PolicyFileEdit>> {
+        Ok(self.keystore_draft_candidate(draft, &[]).await?.documents)
     }
 
     /// Build an immutable candidate without publishing, downloading or writing.
@@ -1861,6 +1876,17 @@ impl EditorTestSources {
         draft: &EditorKeystoreDraft,
         dependencies: &[crate::profile::PolicyFileEdit],
     ) -> Result<remote_include::ProfileWithDocuments> {
+        Ok(self
+            .keystore_draft_candidate(draft, dependencies)
+            .await?
+            .namespace)
+    }
+
+    async fn keystore_draft_candidate(
+        &self,
+        draft: &EditorKeystoreDraft,
+        dependencies: &[crate::profile::PolicyFileEdit],
+    ) -> Result<EditorKeystoreCandidate> {
         draft.validate_input()?;
         ensure!(
             draft.expected_binding == self.binding,
@@ -1873,7 +1899,7 @@ impl EditorTestSources {
             Some(&self.binding),
         )
         .await?;
-        let prepare = || -> Result<remote_include::ProfileWithDocuments> {
+        let prepare = || -> Result<EditorKeystoreCandidate> {
             let catalog =
                 crate::profile::profile_section_source_catalog(&cached.root, "Keystore", None)
                     .map_err(|_| anyhow!("Keystore sources unavailable"))?;
@@ -1972,11 +1998,13 @@ impl EditorTestSources {
                 "Keystore namespace changed"
             );
             let mut edited = originals.clone();
+            let mut dependency_paths = BTreeSet::new();
             for document in dependencies {
                 let path = document.path.canonicalize()?;
                 ensure!(
-                    originals.get(&path) == Some(&document.original),
-                    "Dependency source is not bound"
+                    dependency_paths.insert(path.clone())
+                        && originals.get(&path) == Some(&document.original),
+                    "Dependency source is not bound or is repeated"
                 );
                 edited.insert(path, document.source.clone());
             }
@@ -2046,18 +2074,32 @@ impl EditorTestSources {
                         .map_err(|_| anyhow!("Invalid rebased Keystore draft mutation"))?;
                 }
             }
-            Ok(remote_include::ProfileWithDocuments {
+            let namespace = remote_include::ProfileWithDocuments {
                 profile: expand(&edited)?,
                 remote_documents: self.loaded.remote_documents.clone(),
                 remote_resources: self.loaded.remote_resources.clone(),
+            };
+            let documents = originals
+                .into_iter()
+                .map(|(path, original)| crate::profile::PolicyFileEdit {
+                    source: edited
+                        .remove(&path)
+                        .expect("All original sources are retained"),
+                    path,
+                    original,
+                })
+                .collect();
+            Ok(EditorKeystoreCandidate {
+                namespace,
+                documents,
             })
         };
         // Do not expose declaration names, key material, source paths or URLs.
-        let namespace = prepare().map_err(|_| {
+        let candidate = prepare().map_err(|_| {
             anyhow!("Keystore draft is unavailable; check editable sources and reload")
         })?;
         self.verify().await?;
-        Ok(namespace)
+        Ok(candidate)
     }
 
     #[cfg(unix)]
@@ -3485,6 +3527,21 @@ mod tests {
         let original_profile = serde_json::to_value(sources.profile()).unwrap();
         let draft = keystore_test_draft(sources.binding(), &keys, key_text);
         let candidate = sources.keystore_draft_namespace(&draft).await.unwrap();
+        let documents = sources.keystore_draft_documents(&draft).await.unwrap();
+        let changed: Vec<_> = documents
+            .iter()
+            .filter(|document| document.original != document.source)
+            .collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, keys.canonicalize().unwrap());
+        assert_eq!(changed[0].original, key_text);
+        assert!(changed[0].source.contains("DraftKey = "));
+        assert!(changed[0].source.contains("# keep annotation\r\n"));
+        assert!(documents.iter().any(|document| {
+            document.path == root.canonicalize().unwrap()
+                && document.original == root_text
+                && document.source == root_text
+        }));
         // Compare every non-Keystore section exactly, including merged modules.
         let candidate_sections: Vec<_> = candidate
             .profile
@@ -3513,6 +3570,81 @@ mod tests {
         assert_eq!(fs::read_to_string(&keys).unwrap(), key_text);
         assert_eq!(fs::read_to_string(&root).unwrap(), root_text);
         assert_eq!(fs::read(&remote).unwrap(), remote_text);
+        sources.verify().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn editor_keystore_candidate_retains_composed_physical_documents() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let original = "# keep\r\n[Proxy]\r\nSaved = reject\r\n[Keystore]\r\nSavedKey = type=openssh-private-key,base64=bW9jay1vbGQ=\r\n[Rule]\r\nFINAL,DIRECT\r\n";
+        fs::write(&root, original).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::keystore_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let mutation = crate::profile::KeystoreProfileMutation::Update {
+            line: entry.line,
+            expected_raw_line: entry.raw_line,
+            definition: crate::profile::parse_keystore_definition(
+                "type=openssh-private-key,base64=bW9jay1uZXc=",
+            )
+            .unwrap(),
+        };
+        let mut draft = keystore_test_draft(sources.binding(), &root, original);
+        draft.sources[0].mutations.insert(0, mutation.clone());
+        let dependency = crate::profile::PolicyFileEdit {
+            path: root.clone(),
+            original: original.into(),
+            source: original.replace("[Keystore]", "Added = direct\r\n[Keystore]"),
+        };
+        let candidate = sources
+            .keystore_draft_candidate(&draft, std::slice::from_ref(&dependency))
+            .await
+            .unwrap();
+        assert_eq!(candidate.documents.len(), 1);
+        let document = &candidate.documents[0];
+        assert_eq!(document.path, root.canonicalize().unwrap());
+        assert_eq!(document.original, original);
+        let mut expected = original.to_owned();
+        for mutation in &draft.sources[0].mutations {
+            expected = crate::profile::edit_keystore_profile_entry(&expected, mutation).unwrap();
+        }
+        expected = expected.replace("[Keystore]", "Added = direct\r\n[Keystore]");
+        assert_eq!(document.source, expected);
+        let parsed = crate::profile::parse_file_with_bound_sources(
+            &document.path,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(document.path.clone(), document.source.clone())]),
+            std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed.sections).unwrap(),
+            serde_json::to_value(&candidate.namespace.profile.sections).unwrap()
+        );
+        // A repeated physical edit must not silently discard either candidate.
+        assert!(
+            sources
+                .keystore_draft_candidate(&draft, &[dependency.clone(), dependency])
+                .await
+                .is_err()
+        );
+        let conflicting = crate::profile::PolicyFileEdit {
+            path: root.clone(),
+            original: original.into(),
+            source: crate::profile::edit_keystore_profile_entry(original, &mutation).unwrap(),
+        };
+        assert!(
+            sources
+                .keystore_draft_candidate(&draft, &[conflicting])
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&root).unwrap(), original);
         sources.verify().await.unwrap();
     }
 
