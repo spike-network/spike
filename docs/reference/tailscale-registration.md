@@ -30,5 +30,22 @@ Existing authorized interactive state and auth-key registration remain the
 supported runtime paths. Official daemon logging is a separate integration
 boundary and is not made private by this progress reader.
 
+Daemon startup is now a separate owned stage. Its owner holds the userspace
+child, deferred runtime-socket cleanup, and optional control/DERP policy bridge
+before registration begins. Starting this stage does not execute the
+registration CLI, enter the policy-session pool, or run a connectivity probe.
+The existing runtime registers that daemon and transfers the same resources
+into its policy session only after registration succeeds. The private
+registration callback can deliver an authorization address while the owner
+continues to hold the waiting daemon. Cancelling that CLI root does not stand
+in for retiring the daemon; editor child/task tracking must still acknowledge
+exit before private storage can be cleaned.
+
+The startup stage uses the directories supplied by its caller and retains the
+legacy identity digest. An isolated editor-storage lease therefore isolates
+the identity without changing existing authorized runtime directories. This
+does not yet implement the native authorization task registry, identity
+publication receipt, or save/recovery journal.
+
 The unit tests use in-memory fragmented output and isolated mock subprocesses;
 they do not authorize a real account or establish reference interoperability.

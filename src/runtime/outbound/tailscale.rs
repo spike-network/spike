@@ -33,6 +33,7 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+mod daemon;
 mod registration;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
@@ -800,108 +801,33 @@ impl TailscaleSession {
                 "Tailscale userspace daemon does not expose ECN controls; falling back to disabled ECN"
             );
         }
-        let identity = hex_prefix(&config.identity_digest, 32);
-        let state_directory = directories.state_dir.join("tailscale").join(identity);
-        ensure_private_directory(&state_directory)?;
-        ensure_private_directory(&directories.runtime_dir)?;
-
         let socket_id = hex_prefix(&key.config_digest, 12);
-        let mut runtime_socket = allocate_socket_path(&directories.runtime_dir, &socket_id)?;
-        let socket_path = runtime_socket.path.clone();
-
-        let control_host = config
-            .control_url
-            .parse::<http::Uri>()
-            .context("re-parse validated Tailscale control URL")?
-            .authority()
-            .context("validated Tailscale control URL has no authority")?
-            .host()
-            .to_string();
-        let direct_dial = direct_transport_dial(dial_options);
-        let policy_proxy = match (transport_dials.derp, transport_dials.control) {
-            (Some(derp_dial), Some(control_dial)) => {
-                Some(PolicyHttpProxy::start(derp_dial, control_dial, control_host).await?)
-            }
-            (None, Some(control_dial)) => {
-                Some(PolicyHttpProxy::start(direct_dial, control_dial, control_host).await?)
-            }
-            (Some(dial), None) => {
-                Some(PolicyHttpProxy::start(dial, direct_dial, control_host).await?)
-            }
-            (None, None) => None,
-        };
-
-        let state_path = state_directory.join("tailscaled.state");
-        let mut command = Command::new(&binaries.tailscaled);
-        command
-            .arg("--tun=userspace-networking")
-            .arg("--socks5-server=127.0.0.1:0")
-            .arg(format!("--socket={}", socket_path.display()))
-            .arg(format!("--state={}", state_path.display()))
-            .arg(format!("--statedir={}", state_directory.display()))
-            .arg("--port=0")
-            .arg("--no-logs-no-support")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for variable in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
-            command.env_remove(variable);
-        }
-        command.env("TS_DEBUG_MTU", config.mtu.to_string());
-        if config.derp_only || policy_proxy.is_some() {
-            command.env("TS_DEBUG_ALWAYS_USE_DERP", "1");
-        }
-        #[cfg(feature = "interop-tailscale")]
-        if std::env::var_os("SPIKE_INTEROP_TAILSCALE_INSECURE_DERP").is_some() {
-            command.env("TS_DEBUG_USE_DERP_HTTP", "1");
-        }
-        if let Some(proxy) = policy_proxy.as_ref() {
-            let value = format!("http://{}", proxy.address);
-            command
-                .env("HTTP_PROXY", &value)
-                .env("http_proxy", &value)
-                .env("HTTPS_PROXY", &value)
-                .env("https_proxy", &value);
-        }
-        super::configure_child_parent_death_signal(&mut command);
-        let mut child = ManagedChild::spawn_with_cleanup(
-            &mut command,
-            false,
-            vec![runtime_socket.defer_cleanup()],
+        let mut daemon = daemon::StartedDaemon::start(
+            config,
+            binaries,
+            directories,
+            &socket_id,
+            dial_options,
+            transport_dials,
         )
-        .with_context(|| {
-            format!(
-                "start official Tailscale daemon `{}`; install tailscale or set SPIKE_TAILSCALED",
-                Path::new(&binaries.tailscaled).display()
-            )
-        })?;
-
-        if let Some(stdout) = child.stdout.take() {
-            crate::runtime::dns::spawn_connector_task(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!(source = "tailscaled-stdout", message = %line, "Tailscale runtime log");
-                }
-            });
-        }
-        let stderr = child.stderr.take().context("capture tailscaled stderr")?;
-        let socks_address = wait_for_socks_listener(&mut child, stderr, timeout).await?;
-
-        if let Err(error) =
-            configure_daemon(binaries, config, &socket_path, &state_directory, timeout).await
+        .await?;
+        let socket_path = daemon.runtime_socket.path.clone();
+        if let Err(error) = configure_daemon(
+            binaries,
+            config,
+            &socket_path,
+            &daemon.state_directory,
+            timeout,
+            |event| {
+                // Runtime registration has no editor recipient for login progress.
+                let _ = (event.auth_url, event.state);
+                Ok(())
+            },
+        )
+        .await
         {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = daemon.child.kill().await;
+            let _ = daemon.child.wait().await;
             warn!(
                 section = %config.section_name,
                 error = %format!("{error:#}"),
@@ -909,6 +835,13 @@ impl TailscaleSession {
             );
             return Err(error);
         }
+        let daemon::StartedDaemon {
+            mut child,
+            runtime_socket,
+            policy_proxy,
+            socks_address,
+            ..
+        } = daemon;
         ensure_daemon_alive(&mut child)?;
         tokio::time::timeout(timeout, TcpStream::connect(socks_address))
             .await
@@ -2208,6 +2141,7 @@ async fn configure_daemon(
     socket_path: &Path,
     state_directory: &Path,
     timeout: Duration,
+    observe: impl FnMut(registration::Progress) -> Result<()>,
 ) -> Result<()> {
     let auth_file = match config.auth_key.as_deref() {
         Some(auth_key) => Some(AuthKeyFile::create(state_directory, auth_key)?),
@@ -2251,11 +2185,7 @@ async fn configure_daemon(
         .collect();
     let status = tokio::time::timeout(
         command_timeout + Duration::from_secs(1),
-        registration::run(&mut command, cleanups, |event| {
-            // Runtime registration has no editor recipient for login progress.
-            let _ = (event.auth_url, event.state);
-            Ok(())
-        }),
+        registration::run(&mut command, cleanups, observe),
     )
     .await
     .context("Tailscale registration command timed out")?
