@@ -23,7 +23,7 @@ pub struct EditorDraftTestRequest {
     pub expected_revision: u64,
     pub definition: ProxyDefinition,
     pub named_tunnel_draft:
-        Option<crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
     pub timeout: Duration,
 }
 

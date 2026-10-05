@@ -192,7 +192,7 @@ impl ControlPlane {
         definition: &crate::profile::ProxyDefinition,
         storage: crate::runtime::ProxyEditorStorageLease,
         named_tunnel_draft: Option<
-            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
         >,
     ) -> Result<EditorDraftConfiguration> {
         use crate::runtime::snapshot::{
@@ -882,26 +882,31 @@ mod tests {
             .find(|entry| entry.name == "Draft")
             .unwrap();
         let tunnel = sources.sources.tunnel_sources.last().unwrap();
-        request.named_tunnel_draft = Some(BoundNamedTunnelProxyDraft {
-            profile_path: sources.sources.profile_path,
-            proxy_path: sources.sources.proxy_path,
-            installed_dir: Some(installed_dir),
-            expected_binding: sources.sources.binding,
-            mutation: ProxyDraftMutation::Update {
-                line: entry.line,
-                expected_raw_line: entry.raw_line,
-                definition: request.definition.clone(),
+        request.named_tunnel_draft = Some(
+            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                original_name: None,
+                draft: BoundNamedTunnelProxyDraft {
+                    profile_path: sources.sources.profile_path,
+                    proxy_path: sources.sources.proxy_path,
+                    installed_dir: Some(installed_dir),
+                    expected_binding: sources.sources.binding,
+                    mutation: ProxyDraftMutation::Update {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line,
+                        definition: request.definition.clone(),
+                    },
+                    tunnel_sources: vec![NamedTunnelSourceDraft {
+                        path: tunnel.path.clone(),
+                        section: sources.sources.section,
+                        name: sources.sources.name,
+                        changes,
+                        declarations: Vec::new(),
+                        blocks: Vec::new(),
+                    }],
+                    acknowledge_shared_references: false,
+                },
             },
-            tunnel_sources: vec![NamedTunnelSourceDraft {
-                path: tunnel.path.clone(),
-                section: sources.sources.section,
-                name: sources.sources.name,
-                changes,
-                declarations: Vec::new(),
-                blocks: Vec::new(),
-            }],
-            acknowledge_shared_references: false,
-        });
+        );
         request.expected_binding = Some(sources.namespace_binding);
         request
     }
@@ -1029,12 +1034,17 @@ mod tests {
                         .named_tunnel_draft
                         .as_mut()
                         .unwrap()
+                        .draft
                         .expected_binding = "mock-stale".into()
                 }
                 1 => request.definition = crate::profile::parse_proxy_definition("direct").unwrap(),
                 2 => {
-                    request.named_tunnel_draft.as_mut().unwrap().profile_path =
-                        fixture.active.clone()
+                    request
+                        .named_tunnel_draft
+                        .as_mut()
+                        .unwrap()
+                        .draft
+                        .profile_path = fixture.active.clone()
                 }
                 _ => std::fs::write(&fixture.edited, original.replace("1280", "1300")).unwrap(),
             }

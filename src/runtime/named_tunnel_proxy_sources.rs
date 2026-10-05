@@ -459,6 +459,14 @@ pub fn plan_bound_named_tunnel_proxy_edit(
     plan_named_tunnel_proxy_edit_from_sources(draft, snapshot)
 }
 
+#[doc(hidden)]
+#[derive(Serialize)]
+/// Copy seeds are reconstructed from bound sources, never supplied by a client.
+pub struct EditorNamedTunnelDraft {
+    pub draft: BoundNamedTunnelProxyDraft,
+    pub original_name: Option<String>,
+}
+
 pub(super) fn plan_named_tunnel_proxy_edit_from_sources(
     draft: BoundNamedTunnelProxyDraft,
     snapshot: NamedTunnelProxySources,

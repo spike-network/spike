@@ -166,7 +166,7 @@ impl EditorDraftTestSession {
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         named_tunnel_draft: Option<
-            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
         >,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
@@ -190,7 +190,7 @@ impl EditorDraftTestSession {
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         named_tunnel_draft: Option<
-            crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
         >,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,

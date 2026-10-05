@@ -1804,12 +1804,13 @@ impl EditorTestSources {
     pub(crate) async fn named_tunnel_draft_namespace(
         &self,
         definition: &crate::profile::ProxyDefinition,
-        mut draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        dependency: super::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
     ) -> Result<remote_include::ProfileWithDocuments> {
         ensure!(
-            serde_json::to_vec(&draft)?.len() <= 4 * 1024 * 1024,
+            serde_json::to_vec(&dependency)?.len() <= 4 * 1024 * 1024,
             "Editor dependency draft exceeds 4 MiB"
         );
+        let mut draft = dependency.draft;
         ensure!(
             draft.profile_path.canonicalize()? == self.path.canonicalize()?
                 && serde_json::to_value(draft.mutation.definition())?
@@ -1821,8 +1822,20 @@ impl EditorTestSources {
         // candidate cannot modify any of those sources or active decisions.
         draft.acknowledge_shared_references = true;
         self.verify().await?;
-        let plan =
-            plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft).await?;
+        let plan = match dependency.original_name {
+            Some(original_name) => {
+                plan_cached_copied_named_tunnel_proxy_edit(
+                    &self.cache_root,
+                    &self.binding,
+                    draft,
+                    &original_name,
+                )
+                .await?
+            }
+            None => {
+                plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft).await?
+            }
+        };
         let root = self.loaded.profile.path.as_deref().unwrap_or(&self.path);
         let remote: std::collections::HashMap<_, _> = self
             .loaded
