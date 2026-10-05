@@ -477,10 +477,11 @@ pub(super) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
     );
     ensure!(!snapshot.proxy_read_only, "Node source is read-only");
     let modifies_tunnel = seed.is_some()
-        || draft
-            .tunnel_sources
-            .iter()
-            .any(|source| !source.changes.is_empty() || !source.declarations.is_empty());
+        || draft.tunnel_sources.iter().any(|source| {
+            !source.changes.is_empty()
+                || !source.declarations.is_empty()
+                || !source.blocks.is_empty()
+        });
     if modifies_tunnel {
         ensure!(
             snapshot.references_complete,
@@ -1550,6 +1551,98 @@ mod tests {
                 .source
                 .contains("test-timeout=3")
         );
+    }
+
+    #[test]
+    fn block_only_edits_require_complete_and_acknowledged_shared_references() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Example.conf", "[Proxy]\n#!include nodes.conf\n[WireGuard shared]\n#!include tunnel.conf\n[Rule]\nFINAL,DIRECT\n");
+        let nodes = fixture.write("nodes.conf", "[Proxy]\nExample = wireguard, section-name=shared\nOther = wireguard, section-name=shared\n");
+        let key = "01".repeat(32);
+        let original = format!(
+            "[WireGuard shared]\nprivate-key = {key}\nself-ip = 192.0.2.2\nmtu = 1280\npeer = (public-key={key},endpoint=wg.example.test:51820,allowed-ips=192.0.2.0/24)\n[WireGuard shared] # second\nmtu = 1400\n"
+        );
+        let tunnel = fixture.write("tunnel.conf", &original);
+        let definition = profile::parse_proxy_definition("wireguard, section-name=shared").unwrap();
+        let request = |snapshot: &NamedTunnelProxySources, acknowledge| {
+            let document = snapshot
+                .documents
+                .iter()
+                .find(|doc| doc.path == nodes)
+                .unwrap();
+            let entry = profile::proxy_profile_entries(&document.original)
+                .unwrap()
+                .remove(0);
+            let blocks = profile::wireguard_editor_blocks(&original, "shared", true).unwrap();
+            BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: nodes.clone(),
+                installed_dir: None,
+                expected_binding: snapshot.binding.clone(),
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: entry.definition.unwrap(),
+                },
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: tunnel.clone(),
+                    section: "WireGuard".into(),
+                    name: "shared".into(),
+                    changes: vec![],
+                    declarations: vec![],
+                    blocks: vec![super::super::WireGuardBlockChange {
+                        header_line: blocks[1].header_line,
+                        expected_header_raw: blocks[1].header_raw.clone(),
+                        changes: vec![ProfileValueChange {
+                            key: "mtu".into(),
+                            expected_value: "1400".into(),
+                            value: Some("1420".into()),
+                        }],
+                        declarations: vec![],
+                    }],
+                }],
+                acknowledge_shared_references: acknowledge,
+            }
+        };
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition, None).unwrap();
+        assert!(snapshot.references_complete);
+        assert_eq!(snapshot.shared_nodes.len(), 2);
+        let error = plan_bound_named_tunnel_proxy_edit(request(&snapshot, false))
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("confirm the affected references")
+        );
+        let plan = plan_bound_named_tunnel_proxy_edit(request(&snapshot, true)).unwrap();
+        let candidate = plan
+            .documents
+            .iter()
+            .find(|doc| doc.path == tunnel)
+            .unwrap();
+        assert_eq!(
+            candidate.source,
+            original.replace("mtu = 1400", "mtu = 1420")
+        );
+        for document in &plan.documents {
+            assert_eq!(
+                std::fs::read_to_string(&document.path).unwrap(),
+                document.original
+            );
+        }
+        fixture.write("nodes.conf", "[Proxy]\nExample = wireguard, section-name=shared\n#!include https://config.example.test/nodes\n");
+        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition, None).unwrap();
+        assert!(!snapshot.references_complete);
+        let error = plan_bound_named_tunnel_proxy_edit(request(&snapshot, true))
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Complete node references are unavailable")
+        );
+        assert_eq!(std::fs::read_to_string(tunnel).unwrap(), original);
     }
 
     #[test]
