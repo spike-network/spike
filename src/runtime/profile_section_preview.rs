@@ -2055,6 +2055,45 @@ pub async fn verify_editor_proxy_keystore_edit(
 }
 
 impl EditorTestSources {
+    /// Repair UI selections after already validated rename steps. Use the same
+    /// ASCII name matching as Keystore references, without compiling a node form.
+    pub async fn resolve_keystore_draft_selections(
+        &self,
+        draft: &EditorKeystoreDraft,
+        since_step: usize,
+        mut values: Vec<Option<String>>,
+    ) -> Result<Vec<Option<String>>> {
+        ensure!(
+            since_step <= draft.steps.len() && values.len() <= 128,
+            "Invalid Keystore selection cursor or count"
+        );
+        self.keystore_draft_candidate(draft, &[]).await?;
+        for step in draft.steps.iter().skip(since_step) {
+            if let EditorKeystoreDraftStep::Rename {
+                expected_raw_line,
+                name,
+                ..
+            } = step
+            {
+                let entries = crate::profile::keystore_profile_entries(&format!(
+                    "[Keystore]\n{expected_raw_line}"
+                ))
+                .map_err(|_| anyhow!("Keystore selection unavailable"))?;
+                let old = entries.first().context("Keystore selection unavailable")?;
+                for value in &mut values {
+                    if value
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(&old.name))
+                    {
+                        *value = Some(name.clone());
+                    }
+                }
+            }
+        }
+        self.verify().await?;
+        Ok(values)
+    }
+
     /// Plan a rename against staged Keystore contents. Document originals in this
     /// plan are candidate text, not disk publication guards; callers must retain
     /// the bound physical originals when composing the eventual save transaction.
@@ -2484,6 +2523,25 @@ impl EditorTestSources {
         draft: &EditorKeystoreDraft,
     ) -> Result<Vec<crate::profile::PolicyFileEdit>> {
         Ok(self.keystore_draft_candidate(draft, &[]).await?.documents)
+    }
+
+    /// Private editor payload: physical preconditions and the merged draft view.
+    pub async fn read_keystore_draft(&self, draft: &EditorKeystoreDraft) -> Result<Value> {
+        let candidate = self.keystore_draft_candidate(draft, &[]).await?;
+        let source = crate::profile::profile_section_view_source(
+            &candidate.namespace.profile,
+            "Keystore",
+            None,
+            None,
+        )
+        .map_err(|_| anyhow!("Keystore draft view unavailable"))?;
+        let result = serde_json::json!({"namespace_binding": self.binding, "documents": candidate.documents, "source": source});
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+            "Keystore draft result exceeds the size limit"
+        );
+        self.verify().await?;
+        Ok(result)
     }
 
     /// Build an immutable candidate without publishing, downloading or writing.
@@ -4159,6 +4217,78 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_keystore_selections_preserve_distinct_unicode_names_and_bind_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[Keystore]\n\u{c4}Key = type=p12,base64=bW9jaw==\n\u{e4}Key = type=p12,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, source).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::keystore_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: Vec::new(),
+            steps: vec![EditorKeystoreDraftStep::Rename {
+                path: root.clone(),
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "Renamed".into(),
+            }],
+        };
+        let values = vec![
+            Some("\u{c4}KEY".into()),
+            Some("\u{e4}Key".into()),
+            Some("Unknown".into()),
+            Some(String::new()),
+            None,
+        ];
+        let resolved = sources
+            .resolve_keystore_draft_selections(&draft, 0, values.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                Some("Renamed".into()),
+                values[1].clone(),
+                values[2].clone(),
+                values[3].clone(),
+                None
+            ]
+        );
+        assert_eq!(
+            sources
+                .resolve_keystore_draft_selections(&draft, 1, values.clone())
+                .await
+                .unwrap(),
+            values
+        );
+        assert!(
+            sources
+                .resolve_keystore_draft_selections(&draft, 2, Vec::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            sources
+                .resolve_keystore_draft_selections(&draft, 0, vec![None; 129])
+                .await
+                .is_err()
+        );
+        fs::write(&root, format!("{source}# external\n")).unwrap();
+        assert!(
+            sources
+                .resolve_keystore_draft_selections(&draft, 0, Vec::new())
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn editor_keystore_ordered_steps_compose_rename_update_and_node_insertion() {

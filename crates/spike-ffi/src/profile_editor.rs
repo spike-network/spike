@@ -17,6 +17,15 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ResolveEditorKeystoreDraftSelections {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        keystore: Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+        since_step: usize,
+        values: Vec<Option<String>>,
+    },
     ReadEditorKeystoreDraft {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -949,7 +958,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
-        Request::ReadEditorKeystoreDraft { .. }
+        Request::ResolveEditorKeystoreDraftSelections { .. }
+        | Request::ReadEditorKeystoreDraft { .. }
         | Request::PlanEditorKeystoreDraftRename { .. }
         | Request::PreviewEditorKeystoreDraft { .. }
         | Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
@@ -2259,12 +2269,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &plan, published_identity,
                 ).await
             }),
+        Request::ResolveEditorKeystoreDraftSelections {path, cache_dir, installed_dir, expected_binding, keystore, since_step, values} =>
+            cached_editor_request(move || async move {
+                let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                Ok(json!({"values": sources.resolve_keystore_draft_selections(&keystore, since_step, values).await?}))
+            }),
         Request::ReadEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
             cached_editor_request(move || async move {
                 let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
-                let result = json!({"namespace_binding": sources.binding(), "documents": sources.keystore_draft_documents(&keystore).await?});
-                ensure!(serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024, "Keystore draft result exceeds the size limit");
-                Ok(result)
+                sources.read_keystore_draft(&keystore).await
             }),
         Request::PlanEditorKeystoreDraftRename {path, cache_dir, installed_dir, expected_binding, source_path, line, expected_raw_line, name, keystore} =>
             cached_editor_request(move || async move {
@@ -2922,6 +2935,7 @@ mod tests {
         };
         let candidate = read(&draft).unwrap();
         assert_eq!(candidate["namespace_binding"], binding);
+        assert!(candidate["source"].as_str().unwrap().contains("NewKey"));
         assert_eq!(candidate["documents"][0]["original"], source);
         let entry = spike_core::profile::keystore_profile_entries(
             candidate["documents"][0]["source"].as_str().unwrap(),
@@ -2948,6 +2962,23 @@ mod tests {
         .remove(0);
         draft["steps"].as_array_mut().unwrap().push(json!({"kind":"mutation","path":path,"mutation":{
             "operation":"update","line":entry.line,"expected_raw_line":entry.raw_line,"definition":{"parameters":[["type","openssh-private-key"],["base64","bW9jay1uZXc="]]}}}));
+        let resolve = |cursor: usize, values: serde_json::Value| {
+            request(
+                &json!({
+            "command":"resolve_editor_keystore_draft_selections","path":path,"cache_dir":cache,
+            "expected_binding":binding,"keystore":draft,"since_step":cursor,"values":values})
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            resolve(0, json!(["KEY", "NewKey", "Unknown", "", null])).unwrap()["values"],
+            json!(["FinalKey", "FinalKey", "Unknown", "", null])
+        );
+        assert_eq!(
+            resolve(1, json!(["Key", "NEWKEY"])).unwrap()["values"],
+            json!(["Key", "FinalKey"])
+        );
+        assert!(resolve(4, json!([])).is_err());
         let candidate = read(&draft).unwrap();
         assert!(
             candidate["documents"][0]["source"]

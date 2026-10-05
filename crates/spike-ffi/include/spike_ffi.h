@@ -125,11 +125,16 @@ char *spike_tun_prepare(const char *config_json);
  * preview_editor_keystore_draft {path,cache_dir,installed_dir?,expected_binding?,
  * keystore?} returns the bound certificate/private-key choices without material.
  * read_editor_keystore_draft {path,cache_dir,installed_dir?,expected_binding,keystore}
- * returns {namespace_binding,documents} with bound disk originals and candidate text.
+ * returns {namespace_binding,documents,source} with bound disk originals, candidate
+ * documents and the merged Keystore draft view.
  * plan_editor_keystore_draft_rename {path,cache_dir,installed_dir?,expected_binding,
  * source_path,line,expected_raw_line,name,keystore?} returns a rename plan plus
  * namespace_binding. Its originals are candidate text when a draft is supplied;
  * they are not publication guards. These private documents contain key material.
+ * resolve_editor_keystore_draft_selections {path,cache_dir,installed_dir?,
+ * expected_binding,keystore,since_step,values:[string|null]} returns {values},
+ * applying validated rename steps since the cursor with ASCII name matching.
+ * This updates UI selections without requiring a valid or compiled node form.
  * plan_editor_proxy_keystore_edit {path,cache_dir,installed_dir?,expected_binding,
  * node,keystore,acknowledge_shared_references?} composes a bound node/tunnel and
  * Keystore draft into one private batch and reports affected shared consumers.
