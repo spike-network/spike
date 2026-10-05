@@ -15,6 +15,7 @@ mod host_editor;
 mod keystore_editor;
 mod keystore_rename;
 mod linked_editor;
+mod linked_materialization;
 mod managed;
 mod mitm;
 mod mitm_editor;
@@ -116,6 +117,7 @@ pub use linked_editor::{
     linked_profile_copy, linked_profile_edit_copy, linked_profile_edit_plan,
     linked_profile_sections, unlink_materialized_profile_section,
 };
+pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;
 pub use mitm::MitmProfileSettings;
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
