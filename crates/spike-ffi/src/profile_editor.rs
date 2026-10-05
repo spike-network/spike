@@ -17,6 +17,21 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PlanCachedProfileUnlink {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: spike_core::profile::LinkedProfileSection,
+        expected_binding: Option<String>,
+    },
+    VerifyCachedProfileUnlink {
+        plan: spike_core::runtime::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        published_identity: Option<[u64; 2]>,
+    },
+    VerifyCachedProfileUnlinkPublication {
+        plan: spike_core::runtime::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        published_identity: [u64; 2],
+    },
     PrepareCopiedNamedTunnelProxy {
         path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
@@ -896,6 +911,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::VerifyCachedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEditPublication { .. }
         | Request::RebindCachedNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
+        Request::VerifyCachedProfileUnlink { .. }
+        | Request::VerifyCachedProfileUnlinkPublication { .. } => 64 * 1024 * 1024,
         Request::VerifyNamedTunnelProxyEditSources { .. } => 64 * 1024 * 1024,
         Request::RebindNamedTunnelProxySourcesAfterRollback { .. } => 64 * 1024 * 1024,
         Request::PlanNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
@@ -2169,6 +2186,24 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &path, &proxy_path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
                 ).await?)?)
             }),
+        Request::PlanCachedProfileUnlink { path, cache_dir, installed_dir, section, expected_binding } =>
+            cached_editor_request(move || async move {
+                Ok(serde_json::to_value(spike_core::runtime::profile_unlink_transaction::plan_cached_profile_unlink(
+                    &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
+                ).await?)?)
+            }),
+        Request::VerifyCachedProfileUnlink { plan, published_identity } =>
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_unlink_transaction::verify_cached_profile_unlink(
+                    &plan, published_identity,
+                ).await
+            }),
+        Request::VerifyCachedProfileUnlinkPublication { plan, published_identity } =>
+            cached_editor_request(move || async move {
+                spike_core::runtime::profile_unlink_transaction::verify_cached_profile_unlink_publication(
+                    &plan, published_identity,
+                ).await
+            }),
         Request::PlanCachedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, request } =>
             cached_editor_request(move || async move {
                 Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
@@ -2739,6 +2774,91 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn cached_unlink_requests_bind_publication_and_reject_stale_dependencies() {
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-unlink-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory.canonicalize().unwrap());
+        let path = fixture.0.join("Linked.conf");
+        let upstream = fixture.0.join("Original.conf");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let source = "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n";
+        let original = format!(
+            "[Proxy]\n# keep annotation {}\nOne = direct #!MACOS-ONLY\n",
+            "x".repeat(1024 * 1024)
+        );
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(&upstream, &original).unwrap();
+        let input = json!({"command":"plan_cached_profile_unlink", "path":path,
+            "cache_dir":cache, "section":{"name":"Proxy","arg":null}});
+        let plan = super::request(&input.to_string()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        let candidate = plan["document"]["source"].as_str().unwrap();
+        assert!(candidate.contains("# keep annotation"));
+        assert!(candidate.contains("#!MACOS-ONLY"));
+        assert!(!candidate.contains("#!include"));
+        let verify = json!({"command":"verify_cached_profile_unlink", "plan":plan});
+        assert!(verify.to_string().len() > 1024 * 1024);
+        let checked = super::request(&verify.to_string()).unwrap();
+        assert_eq!(checked["valid"], true);
+        assert_eq!(checked["binding"], plan["namespace_binding"]);
+        let mut stale = input.clone();
+        stale["expected_binding"] = json!("stale-binding");
+        assert!(super::request(&stale.to_string()).is_err());
+        let mut unknown = verify.clone();
+        unknown["plan"]["extra"] = json!(true);
+        assert!(super::request(&unknown.to_string()).is_err());
+        let mut altered = verify.clone();
+        altered["plan"]["document"]["source"] = json!("[Proxy]\nOne = reject\n");
+        assert!(super::request(&altered.to_string()).is_err());
+        let temporary = fixture.0.join("Publication.conf");
+        std::fs::write(&temporary, candidate).unwrap();
+        std::fs::rename(&temporary, &path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let identity = [metadata.dev(), metadata.ino()];
+        let published = json!({"command":"verify_cached_profile_unlink", "plan":plan,
+            "published_identity":identity});
+        assert_eq!(
+            super::request(&published.to_string()).unwrap()["valid"],
+            true
+        );
+        assert!(super::request(&verify.to_string()).is_err());
+        let publication = json!({"command":"verify_cached_profile_unlink_publication",
+            "plan":plan, "published_identity":identity});
+        assert_eq!(
+            super::request(&publication.to_string()).unwrap()["valid"],
+            true
+        );
+        let missing_identity =
+            json!({"command":"verify_cached_profile_unlink_publication", "plan":plan});
+        assert!(super::request(&missing_identity.to_string()).is_err());
+        let wrong_identity = json!({"command":"verify_cached_profile_unlink_publication",
+            "plan":plan, "published_identity":[0,0]});
+        assert!(super::request(&wrong_identity.to_string()).is_err());
+        assert_eq!(std::fs::read_to_string(&upstream).unwrap(), original);
+        std::fs::write(&upstream, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(super::request(&published.to_string()).is_err());
+        assert!(super::request(&publication.to_string()).is_err());
+    }
+
     #[test]
     fn independent_copy_requests_bind_the_original_node_and_reject_client_seed_text() {
         struct Cleanup(std::path::PathBuf);

@@ -338,6 +338,20 @@ char *spike_tun_prepare(const char *config_json);
  * validate_script_source_syntax {content} compiles JavaScript without execution.
  * Script source commands never write files; hosts publish and reload atomically.
  * They may contain private source text and must not be logged.
+ * Section unlink commands: plan_cached_profile_unlink
+ * {path,cache_dir,installed_dir?,section:{name,arg?},expected_binding?} returns
+ * a complete opaque plan with document:{path,original,source}, root identity,
+ * namespace binding and dependency guards. It reads bound local/cached sources
+ * without fetching, writing or applying module overrides to the local document.
+ * Annotated include sites currently fail explicitly; declaration annotations stay.
+ * verify_cached_profile_unlink {plan,published_identity?} returns {valid,binding}.
+ * Omit identity before publication; after an atomic replacement supply [dev,ino].
+ * verify_cached_profile_unlink_publication {plan,published_identity:[dev,ino]}
+ * verifies again after runtime reload, allowing a new cache generation only when
+ * cached bodies remain identical. Removed old dependencies remain guarded.
+ * Missing/reclaimed old dependencies reject verification. Hosts own atomic file
+ * replacement, guarded rollback and runtime restoration. Plans contain private
+ * configuration text and must not be logged or persisted as UI preferences.
  * Other source commands do not access files; file commands and import planning read
  * local paths. No runtime is started and no network requests are made.
  * Returns {ok,result,error}.
