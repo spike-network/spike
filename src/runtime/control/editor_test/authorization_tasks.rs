@@ -31,6 +31,12 @@ pub enum EditorTailscaleAuthorizationTaskStatus {
     Retiring,
 }
 
+/// Opaque prepared-journal receipt. No identity or configuration publication yet.
+#[doc(hidden)]
+pub struct EditorPreparedTailscalePublication {
+    pub id: String,
+}
+
 #[doc(hidden)]
 #[derive(Clone, Debug, Serialize)]
 pub struct EditorTailscaleAuthorizationTask {
@@ -136,6 +142,74 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn prepare_publication(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        let (session, cancel, deadline) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                !state.closed && state.owners.contains(owner),
+                "Authorization owner is closed"
+            );
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                    && entry.permit.is_some(),
+                "Authorization is not ready for publication"
+            );
+            (
+                Arc::clone(&entry.session),
+                entry.cancel.clone(),
+                entry.deadline,
+            )
+        };
+        let verify = || async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity publication cancelled")),
+                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity publication expired")),
+                result = async {
+                    let session = session.lock().await;
+                    session.verify_authorized_until(&control, &cancel, deadline).await?;
+                    session.verify_save_preview(preview_id).await
+                } => result,
+            }
+        };
+        verify().await?;
+        let worker_session = Arc::clone(&session);
+        let worker_control = Arc::clone(&control);
+        let worker_cancel = cancel.clone();
+        let preview = preview_id.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut session = worker_session.blocking_lock();
+            ensure!(
+                !worker_cancel.is_cancelled()
+                    && !worker_control.stop_token.is_cancelled()
+                    && tokio::time::Instant::now() < deadline,
+                "Identity publication expired or cancelled"
+            );
+            session.prepare_publication(&worker_control.directories.state_dir, &preview)
+        });
+        let prepared = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
+            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
+            result = worker => result.map_err(|_| anyhow::anyhow!("Identity publication worker interrupted"))??,
+        };
+        verify().await?;
+        Ok(EditorPreparedTailscalePublication { id: prepared })
+    }
+
     pub(super) async fn prepare_save_preview(
         &self,
         control: Arc<ControlPlane>,
@@ -775,6 +849,18 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_publication(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        self.editor_authorizations
+            .prepare_publication(Arc::clone(self), owner, id, preview_id)
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_save_preview(
         self: &Arc<Self>,

@@ -66,8 +66,8 @@ exit before private storage can be cleaned.
 The startup stage uses the directories supplied by its caller and retains the
 legacy identity digest. An isolated editor-storage lease therefore isolates
 the identity without changing existing authorized runtime directories. This
-does not yet implement the native authorization task registry, identity
-publication receipt, or save/recovery journal.
+startup stage alone does not create an editor authorization task or identity
+publication receipt. The higher-level editing stages are described below.
 
 The unit tests use in-memory fragmented output and isolated mock subprocesses;
 they do not authorize a real account or establish reference interoperability.
@@ -205,10 +205,11 @@ The authorized session owns one independent, private file under
 `state/tailscale/pending-v1/<random-id>.state`. A bounded verified read of the
 retired official state precedes copying; no registry or registered identity is
 created. The blocking worker retains the same session even if the request is
-dropped. File writes are synchronized, but directory-entry durability, a
-prepared journal, publication and crash recovery are not implemented. A host
-crash can leave an unreferenced pending file; no automatic activation or cleanup
-of such files is promised.
+dropped. Standalone staging synchronizes file writes; preparing publication
+additionally synchronizes the anchored directories and creates the metadata
+journal described below. Actual publication and crash recovery remain pending.
+A host crash before preparation can leave an unreferenced pending file; no
+automatic activation or cleanup of such files is promised.
 
 Repeated staging of a ready session returns the same ID. Cancellation, timeout
 and source invalidation use existing acknowledged retirement. Cleanup checks
@@ -249,7 +250,7 @@ existing bound planners.
 The preview exposes a borrowed plan and physical/namespace phase verification.
 Such verification is not an identity publication receipt or authority to save:
 the authorization worker still checks its original source binding. A typed
-publication handoff, durable journal, joint rollback and recovery must precede
+publication handoff, journal phase updates, joint rollback and recovery must precede
 final-save FFI and native UI integration.
 
 Three isolated filesystem/admission regressions cover optional Keystore plans,
@@ -258,3 +259,47 @@ physical publication/restoration guards and closed/unknown owners. Five existing
 joint-save regressions also pass. These tests do not authorize an account or
 exercise a fully authorized task's preview, cancellation or publication handoff;
 the loopback-dependent complete task integration remains unverified.
+
+## Prepared publication journal
+
+`prepare_editor_tailscale_publication` is a Core-only operation bound to a live
+window owner, an authorized task and its exact retained save preview. It returns
+only an opaque prepared-journal ID. The original cancellation, runtime-stop and
+five-minute deadline remain in force; the blocking writer retains the original
+session even when its requesting future is dropped. Repeated preparation reuses
+the same verified ready journal. Preparing another preview is forbidden while a
+journal is retained.
+
+Before acknowledgement, Core synchronizes the staged state and its anchored
+directory hierarchy, then the journal file and its anchored directories. Private
+`tailscale/transactions-v1/<random-id>.json` records version/phase, configuration
+root and section, identity scope and staged-file fingerprint, physical source
+identities and original/candidate hashes, plus plan and namespace/cache guards.
+Official state, configuration text, keys and authorization/control URLs are not
+written into the record. File creation uses exclusive no-follow opens, `0600`
+files and `0700` directories. The owned journal retains an exact written-prefix
+guard after write/sync failure; it cannot be replaced or overwritten on retry.
+
+Retirement verifies the complete retained plan in Original phase before deleting
+the journal, and confirms journal directory synchronization before removing the
+staged identity. A changed source, replaced directory/file, changed contents,
+public permissions or extra hard link blocks cleanup and retains both identity
+ownership and task admission. An acknowledged unlink with a failed directory
+sync remains retryable without deleting a later replacement.
+
+This is preparation, not the publication handoff: the worker still verifies its
+original source binding. A configuration change therefore requires recovery,
+not automatic identity deletion. No registry entry or configuration is written,
+and no runtime is reloaded. Actual file-identity receipts, guarded registry/state
+publication and rollback, task/session handoff, startup journal discovery and
+crash recovery are still pending. The metadata record alone is not permission
+to replay edits or activate an identity. Private FFI and native UI remain unwired.
+
+Six isolated journal/session/admission regressions and seven staging/save-preview
+regressions pass. They cover metadata-only records, directory synchronization,
+logical aliases sharing the physical candidate hash, unknown/closed owners,
+wrong storage, changed sources/state, file/directory replacements, hard links,
+permission changes, failed writes and guarded cleanup retry. Session retirement
+is exercised with a controlled retired identity and real physical plan; this is
+not the complete authorized-task preparation/cancellation/deadline integration,
+startup recovery, real account authorization or power-loss testing.

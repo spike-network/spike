@@ -195,11 +195,12 @@ pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
 pub use control::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorProtocolProbeResult, EditorStagedTailscaleIdentity,
-    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
-    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
-    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
-    EditorTailscaleAuthorizationTaskView, EditorTailscaleSavePreview, EditorUdpProbeResult,
+    EditorHttpProbeResult, EditorPreparedTailscalePublication, EditorProtocolProbeResult,
+    EditorStagedTailscaleIdentity, EditorTailscaleAuthorizationProgress,
+    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
+    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
+    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
+    EditorTailscaleSavePreview, EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

@@ -77,6 +77,7 @@ pub struct EditorTailscaleAuthorizationSession {
     identity: Option<crate::runtime::outbound::tailscale::identity::AuthorizedIdentity>,
     staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
     save_preview: Option<EditorTailscaleSavePreview>,
+    publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     phase: Phase,
 }
 
@@ -100,6 +101,7 @@ impl EditorTailscaleAuthorizationSession {
             identity: None,
             staged: None,
             save_preview: None,
+            publication: None,
             phase: Phase::Ready,
         })
     }
@@ -137,7 +139,49 @@ impl EditorTailscaleAuthorizationSession {
         if let Some(staged) = &self.staged {
             staged.verify_file()?;
         }
+        if let Some(publication) = &self.publication {
+            publication.verify()?;
+        }
         Ok(())
+    }
+
+    pub(super) fn prepare_publication(
+        &mut self,
+        state_root: &std::path::Path,
+        preview_id: &str,
+    ) -> Result<String> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
+        if let Some(publication) = self.publication.as_mut() {
+            if let Ok(id) = publication.id() {
+                return Ok(id.to_owned());
+            }
+            publication.discard()?;
+            self.publication.take();
+        }
+        let publication =
+            crate::runtime::outbound::tailscale::publication::PreparedPublication::create(
+                state_root,
+                self.staged
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Identity is not staged"))?,
+                self.identity
+                    .as_ref()
+                    .expect("authorized identity")
+                    .scope_digest(),
+                preview_id,
+                &preview.plan,
+            )?;
+        // Own the file before its first write: a failed or interrupted write
+        // remains attached to this session and its acknowledged cleanup path.
+        self.publication = Some(publication);
+        let publication = self.publication.as_mut().expect("owned publication");
+        publication.populate()?;
+        Ok(publication.id()?.to_owned())
     }
 
     pub(super) fn stage_identity(&mut self, state_root: &std::path::Path) -> Result<String> {
@@ -177,6 +221,10 @@ impl EditorTailscaleAuthorizationSession {
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleSavePreview> {
         ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.publication.is_none(),
+            "Identity publication is already prepared"
+        );
         self.staged
             .as_ref()
             .ok_or_else(|| anyhow!("Identity is not staged"))?
@@ -212,6 +260,18 @@ impl EditorTailscaleAuthorizationSession {
         Ok(preview)
     }
 
+    pub(super) async fn verify_save_preview(&self, preview_id: &str) -> Result<()> {
+        self.save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?
+            .verify_sources(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                false,
+            )
+            .await
+    }
+
     pub fn unprepared(storage: ProxyEditorStorage) -> Self {
         Self {
             draft: None,
@@ -220,6 +280,7 @@ impl EditorTailscaleAuthorizationSession {
             identity: None,
             staged: None,
             save_preview: None,
+            publication: None,
             phase: Phase::Unprepared,
         }
     }
@@ -470,6 +531,18 @@ impl EditorTailscaleAuthorizationSession {
     pub async fn discard(&mut self) -> Result<()> {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
+        if let Some(publication) = self.publication.as_mut() {
+            self.save_preview
+                .as_ref()
+                .expect("owned publication preview")
+                .verify_sources(
+                    crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                    false,
+                )
+                .await?;
+            publication.discard()?;
+        }
+        self.publication.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
@@ -518,5 +591,93 @@ impl Drop for EditorTailscaleAuthorizationSession {
             }
         }
         // Unacknowledged drops preserve storage, as with other editor owners.
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::publication::{
+        PreparedPublication, tests::prepared_fixture,
+    };
+
+    #[tokio::test]
+    async fn prepared_publication_retirement_preserves_identity_when_sources_or_journal_change() {
+        for changed in ["sources", "journal"] {
+            let fixture = Fixture::new();
+            let (storage, identity, staged, plan, owner, original) =
+                prepared_fixture(&fixture).await;
+            let preview = EditorTailscaleSavePreview {
+                id: "1".repeat(32),
+                plan: Arc::new(plan),
+            };
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &preview.id,
+                &preview.plan,
+            )
+            .unwrap();
+            journal.populate().unwrap();
+            let id = journal.id().unwrap().to_owned();
+            let journal_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{id}.json"));
+            let original_journal = std::fs::read(&journal_path).unwrap();
+            let stage_id = staged.id().unwrap().to_owned();
+            let stage_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/pending-v1")
+                .join(format!("{stage_id}.state"));
+            let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
+            session.identity = Some(identity);
+            session.staged = Some(staged);
+            session.save_preview = Some(preview);
+            session.publication = Some(journal);
+            session.phase = Phase::Authorized;
+            assert_eq!(
+                session
+                    .prepare_publication(&fixture.active.state_dir, &"1".repeat(32))
+                    .unwrap(),
+                id
+            );
+            assert!(
+                session
+                    .prepare_publication(&fixture.active.state_dir, &"2".repeat(32))
+                    .is_err()
+            );
+            let target = if changed == "sources" {
+                &owner
+            } else {
+                &journal_path
+            };
+            std::fs::write(target, b"mock-external-modification").unwrap();
+            assert!(session.discard().await.is_err());
+            assert!(!session.is_cleaned());
+            assert!(
+                session.publication.is_some()
+                    && session.staged.is_some()
+                    && session.identity.is_some()
+            );
+            assert!(session.storage.cleanup().is_err());
+            assert_eq!(std::fs::read(&stage_path).unwrap(), b"mock-private-state");
+            assert_eq!(
+                std::fs::read(target).unwrap(),
+                b"mock-external-modification"
+            );
+            if changed == "sources" {
+                std::fs::write(target, original).unwrap();
+            } else {
+                std::fs::write(target, original_journal).unwrap();
+            }
+            session.discard().await.unwrap();
+            assert!(session.is_cleaned());
+            assert!(!journal_path.exists() && !stage_path.exists());
+        }
     }
 }

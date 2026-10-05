@@ -10,6 +10,14 @@ use std::path::Path;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
+#[derive(serde::Serialize)]
+pub(super) struct StagedIdentityGuard {
+    id: String,
+    inode: [u64; 2],
+    length: u64,
+    sha256: String,
+}
+
 pub(crate) struct StagedIdentity {
     anchors: Vec<Anchor>,
     id: String,
@@ -23,6 +31,27 @@ pub(crate) struct StagedIdentity {
 }
 
 impl StagedIdentity {
+    pub(super) fn publication_guard(&self, state_root: &Path) -> Result<StagedIdentityGuard> {
+        self.anchors
+            .first()
+            .expect("staging root")
+            .verify_path(state_root)?;
+        self.id()?;
+        self.file
+            .sync_all()
+            .map_err(|_| anyhow!("Sync staged identity failed"))?;
+        for anchor in self.anchors.iter().rev() {
+            anchor.sync()?;
+        }
+        self.verify_file()?;
+        Ok(StagedIdentityGuard {
+            id: self.id.clone(),
+            inode: [self.inode.0, self.inode.1],
+            length: self.length,
+            sha256: hex::encode(self.digest),
+        })
+    }
+
     pub(crate) fn create(state_root: &Path) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)

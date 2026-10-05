@@ -1,0 +1,671 @@
+//! Prepared metadata journal. This does not publish a registry or configuration.
+
+use super::{registry::Anchor, staging::StagedIdentity};
+use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+
+#[derive(Serialize)]
+struct SourceGuard {
+    path: PathBuf,
+    target: PathBuf,
+    original_identity: [u64; 2],
+    original_sha256: String,
+    candidate_sha256: String,
+}
+
+#[derive(Serialize)]
+struct PreparedRecord {
+    version: u32,
+    phase: &'static str,
+    id: String,
+    preview: String,
+    scope: String,
+    profile_path: PathBuf,
+    section: String,
+    cache_dir: PathBuf,
+    installed_dir: Option<PathBuf>,
+    namespace_binding: String,
+    generation_guard: String,
+    publication_guard: String,
+    plan_sha256: String,
+    staged: super::staging::StagedIdentityGuard,
+    sources: Vec<SourceGuard>,
+}
+
+/// No Debug, Serialize or exported paths: callers receive only an opaque ID.
+pub(crate) struct PreparedPublication {
+    anchors: Vec<Anchor>,
+    id: String,
+    name: String,
+    bytes: Vec<u8>,
+    file: cap_std::fs::File,
+    inode: (u64, u64),
+    written: usize,
+    ready: bool,
+    removed: bool,
+    cleaned: bool,
+}
+
+impl PreparedPublication {
+    pub(crate) fn create(
+        state_root: &Path,
+        staged: &StagedIdentity,
+        scope: [u8; 32],
+        preview: &str,
+        plan: &EditorProxyKeystoreEditPlan,
+    ) -> Result<Self> {
+        crate::runtime::profile_source_edit::verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+        )?;
+        ensure!(
+            preview.len() == 32 && preview.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Identity publication preview is invalid"
+        );
+        let section = plan
+            .sections
+            .first()
+            .filter(|section| plan.sections.len() == 1 && section.name == "Tailscale")
+            .and_then(|section| section.arg.clone())
+            .ok_or_else(|| anyhow!("Identity publication tunnel is invalid"))?;
+        let documents: BTreeMap<_, _> = plan.documents.iter().map(|doc| (&doc.path, doc)).collect();
+        let targets: BTreeMap<_, _> = plan
+            .source_targets
+            .iter()
+            .map(|source| (&source.path, &source.target))
+            .collect();
+        ensure!(
+            !plan.fingerprints.is_empty()
+                && plan.fingerprints.len() <= 1024
+                && documents.len() == plan.documents.len()
+                && targets.len() == plan.source_targets.len(),
+            "Identity publication sources are invalid"
+        );
+        let sources = plan
+            .fingerprints
+            .iter()
+            .map(|original| {
+                let target = targets
+                    .get(&original.path)
+                    .ok_or_else(|| anyhow!("Identity publication target is missing"))?;
+                ensure!(
+                    original.path.is_absolute() && target.is_absolute(),
+                    "Identity publication source is invalid"
+                );
+                let candidate = documents.get(*target).map_or_else(
+                    || original.sha256.clone(),
+                    |doc| hex::encode(Sha256::digest(doc.source.as_bytes())),
+                );
+                Ok(SourceGuard {
+                    path: original.path.clone(),
+                    target: (*target).clone(),
+                    original_identity: original.identity.ok_or_else(|| {
+                        anyhow!("Identity publication source identity is missing")
+                    })?,
+                    original_sha256: original.sha256.clone(),
+                    candidate_sha256: candidate,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let id = format!("{:032x}", rand::random::<u128>());
+        // Serialize the existing secret-bearing plan only in memory, then persist
+        // its digest. Neither official state nor configuration text enters JSON.
+        let record = PreparedRecord {
+            version: 1,
+            phase: "prepared",
+            id: id.clone(),
+            preview: preview.into(),
+            scope: hex::encode(scope),
+            profile_path: plan
+                .profile_path
+                .canonicalize()
+                .map_err(|_| anyhow!("Identity publication profile unavailable"))?,
+            section,
+            cache_dir: plan.cache_dir.clone(),
+            installed_dir: plan.installed_dir.clone(),
+            namespace_binding: plan.namespace_binding.clone(),
+            generation_guard: plan.validation.guard_binding.clone(),
+            publication_guard: plan.validation.publication_guard_binding.clone(),
+            plan_sha256: hex::encode(Sha256::digest(serde_json::to_vec(plan)?)),
+            staged: staged.publication_guard(state_root)?,
+            sources,
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        ensure!(
+            bytes.len() <= MAX_JOURNAL_BYTES,
+            "Identity publication journal exceeds the limit"
+        );
+        let root_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(state_root)
+            .map_err(|_| anyhow!("Identity publication storage unavailable"))?;
+        let root = Anchor::from_file(
+            state_root
+                .canonicalize()
+                .map_err(|_| anyhow!("Identity publication storage unavailable"))?,
+            cap_std::fs::File::from_std(root_file),
+        )?;
+        root.verify()?;
+        let mut anchors = vec![root];
+        for name in ["tailscale", "transactions-v1"] {
+            let parent = anchors.last().expect("journal parent");
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            match parent.dir.create_dir_with(name, &builder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(anyhow!("Identity publication directory unavailable")),
+            }
+            let child = parent
+                .child(name)?
+                .ok_or_else(|| anyhow!("Identity publication directory disappeared"))?;
+            child.verify()?;
+            anchors.push(child);
+        }
+        let name = format!("{id}.json");
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let file = anchors
+            .last()
+            .expect("journal directory")
+            .dir
+            .open_with(&name, &options)
+            .map_err(|_| anyhow!("Create identity publication journal failed"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| anyhow!("Inspect identity publication journal failed"))?;
+        Ok(Self {
+            anchors,
+            id,
+            name,
+            bytes,
+            file,
+            inode: (metadata.dev(), metadata.ino()),
+            written: 0,
+            ready: false,
+            removed: false,
+            cleaned: false,
+        })
+    }
+
+    pub(crate) fn populate(&mut self) -> Result<()> {
+        ensure!(
+            !self.ready && !self.removed && self.written == 0,
+            "Identity publication journal already used"
+        );
+        self.verify()?;
+        while self.written < self.bytes.len() {
+            let count = self
+                .file
+                .write(&self.bytes[self.written..])
+                .map_err(|_| anyhow!("Write identity publication journal failed"))?;
+            ensure!(count > 0, "Identity publication journal made no progress");
+            self.written += count;
+        }
+        self.file
+            .sync_all()
+            .map_err(|_| anyhow!("Sync identity publication journal failed"))?;
+        self.sync_directories()?;
+        self.verify()?;
+        self.ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn id(&self) -> Result<&str> {
+        ensure!(
+            self.ready && !self.removed,
+            "Identity publication is not prepared"
+        );
+        self.verify()?;
+        Ok(&self.id)
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(
+            !self.removed && !self.cleaned,
+            "Identity publication journal was retired"
+        );
+        for anchor in &self.anchors {
+            anchor.verify()?;
+        }
+        let directory = &self.anchors.last().expect("journal directory").dir;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut file = directory
+            .open_with(&self.name, &options)
+            .map_err(|_| anyhow!("Identity publication journal changed"))?;
+        let before = file.metadata()?;
+        let safe = |metadata: &cap_std::fs::Metadata| {
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0
+                && metadata.nlink() == 1
+                && metadata.len() as usize == self.written
+                && (metadata.dev(), metadata.ino()) == self.inode
+        };
+        ensure!(
+            safe(&before),
+            "Identity publication journal metadata changed"
+        );
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take((MAX_JOURNAL_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| anyhow!("Read identity publication journal failed"))?;
+        let after = file.metadata()?;
+        let named = directory.symlink_metadata(&self.name)?;
+        ensure!(
+            safe(&after)
+                && safe(&named)
+                && before.modified()? == after.modified()?
+                && before.mode() == after.mode()
+                && bytes == self.bytes[..self.written],
+            "Identity publication journal changed"
+        );
+        for anchor in &self.anchors {
+            anchor.verify()?;
+        }
+        Ok(())
+    }
+
+    fn sync_directories(&self) -> Result<()> {
+        for anchor in self.anchors.iter().rev() {
+            anchor.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Caller must confirm all configuration sources are still Original first.
+    /// A failed sync retains deletion ownership without deleting a replacement.
+    pub(crate) fn discard(&mut self) -> Result<()> {
+        if self.cleaned {
+            return Ok(());
+        }
+        if !self.removed {
+            self.verify()?;
+            self.anchors
+                .last()
+                .expect("journal directory")
+                .dir
+                .remove_file(&self.name)
+                .map_err(|_| anyhow!("Retire identity publication journal failed"))?;
+            self.removed = true;
+        }
+        self.sync_directories()?;
+        self.cleaned = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::identity::AuthorizedIdentity;
+    use super::*;
+    use crate::runtime::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+    use crate::runtime::profile_section_preview::{
+        EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
+    };
+    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    pub(crate) async fn prepared_fixture(
+        fixture: &Fixture,
+    ) -> (
+        ProxyEditorStorage,
+        AuthorizedIdentity,
+        StagedIdentity,
+        EditorProxyKeystoreEditPlan,
+        PathBuf,
+        String,
+    ) {
+        let owner = fixture.parent.join("Owner.conf");
+        let cache = fixture.parent.join("cache");
+        let text = "[Proxy]\nLocal = tailscale,section-name=mock-tailnet\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&owner, text).unwrap();
+        let sources = EditorTestSources::load(&owner, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let definition = entry.definition.unwrap();
+        let context = read_cached_named_tunnel_proxy_sources(
+            &owner,
+            &owner,
+            &cache,
+            None,
+            &definition,
+            Some(sources.binding()),
+        )
+        .await
+        .unwrap();
+        let node = EditorProxySaveDraft::NamedTunnel {
+            original_name: None,
+            draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                profile_path: owner.clone(),
+                proxy_path: owner.clone(),
+                installed_dir: None,
+                expected_binding: context.sources.binding,
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition,
+                },
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: owner.clone(),
+                    section: "Tailscale".into(),
+                    name: "mock-tailnet".into(),
+                    changes: vec![crate::profile::ProfileValueChange {
+                        key: "hostname".into(),
+                        expected_value: "mock-before".into(),
+                        value: Some("mock-after".into()),
+                    }],
+                    declarations: vec![],
+                    blocks: vec![],
+                }],
+                acknowledge_shared_references: false,
+            },
+        };
+        let (plan, _) = sources
+            .plan_tailscale_identity_save(node, None, false)
+            .await
+            .unwrap();
+        let config = super::super::config_from_profile(sources.profile(), "mock-tailnet").unwrap();
+        let storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = storage.lease().unwrap();
+        let directory = lease
+            .directories()
+            .state_dir
+            .join("tailscale")
+            .join(super::super::hex_prefix(&config.identity_digest, 32));
+        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+        let state = directory.join("tailscaled.state");
+        std::fs::write(&state, b"mock-private-state").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
+        let mut staged = StagedIdentity::create(&fixture.active.state_dir).unwrap();
+        staged.populate(&identity).unwrap();
+        (storage, identity, staged, plan, owner, text.into())
+    }
+
+    #[tokio::test]
+    async fn prepared_publication_journal_is_private_durable_and_metadata_only() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, mut plan, owner, original) =
+            prepared_fixture(&fixture).await;
+        let alias = fixture.parent.join("Alias.conf");
+        symlink(&owner, &alias).unwrap();
+        plan.fingerprints
+            .push(crate::runtime::profile_file_management::fingerprint(&alias, None).unwrap());
+        plan.source_targets
+            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+                path: alias,
+                target: owner.clone(),
+            });
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        assert!(journal.id().is_err());
+        journal.populate().unwrap();
+        let id = journal.id().unwrap().to_owned();
+        assert_eq!(journal.id().unwrap(), id);
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{id}.json"));
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        for secret in [
+            "mock-private-state",
+            "bW9jaw==",
+            "control.example.test",
+            "mock-before",
+            "mock-after",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["version"], 1);
+        assert_eq!(record["phase"], "prepared");
+        assert_eq!(record["staged"]["id"], staged.id().unwrap());
+        assert_eq!(
+            record["sources"][0]["original_sha256"],
+            hex::encode(Sha256::digest(original.as_bytes()))
+        );
+        assert_ne!(
+            record["sources"][0]["original_sha256"],
+            record["sources"][0]["candidate_sha256"]
+        );
+        assert_eq!(
+            record["sources"][0]["candidate_sha256"],
+            record["sources"][1]["candidate_sha256"]
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), original);
+        assert!(
+            !fixture
+                .active
+                .state_dir
+                .join("tailscale/registry-v1")
+                .exists()
+        );
+        assert!(
+            !fixture
+                .active
+                .state_dir
+                .join("tailscale/registered-v1")
+                .exists()
+        );
+        journal.discard().unwrap();
+        journal.discard().unwrap();
+        assert!(!path.exists());
+        staged.id().unwrap();
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn prepared_publication_preserves_foreign_journals_and_restores_cleanup() {
+        for kind in [
+            "contents", "inode", "symlink", "hardlink", "public", "parent",
+        ] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &"1".repeat(32),
+                &plan,
+            )
+            .unwrap();
+            journal.populate().unwrap();
+            let directory = fixture.active.state_dir.join("tailscale/transactions-v1");
+            let path = directory.join(&journal.name);
+            let held = fixture.parent.join("held-journal");
+            let original = std::fs::read(&path).unwrap();
+            match kind {
+                "contents" => std::fs::write(&path, b"mock-external-journal").unwrap(),
+                "public" => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap()
+                }
+                "hardlink" => std::fs::hard_link(&path, &held).unwrap(),
+                "parent" => {
+                    std::fs::rename(&directory, &held).unwrap();
+                    crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+                }
+                _ => {
+                    std::fs::rename(&path, &held).unwrap();
+                    if kind == "symlink" {
+                        symlink(&held, &path).unwrap();
+                    } else {
+                        std::fs::write(&path, &original).unwrap();
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            .unwrap();
+                    }
+                }
+            }
+            assert!(journal.id().is_err(), "accepted {kind}");
+            assert!(journal.discard().is_err(), "deleted {kind}");
+            assert!(std::fs::symlink_metadata(&directory).is_ok());
+            staged.id().unwrap();
+            match kind {
+                "contents" => std::fs::write(&path, &original).unwrap(),
+                "public" => {
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap()
+                }
+                "hardlink" => std::fs::remove_file(&held).unwrap(),
+                "parent" => {
+                    std::fs::remove_dir(&directory).unwrap();
+                    std::fs::rename(&held, &directory).unwrap();
+                }
+                _ => {
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::rename(&held, &path).unwrap();
+                }
+            }
+            journal.discard().unwrap();
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_publication_rejects_changed_sources_wrong_storage_and_unsafe_directory() {
+        for changed in ["sources", "storage", "directory", "state"] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, owner, _) =
+                prepared_fixture(&fixture).await;
+            let other = fixture.parent.join("other-state");
+            crate::runtime::directories::ensure_private_directory(&other).unwrap();
+            let directory = fixture.active.state_dir.join("tailscale/transactions-v1");
+            match changed {
+                "sources" => std::fs::write(&owner, b"mock-external-profile").unwrap(),
+                "storage" => {}
+                "directory" => symlink(&other, &directory).unwrap(),
+                "state" => {
+                    let path = fixture
+                        .active
+                        .state_dir
+                        .join("tailscale/pending-v1")
+                        .join(format!("{}.state", staged.id().unwrap()));
+                    std::fs::write(path, b"mock-external-state").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let root = if changed == "storage" {
+                &other
+            } else {
+                &fixture.active.state_dir
+            };
+            assert!(
+                PreparedPublication::create(
+                    root,
+                    &staged,
+                    identity.scope_digest(),
+                    &"1".repeat(32),
+                    &plan
+                )
+                .is_err()
+            );
+            assert!(!other.join("tailscale/transactions-v1").exists());
+            if changed == "directory" {
+                assert!(
+                    std::fs::symlink_metadata(&directory)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            } else {
+                assert!(!directory.exists());
+            }
+            if changed == "state" {
+                let path = std::fs::read_dir(fixture.active.state_dir.join("tailscale/pending-v1"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert_eq!(std::fs::read(&path).unwrap(), b"mock-external-state");
+                assert!(staged.discard().is_err());
+                std::fs::write(path, b"mock-private-state").unwrap();
+            }
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_publication_keeps_failed_write_prefix_for_guarded_cleanup() {
+        for partial in [false, true] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &"1".repeat(32),
+                &plan,
+            )
+            .unwrap();
+            if partial {
+                journal.file.write_all(&journal.bytes[..5]).unwrap();
+                journal.written = 5;
+            } else {
+                journal.file = journal
+                    .anchors
+                    .last()
+                    .unwrap()
+                    .dir
+                    .open(&journal.name)
+                    .unwrap();
+            }
+            assert!(journal.populate().is_err());
+            assert!(journal.id().is_err());
+            journal.verify().unwrap();
+            journal.discard().unwrap();
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+}

@@ -62,6 +62,26 @@ impl Anchor {
         ensure!(reopened.inode == self.inode, "Identity directory changed");
         Ok(())
     }
+
+    pub(super) fn sync(&self) -> Result<()> {
+        self.verify()?;
+        self.dir
+            .try_clone()?
+            .into_std_file()
+            .sync_all()
+            .map_err(|_| anyhow!("Sync identity directory failed"))?;
+        self.verify()
+    }
+
+    pub(super) fn verify_path(&self, path: &Path) -> Result<()> {
+        ensure!(
+            path.canonicalize()
+                .map_err(|_| anyhow!("Identity storage unavailable"))?
+                == self.path,
+            "Identity storage owner changed"
+        );
+        self.verify()
+    }
 }
 
 fn directory_options() -> cap_std::fs::OpenOptions {

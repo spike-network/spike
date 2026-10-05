@@ -66,6 +66,10 @@ struct IdentityFingerprint {
 }
 
 impl AuthorizedIdentity {
+    pub(crate) fn scope_digest(&self) -> [u8; 32] {
+        self.scope.0
+    }
+
     pub(super) fn read_verified_state(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let fingerprint = inspect_into(&self.storage, &self.directory, Some(&mut bytes))?;

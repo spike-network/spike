@@ -28,8 +28,9 @@ pub use authorization::EditorTailscaleSavePreview;
 pub(super) mod authorization_tasks;
 #[cfg(unix)]
 pub use authorization_tasks::{
-    EditorStagedTailscaleIdentity, EditorTailscaleAuthorizationTask,
-    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
+    EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView,
 };
 #[cfg(unix)]
 pub(super) mod tasks;
@@ -956,6 +957,40 @@ mod tests {
                 .is_err()
         );
         for directory in ["tailscale/pending-v1", "tailscale/registry-v1"] {
+            assert!(!fixture.directories.state_dir.join(directory).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_publication_rejects_unowned_or_closed_requests_without_creating_storage() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        for candidate in [&owner, "mock-unknown-owner"] {
+            assert!(
+                plane
+                    .prepare_editor_tailscale_publication(
+                        candidate,
+                        "mock-unknown-task",
+                        &"1".repeat(32),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        plane.close_editor_tailscale_authorization_owner(&owner);
+        assert!(
+            plane
+                .prepare_editor_tailscale_publication(&owner, "mock-unknown-task", &"1".repeat(32),)
+                .await
+                .is_err()
+        );
+        for directory in [
+            "tailscale/pending-v1",
+            "tailscale/transactions-v1",
+            "tailscale/registry-v1",
+        ] {
             assert!(!fixture.directories.state_dir.join(directory).exists());
         }
     }
