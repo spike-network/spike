@@ -20,6 +20,7 @@ mod domain_set_editor;
 mod editor_network;
 mod etc_hosts;
 mod general;
+mod general_service_preview;
 mod geoip;
 mod group;
 mod group_test_tasks;
@@ -212,6 +213,10 @@ pub use engine::{
 };
 pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
+};
+pub use general_service_preview::{
+    GeneralServiceNotice, GeneralServicePreview, GeneralServicePreviewState,
+    preview_general_services,
 };
 pub use group::PolicyEngine;
 pub use http_inspect::editor::{

@@ -1,0 +1,251 @@
+//! Source-only service feedback for configuration editors; never starts a listener.
+
+use crate::profile::{Entry, Profile};
+use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralServicePreviewState {
+    Ready,
+    NeedsSources,
+    NeedsDeclarations,
+    InvalidValues,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralServiceNotice {
+    HttpApiOverridesController,
+    DashboardNeedsListener,
+    TlsNeedsListener,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeneralServicePreview {
+    pub state: GeneralServicePreviewState,
+    pub listener_source: Option<&'static str>,
+    pub notices: Vec<GeneralServiceNotice>,
+}
+
+/// Describe only unambiguous declarations in the supplied physical source.
+/// Includes, repeated sections/keys and requirements need complete namespace
+/// review. Runtime overrides, installed modules and application assets are not
+/// represented by this preview; publication still requires full validation.
+pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
+    const KEYS: [&str; 4] = [
+        "http-api",
+        "external-controller-access",
+        "http-api-tls",
+        "http-api-web-dashboard",
+    ];
+    let mut preview = GeneralServicePreview {
+        state: GeneralServicePreviewState::Ready,
+        listener_source: None,
+        notices: Vec::new(),
+    };
+    let sections = profile
+        .sections
+        .iter()
+        .filter(|section| section.name == "General");
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    let mut settings = GeneralSettings::default();
+    for section in sections {
+        count += 1;
+        for entry in &section.entries {
+            if matches!(entry, Entry::Include { .. }) {
+                preview.state = GeneralServicePreviewState::NeedsSources;
+                return preview;
+            }
+            let Entry::KeyValue {
+                key,
+                value,
+                requirement,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let key = key.to_ascii_lowercase();
+            if !KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            if requirement.is_some() || !seen.insert(key.clone()) {
+                preview.state = GeneralServicePreviewState::NeedsDeclarations;
+                return preview;
+            }
+            let value = value.trim();
+            match key.as_str() {
+                "http-api" | "external-controller-access" => {
+                    let access = ControllerAccess::parse(value);
+                    if access.is_none() && !value.is_empty() {
+                        preview.state = GeneralServicePreviewState::InvalidValues;
+                        return preview;
+                    }
+                    if key == "http-api" {
+                        settings.http_api = access;
+                    } else {
+                        settings.external_controller = access;
+                    }
+                }
+                "http-api-tls" | "http-api-web-dashboard" => {
+                    let Some(enabled) = parse_bool(value) else {
+                        preview.state = GeneralServicePreviewState::InvalidValues;
+                        return preview;
+                    };
+                    if key == "http-api-tls" {
+                        settings.http_api_tls = enabled;
+                    } else {
+                        settings.http_api_web_dashboard = enabled;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    if count > 1 {
+        preview.state = GeneralServicePreviewState::NeedsDeclarations;
+        return preview;
+    }
+    preview.listener_source = settings.controller_source();
+    if settings.http_api.is_some() && settings.external_controller.is_some() {
+        preview
+            .notices
+            .push(GeneralServiceNotice::HttpApiOverridesController);
+    }
+    if settings.controller().is_none() {
+        if settings.http_api_web_dashboard {
+            preview
+                .notices
+                .push(GeneralServiceNotice::DashboardNeedsListener);
+        }
+        if settings.http_api_tls {
+            preview.notices.push(GeneralServiceNotice::TlsNeedsListener);
+        }
+    }
+    preview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn preview(source: &str) -> GeneralServicePreview {
+        preview_general_services(
+            &parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn listener_precedence_and_dependencies_follow_runtime_selection() {
+        for (source, expected) in [
+            ("", None),
+            (
+                "external-controller-access = mock-controller@6170\n",
+                Some("external-controller-access"),
+            ),
+            ("http-api = mock-api@6159\n", Some("http-api")),
+            (
+                "external-controller-access = mock-controller@6170\nhttp-api = mock-api@6159\n",
+                Some("http-api"),
+            ),
+        ] {
+            let source =
+                format!("[General]\n{source}http-api-tls = true\nhttp-api-web-dashboard = true\n");
+            let result = preview(&source);
+            assert_eq!(result.state, GeneralServicePreviewState::Ready);
+            assert_eq!(result.listener_source, expected);
+            let profile = parse_str(&source, &ParseOptions::default()).unwrap();
+            let runtime = GeneralSettings::from_profile(&profile);
+            assert_eq!(runtime.controller_source(), result.listener_source);
+            assert_eq!(
+                runtime.controller().is_some(),
+                result.listener_source.is_some()
+            );
+            let plan = crate::runtime::listen::ListenPlan::from_profile_and_overrides(
+                &profile, None, None, None, None, None,
+            );
+            assert_eq!(
+                plan.api_port,
+                runtime.controller().map(|access| access.port)
+            );
+            assert_eq!(plan.api_port.is_some(), result.listener_source.is_some());
+            if expected.is_none() {
+                assert_eq!(
+                    result.notices,
+                    [
+                        GeneralServiceNotice::DashboardNeedsListener,
+                        GeneralServiceNotice::TlsNeedsListener
+                    ]
+                );
+            } else {
+                assert!(
+                    !result
+                        .notices
+                        .contains(&GeneralServiceNotice::DashboardNeedsListener)
+                );
+                assert!(
+                    !result
+                        .notices
+                        .contains(&GeneralServiceNotice::TlsNeedsListener)
+                );
+            }
+            assert!(!serde_json::to_string(&result).unwrap().contains("mock-"));
+        }
+        assert_eq!(
+            preview("[General]\nhttp-api=6159\nexternal-controller-access=6170\n").notices,
+            [GeneralServiceNotice::HttpApiOverridesController]
+        );
+    }
+
+    #[test]
+    fn source_and_declaration_ambiguity_do_not_claim_listener_selection() {
+        for source in [
+            "[General]\nhttp-api=6159 #!MACOS-ONLY\n",
+            "[General]\nhttp-api=6159\nHTTP-API=6160\n",
+            "[General]\nhttp-api=6159\n[General]\nexternal-controller-access=6170\n",
+        ] {
+            let result = preview(source);
+            assert_eq!(result.state, GeneralServicePreviewState::NeedsDeclarations);
+            assert!(result.listener_source.is_none());
+            assert!(result.notices.is_empty());
+        }
+        let result = preview("[General]\nhttp-api=6159\n#!include Other.conf\n");
+        assert_eq!(result.state, GeneralServicePreviewState::NeedsSources);
+        assert!(result.listener_source.is_none());
+        assert!(result.notices.is_empty());
+    }
+
+    #[test]
+    fn invalid_legacy_values_do_not_leak_or_infer_disabled_services() {
+        for value in [
+            "http-api=mock-secret@invalid",
+            "http-api-tls=invalid",
+            "http-api-web-dashboard=invalid",
+        ] {
+            let result = preview(&format!("[General]\n{value}\n"));
+            assert_eq!(result.state, GeneralServicePreviewState::InvalidValues);
+            assert!(result.listener_source.is_none());
+            assert!(result.notices.is_empty());
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("mock-secret")
+            );
+        }
+        assert_eq!(
+            preview("[General]\nhttp-api=\nhttp-api-tls=false\n").state,
+            GeneralServicePreviewState::Ready
+        );
+    }
+}

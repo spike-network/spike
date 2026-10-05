@@ -540,6 +540,9 @@ enum Request {
         changes: Vec<GeneralValueChange>,
     },
     GeneralSchema {},
+    GeneralServicePreview {
+        source: String,
+    },
     ParseControllerAccess {
         value: String,
     },
@@ -1718,6 +1721,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .map_err(|_| anyhow!("controller configuration cannot be represented on one profile line"))?;
             ensure!(entries.len() == 1 && entries[0].value == value && entries[0].requirement.is_none(), "controller configuration cannot be represented on one profile line");
             Ok(json!({ "value": value }))
+        }
+        Request::GeneralServicePreview { source } => {
+            let profile = parse_str(&source, &ParseOptions { expand_includes: false, ..Default::default() })
+                .map_err(|_| anyhow!("Service settings could not be previewed"))?;
+            Ok(serde_json::to_value(spike_core::runtime::preview_general_services(&profile))?)
         }
         Request::GeneralSchema {} => {
             use spike_core::runtime::{CapabilityCategory, capability_inventory};
@@ -4975,6 +4983,54 @@ mod tests {
             assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"ipv6":"true"} }).to_string()).is_err());
             assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"loglevel":"info"} }).to_string()).is_ok());
         }
+    }
+
+    #[test]
+    fn general_service_preview_returns_source_feedback_without_credentials() {
+        let input = json!({ "command": "general_service_preview", "source": "[General]\nhttp-api=mock-secret@6159\nexternal-controller-access=mock-controller@6170\nhttp-api-web-dashboard=true\n" });
+        let result = request(&input.to_string()).unwrap();
+        assert_eq!(
+            result,
+            json!({"state":"ready", "listener_source":"http-api", "notices":["http_api_overrides_controller"]})
+        );
+        assert!(!result.to_string().contains("mock-secret"));
+        for (source, expected) in [
+            (
+                "[General]\nhttp-api-tls=true\nhttp-api-web-dashboard=true\n",
+                json!({"state":"ready", "listener_source":null, "notices":["dashboard_needs_listener", "tls_needs_listener"]}),
+            ),
+            (
+                "[General]\n#!include https://config.example.test/mock-secret\n",
+                json!({"state":"needs_sources", "listener_source":null, "notices":[]}),
+            ),
+            (
+                "[General]\nhttp-api=mock-secret@invalid\n",
+                json!({"state":"invalid_values", "listener_source":null, "notices":[]}),
+            ),
+            (
+                "[General]\nhttp-api=6159 #!MACOS-ONLY\n",
+                json!({"state":"needs_declarations", "listener_source":null, "notices":[]}),
+            ),
+        ] {
+            assert_eq!(
+                request(&json!({"command":"general_service_preview", "source":source}).to_string())
+                    .unwrap(),
+                expected
+            );
+        }
+        let error = request(
+            &json!({"command":"general_service_preview", "source":"mock-secret"}).to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("mock-secret"));
+        assert!(
+            request(
+                &json!({"command":"general_service_preview", "source":"", "unexpected":true})
+                    .to_string()
+            )
+            .is_err()
+        );
     }
 
     #[test]

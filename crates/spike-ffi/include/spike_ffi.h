@@ -170,6 +170,10 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * general_service_preview {source} returns {state,listener_source,notices} for
+ * physical General declarations, without credentials, fetching or activation.
+ * Includes, conditions, duplicates and invalid values return incomplete states;
+ * this is not an effective runtime preview or authorization to publish a draft.
  * plan_profile_trash {directory,path,protected_paths} returns a local reference
  * and content/identity snapshot. validate_profile_trash_plan {plan,protected_paths}
  * rechecks the inventory, source snapshots and active/startup bindings, rejects

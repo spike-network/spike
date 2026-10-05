@@ -602,7 +602,20 @@ impl Default for GeneralSettings {
 impl GeneralSettings {
     /// Effective control API endpoint: `http-api` wins over `external-controller-access`.
     pub fn controller(&self) -> Option<&ControllerAccess> {
-        self.http_api.as_ref().or(self.external_controller.as_ref())
+        match self.controller_source()? {
+            "http-api" => self.http_api.as_ref(),
+            _ => self.external_controller.as_ref(),
+        }
+    }
+
+    pub fn controller_source(&self) -> Option<&'static str> {
+        if self.http_api.is_some() {
+            Some("http-api")
+        } else if self.external_controller.is_some() {
+            Some("external-controller-access")
+        } else {
+            None
+        }
     }
 }
 
