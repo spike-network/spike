@@ -17,6 +17,13 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PreviewEditorKeystoreDraft {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: Option<String>,
+        keystore: Option<Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>>,
+    },
     PlanEditorProxyKeystoreEdit {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -924,7 +931,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
-        Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
+        Request::PreviewEditorKeystoreDraft { .. }
+        | Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
         Request::PlanBoundNamedTunnelProxyEdit { .. }
         | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
         Request::VerifyEditorProxyKeystoreEdit { .. }
@@ -2231,6 +2239,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &plan, published_identity,
                 ).await
             }),
+        Request::PreviewEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
+            cached_editor_request(move || async move {
+                let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref()).await?;
+                sources.preview_keystore_draft(keystore.as_deref()).await
+            }),
         Request::PlanEditorProxyKeystoreEdit {path, cache_dir, installed_dir, expected_binding, node, keystore, acknowledge_shared_references} =>
             cached_editor_request(move || async move {
                 let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
@@ -2853,6 +2866,27 @@ mod tests {
         let mut input = json!({"command":"plan_editor_proxy_keystore_edit","path":path,"cache_dir":cache,"expected_binding":binding,
             "node":{"kind":"proxy","proxy_path":path,"mutation":{"kind":"update","line":node.line,"expected_raw_line":node.raw_line,"definition":node.definition}},
             "keystore":{"expected_binding":binding,"sources":[{"path":path,"original":source,"mutations":[{"operation":"update","line":key.line,"expected_raw_line":key.raw_line,"definition":{"parameters":[["type","openssh-private-key"],["base64","bW9jay1uZXc="]]}}]}]}});
+        let choices = request(
+            &json!({"command":"preview_editor_keystore_draft","path":path,"cache_dir":cache,
+            "expected_binding":binding})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(choices["private_key_names"], json!(["Key"]));
+        assert_eq!(choices["client_certificate_names"], json!([]));
+        assert_eq!(choices["binding"], binding);
+        let mut candidate = input["keystore"].clone();
+        candidate["sources"][0]["mutations"].as_array_mut().unwrap().push(json!({
+            "operation":"add","name":"DraftCA","definition":{"parameters":[["type","p12"],["base64","bW9jaw=="]]}}));
+        let choices = request(
+            &json!({"command":"preview_editor_keystore_draft","path":path,"cache_dir":cache,
+            "expected_binding":binding,"keystore":candidate})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(choices["client_certificate_names"], json!(["DraftCA"]));
+        assert!(!choices.to_string().contains("bW9jaw=="));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         let preview = request(&input.to_string()).unwrap();
         assert_eq!(preview["shared_references"][0]["owner_name"], "Other");
         assert_eq!(preview["shared_references"].as_array().unwrap().len(), 1);

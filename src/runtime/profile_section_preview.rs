@@ -1958,6 +1958,42 @@ pub async fn verify_editor_proxy_keystore_edit(
 }
 
 impl EditorTestSources {
+    pub async fn preview_keystore_draft(
+        &self,
+        draft: Option<&EditorKeystoreDraft>,
+    ) -> Result<Value> {
+        self.verify().await?;
+        let candidate = match draft {
+            Some(draft) => self.keystore_draft_profile(draft).await?,
+            None => self.loaded.profile.clone(),
+        };
+        let source =
+            crate::profile::profile_section_view_source(&candidate, "Keystore", None, None)
+                .map_err(|_| anyhow!("Keystore choices unavailable"))?;
+        let entries = crate::profile::keystore_profile_entries(&source)
+            .map_err(|_| anyhow!("Keystore choices unavailable"))?;
+        let mut items = BTreeMap::new();
+        for entry in entries {
+            let key = entry.name.to_ascii_lowercase();
+            if let Some((previous, _)) = items.get(&key) {
+                ensure!(previous == &entry.name, "Keystore item name collision");
+            }
+            items.insert(key, (entry.name, entry.kind));
+        }
+        let names = |wanted| {
+            items
+                .values()
+                .filter_map(|(name, kind)| (*kind == Some(wanted)).then_some(name.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.verify().await?;
+        Ok(serde_json::json!({
+            "binding": self.binding,
+            "client_certificate_names": names(crate::profile::KeystoreKind::P12),
+            "private_key_names": names(crate::profile::KeystoreKind::OpensshPrivateKey),
+        }))
+    }
+
     /// Compose node, named tunnel and Keystore changes into one physical batch.
     /// This only plans: the native publisher must run the guard before writing,
     /// after validation and after reload, and restore the whole batch on failure.

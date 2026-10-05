@@ -122,6 +122,8 @@ char *spike_tun_prepare(const char *config_json);
  * plan_file_keystore_rename accepts the same fields and returns the same plan shape,
  * updating used local Keystore declarations and TLS/SSH/MITM references. Documents
  * contain private material and must not be logged or exposed through Control API.
+ * preview_editor_keystore_draft {path,cache_dir,installed_dir?,expected_binding?,
+ * keystore?} returns the bound certificate/private-key choices without material.
  * plan_editor_proxy_keystore_edit {path,cache_dir,installed_dir?,expected_binding,
  * node,keystore,acknowledge_shared_references?} composes a bound node/tunnel and
  * Keystore draft into one private batch and reports affected shared consumers.
