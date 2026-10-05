@@ -33,6 +33,8 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+mod registration;
+
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_MTU: u16 = 1280;
 const MIN_MTU: u16 = 576;
@@ -2247,9 +2249,13 @@ async fn configure_daemon(
         .map(AuthKeyFile::defer_cleanup)
         .into_iter()
         .collect();
-    let output = tokio::time::timeout(
+    let status = tokio::time::timeout(
         command_timeout + Duration::from_secs(1),
-        command.managed_output_with_cleanup(cleanups),
+        registration::run(&mut command, cleanups, |event| {
+            // Runtime registration has no editor recipient for login progress.
+            let _ = (event.auth_url, event.state);
+            Ok(())
+        }),
     )
     .await
     .context("Tailscale registration command timed out")?
@@ -2259,13 +2265,13 @@ async fn configure_daemon(
             Path::new(&binaries.tailscale).display()
         )
     })?;
-    if !output.status.success() {
+    if !status.success() {
         if config.interactive_login {
             bail!(
                 "Tailscale interactive-login state is not authorized; complete login with the same state directory or use auth-key"
             );
         }
-        bail!("Tailscale registration failed with {}", output.status);
+        bail!("Tailscale registration failed with {status}");
     }
     if config.exit_node == ExitNodeSelector::Auto {
         configure_automatic_exit_node(binaries, socket_path, command_timeout).await?;
@@ -2976,8 +2982,11 @@ mod tests {
                 command
                     .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\" && exec sleep 10"])
                     .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
-                let mut output =
-                    Box::pin(command.managed_output_with_cleanup(vec![auth.defer_cleanup()]));
+                let mut output = Box::pin(registration::run(
+                    &mut command,
+                    vec![auth.defer_cleanup()],
+                    |_| Ok(()),
+                ));
                 tokio::select! {
                     result = &mut output => panic!("mock registration exited early: {result:?}"),
                     _ = tokio::time::sleep(Duration::from_millis(10)) => {}
@@ -3008,11 +3017,11 @@ mod tests {
                 command
                     .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\""])
                     .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
-                let output = command
-                    .managed_output_with_cleanup(vec![auth.defer_cleanup()])
-                    .await
-                    .unwrap();
-                assert!(output.status.success());
+                let status =
+                    registration::run(&mut command, vec![auth.defer_cleanup()], |_| Ok(()))
+                        .await
+                        .unwrap();
+                assert!(status.success());
             })
             .await;
         context
@@ -3034,7 +3043,8 @@ mod tests {
                     let auth = AuthKeyFile::create(&fixture.0, "mock-auth-key").unwrap();
                     let path = auth.path.clone();
                     let mut command = Command::new("/nonexistent-mock-child.example.test");
-                    let output = command.managed_output_with_cleanup(vec![auth.defer_cleanup()]);
+                    let output =
+                        registration::run(&mut command, vec![auth.defer_cleanup()], |_| Ok(()));
                     if poll {
                         assert!(output.await.is_err());
                     } else {
