@@ -34,6 +34,7 @@ use tracing::{debug, warn};
 mod daemon;
 mod daemon_output;
 mod registration;
+mod status;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_MTU: u16 = 1280;
@@ -1210,26 +1211,11 @@ async fn query_daemon_status(
     timeout: Duration,
     purpose: &str,
 ) -> Result<serde_json::Value> {
-    let output = tokio::time::timeout(
-        timeout,
-        Command::new(&binaries.tailscale)
-            .arg(format!("--socket={}", socket_path.display()))
-            .arg("status")
-            .arg("--json")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .managed_output(),
-    )
-    .await
-    .with_context(|| format!("Tailscale {purpose} status query timed out"))?
-    .with_context(|| format!("query Tailscale status for {purpose}"))?;
-    ensure!(
-        output.status.success(),
-        "Tailscale {purpose} status failed with {}",
-        output.status
-    );
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parse Tailscale {purpose} status JSON"))
+    let value = tokio::time::timeout(timeout, status::query(binaries, socket_path))
+        .await
+        .with_context(|| format!("Tailscale {purpose} status query timed out"))?
+        .with_context(|| format!("query Tailscale status for {purpose}"))?;
+    Ok(value)
 }
 
 fn native_probe_targets(value: &serde_json::Value, prefer_ipv6: bool) -> Vec<String> {
@@ -2113,6 +2099,33 @@ async fn configure_daemon(
     timeout: Duration,
     observe: impl FnMut(registration::Progress) -> Result<()>,
 ) -> Result<()> {
+    register_daemon(
+        binaries,
+        config,
+        socket_path,
+        state_directory,
+        timeout,
+        observe,
+    )
+    .await?;
+    status::wait_for_running(binaries, socket_path, timeout).await?;
+    if config.exit_node == ExitNodeSelector::Auto {
+        configure_automatic_exit_node(binaries, socket_path, timeout + INITIALIZATION_ALLOWANCE)
+            .await?;
+    }
+    Ok(())
+}
+
+// Registration is shared with draft authorization; exit-node discovery belongs
+// to runtime configuration and is not proof of a completed login.
+async fn register_daemon(
+    binaries: &Binaries,
+    config: &TailscaleConfig,
+    socket_path: &Path,
+    state_directory: &Path,
+    timeout: Duration,
+    observe: impl FnMut(registration::Progress) -> Result<()>,
+) -> Result<()> {
     let auth_file = match config.auth_key.as_deref() {
         Some(auth_key) => Some(AuthKeyFile::create(state_directory, auth_key)?),
         None => None,
@@ -2173,9 +2186,6 @@ async fn configure_daemon(
         }
         bail!("Tailscale registration failed with {status}");
     }
-    if config.exit_node == ExitNodeSelector::Auto {
-        configure_automatic_exit_node(binaries, socket_path, command_timeout).await?;
-    }
     Ok(())
 }
 
@@ -2191,26 +2201,7 @@ async fn configure_automatic_exit_node(
             !remaining.is_zero(),
             "Tailscale exit-node=auto did not discover exactly one online exit node before timeout"
         );
-        let output = tokio::time::timeout(
-            remaining,
-            Command::new(&binaries.tailscale)
-                .arg(format!("--socket={}", socket_path.display()))
-                .arg("status")
-                .arg("--json")
-                .stdin(Stdio::null())
-                .stderr(Stdio::piped())
-                .managed_output(),
-        )
-        .await
-        .context("Tailscale exit-node status query timed out")?
-        .context("query Tailscale status for exit-node=auto")?;
-        ensure!(
-            output.status.success(),
-            "Tailscale status failed while selecting exit-node=auto with {}",
-            output.status
-        );
-        let value: serde_json::Value =
-            serde_json::from_slice(&output.stdout).context("parse Tailscale status JSON")?;
+        let value = query_daemon_status(binaries, socket_path, remaining, "exit-node=auto").await?;
         match automatic_exit_node(&value) {
             Ok(selected) => break selected,
             Err(_) => tokio::time::sleep(EXIT_NODE_POLL_INTERVAL.min(remaining)).await,
@@ -2492,26 +2483,7 @@ async fn refresh_dynamic_routes(
     magic_dns: &RwLock<MagicDnsRecords>,
     timeout: Duration,
 ) -> Result<()> {
-    let output = tokio::time::timeout(
-        timeout,
-        Command::new(&binaries.tailscale)
-            .arg(format!("--socket={}", socket_path.display()))
-            .arg("status")
-            .arg("--json")
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .managed_output(),
-    )
-    .await
-    .context("Tailscale dynamic route status query timed out")?
-    .context("query Tailscale status for dynamic routes")?;
-    ensure!(
-        output.status.success(),
-        "Tailscale dynamic route status failed with {}",
-        output.status
-    );
-    let value: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("parse Tailscale dynamic route status")?;
+    let value = query_daemon_status(binaries, socket_path, timeout, "dynamic routes").await?;
     *magic_dns
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = magic_dns_from_status(&value);

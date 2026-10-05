@@ -22,9 +22,20 @@ existing child lifecycle; authentication-file cleanup remains deferred until
 child exit is confirmed.
 
 The runtime currently discards progress because it has no interactive editor
-recipient. Its existing deadline and exit-status behavior remain in place,
-including support for an already configured CLI that returns without emitting
-an event. This reader is a prerequisite for native draft authorization, not an
+recipient. Registration retains its existing CLI deadline and exit-status
+checks, including support for an already configured CLI that returns without
+emitting an event. Runtime startup additionally queries the same daemon and
+requires its actual `BackendState` to be `Running` before publishing a policy
+session or selecting an automatic exit node. `NoState` and `Starting` may
+transition within the dial timeout; unauthenticated, stopped, unknown or
+malformed states fail visibly. A successful CLI exit or initial progress
+snapshot alone does not confirm authorization.
+
+Structured status queries retain at most 1 MiB of stdout and 64 KiB of stderr,
+drain both pipes concurrently, and do not echo malformed JSON or diagnostics
+in errors. Cancellation uses the existing owned-child retirement mechanism.
+Registration and automatic exit-node discovery are separate internal stages;
+these checks do not probe peer connectivity. This reader is a prerequisite for native draft authorization, not an
 implementation of its task lifecycle, identity publication, or login UI.
 Existing authorized interactive state and auth-key registration remain the
 supported runtime paths.
