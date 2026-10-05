@@ -34,6 +34,7 @@ use tracing::{debug, warn};
 pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
+pub(crate) mod identity;
 mod registration;
 mod status;
 

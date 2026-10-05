@@ -35,6 +35,23 @@ pub(crate) struct DraftAuthorization {
 }
 
 impl DraftAuthorization {
+    pub(crate) fn capture_identity(
+        &self,
+        owner: &std::path::Path,
+        storage: crate::runtime::ProxyEditorStorageLease,
+    ) -> Result<super::identity::AuthorizedIdentity> {
+        ensure!(self.daemon.is_none(), "Draft daemon has not retired");
+        super::identity::AuthorizedIdentity::capture(owner, &self.config, storage)
+    }
+
+    pub(crate) fn verify_identity(
+        &self,
+        owner: &std::path::Path,
+        identity: &super::identity::AuthorizedIdentity,
+    ) -> Result<()> {
+        identity.verify(owner, &self.config)
+    }
+
     pub(crate) fn new(
         config: Arc<TailscaleConfig>,
         directories: RuntimeDirectories,

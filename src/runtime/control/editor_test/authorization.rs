@@ -44,6 +44,7 @@ pub struct EditorTailscaleAuthorizationSession {
     draft: Option<EditorDraftConfiguration>,
     storage: ProxyEditorStorage,
     login: Option<DraftAuthorization>,
+    identity: Option<crate::runtime::outbound::tailscale::identity::AuthorizedIdentity>,
     phase: Phase,
 }
 
@@ -64,6 +65,7 @@ impl EditorTailscaleAuthorizationSession {
             draft: Some(draft),
             storage,
             login: Some(login),
+            identity: None,
             phase: Phase::Ready,
         })
     }
@@ -85,7 +87,19 @@ impl EditorTailscaleAuthorizationSession {
             cancellation,
             deadline,
         )
-        .await
+        .await?;
+        self.login
+            .as_ref()
+            .expect("authorized login")
+            .verify_identity(
+                self.draft
+                    .as_ref()
+                    .expect("authorized draft")
+                    .inputs
+                    .sources
+                    .path(),
+                self.identity.as_ref().expect("captured identity"),
+            )
     }
 
     pub fn unprepared(storage: ProxyEditorStorage) -> Self {
@@ -93,6 +107,7 @@ impl EditorTailscaleAuthorizationSession {
             draft: None,
             storage,
             login: None,
+            identity: None,
             phase: Phase::Unprepared,
         }
     }
@@ -261,18 +276,40 @@ impl EditorTailscaleAuthorizationSession {
         });
         let outcome = match outcome {
             Ok(()) => {
-                verify_until(
-                    control,
-                    self.draft.as_ref().expect("drained draft"),
-                    cancellation,
-                    deadline,
-                )
+                async {
+                    verify_until(
+                        control,
+                        self.draft.as_ref().expect("drained draft"),
+                        cancellation,
+                        deadline,
+                    )
+                    .await?;
+                    let draft = self.draft.as_ref().expect("drained draft");
+                    let identity = self
+                        .login
+                        .as_ref()
+                        .expect("retired login")
+                        .capture_identity(draft.inputs.sources.path(), self.storage.lease()?)?;
+                    verify_until(control, draft, cancellation, deadline).await?;
+                    self.login
+                        .as_ref()
+                        .expect("retired login")
+                        .verify_identity(draft.inputs.sources.path(), &identity)?;
+                    ensure!(
+                        !cancellation.is_cancelled()
+                            && !control.stop_token.is_cancelled()
+                            && tokio::time::Instant::now() < deadline,
+                        "Draft authorization expired or cancelled"
+                    );
+                    Ok(identity)
+                }
                 .await
             }
             Err(error) => Err(error),
         };
         match outcome {
-            Ok(()) => {
+            Ok(identity) => {
+                self.identity = Some(identity);
                 self.phase = Phase::Authorized;
                 Ok(())
             }
@@ -322,6 +359,7 @@ impl EditorTailscaleAuthorizationSession {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
         self.draft.take();
+        self.identity.take();
         self.storage.cleanup()?;
         self.phase = Phase::Cleaned;
         Ok(())

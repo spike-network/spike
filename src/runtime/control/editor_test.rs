@@ -1317,6 +1317,57 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_authorization_tasks_invalidate_unpublished_identity_on_state_replacement() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        for replace in [false, true] {
+            let fixture = Fixture::new();
+            let plane = Arc::new(fixture.plane().await);
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
+            let owner = tasks.create_owner().unwrap();
+            let request =
+                authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
+            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+            let root = tasks.storage_root(&task.id);
+            let directory = std::fs::read_dir(root.join("state/tailscale"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let state = directory.join("tailscaled.state");
+            if replace {
+                let held = directory.join("held.state");
+                std::fs::rename(&state, &held).unwrap();
+                std::fs::copy(&held, &state).unwrap();
+            } else {
+                std::fs::write(&state, "mock-modified-identity").unwrap();
+            }
+            let view = wait_authorization_task(&tasks, &owner, &task.id, Status::Failed).await;
+            assert!(view.auth_url.is_none() && !root.exists());
+            tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tailscale_authorization_rejects_success_without_private_state_and_cleans() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let (mut session, root, _, _) = authorization_session(&fixture, &plane,
+            "touch \"$0.approved\"\nfind \"$(dirname \"$0\")/drafts\" -name tailscaled.state -delete").await;
+        let result = session
+            .authorize(&plane, &CancellationToken::new(), |_| Ok(()))
+            .await;
+        assert!(result.is_err() && !session.is_authorized());
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_authorization_tasks_shutdown_cancels_active_and_authorized_owners() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();

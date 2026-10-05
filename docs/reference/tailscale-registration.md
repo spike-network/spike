@@ -91,7 +91,21 @@ followed by an independent actual daemon-state query.
 
 Authorized state is reported only after Running confirmation, daemon exit,
 tracked worker retirement and source revalidation. The private identity remains
-owned by the session for later publication. Failed or cancelled operations
+owned by the session for later publication. A retired draft must also have a
+nonempty, current-user-private regular state file with one hard link, at most
+16 MiB. Directory traversal and file opening reject symbolic links. Core records
+directory/file identities and a bounded content fingerprint, while retaining
+the editor-storage lease; no state bytes, paths or realm values are exported.
+The private scope binds the canonical configuration owner, exact named section
+and control realm. Host case and default ports are normalized; scheme, host,
+port, literal path and query remain distinct. Existing runtime identity digests
+and directories are unchanged.
+
+Source, network and identity checks run again before reporting authorization and
+continue while the unpublished identity is retained. Content edits, unsafe
+permissions, hard links and same-content inode replacements invalidate it. These
+checks detect changes at verification boundaries; they are not an atomic
+filesystem transaction or a durable publication receipt. Failed or cancelled operations
 retire workers and remove only their owned temporary tree. Interrupted root
 futures retain cleanup ownership; explicit discard can be retried after an
 external directory replacement is restored. Cleanup failure never authorizes
