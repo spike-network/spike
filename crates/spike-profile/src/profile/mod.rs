@@ -107,10 +107,10 @@ pub use host_editor::{
 };
 pub use keystore_editor::{
     KeystoreDefinition, KeystoreKind, KeystoreProfileEntry, KeystoreProfileMutation,
-    ResolvedKeystoreDefinition, edit_keystore_profile_entry, keystore_form_values,
-    keystore_profile_entries, keystore_reference_errors, parse_keystore_definition,
-    resolve_keystore_definition, resolve_mitm_keystore_material, serialize_keystore_definition,
-    update_keystore_form_values,
+    KeystoreReferenceChange, ResolvedKeystoreDefinition, edit_keystore_profile_entry,
+    keystore_form_values, keystore_profile_entries, keystore_reference_changes,
+    keystore_reference_errors, parse_keystore_definition, resolve_keystore_definition,
+    resolve_mitm_keystore_material, serialize_keystore_definition, update_keystore_form_values,
 };
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,

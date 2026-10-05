@@ -1845,7 +1845,418 @@ struct EditorKeystoreCandidate {
     documents: Vec<crate::profile::PolicyFileEdit>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EditorProxySaveDraft {
+    Proxy {
+        proxy_path: PathBuf,
+        mutation: super::named_tunnel_proxy_editor::ProxyDraftMutation,
+    },
+    NamedTunnel {
+        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        original_name: Option<String>,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorProxyKeystoreEditPlan {
+    pub profile_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub installed_dir: Option<PathBuf>,
+    pub namespace_binding: String,
+    pub documents: Vec<crate::profile::PolicyFileEdit>,
+    pub fingerprints: Vec<super::profile_file_management::ProfileFileFingerprint>,
+    pub source_targets: Vec<super::profile_source_edit::ProfileSourceTarget>,
+    pub validation: CachedNamedTunnelEditValidation,
+    pub sections: Vec<crate::profile::LinkedProfileSection>,
+    pub shared_references: Vec<crate::profile::KeystoreReferenceChange>,
+    pub acknowledge_shared_references: bool,
+}
+
+/// Verify Core-planned physical writes and the complete cached namespace. A
+/// preview with unacknowledged shared consumers cannot approve publication.
+pub async fn verify_editor_proxy_keystore_edit(
+    plan: &EditorProxyKeystoreEditPlan,
+    phase: super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    after_runtime_reload: bool,
+) -> Result<Value> {
+    use super::profile_source_edit::{ProfileSourceEditPhase, verify_profile_source_edit};
+    ensure!(
+        plan.shared_references.is_empty() || plan.acknowledge_shared_references,
+        "Keystore material is shared; confirm the affected references"
+    );
+    let verify = || {
+        let phase = match &phase {
+            ProfileSourceEditPhase::Original => ProfileSourceEditPhase::Original,
+            ProfileSourceEditPhase::Published(identities) => {
+                ProfileSourceEditPhase::Published(identities)
+            }
+            ProfileSourceEditPhase::Restored(identities) => {
+                ProfileSourceEditPhase::Restored(identities)
+            }
+        };
+        verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            phase,
+        )
+    };
+    verify()?;
+    if matches!(phase, ProfileSourceEditPhase::Original) {
+        load_cached_sources(
+            &plan.profile_path,
+            &plan.cache_dir,
+            plan.installed_dir.as_deref(),
+            Some(&plan.namespace_binding),
+        )
+        .await?;
+    }
+    let edited: Vec<_> = plan
+        .documents
+        .iter()
+        .filter(|document| document.original != document.source)
+        .map(|document| document.path.clone())
+        .collect();
+    let (kind, guard) = if after_runtime_reload {
+        (
+            CachedEditGuardKind::Publication,
+            &plan.validation.publication_guard_binding,
+        )
+    } else {
+        (
+            CachedEditGuardKind::Generation,
+            &plan.validation.guard_binding,
+        )
+    };
+    let validation = validate_cached_document_edit_with_guard(
+        &plan.profile_path,
+        &plan.cache_dir,
+        plan.installed_dir.as_deref(),
+        &edited,
+        Some(guard),
+        Some(&plan.validation.error_ids),
+        kind,
+    )
+    .await?;
+    if matches!(phase, ProfileSourceEditPhase::Published(_)) {
+        for section in &plan.sections {
+            validate_cached_section(
+                &plan.profile_path,
+                &plan.cache_dir,
+                plan.installed_dir.as_deref(),
+                &section.name,
+                section.arg.as_deref(),
+                validation["binding"].as_str(),
+            )
+            .await?;
+        }
+    }
+    verify()?;
+    Ok(validation)
+}
+
 impl EditorTestSources {
+    /// Compose node, named tunnel and Keystore changes into one physical batch.
+    /// This only plans: the native publisher must run the guard before writing,
+    /// after validation and after reload, and restore the whole batch on failure.
+    pub async fn plan_proxy_keystore_edit(
+        &self,
+        node: EditorProxySaveDraft,
+        keystore: &EditorKeystoreDraft,
+        acknowledge_shared_references: bool,
+    ) -> Result<EditorProxyKeystoreEditPlan> {
+        use super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::profile_source_edit::ProfileSourceTarget;
+        ensure!(
+            serde_json::to_vec(&node)?
+                .len()
+                .saturating_add(serde_json::to_vec(keystore)?.len())
+                <= 4 * 1024 * 1024,
+            "Editor save draft exceeds the input limit"
+        );
+        self.verify().await?;
+        let (proxy_path, mutation, dependencies, sections, extra_fingerprints, extra_targets) =
+            match node {
+                EditorProxySaveDraft::Proxy {
+                    proxy_path,
+                    mutation,
+                } => {
+                    ensure!(
+                        proxy_path.is_absolute()
+                            && std::fs::symlink_metadata(&proxy_path)?.is_file(),
+                        "Node draft requires a regular source"
+                    );
+                    ensure!(
+                        !matches!(
+                            mutation.definition().protocol.to_ascii_lowercase().as_str(),
+                            "wireguard" | "tailscale"
+                        ),
+                        "Named tunnel nodes require their bound source draft"
+                    );
+                    let path = proxy_path.canonicalize()?;
+                    let modules = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
+                        .into_iter()
+                        .map(|path| path.canonicalize())
+                        .collect::<std::io::Result<BTreeSet<_>>>()?;
+                    ensure!(!modules.contains(&path), "Node module source is read-only");
+                    let catalog =
+                        crate::profile::profile_section_source_catalog(&self.path, "Proxy", None)
+                            .map_err(|_| anyhow!("Node sources unavailable"))?;
+                    ensure!(
+                        catalog
+                            .sources
+                            .iter()
+                            .any(|source| source.path == path && !source.read_only),
+                        "Node source is read-only or unavailable"
+                    );
+                    for protected in [Some(&self.cache_root), self.installed_dir.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        ensure!(
+                            !protected
+                                .canonicalize()
+                                .ok()
+                                .is_some_and(|root| path.starts_with(root)),
+                            "Node source is protected"
+                        );
+                    }
+                    let document = catalog
+                        .documents
+                        .into_iter()
+                        .find(|document| document.path == path)
+                        .context("Node source is missing")?;
+                    let source = match &mutation {
+                        ProxyDraftMutation::Add { name, definition } => {
+                            crate::profile::add_proxy_profile_entry(
+                                &document.original,
+                                name,
+                                definition,
+                            )
+                        }
+                        ProxyDraftMutation::Update {
+                            line,
+                            expected_raw_line,
+                            definition,
+                        } => crate::profile::update_proxy_profile_entry(
+                            &document.original,
+                            *line,
+                            expected_raw_line,
+                            definition,
+                        ),
+                        ProxyDraftMutation::Duplicate {
+                            line,
+                            expected_raw_line,
+                            name,
+                            definition,
+                        } => crate::profile::duplicate_proxy_profile_entry(
+                            &document.original,
+                            *line,
+                            expected_raw_line,
+                            name,
+                            definition,
+                        ),
+                    }
+                    .map_err(|_| anyhow!("Invalid or stale node draft"))?;
+                    (
+                        path.clone(),
+                        mutation,
+                        vec![crate::profile::PolicyFileEdit {
+                            path,
+                            original: document.original,
+                            source,
+                        }],
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                }
+                EditorProxySaveDraft::NamedTunnel {
+                    mut draft,
+                    original_name,
+                } => {
+                    ensure!(
+                        draft.profile_path.canonicalize()? == self.path.canonicalize()?,
+                        "Node draft profile changed"
+                    );
+                    draft.installed_dir = self.installed_dir.clone();
+                    let path = draft.proxy_path.canonicalize()?;
+                    let mutation = draft.mutation.clone();
+                    let envelope = if let Some(original_name) = original_name {
+                        plan_cached_copied_named_tunnel_proxy_edit(
+                            &self.cache_root,
+                            &self.binding,
+                            draft,
+                            &original_name,
+                        )
+                        .await?
+                    } else {
+                        plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft)
+                            .await?
+                    };
+                    let plan = envelope.plan;
+                    (
+                        path,
+                        mutation,
+                        plan.documents,
+                        vec![crate::profile::LinkedProfileSection {
+                            name: plan.section,
+                            arg: Some(plan.name),
+                        }],
+                        plan.fingerprints,
+                        plan.source_targets,
+                    )
+                }
+            };
+        let original_node = dependencies
+            .iter()
+            .find(|document| document.path == proxy_path)
+            .context("Node original is missing")?;
+        let ordinal = if let ProxyDraftMutation::Update {
+            line,
+            expected_raw_line,
+            ..
+        } = &mutation
+        {
+            Some(
+                crate::profile::proxy_profile_entries(&original_node.original)
+                    .map_err(|_| anyhow!("Invalid node source"))?
+                    .iter()
+                    .position(|entry| entry.line == *line && entry.raw_line == *expected_raw_line)
+                    .context("Node draft row changed")?,
+            )
+        } else {
+            None
+        };
+        let candidate = self
+            .keystore_draft_candidate(keystore, &dependencies)
+            .await?;
+        let previous_errors = document_errors(&self.loaded.profile);
+        ensure!(
+            document_errors(&candidate.namespace.profile)
+                .iter()
+                .all(|error| previous_errors.contains(error)),
+            "Editor save draft introduces invalid declarations or references"
+        );
+        let node_document = candidate
+            .documents
+            .iter()
+            .find(|document| document.path == proxy_path)
+            .context("Node candidate is missing")?;
+        let entries = crate::profile::proxy_profile_entries(&node_document.source)
+            .map_err(|_| anyhow!("Invalid node candidate"))?;
+        let selected = if let Some(ordinal) = ordinal {
+            entries.get(ordinal)
+        } else {
+            let name = match &mutation {
+                ProxyDraftMutation::Add { name, .. }
+                | ProxyDraftMutation::Duplicate { name, .. } => name,
+                ProxyDraftMutation::Update { .. } => unreachable!(),
+            };
+            entries.iter().find(|entry| entry.name == *name)
+        }
+        .context("Node candidate row is missing")?;
+        let shared_references = crate::profile::keystore_reference_changes(
+            &self.loaded.profile,
+            &candidate.namespace.profile,
+        )
+        .map_err(|_| anyhow!("Keystore references cannot be completely inspected"))?
+        .into_iter()
+        .filter(|reference| {
+            !(reference.section == "Proxy"
+                && reference.owner_name == selected.name
+                && reference.line == selected.line
+                && reference
+                    .file
+                    .as_ref()
+                    .and_then(|path| path.canonicalize().ok())
+                    .as_ref()
+                    == Some(&proxy_path))
+        })
+        .collect();
+        let mut fingerprints = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        for document in &candidate.documents {
+            fingerprints.insert(
+                document.path.clone(),
+                super::profile_file_management::fingerprint(
+                    &document.path,
+                    Some(document.original.as_bytes()),
+                )?,
+            );
+            targets.insert(
+                document.path.clone(),
+                ProfileSourceTarget {
+                    path: document.path.clone(),
+                    target: document.path.clone(),
+                },
+            );
+        }
+        for fingerprint in extra_fingerprints {
+            fingerprints.insert(fingerprint.path.clone(), fingerprint);
+        }
+        for target in extra_targets {
+            targets.insert(target.path.clone(), target);
+        }
+        for path in std::iter::once(&self.path).chain(&self.loaded.profile.expanded_includes) {
+            if let Ok(target) = path.canonicalize()
+                && fingerprints.contains_key(&target)
+            {
+                fingerprints.insert(
+                    path.clone(),
+                    super::profile_file_management::fingerprint(path, None)?,
+                );
+                targets.insert(
+                    path.clone(),
+                    ProfileSourceTarget {
+                        path: path.clone(),
+                        target,
+                    },
+                );
+            }
+        }
+        let edited: Vec<_> = candidate
+            .documents
+            .iter()
+            .filter(|document| document.original != document.source)
+            .map(|document| document.path.clone())
+            .collect();
+        let validation = serde_json::from_value(
+            validate_cached_document_edit(
+                &self.path,
+                &self.cache_root,
+                self.installed_dir.as_deref(),
+                &edited,
+                None,
+                None,
+            )
+            .await?,
+        )?;
+        self.verify().await?;
+        let plan = EditorProxyKeystoreEditPlan {
+            profile_path: self.path.clone(),
+            cache_dir: self.cache_root.clone(),
+            installed_dir: self.installed_dir.clone(),
+            namespace_binding: self.binding.clone(),
+            documents: candidate.documents,
+            fingerprints: fingerprints.into_values().collect(),
+            source_targets: targets.into_values().collect(),
+            validation,
+            sections,
+            shared_references,
+            acknowledge_shared_references,
+        };
+        super::profile_source_edit::verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            super::profile_source_edit::ProfileSourceEditPhase::Original,
+        )?;
+        Ok(plan)
+    }
+
     /// Preview Keystore edits in this bound namespace without changing sources.
     pub async fn keystore_draft_profile(&self, draft: &EditorKeystoreDraft) -> Result<Profile> {
         Ok(self.keystore_draft_namespace(draft).await?.profile)
@@ -2033,10 +2444,18 @@ impl EditorTestSources {
                     let candidate_entries = crate::profile::keystore_profile_entries(text)
                         .map_err(|_| anyhow!("Invalid Keystore candidate"))?;
                     ensure!(
-                        original_entries
-                            .iter()
-                            .map(|entry| &entry.raw_line)
-                            .eq(candidate_entries.iter().map(|entry| &entry.raw_line)),
+                        original_entries.len() == candidate_entries.len()
+                            && original_entries.iter().zip(&candidate_entries).all(
+                                |(original, candidate)| {
+                                    original.raw_line == candidate.raw_line
+                                        || (!baseline.ends_with('\n')
+                                            && original.line == baseline.lines().count()
+                                            && (candidate.raw_line.strip_suffix("\r\n")
+                                                == Some(original.raw_line.as_str())
+                                                || candidate.raw_line.strip_suffix('\n')
+                                                    == Some(original.raw_line.as_str())))
+                                }
+                            ),
                         "Dependency edit changed Keystore declarations"
                     );
                     let mut rebased = mutation.clone();
@@ -2065,6 +2484,7 @@ impl EditorTestSources {
                             // Node/tunnel inserts can shift physical line numbers.
                             // Declaration order and exact raw text must stay bound.
                             *line = candidate_entries[index].line;
+                            *expected_raw_line = candidate_entries[index].raw_line.clone();
                         }
                         KeystoreProfileMutation::Add { .. } => {}
                     }
@@ -3480,6 +3900,537 @@ fn optional_fingerprint(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_combined_save_plans_shared_keystore_and_guards_publication_and_restore() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://profiles.example.test/shared";
+        let text = format!(
+            "# keep\r\n[Proxy]\r\nLocal = https,tls.example.test,443,client-cert=CA\r\n#!include {url}\r\n[Keystore]\r\nCA = type=p12,base64=bW9jaw==,password=mock-pass\r\n[Rule]\r\nFINAL,DIRECT\r\n"
+        );
+        fs::write(&root, &text).unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Proxy]\nRemote = https,remote.example.test,443,client-cert=CA\n",
+        );
+        let remote_original = fs::read(&remote).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(&text)
+            .unwrap()
+            .remove(0);
+        let request = || EditorProxySaveDraft::Proxy {
+            proxy_path: root.clone(),
+            mutation: ProxyDraftMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                definition: entry.definition.clone().unwrap(),
+            },
+        };
+        let key = crate::profile::keystore_profile_entries(&text)
+            .unwrap()
+            .remove(0);
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: root.clone(),
+                original: text.clone(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                    line: key.line,
+                    expected_raw_line: key.raw_line.clone(),
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jay1uZXc=,password=mock-pass",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        };
+        let preview = sources
+            .plan_proxy_keystore_edit(request(), &draft, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.shared_references.len(), 1);
+        assert_eq!(preview.shared_references[0].owner_name, "Remote");
+        assert!(
+            verify_editor_proxy_keystore_edit(&preview, ProfileSourceEditPhase::Original, false)
+                .await
+                .is_err()
+        );
+        let plan = sources
+            .plan_proxy_keystore_edit(request(), &draft, true)
+            .await
+            .unwrap();
+        verify_editor_proxy_keystore_edit(&plan, ProfileSourceEditPhase::Original, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        let mut invalid = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: root.clone(),
+                original: text.clone(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Delete {
+                    line: key.line,
+                    expected_raw_line: key.raw_line,
+                }],
+            }],
+        };
+        assert!(
+            sources
+                .plan_proxy_keystore_edit(request(), &invalid, true)
+                .await
+                .is_err()
+        );
+        invalid.expected_binding = "stale".into();
+        assert!(
+            sources
+                .plan_proxy_keystore_edit(request(), &invalid, true)
+                .await
+                .is_err()
+        );
+        let mut published = Vec::new();
+        for document in plan
+            .documents
+            .iter()
+            .filter(|document| document.original != document.source)
+        {
+            let stage = document.path.with_extension("published.tmp");
+            fs::write(&stage, &document.source).unwrap();
+            fs::rename(&stage, &document.path).unwrap();
+            published.push(PublishedProfileSource {
+                path: document.path.clone(),
+                identity: super::super::profile_file_management::fingerprint(&document.path, None)
+                    .unwrap()
+                    .identity
+                    .unwrap(),
+            });
+        }
+        verify_editor_proxy_keystore_edit(
+            &plan,
+            ProfileSourceEditPhase::Published(&published),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut restored = Vec::new();
+        for document in plan
+            .documents
+            .iter()
+            .filter(|document| document.original != document.source)
+        {
+            let stage = document.path.with_extension("restored.tmp");
+            fs::write(&stage, &document.original).unwrap();
+            fs::rename(&stage, &document.path).unwrap();
+            restored.push(PublishedProfileSource {
+                path: document.path.clone(),
+                identity: super::super::profile_file_management::fingerprint(&document.path, None)
+                    .unwrap()
+                    .identity
+                    .unwrap(),
+            });
+        }
+        let recovery = verify_editor_proxy_keystore_edit(
+            &plan,
+            ProfileSourceEditPhase::Restored(&restored),
+            false,
+        )
+        .await
+        .unwrap();
+        let fresh = EditorTestSources::load(&root, &cache, None, recovery["binding"].as_str())
+            .await
+            .unwrap();
+        let mut retry = draft;
+        retry.expected_binding = fresh.binding().into();
+        let retry_plan = fresh
+            .plan_proxy_keystore_edit(request(), &retry, true)
+            .await
+            .unwrap();
+        verify_editor_proxy_keystore_edit(&retry_plan, ProfileSourceEditPhase::Original, false)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        assert_eq!(fs::read(&remote).unwrap(), remote_original);
+    }
+
+    #[tokio::test]
+    async fn editor_combined_save_add_copy_and_new_section_preserve_shared_scope_and_eof() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let text = "[Proxy]\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Key\n[Keystore]\nKey = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let key = crate::profile::keystore_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: root.clone(),
+                original: text.into(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                    line: key.line,
+                    expected_raw_line: key.raw_line,
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=openssh-private-key,base64=bW9jay1uZXc=",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        };
+        for mutation in [
+            ProxyDraftMutation::Add {
+                name: "Added".into(),
+                definition: entry.definition.clone().unwrap(),
+            },
+            ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "Copied".into(),
+                definition: entry.definition.unwrap(),
+            },
+        ] {
+            let node = || EditorProxySaveDraft::Proxy {
+                proxy_path: root.clone(),
+                mutation: mutation.clone(),
+            };
+            let preview = sources
+                .plan_proxy_keystore_edit(node(), &draft, false)
+                .await
+                .unwrap();
+            assert_eq!(preview.shared_references.len(), 1);
+            assert_eq!(preview.shared_references[0].owner_name, "Local");
+            assert!(
+                verify_editor_proxy_keystore_edit(
+                    &preview,
+                    super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+                    false
+                )
+                .await
+                .is_err()
+            );
+            let plan = sources
+                .plan_proxy_keystore_edit(node(), &draft, true)
+                .await
+                .unwrap();
+            verify_editor_proxy_keystore_edit(
+                &plan,
+                super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let eof = "# keep\r\n[Keystore]\r\nKey = type=openssh-private-key,base64=bW9jaw==";
+        fs::write(&root, eof).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let key = crate::profile::keystore_profile_entries(eof)
+            .unwrap()
+            .remove(0);
+        let draft = EditorKeystoreDraft {
+            expected_binding: sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: root.clone(),
+                original: eof.into(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                    line: key.line,
+                    expected_raw_line: key.raw_line,
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=openssh-private-key,base64=bW9jay1uZXc=",
+                    )
+                    .unwrap(),
+                }],
+            }],
+        };
+        let node = EditorProxySaveDraft::Proxy {
+            proxy_path: root.clone(),
+            mutation: ProxyDraftMutation::Add {
+                name: "Added".into(),
+                definition: crate::profile::parse_proxy_definition("reject").unwrap(),
+            },
+        };
+        let plan = sources
+            .plan_proxy_keystore_edit(node, &draft, false)
+            .await
+            .unwrap();
+        assert!(plan.documents[0].source.contains("[Proxy]"));
+        assert!(plan.documents[0].source.contains("bW9jay1uZXc="));
+        assert!(
+            plan.documents[0]
+                .source
+                .starts_with("# keep\r\n[Keystore]\r\n")
+        );
+        verify_editor_proxy_keystore_edit(
+            &plan,
+            super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), eof);
+    }
+
+    #[tokio::test]
+    async fn editor_combined_save_preserves_named_tunnel_guards_and_managed_node_ownership() {
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let key = "01".repeat(32);
+        let text = format!(
+            "[Proxy]\nLocal = wireguard,section-name=mock-tunnel\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[WireGuard mock-tunnel]\nprivate-key={key}\nself-ip=192.0.2.2\nmtu=1280\npeer=(public-key={key},allowed-ips=192.0.2.0/24,endpoint=wg.example.test:51820)\n[Rule]\nFINAL,DIRECT\n"
+        );
+        fs::write(&root, &text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(&text)
+            .unwrap()
+            .remove(0);
+        let definition = entry.definition.unwrap();
+        let context = read_cached_named_tunnel_proxy_sources(
+            &root,
+            &root,
+            &cache,
+            None,
+            &definition,
+            Some(sources.binding()),
+        )
+        .await
+        .unwrap();
+        let draft = EditorProxySaveDraft::NamedTunnel {
+            original_name: None,
+            draft: super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: root.clone(),
+                installed_dir: None,
+                expected_binding: context.sources.binding,
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition,
+                },
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: context.sources.tunnel_sources[0].path.clone(),
+                    section: "WireGuard".into(),
+                    name: "mock-tunnel".into(),
+                    changes: vec![crate::profile::ProfileValueChange {
+                        key: "mtu".into(),
+                        expected_value: "1280".into(),
+                        value: Some("1300".into()),
+                    }],
+                    declarations: vec![],
+                    blocks: vec![],
+                }],
+                acknowledge_shared_references: false,
+            },
+        };
+        let plan = sources
+            .plan_proxy_keystore_edit(
+                draft,
+                &keystore_test_draft(sources.binding(), &root, &text),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.sections,
+            vec![crate::profile::LinkedProfileSection {
+                name: "WireGuard".into(),
+                arg: Some("mock-tunnel".into())
+            }]
+        );
+        assert!(
+            plan.documents
+                .iter()
+                .any(|document| document.source.contains("mtu=1300")
+                    && document.source.contains("DraftKey = "))
+        );
+        verify_editor_proxy_keystore_edit(
+            &plan,
+            super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        let child = fixture.0.join("Managed.conf");
+        let child_text = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\nManaged = ssh,ssh.example.test,22,username=mock-user\n";
+        fs::write(&child, child_text).unwrap();
+        let local_text = "[Proxy]\n#!include Managed.conf\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, local_text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(child_text)
+            .unwrap()
+            .remove(0);
+        let draft = EditorProxySaveDraft::Proxy {
+            proxy_path: child.clone(),
+            mutation: ProxyDraftMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                definition: entry.definition.unwrap(),
+            },
+        };
+        assert!(
+            sources
+                .plan_proxy_keystore_edit(
+                    draft,
+                    &keystore_test_draft(sources.binding(), &root, local_text),
+                    true
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&child).unwrap(), child_text);
+    }
+
+    #[tokio::test]
+    async fn editor_combined_save_can_replace_only_node_reference_and_rejects_unrelated_selection()
+    {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let text = "[Proxy]\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Old\n[Keystore]\nOld = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let mut definition = entry.definition.unwrap();
+        definition
+            .parameters
+            .iter_mut()
+            .find(|(key, _)| key == "private-key")
+            .unwrap()
+            .1 = "DraftKey".into();
+        let request = || EditorProxySaveDraft::Proxy {
+            proxy_path: root.clone(),
+            mutation: ProxyDraftMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                definition: definition.clone(),
+            },
+        };
+        let old = crate::profile::keystore_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let mut draft = keystore_test_draft(sources.binding(), &root, text);
+        draft.sources[0].mutations.insert(
+            0,
+            crate::profile::KeystoreProfileMutation::Delete {
+                line: old.line,
+                expected_raw_line: old.raw_line,
+            },
+        );
+        let plan = sources
+            .plan_proxy_keystore_edit(request(), &draft, false)
+            .await
+            .unwrap();
+        assert!(plan.shared_references.is_empty());
+        assert!(
+            plan.documents
+                .iter()
+                .any(|document| document.source.contains("private-key=DraftKey")
+                    || document.source.contains("private-key = DraftKey"))
+        );
+        assert!(!plan.documents[0].source.contains("Old = "));
+        verify_editor_proxy_keystore_edit(
+            &plan,
+            super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
+        let unrelated = fixture.0.join("Unrelated.conf");
+        fs::write(&unrelated, text).unwrap();
+        let unrelated_request = EditorProxySaveDraft::Proxy {
+            proxy_path: unrelated,
+            mutation: ProxyDraftMutation::Add {
+                name: "New".into(),
+                definition: definition.clone(),
+            },
+        };
+        assert!(
+            sources
+                .plan_proxy_keystore_edit(unrelated_request, &draft, true)
+                .await
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let alias = fixture.0.join("Alias.conf");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let mut node = request();
+            if let EditorProxySaveDraft::Proxy { proxy_path, .. } = &mut node {
+                *proxy_path = alias;
+            }
+            assert!(
+                sources
+                    .plan_proxy_keystore_edit(node, &draft, true)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_combined_save_rejects_module_also_exposed_by_include() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let module = fixture.0.join("Mock.sgmodule");
+        let cache = fixture.0.join("cache");
+        let text = "[General]\nloglevel = notify\n";
+        fs::write(&module, text).unwrap();
+        let root_text = "[Proxy]\n#!include Mock.sgmodule\n[Module]\nMock = Mock.sgmodule\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, root_text).unwrap();
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let entry = crate::profile::proxy_profile_entries("[Proxy]\nLocal = direct\n")
+            .unwrap()
+            .remove(0);
+        let draft = keystore_test_draft(sources.binding(), &root, root_text);
+        let error = sources
+            .plan_proxy_keystore_edit(
+                EditorProxySaveDraft::Proxy {
+                    proxy_path: module.clone(),
+                    mutation: ProxyDraftMutation::Add {
+                        name: "Local".into(),
+                        definition: entry.definition.unwrap(),
+                    },
+                },
+                &draft,
+                true,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("module source is read-only"));
+        assert_eq!(fs::read_to_string(&module).unwrap(), text);
+        assert_eq!(fs::read_to_string(&root).unwrap(), root_text);
+    }
 
     fn keystore_test_draft(binding: &str, path: &Path, original: &str) -> EditorKeystoreDraft {
         EditorKeystoreDraft {

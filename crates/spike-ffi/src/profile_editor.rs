@@ -17,6 +17,23 @@ use spike_core::profile::{
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PlanEditorProxyKeystoreEdit {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: String,
+        node: Box<spike_core::runtime::profile_section_preview::EditorProxySaveDraft>,
+        keystore: Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+        #[serde(default)]
+        acknowledge_shared_references: bool,
+    },
+    VerifyEditorProxyKeystoreEdit {
+        plan: Box<spike_core::runtime::profile_section_preview::EditorProxyKeystoreEditPlan>,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        #[serde(default)]
+        runtime_reloaded: bool,
+    },
     PlanCachedProfileUnlink {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -907,9 +924,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
     // Full-document requests include the source, preconditions and replacement
     // data. Their parsers still enforce the 8 MiB document limit independently.
     let limit = match &request {
+        Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
         Request::PlanBoundNamedTunnelProxyEdit { .. }
         | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
-        Request::PlanCachedNamedTunnelProxyEdit { .. }
+        Request::VerifyEditorProxyKeystoreEdit { .. }
+        | Request::PlanCachedNamedTunnelProxyEdit { .. }
         | Request::PlanCachedCopiedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEdit { .. }
         | Request::VerifyCachedNamedTunnelProxyEditPublication { .. }
@@ -2212,6 +2231,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &plan, published_identity,
                 ).await
             }),
+        Request::PlanEditorProxyKeystoreEdit {path, cache_dir, installed_dir, expected_binding, node, keystore, acknowledge_shared_references} =>
+            cached_editor_request(move || async move {
+                let sources = spike_core::runtime::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                Ok(serde_json::to_value(sources.plan_proxy_keystore_edit(*node, &keystore, acknowledge_shared_references).await?)?)
+            }),
+        Request::VerifyEditorProxyKeystoreEdit {plan, published, restored, runtime_reloaded} =>
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_source_edit::ProfileSourceEditPhase;
+                ensure!(!(published.is_some() && restored.is_some()), "Publication and restoration records are mutually exclusive");
+                let phase = if let Some(restored) = &restored {
+                    ProfileSourceEditPhase::Restored(restored)
+                } else if let Some(published) = &published {
+                    ProfileSourceEditPhase::Published(published)
+                } else { ProfileSourceEditPhase::Original };
+                spike_core::runtime::profile_section_preview::verify_editor_proxy_keystore_edit(&plan, phase, runtime_reloaded).await
+            }),
         Request::PlanCachedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, request } =>
             cached_editor_request(move || async move {
                 Ok(serde_json::to_value(spike_core::runtime::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
@@ -2782,6 +2817,91 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn combined_node_keystore_requests_bind_preview_confirmation_and_restore() {
+        use super::request;
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-combined-save-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory.canonicalize().unwrap());
+        let path = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let source = "[Proxy]\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Key\nOther = ssh,other.example.test,22,username=mock-user,private-key=Key\n[Keystore]\nKey = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, source).unwrap();
+        let binding = request(&json!({"command":"validate_cached_document_edit","path":path,"cache_dir":cache,"edited_paths":[]}).to_string()).unwrap()["binding"].clone();
+        let node = spike_core::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let key = spike_core::profile::keystore_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let mut input = json!({"command":"plan_editor_proxy_keystore_edit","path":path,"cache_dir":cache,"expected_binding":binding,
+            "node":{"kind":"proxy","proxy_path":path,"mutation":{"kind":"update","line":node.line,"expected_raw_line":node.raw_line,"definition":node.definition}},
+            "keystore":{"expected_binding":binding,"sources":[{"path":path,"original":source,"mutations":[{"operation":"update","line":key.line,"expected_raw_line":key.raw_line,"definition":{"parameters":[["type","openssh-private-key"],["base64","bW9jay1uZXc="]]}}]}]}});
+        let preview = request(&input.to_string()).unwrap();
+        assert_eq!(preview["shared_references"][0]["owner_name"], "Other");
+        assert_eq!(preview["shared_references"].as_array().unwrap().len(), 1);
+        let metadata = serde_json::to_string(&preview["shared_references"]).unwrap();
+        assert!(!metadata.contains("bW9jay1uZXc="));
+        assert!(
+            request(
+                &json!({"command":"verify_editor_proxy_keystore_edit","plan":preview}).to_string()
+            )
+            .is_err()
+        );
+        input["acknowledge_shared_references"] = json!(true);
+        let plan = request(&input.to_string()).unwrap();
+        request(&json!({"command":"verify_editor_proxy_keystore_edit","plan":plan}).to_string())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        let document = &plan["documents"][0];
+        let stage = fixture.0.join("publication.tmp");
+        std::fs::write(&stage, document["source"].as_str().unwrap()).unwrap();
+        std::fs::rename(&stage, &path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let published = json!([{"path":path,"identity":[metadata.dev(),metadata.ino()]}]);
+        let verify = json!({"command":"verify_editor_proxy_keystore_edit","plan":plan,"published":published});
+        request(&verify.to_string()).unwrap();
+        let mut invalid = verify.clone();
+        invalid["restored"] = published.clone();
+        assert!(request(&invalid.to_string()).is_err());
+        invalid.as_object_mut().unwrap().remove("restored");
+        invalid["published"] = json!([]);
+        assert!(request(&invalid.to_string()).is_err());
+        std::fs::write(&stage, source).unwrap();
+        std::fs::rename(&stage, &path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let restored = json!([{"path":path,"identity":[metadata.dev(),metadata.ino()]}]);
+        let checked = request(
+            &json!({"command":"verify_editor_proxy_keystore_edit","plan":plan,"restored":restored})
+                .to_string(),
+        )
+        .unwrap();
+        input["expected_binding"] = checked["binding"].clone();
+        input["keystore"]["expected_binding"] = checked["binding"].clone();
+        let retry = request(&input.to_string()).unwrap();
+        request(&json!({"command":"verify_editor_proxy_keystore_edit","plan":retry}).to_string())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        input["keystore"]["expected_binding"] = json!("stale");
+        assert!(request(&input.to_string()).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn cached_unlink_requests_bind_publication_and_reject_stale_dependencies() {

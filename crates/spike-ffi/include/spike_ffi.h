@@ -122,6 +122,13 @@ char *spike_tun_prepare(const char *config_json);
  * plan_file_keystore_rename accepts the same fields and returns the same plan shape,
  * updating used local Keystore declarations and TLS/SSH/MITM references. Documents
  * contain private material and must not be logged or exposed through Control API.
+ * plan_editor_proxy_keystore_edit {path,cache_dir,installed_dir?,expected_binding,
+ * node,keystore,acknowledge_shared_references?} composes a bound node/tunnel and
+ * Keystore draft into one private batch and reports affected shared consumers.
+ * verify_editor_proxy_keystore_edit {plan,published?,restored?,runtime_reloaded?}
+ * checks original, published or restored state; published/restored are mutually
+ * exclusive identity records. Shared edits require confirmation before writes.
+ * These calls do not publish; the host owns all-file rollback and window rebinding.
  * validate_section_edit {original, source, section, arg?} preserves unrelated sections
  * and file metadata while applying offline source validation. For Rule edits,
  * validates syntax without resolving policy references; callers must also use

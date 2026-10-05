@@ -17,10 +17,109 @@ pub struct KeystoreDefinition {
     pub parameters: Vec<(String, String)>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct ResolvedKeystoreDefinition {
     pub kind: KeystoreKind,
     pub base64: String,
     pub password: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeystoreReferenceChange {
+    pub item_name: String,
+    pub owner_name: String,
+    pub section: String,
+    pub parameter: String,
+    pub file: Option<std::path::PathBuf>,
+    pub line: usize,
+    pub requirement: Option<String>,
+}
+
+/// Report candidate consumers whose effective material differs from the saved
+/// namespace. This neither evaluates conditions nor exposes private material.
+/// Node consumers use the last matching item; MITM uses the first matching item.
+pub fn keystore_reference_changes(
+    original: &Profile,
+    candidate: &Profile,
+) -> Result<Vec<KeystoreReferenceChange>, String> {
+    let index = |profile: &Profile| {
+        let mut nodes = BTreeMap::new();
+        let mut mitm = BTreeMap::new();
+        for section in profile.sections_named("Keystore") {
+            for entry in &section.entries {
+                if let Entry::Named { name, body, .. } = entry {
+                    let key = name.to_ascii_lowercase();
+                    nodes.insert(key.clone(), resolve_keystore_definition(body).ok());
+                    mitm.entry(key).or_insert_with(|| {
+                        resolve_mitm_keystore_material(profile, name).ok().map(
+                            |(base64, password)| ResolvedKeystoreDefinition {
+                                kind: KeystoreKind::P12,
+                                base64,
+                                password: Some(password),
+                            },
+                        )
+                    });
+                }
+            }
+        }
+        (nodes, mitm)
+    };
+    let original_material = index(original);
+    let candidate_material = index(candidate);
+    let mut changes = Vec::new();
+    for section in &candidate.sections {
+        for entry in &section.entries {
+            let mut inspect = |owner: &str, parameter: &str, item: &str, mitm: bool| {
+                let (original, candidate) = if mitm {
+                    (&original_material.1, &candidate_material.1)
+                } else {
+                    (&original_material.0, &candidate_material.0)
+                };
+                let key = item.trim().to_ascii_lowercase();
+                if original.get(&key).and_then(Option::as_ref)
+                    != candidate.get(&key).and_then(Option::as_ref)
+                {
+                    changes.push(KeystoreReferenceChange {
+                        item_name: item.trim().into(),
+                        owner_name: owner.into(),
+                        section: section.name.clone(),
+                        parameter: parameter.into(),
+                        file: entry.file().cloned(),
+                        line: entry.line(),
+                        requirement: entry.requirement().map(str::to_owned),
+                    });
+                }
+            };
+            match entry {
+                Entry::Named { name, body, .. } if section.name == "Proxy" => {
+                    let proxy = parse_proxy_body(body)
+                        .map_err(|_| "Keystore references cannot be completely inspected")?;
+                    for parameter in ["client-cert", "private-key"] {
+                        if parameter == "private-key"
+                            && !proxy.type_name.eq_ignore_ascii_case("ssh")
+                        {
+                            continue;
+                        }
+                        if let Some((_, value)) = proxy
+                            .params
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(parameter))
+                        {
+                            inspect(name, parameter, value, false);
+                        }
+                    }
+                }
+                Entry::KeyValue { key, value, .. }
+                    if section.name == "MITM" && key.eq_ignore_ascii_case("ca-keystore-name") =>
+                {
+                    inspect("MITM", "ca-keystore-name", value, true);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(changes)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -523,6 +622,63 @@ pub fn resolve_mitm_keystore_material(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_changes_follow_node_last_and_mitm_first_material() {
+        let source = "[Keystore]\nCA = type=p12,base64=Zmlyc3Q=,password=mock-pass\nCA = type=p12,base64=bGFzdA==,password=mock-pass\n[Proxy]\nTLS = https,tls.example.test,443,client-cert=ca //!REQUIREMENT mock-condition\nUnused = http,http.example.test,80,private-key=CA\n[MITM]\nca-keystore-name = CA\n";
+        let original = parse_str(source, &ParseOptions::default()).unwrap();
+        let first = parse_str(
+            &source.replace("Zmlyc3Q=", "Y2hhbmdlZA=="),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let changes = keystore_reference_changes(&original, &first).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].section, "MITM");
+        let last = parse_str(
+            &source.replace("bGFzdA==", "Y2hhbmdlZA=="),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let changes = keystore_reference_changes(&original, &last).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].owner_name, "TLS");
+        assert_eq!(changes[0].parameter, "client-cert");
+        assert_eq!(
+            changes[0].requirement.as_deref(),
+            Some("#!REQUIREMENT mock-condition")
+        );
+        let annotation = parse_str(
+            &source.replace("password=mock-pass", "password=mock-pass,unused=mock-value"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            keystore_reference_changes(&original, &annotation)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reference_changes_include_ssh_and_do_not_expose_material() {
+        let source = "[Keystore]\nKey = type=openssh-private-key,base64=bW9jaw==\n[Proxy]\nShell = ssh,ssh.example.test,22,username=mock-user,private-key=key\nUnused = http,http.example.test,80,private-key=Key\n";
+        let original = parse_str(source, &ParseOptions::default()).unwrap();
+        let candidate = parse_str(
+            &source.replace("bW9jaw==", "bW9jay1uZXc="),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let changes = keystore_reference_changes(&original, &candidate).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].owner_name, "Shell");
+        assert_eq!(changes[0].parameter, "private-key");
+        assert!(
+            keystore_reference_changes(&original, &original)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn shares_runtime_inference_and_preserves_ordered_parameters() {
