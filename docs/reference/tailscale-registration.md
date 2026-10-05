@@ -114,8 +114,17 @@ and support explicit retry. Runtime shutdown joins workers before removing the
 shared temporary namespace. URLs remain separate from serializable summaries
 and disappear before retirement or any terminal result.
 
-Private FFI start/query/cancel integration, typed failure categories, durable
-identity publication/recovery, and the native login UI are still pending.
-There is no new public Control API or automatic login when opening an editor.
-Tests use temporary profiles and mock binaries only; this is not evidence of
-real account authorization or reference interoperability.
+The private Unix FFI supports creating/closing window owners, starting a task,
+querying it, cancelling it and retrying cleanup. Requests carry the complete
+dependency drafts and selected physical node source; clients cannot choose a
+storage directory, supply an authorization URL or extend the deadline. Start,
+cancel and cleanup return safe id/status summaries. Only the owner-bound query
+returns an optional authorization URL, and only while waiting for the user.
+Machine approval may remain in that state without a URL. Closing an owner is
+idempotent and permanently rejects late starts; existing records remain queryable
+without URLs so cleanup can be observed or retried.
+
+Typed failure categories, durable identity publication/recovery, and the native
+login UI are still pending. There is no new public Control API or automatic
+login when opening an editor. Tests use temporary profiles and mock binaries
+only; this is not evidence of real account authorization or interoperability.

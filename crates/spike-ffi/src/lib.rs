@@ -24,6 +24,75 @@ use tokio::sync::broadcast;
 const DEFAULT_EVENT_LIMIT: usize = 512;
 const DEFAULT_LOG_LIMIT: usize = 512;
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorAuthorizationRequest {
+    owner: String,
+    path: PathBuf,
+    source_path: PathBuf,
+    expected_binding: Option<String>,
+    expected_revision: u64,
+    definition: spike_core::profile::ProxyDefinition,
+    #[serde(default)]
+    named_tunnel_draft:
+        Option<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+    #[serde(default)]
+    named_tunnel_copy_origin: Option<String>,
+    #[serde(default)]
+    keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for EditorAuthorizationRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EditorAuthorizationRequest")
+            .field("expected_revision", &self.expected_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+impl EditorAuthorizationRequest {
+    fn into_core(self) -> Result<spike_core::runtime::EditorTailscaleAuthorizationRequest> {
+        anyhow::ensure!(
+            self.named_tunnel_copy_origin.is_none() || self.named_tunnel_draft.is_some(),
+            "Copied authorization tunnel requires a dependency draft"
+        );
+        Ok(spike_core::runtime::EditorTailscaleAuthorizationRequest {
+            owner: self.owner,
+            path: self.path,
+            source_path: self.source_path,
+            expected_binding: self.expected_binding,
+            expected_revision: self.expected_revision,
+            definition: self.definition,
+            named_tunnel_draft: self.named_tunnel_draft.map(|draft| {
+                spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                    draft,
+                    original_name: self.named_tunnel_copy_origin,
+                }
+            }),
+            keystore_draft: self.keystore_draft,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn editor_authorization_view(
+    view: spike_core::runtime::EditorTailscaleAuthorizationTaskView,
+) -> Value {
+    let auth_url = (view.task.status
+        == spike_core::runtime::EditorTailscaleAuthorizationTaskStatus::WaitingForUser)
+        .then_some(view.auth_url)
+        .flatten();
+    json!({
+        "id": view.task.id,
+        "status": view.task.status,
+        "auth_url": auth_url.map(|url| url.to_string()),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmbeddedConfig {
@@ -276,6 +345,31 @@ enum RuntimeRequest {
     },
     #[cfg(unix)]
     RetryEditorTestCleanup {
+        id: String,
+    },
+    #[cfg(unix)]
+    CreateEditorAuthorizationOwner,
+    #[cfg(unix)]
+    CloseEditorAuthorizationOwner {
+        owner: String,
+    },
+    #[cfg(unix)]
+    StartEditorTailscaleAuthorization {
+        request: Box<EditorAuthorizationRequest>,
+    },
+    #[cfg(unix)]
+    EditorTailscaleAuthorization {
+        owner: String,
+        id: String,
+    },
+    #[cfg(unix)]
+    CancelEditorTailscaleAuthorization {
+        owner: String,
+        id: String,
+    },
+    #[cfg(unix)]
+    RetryEditorAuthorizationCleanup {
+        owner: String,
         id: String,
     },
     StartProviderRefresh {
@@ -696,6 +790,48 @@ impl SpikeRuntime {
                 RuntimeRequest::RetryEditorTestCleanup { id } => {
                     serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
                         .context("serialize editor test cleanup")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::CreateEditorAuthorizationOwner => Ok(json!({
+                    "owner": plane.create_editor_tailscale_authorization_owner()?,
+                })),
+                #[cfg(unix)]
+                RuntimeRequest::CloseEditorAuthorizationOwner { owner } => {
+                    serde_json::to_value(plane.close_editor_tailscale_authorization_owner(&owner))
+                        .context("serialize closed authorization owner")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::StartEditorTailscaleAuthorization { request } => {
+                    serde_json::to_value(
+                        plane.start_editor_tailscale_authorization(request.into_core()?)?,
+                    )
+                    .context("serialize editor authorization task")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::EditorTailscaleAuthorization { owner, id } => {
+                    Ok(editor_authorization_view(
+                        plane
+                            .editor_tailscale_authorization(&owner, &id)
+                            .context("Editor authorization not found")?,
+                    ))
+                }
+                #[cfg(unix)]
+                RuntimeRequest::CancelEditorTailscaleAuthorization { owner, id } => {
+                    serde_json::to_value(
+                        plane
+                            .cancel_editor_tailscale_authorization(&owner, &id)
+                            .context("Editor authorization not found")?,
+                    )
+                    .context("serialize cancelled editor authorization")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::RetryEditorAuthorizationCleanup { owner, id } => {
+                    serde_json::to_value(
+                        plane
+                            .retry_editor_tailscale_authorization_cleanup(&owner, &id)
+                            .await?,
+                    )
+                    .context("serialize editor authorization cleanup")
                 }
                 RuntimeRequest::StartProviderRefresh { id } => {
                     serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
@@ -1366,6 +1502,173 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_authorization_request_contract_keeps_material_private() {
+        let definition = spike_core::profile::parse_proxy_definition(
+            "tailscale,section-name=mock-private-tunnel",
+        )
+        .unwrap();
+        let request = json!({
+            "owner":"mock-private-owner", "path":"/mock-private/profile.conf",
+            "source_path":"/mock-private/nodes.conf", "expected_binding":"mock-private-binding",
+            "expected_revision":7, "definition":definition,
+            "keystore_draft":{"expected_binding":"mock-private-binding","sources":[{
+                "path":"/mock-private/keys.conf", "original":"[Keystore]\nMock=base64=mock-secret",
+                "mutations":[{"operation":"add","name":"MockNew","definition":{
+                    "parameters":[["base64","mock-secret"]]
+                }}]
+            }]}
+        });
+        let parsed: EditorAuthorizationRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(!format!("{parsed:?}").contains("mock-private"));
+        assert!(!format!("{parsed:?}").contains("mock-secret"));
+        let converted = parsed.into_core().unwrap();
+        assert_eq!(
+            converted.source_path,
+            PathBuf::from("/mock-private/nodes.conf")
+        );
+        assert!(converted.keystore_draft.is_some());
+        for required in ["owner", "source_path", "expected_revision"] {
+            let mut missing = request.clone();
+            missing.as_object_mut().unwrap().remove(required);
+            assert!(serde_json::from_value::<EditorAuthorizationRequest>(missing).is_err());
+        }
+        for field in ["auth_url", "storage_parent", "timeout_ms"] {
+            let mut unknown = request.clone();
+            unknown[field] = json!("mock-secret");
+            assert!(serde_json::from_value::<EditorAuthorizationRequest>(unknown).is_err());
+        }
+        let mut copied = request.clone();
+        copied["named_tunnel_copy_origin"] = json!("mock-private-tunnel");
+        assert!(
+            serde_json::from_value::<EditorAuthorizationRequest>(copied)
+                .unwrap()
+                .into_core()
+                .is_err()
+        );
+        let command: RuntimeRequest = serde_json::from_value(json!({
+            "command":"start_editor_tailscale_authorization", "request":request
+        }))
+        .unwrap();
+        assert!(!format!("{command:?}").contains("mock-secret"));
+        assert!(!format!("{command:?}").contains("mock-private"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_authorization_query_withholds_url_outside_waiting_state() {
+        use spike_core::runtime::{
+            EditorTailscaleAuthorizationTask as Task,
+            EditorTailscaleAuthorizationTaskStatus as Status,
+            EditorTailscaleAuthorizationTaskView as View,
+        };
+        for status in [
+            Status::Starting,
+            Status::WaitingForUser,
+            Status::Authorizing,
+            Status::Authorized,
+            Status::Cancelling,
+            Status::Cancelled,
+            Status::Expired,
+            Status::Failed,
+            Status::CleanupRequired,
+            Status::Retiring,
+        ] {
+            let task = Task {
+                id: "mock-id".into(),
+                status,
+            };
+            assert!(!serde_json::to_string(&task).unwrap().contains("auth_url"));
+            let result = editor_authorization_view(View {
+                task,
+                auth_url: Some("https://login.example.test/mock-secret".parse().unwrap()),
+            });
+            assert_eq!(
+                result["auth_url"].is_string(),
+                status == Status::WaitingForUser
+            );
+            if status != Status::WaitingForUser {
+                assert!(!result.to_string().contains("mock-secret"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_authorization_owner_and_rejection_cross_c_abi() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let status = abi_request(&mut runtime, json!({"command":"status"}))["result"].clone();
+        let before = std::fs::read(root.join("profile.conf")).unwrap();
+        let owner = abi_request(
+            &mut runtime,
+            json!({"command":"create_editor_authorization_owner"}),
+        );
+        assert_eq!(owner["ok"], true);
+        let owner = owner["result"]["owner"].as_str().unwrap().to_owned();
+        assert_eq!(owner.len(), 32);
+        let definition =
+            spike_core::profile::parse_proxy_definition("tailscale,section-name=mock-tunnel")
+                .unwrap();
+        let request = json!({
+            "owner":owner, "path":root.join("profile.conf"), "source_path":root.join("profile.conf"),
+            "expected_binding":"mock-stale-binding", "expected_revision":status["revision"],
+            "definition":definition
+        });
+        let started = abi_request(
+            &mut runtime,
+            json!({"command":"start_editor_tailscale_authorization","request":request}),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        let id = started["result"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let query = abi_request(
+                &mut runtime,
+                json!({"command":"editor_tailscale_authorization","owner":owner,"id":id}),
+            );
+            assert_eq!(query["ok"], true, "{query}");
+            assert!(query["result"]["auth_url"].is_null());
+            if query["result"]["status"] == "failed" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "authorization rejection did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for command in [
+            "editor_tailscale_authorization",
+            "cancel_editor_tailscale_authorization",
+            "retry_editor_authorization_cleanup",
+        ] {
+            let wrong = abi_request(
+                &mut runtime,
+                json!({"command":command,"owner":"mock-secret","id":id}),
+            );
+            assert_eq!(wrong["ok"], false);
+            assert!(!wrong.to_string().contains("mock-secret"));
+        }
+        let closed = abi_request(
+            &mut runtime,
+            json!({"command":"close_editor_authorization_owner","owner":owner}),
+        );
+        assert_eq!(closed["ok"], true);
+        let late = abi_request(
+            &mut runtime,
+            json!({"command":"start_editor_tailscale_authorization","request":request}),
+        );
+        assert_eq!(late["ok"], false);
+        assert!(!late.to_string().contains("mock-stale-binding"));
+        assert_eq!(std::fs::read(root.join("profile.conf")).unwrap(), before);
+        let after = abi_request(&mut runtime, json!({"command":"status"}));
+        assert_eq!(after["result"]["revision"], status["revision"]);
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

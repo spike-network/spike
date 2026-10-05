@@ -442,6 +442,34 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * At most two sessions including pending cleanup; no queue. Source and draft
  * credentials are private input and must not be logged or exposed via Control API.
  */
+/*
+ * Private Tailscale editor authorization commands (Unix only):
+ * create_editor_authorization_owner {} returns {owner}; at most 32 open owners.
+ * close_editor_authorization_owner {owner} returns safe task summaries, immediately
+ * withdraws URLs, cancels owned tasks, and permanently rejects late starts.
+ * start_editor_tailscale_authorization {request:{owner,path,source_path,
+ * expected_binding?,expected_revision,definition,named_tunnel_draft?,
+ * named_tunnel_copy_origin?,keystore_draft?}} returns {id,status}.
+ * Dependencies use the same shapes as editor protocol tests. Core requires an
+ * interactive-login Tailscale draft and related writable local node/tunnel sources;
+ * managed, remote, module, installed and cache sources cannot authorize.
+ * editor_tailscale_authorization {owner,id} returns {id,status,auth_url}; auth_url
+ * is null except while waiting_for_user, which may also have no URL when awaiting
+ * machine approval. Only this private query can return the validated HTTPS URL.
+ * Never log or forward it to Control API, IPC clients, task history or snapshots.
+ * cancel_editor_tailscale_authorization {owner,id} and
+ * retry_editor_authorization_cleanup {owner,id} return safe {id,status} summaries.
+ * Query, cancel and cleanup require the task's original owner. Retry only retires
+ * resources; it does not restart authorization or publish an identity.
+ * Status is starting/waiting_for_user/authorizing/authorized/cancelling/retiring/
+ * cancelled/expired/failed/cleanup_required. Two concurrent tasks, 32 records,
+ * one writer per configuration/tunnel, no queue, five-minute absolute lifetime
+ * including preparation and the authorized-but-unpublished identity. Admission
+ * remains held through cleanup. Source/network changes invalidate retained
+ * identities; closing owners or runtime shutdown cancels and retires tasks.
+ * Authorized does not save or activate a profile. Identity publication and native
+ * login UI are not yet implemented; opening an editor must not start login.
+ */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,
