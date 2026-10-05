@@ -2971,7 +2971,7 @@ mod tests {
             )
         };
         assert_eq!(
-            resolve(0, json!(["KEY", "NewKey", "Unknown", "", null])).unwrap()["values"],
+            resolve(0, json!([" KEY ", "NewKey", "Unknown", "", null])).unwrap()["values"],
             json!(["FinalKey", "FinalKey", "Unknown", "", null])
         );
         assert_eq!(

@@ -2083,7 +2083,7 @@ impl EditorTestSources {
                 for value in &mut values {
                     if value
                         .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(&old.name))
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case(&old.name))
                     {
                         *value = Some(name.clone());
                     }
@@ -4242,7 +4242,7 @@ mod tests {
             }],
         };
         let values = vec![
-            Some("\u{c4}KEY".into()),
+            Some(" \u{c4}KEY ".into()),
             Some("\u{e4}Key".into()),
             Some("Unknown".into()),
             Some(String::new()),
