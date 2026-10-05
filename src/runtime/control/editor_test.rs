@@ -11,7 +11,15 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 #[cfg(unix)]
+mod authorization;
+#[cfg(unix)]
 mod session;
+#[cfg(unix)]
+pub use crate::runtime::outbound::tailscale::authorization::{
+    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
+};
+#[cfg(unix)]
+pub use authorization::EditorTailscaleAuthorizationSession;
 #[cfg(unix)]
 pub(super) mod tasks;
 #[cfg(unix)]
@@ -82,6 +90,12 @@ impl Drop for EditorDraftBuildGraph {
 
 #[cfg(unix)]
 impl EditorDraftConfiguration {
+    pub fn into_tailscale_authorization_session(
+        self,
+        storage: crate::runtime::ProxyEditorStorage,
+    ) -> Result<EditorTailscaleAuthorizationSession> {
+        EditorTailscaleAuthorizationSession::new(self, storage)
+    }
     /// Transfer the complete graph and its sole cleanup authority together.
     /// This is a low-level session, not the native editor's test API.
     pub fn into_test_session(
@@ -620,6 +634,7 @@ mod tests {
     use super::*;
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
     use std::path::PathBuf;
+    use tokio_util::sync::CancellationToken;
 
     struct Fixture {
         root: PathBuf,
@@ -789,6 +804,245 @@ mod tests {
             .unwrap();
         let graph = Arc::downgrade(&draft.snapshot);
         (draft.into_test_session(storage).unwrap(), root, graph)
+    }
+
+    #[cfg(unix)]
+    async fn authorization_session(
+        fixture: &Fixture,
+        plane: &ControlPlane,
+        up: &str,
+    ) -> (
+        EditorTailscaleAuthorizationSession,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let original = "[Proxy]\nDraft=tailscale,section-name=mock-tailnet\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nexit-node=auto\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&fixture.edited, original).unwrap();
+        let daemon = fixture.root.join("mock-daemon");
+        let cli = fixture.root.join("mock-cli");
+        std::fs::write(&daemon, "#!/bin/sh\nset -eu\numask 077\ntouch \"$0.started\"\nfor arg in \"$@\"; do case \"$arg\" in --state=*) printf '%s' 'mock-draft-identity' > \"${arg#--state=}\" ;; esac; done\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 30\n").unwrap();
+        std::fs::write(&cli, format!("#!/bin/sh\nset -eu\ncase \"$2\" in\nup) printf '%s\\n' \"$@\" > \"$0.up\"\n{up}\n;;\nstatus) if test -f \"$0.approved\"; then printf '%s' '{{\"BackendState\":\"Running\"}}'; else printf '%s' '{{\"BackendState\":\"NeedsMachineAuth\"}}'; fi ;;\n*) touch \"$0.unexpected\"; exit 19 ;;\nesac\n")).unwrap();
+        for path in [&daemon, &cli] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let storage = draft_storage(fixture);
+        let lease = storage.lease().unwrap();
+        let root = lease
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(
+                inputs,
+                &crate::profile::parse_proxy_definition("tailscale,section-name=mock-tailnet")
+                    .unwrap(),
+                lease,
+            )
+            .await
+            .unwrap();
+        let mut session = draft.into_tailscale_authorization_session(storage).unwrap();
+        session.set_test_binaries(&daemon, &cli);
+        assert!(!daemon.with_extension("started").exists());
+        (session, root, daemon, cli)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tailscale_authorization_keeps_identity_only_after_daemon_exit() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let sentinel = fixture.directories.state_dir.join("mock-active-identity");
+        std::fs::write(&sentinel, "mock-existing-identity").unwrap();
+        let up = "printf '%s' '{\"BackendState\":\"Running\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nwhile ! test -f \"$0.approved\"; do sleep 0.02; done";
+        let (mut session, root, daemon, cli) = authorization_session(&fixture, &plane, up).await;
+        let original = std::fs::read(&fixture.edited).unwrap();
+        let mut observed = false;
+        session
+            .authorize_until(
+                &plane,
+                &CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                |progress| {
+                    if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                        assert!(progress.auth_url.is_some());
+                        assert!(daemon.with_file_name("mock-daemon.started").exists());
+                        assert!(!cli.with_file_name("mock-cli.approved").exists());
+                        observed = true;
+                        std::fs::write(cli.with_file_name("mock-cli.approved"), "mock-approved")
+                            .unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(observed && session.is_authorized());
+        assert!(root.exists());
+        let identity = std::fs::read_dir(root.join("state/tailscale"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(identity.join("tailscaled.state")).unwrap(),
+            "mock-draft-identity"
+        );
+        let args = std::fs::read_to_string(cli.with_file_name("mock-cli.up")).unwrap();
+        for expected in [
+            "--accept-dns=false",
+            "--accept-routes=false",
+            "--shields-up=true",
+            "--exit-node=\n",
+        ] {
+            assert!(args.contains(expected));
+        }
+        assert!(!cli.with_file_name("mock-cli.unexpected").exists());
+        assert_eq!(std::fs::read(&fixture.edited).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "mock-existing-identity"
+        );
+        let held = root.with_extension("held");
+        std::fs::rename(&root, &held).unwrap();
+        crate::runtime::directories::ensure_private_directory(&root).unwrap();
+        let foreign = root.join("mock-foreign-state");
+        std::fs::write(&foreign, "mock-preserve").unwrap();
+        assert!(session.discard().await.is_err());
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "mock-preserve");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::rename(&held, &root).unwrap();
+        session.discard().await.unwrap();
+        session.discard().await.unwrap();
+        assert!(!root.exists() && !session.is_authorized());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tailscale_authorization_waits_for_actual_machine_approval_without_inventing_url()
+     {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let up = "printf '%s' '{\"BackendState\":\"NeedsMachineAuth\"}'";
+        let (mut session, root, _, cli) = authorization_session(&fixture, &plane, up).await;
+        let mut waiting = 0;
+        session
+            .authorize_until(
+                &plane,
+                &CancellationToken::new(),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                |progress| {
+                    assert!(progress.auth_url.is_none());
+                    if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                        waiting += 1;
+                        if waiting == 2 {
+                            std::fs::write(
+                                cli.with_file_name("mock-cli.approved"),
+                                "mock-approved",
+                            )
+                            .unwrap();
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(waiting >= 2 && session.is_authorized());
+        assert!(root.exists());
+        session.discard().await.unwrap();
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tailscale_authorization_retires_on_cancel_timeout_source_change_and_callback_failure()
+     {
+        for reason in ["cancel", "timeout", "source", "callback", "stop"] {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let up = "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30";
+            let (mut session, root, _, _) = authorization_session(&fixture, &plane, up).await;
+            let cancellation = CancellationToken::new();
+            let mut observed = false;
+            let error = session
+                .authorize_until(
+                    &plane,
+                    &cancellation,
+                    tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(if reason == "timeout" {
+                            500
+                        } else {
+                            3000
+                        }),
+                    |progress| {
+                        if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                            observed = true;
+                            match reason {
+                                "cancel" => cancellation.cancel(),
+                                "source" => std::fs::write(
+                                    &fixture.edited,
+                                    "# mock external change\n[Rule]\nFINAL,DIRECT\n",
+                                )
+                                .unwrap(),
+                                "callback" => return Err(anyhow::anyhow!("mock-secret")),
+                                "stop" => plane.stop_token.cancel(),
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(observed);
+            assert!(!format!("{error:#}").contains("mock-secret"));
+            assert!(!session.is_authorized() && !root.exists());
+            session.discard().await.unwrap();
+            if reason == "source" {
+                assert!(
+                    std::fs::read_to_string(&fixture.edited)
+                        .unwrap()
+                        .starts_with("# mock external change")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_tailscale_authorization_dropped_root_retains_cleanup_owner() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let up = "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30";
+        let (mut session, root, _, _) = authorization_session(&fixture, &plane, up).await;
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let mut sent = Some(sent);
+        let cancellation = CancellationToken::new();
+        {
+            let operation = session.authorize(&plane, &cancellation, |progress| {
+                if progress.auth_url.is_some() {
+                    sent.take().unwrap().send(()).unwrap();
+                }
+                Ok(())
+            });
+            tokio::pin!(operation);
+            tokio::select! {
+                result = &mut operation => panic!("unexpected authorization result: {result:?}"),
+                result = received => result.unwrap(),
+            }
+        }
+        assert!(root.exists() && !session.is_authorized());
+        session.discard().await.unwrap();
+        assert!(!root.exists());
     }
 
     #[cfg(unix)]

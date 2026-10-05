@@ -15,7 +15,8 @@ pub use editor_test::EditorTestInputs;
 pub use editor_test::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorTailscaleAuthorizationProgress,
+    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

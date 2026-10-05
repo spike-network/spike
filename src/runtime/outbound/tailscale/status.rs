@@ -68,7 +68,7 @@ pub(super) async fn query(binaries: &Binaries, socket: &Path) -> Result<serde_js
     .await
 }
 
-fn backend_state(value: &serde_json::Value) -> Result<BackendState> {
+pub(super) fn backend_state(value: &serde_json::Value) -> Result<BackendState> {
     serde_json::from_value(value.get("BackendState").cloned().unwrap_or_default())
         .map_err(|_| anyhow!("Invalid Tailscale daemon authorization state"))
 }

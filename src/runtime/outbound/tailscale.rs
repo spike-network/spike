@@ -31,6 +31,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
 mod registration;
@@ -2105,6 +2106,7 @@ async fn configure_daemon(
         socket_path,
         state_directory,
         timeout,
+        RegistrationPurpose::Runtime,
         observe,
     )
     .await?;
@@ -2118,12 +2120,18 @@ async fn configure_daemon(
 
 // Registration is shared with draft authorization; exit-node discovery belongs
 // to runtime configuration and is not proof of a completed login.
+enum RegistrationPurpose {
+    Runtime,
+    Authorization,
+}
+
 async fn register_daemon(
     binaries: &Binaries,
     config: &TailscaleConfig,
     socket_path: &Path,
     state_directory: &Path,
     timeout: Duration,
+    purpose: RegistrationPurpose,
     observe: impl FnMut(registration::Progress) -> Result<()>,
 ) -> Result<()> {
     let auth_file = match config.auth_key.as_deref() {
@@ -2138,16 +2146,26 @@ async fn register_daemon(
         .arg("--reset")
         .arg("--json")
         .arg(format!("--timeout={}ms", command_timeout.as_millis()))
-        .arg("--accept-dns=true")
-        .arg("--accept-routes=true")
-        .arg("--shields-up=false")
+        .arg(match purpose {
+            RegistrationPurpose::Runtime => "--accept-dns=true",
+            RegistrationPurpose::Authorization => "--accept-dns=false",
+        })
+        .arg(match purpose {
+            RegistrationPurpose::Runtime => "--accept-routes=true",
+            RegistrationPurpose::Authorization => "--accept-routes=false",
+        })
+        .arg(match purpose {
+            RegistrationPurpose::Runtime => "--shields-up=false",
+            RegistrationPurpose::Authorization => "--shields-up=true",
+        })
         .arg("--report-posture=false")
         .arg(format!("--login-server={}", config.control_url))
         .arg(format!(
             "--exit-node={}",
-            match &config.exit_node {
-                ExitNodeSelector::Explicit(selector) => selector.as_str(),
-                ExitNodeSelector::None | ExitNodeSelector::Auto => "",
+            match (&purpose, &config.exit_node) {
+                (RegistrationPurpose::Runtime, ExitNodeSelector::Explicit(selector)) =>
+                    selector.as_str(),
+                _ => "",
             }
         ))
         .stdin(Stdio::null())

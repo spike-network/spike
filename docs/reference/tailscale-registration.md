@@ -71,3 +71,35 @@ publication receipt, or save/recovery journal.
 
 The unit tests use in-memory fragmented output and isolated mock subprocesses;
 they do not authorize a real account or establish reference interoperability.
+
+## Private draft authorization session
+
+An unactivated editor configuration can now transfer its graph and matching
+storage owner into an `EditorTailscaleAuthorizationSession`. Construction starts
+no processes. The explicit authorization operation requires interactive login,
+uses an unused identity directory in the isolated editor tree, and follows the
+draft's control routing, underlying transport and physical network bindings.
+It does not enter the policy-session pool, run a probe, accept DNS or routes,
+or select an exit node. Ordinary runtime registration preferences are unchanged.
+
+The session has a five-minute absolute authorization deadline and observes
+runtime shutdown, cancellation and changes to the bound source/network inputs.
+Validated addresses are delivered only through a non-Debug, non-Serialize
+private progress callback. A machine-approval state without an address stays
+pending; the session does not invent an administrator URL. CLI success is
+followed by an independent actual daemon-state query.
+
+Authorized state is reported only after Running confirmation, daemon exit,
+tracked worker retirement and source revalidation. The private identity remains
+owned by the session for later publication. Failed or cancelled operations
+retire workers and remove only their owned temporary tree. Interrupted root
+futures retain cleanup ownership; explicit discard can be retried after an
+external directory replacement is restored. Cleanup failure never authorizes
+the identity. Discard after success removes the local draft identity without
+making server-side device deletion promises.
+
+This is a low-level session, not a complete native authorization task API.
+Task admission/owner limits, read-only source admission, private start/query/
+cancel integration, durable identity publication/recovery, and the native login
+UI are still pending. There is no new public Control API or automatic login
+when opening an editor. Tests use temporary profiles and mock binaries only.

@@ -2118,6 +2118,65 @@ impl PolicyEngine {
         Ok(results)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn prepare_editor_tailscale_authorization(
+        self: &Arc<Self>,
+        name: &str,
+        resolver: Arc<DnsResolver>,
+    ) -> Result<crate::runtime::outbound::tailscale::authorization::DraftAuthorization> {
+        ensure!(
+            self.editor_storage_lease().is_some(),
+            "Draft authorization requires a private engine"
+        );
+        let leaf = self
+            .table
+            .find_leaf(name)
+            .context("Draft authorization target is not a leaf")?;
+        let Outbound::Tailscale(config) = &leaf.outbound else {
+            bail!("Draft authorization requires a Tailscale leaf");
+        };
+        ensure!(
+            leaf.shadow_tls.is_none(),
+            "Draft Tailscale authorization cannot use ShadowTLS"
+        );
+        let derp = leaf
+            .underlying
+            .as_deref()
+            .filter(|name| !name.eq_ignore_ascii_case("DIRECT"))
+            .map(|underlying| {
+                let engine = Arc::downgrade(self);
+                let underlying = underlying.to_string();
+                let chain = vec![name.to_string()];
+                Arc::new(move |host: String, port: u16| {
+                    let engine = engine.clone();
+                    let underlying = underlying.clone();
+                    let chain = chain.clone();
+                    let resolver = Arc::clone(&resolver);
+                    Box::pin(async move {
+                        engine
+                            .upgrade()
+                            .context("Draft policy engine stopped")?
+                            .dial_chained(&underlying, &host, port, chain, Some(resolver))
+                            .await
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = Result<AnyStream>>
+                                    + Send
+                                    + 'static,
+                            >,
+                        >
+                }) as crate::runtime::outbound::tailscale::UnderlyingDial
+            });
+        crate::runtime::outbound::tailscale::authorization::DraftAuthorization::new(
+            Arc::clone(config),
+            self.directories.clone(),
+            leaf.physical_dial_options(self.dial_options()),
+            derp,
+            self.tailscale_control_dial(name),
+        )
+    }
+
     /// Use the ordinary protocol probe for one private editor leaf.
     #[cfg(unix)]
     pub(crate) async fn test_editor_leaf(
