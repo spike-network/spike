@@ -50,6 +50,7 @@ pub mod profile_reference_editor;
 pub mod profile_rename;
 #[doc(hidden)]
 pub mod profile_section_preview;
+pub mod profile_source_edit;
 #[doc(hidden)]
 pub mod profile_unlink;
 #[doc(hidden)]

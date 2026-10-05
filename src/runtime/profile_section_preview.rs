@@ -3573,6 +3573,241 @@ mod tests {
         sources.verify().await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_keystore_documents_support_guarded_publication_and_restore() {
+        use super::super::profile_source_edit::{
+            ProfileSourceEditPhase, ProfileSourceTarget, PublishedProfileSource,
+            verify_profile_source_edit,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let keys = fixture.0.join("Keys.conf");
+        let original =
+            "# keep\r\n[Keystore]\r\nSaved = type=openssh-private-key,base64=bW9jaw==\r\n";
+        fs::write(
+            &root,
+            "[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(&keys, original).unwrap();
+        let sources = EditorTestSources::load(&root, &fixture.0.join("cache"), None, None)
+            .await
+            .unwrap();
+        let documents = sources
+            .keystore_draft_documents(&keystore_test_draft(sources.binding(), &keys, original))
+            .await
+            .unwrap();
+        let fingerprints: Vec<_> = documents
+            .iter()
+            .map(|document| {
+                super::super::profile_file_management::fingerprint(
+                    &document.path,
+                    Some(document.original.as_bytes()),
+                )
+                .unwrap()
+            })
+            .collect();
+        let targets: Vec<_> = documents
+            .iter()
+            .map(|document| ProfileSourceTarget {
+                path: document.path.clone(),
+                target: document.path.clone(),
+            })
+            .collect();
+        verify_profile_source_edit(
+            &documents,
+            &fingerprints,
+            &targets,
+            ProfileSourceEditPhase::Original,
+        )
+        .unwrap();
+        let changed = documents
+            .iter()
+            .find(|document| document.original != document.source)
+            .unwrap();
+        let temporary = fixture.0.join("publication.tmp");
+        fs::write(&temporary, &changed.source).unwrap();
+        fs::rename(&temporary, &changed.path).unwrap();
+        let published = [PublishedProfileSource {
+            path: changed.path.clone(),
+            identity: super::super::profile_file_management::fingerprint(&changed.path, None)
+                .unwrap()
+                .identity
+                .unwrap(),
+        }];
+        verify_profile_source_edit(
+            &documents,
+            &fingerprints,
+            &targets,
+            ProfileSourceEditPhase::Published(&published),
+        )
+        .unwrap();
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Original
+            )
+            .is_err()
+        );
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Restored(&published)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Published(&[])
+            )
+            .is_err()
+        );
+        let extra = [PublishedProfileSource {
+            path: root.canonicalize().unwrap(),
+            identity: fingerprints
+                .iter()
+                .find(|file| file.path == root.canonicalize().unwrap())
+                .unwrap()
+                .identity
+                .unwrap(),
+        }];
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Published(&extra)
+            )
+            .is_err()
+        );
+        // Keep the published inode alive so restoration must receive a new one.
+        fs::rename(&changed.path, fixture.0.join("published.tmp")).unwrap();
+        fs::write(&temporary, &changed.original).unwrap();
+        fs::rename(&temporary, &changed.path).unwrap();
+        let restored = [PublishedProfileSource {
+            path: changed.path.clone(),
+            identity: super::super::profile_file_management::fingerprint(&changed.path, None)
+                .unwrap()
+                .identity
+                .unwrap(),
+        }];
+        assert_ne!(restored[0].identity, published[0].identity);
+        verify_profile_source_edit(
+            &documents,
+            &fingerprints,
+            &targets,
+            ProfileSourceEditPhase::Restored(&restored),
+        )
+        .unwrap();
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Restored(&published)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&keys).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_keystore_guard_rejects_dependency_replacement_and_logical_retargeting() {
+        use super::super::profile_source_edit::{
+            ProfileSourceEditPhase, ProfileSourceTarget, verify_profile_source_edit,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let keys = fixture.0.join("Keys.conf");
+        let alias = fixture.0.join("KeysAlias.conf");
+        let original = "[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n";
+        fs::write(
+            &root,
+            "[Keystore]\n#!include KeysAlias.conf\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(&keys, original).unwrap();
+        std::os::unix::fs::symlink(&keys, &alias).unwrap();
+        let sources = EditorTestSources::load(&root, &fixture.0.join("cache"), None, None)
+            .await
+            .unwrap();
+        let documents = sources
+            .keystore_draft_documents(&keystore_test_draft(sources.binding(), &keys, original))
+            .await
+            .unwrap();
+        let mut fingerprints: Vec<_> = documents
+            .iter()
+            .map(|document| {
+                super::super::profile_file_management::fingerprint(
+                    &document.path,
+                    Some(document.original.as_bytes()),
+                )
+                .unwrap()
+            })
+            .collect();
+        fingerprints.push(
+            super::super::profile_file_management::fingerprint(&alias, Some(original.as_bytes()))
+                .unwrap(),
+        );
+        let targets: Vec<_> = fingerprints
+            .iter()
+            .map(|file| ProfileSourceTarget {
+                path: file.path.clone(),
+                target: file.path.canonicalize().unwrap(),
+            })
+            .collect();
+        verify_profile_source_edit(
+            &documents,
+            &fingerprints,
+            &targets,
+            ProfileSourceEditPhase::Original,
+        )
+        .unwrap();
+        let other = fixture.0.join("Other.conf");
+        fs::write(&other, original).unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Original
+            )
+            .is_err()
+        );
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&keys, &alias).unwrap();
+        verify_profile_source_edit(
+            &documents,
+            &fingerprints,
+            &targets,
+            ProfileSourceEditPhase::Original,
+        )
+        .unwrap();
+        let root_text = fs::read(&root).unwrap();
+        fs::rename(&root, fixture.0.join("root-original.tmp")).unwrap();
+        fs::write(&root, root_text).unwrap();
+        assert!(
+            verify_profile_source_edit(
+                &documents,
+                &fingerprints,
+                &targets,
+                ProfileSourceEditPhase::Original
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn editor_keystore_candidate_retains_composed_physical_documents() {
         let fixture = Fixture::new();

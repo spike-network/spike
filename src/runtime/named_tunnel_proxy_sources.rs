@@ -5,6 +5,13 @@ use super::named_tunnel_proxy_editor::{
     NamedTunnelProxyDraft, NamedTunnelSourceDraft, ProxyDraftMutation,
 };
 use super::profile_file_management::{ProfileFileFingerprint, fingerprint};
+use super::profile_source_edit::{
+    ProfileSourceEditPhase, recheck_targets, verify_profile_source_edit,
+};
+pub use super::profile_source_edit::{
+    ProfileSourceTarget as NamedTunnelSourceTarget,
+    PublishedProfileSource as PublishedNamedTunnelSource,
+};
 use crate::profile::{self, PolicyFileEdit, ProxyDefinition};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -57,13 +64,6 @@ pub struct BoundNamedTunnelProxyDraft {
     pub acknowledge_shared_references: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NamedTunnelSourceTarget {
-    pub path: PathBuf,
-    pub target: PathBuf,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundNamedTunnelProxyEditPlan {
@@ -73,13 +73,6 @@ pub struct BoundNamedTunnelProxyEditPlan {
     pub section: String,
     pub name: String,
     pub binding: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublishedNamedTunnelSource {
-    pub path: PathBuf,
-    pub identity: [u64; 2],
 }
 
 /// Reads only physical configuration text and metadata. It neither downloads
@@ -289,16 +282,6 @@ fn recheck_fingerprints(fingerprints: &[ProfileFileFingerprint]) -> Result<()> {
     Ok(())
 }
 
-fn recheck_targets(targets: &[NamedTunnelSourceTarget]) -> Result<()> {
-    for source in targets {
-        ensure!(
-            source.path.canonicalize().ok().as_ref() == Some(&source.target),
-            "Configuration source path changed; reopen the editor"
-        );
-    }
-    Ok(())
-}
-
 /// Recheck a Core-generated plan immediately before writing and after complete
 /// candidate validation. This is an I/O precondition, not publication authority:
 /// the caller still owns full namespace validation and all-document rollback.
@@ -323,97 +306,20 @@ fn verify_source_state(
     restored: bool,
 ) -> Result<()> {
     ensure!(
-        !plan.documents.is_empty()
-            && plan.documents.len() <= 128
-            && plan.fingerprints.len() <= 1024
-            && plan.source_targets.len() == plan.fingerprints.len()
-            && plan
-                .documents
-                .iter()
-                .try_fold(0usize, |total, document| {
-                    total
-                        .checked_add(document.original.len())?
-                        .checked_add(document.source.len())
-                })
-                .is_some_and(|total| total <= 64 * 1024 * 1024),
+        plan.documents.len() <= 128,
         "Configuration publication plan exceeds the limit"
     );
-    let documents: BTreeMap<_, _> = plan.documents.iter().map(|doc| (&doc.path, doc)).collect();
-    let targets: BTreeMap<_, _> = plan
-        .source_targets
-        .iter()
-        .map(|source| (&source.path, &source.target))
-        .collect();
-    let fingerprints: BTreeMap<_, _> = plan
-        .fingerprints
-        .iter()
-        .map(|file| (&file.path, file))
-        .collect();
-    ensure!(
-        documents.len() == plan.documents.len()
-            && targets.len() == plan.source_targets.len()
-            && fingerprints.len() == plan.fingerprints.len()
-            && targets.keys().eq(fingerprints.keys()),
-        "Configuration publication plan has duplicate or missing sources"
-    );
-    ensure!(
-        plan.source_targets
-            .iter()
-            .all(|source| source.path.is_absolute() && source.target.is_absolute()),
-        "Configuration publication paths must be absolute"
-    );
-    for document in &plan.documents {
-        let original = fingerprints
-            .get(&document.path)
-            .ok_or_else(|| anyhow!("Configuration document fingerprint is missing"))?;
-        ensure!(
-            document.path.is_absolute()
-                && targets.get(&document.path) == Some(&&document.path)
-                && original.sha256 == hex::encode(Sha256::digest(document.original.as_bytes())),
-            "Configuration document precondition does not match its source"
-        );
-    }
-    let changed: BTreeSet<_> = plan
-        .documents
-        .iter()
-        .filter(|document| document.original != document.source)
-        .map(|document| &document.path)
-        .collect();
-    let published = identities;
-    let identities: BTreeMap<_, _> = published
-        .unwrap_or_default()
-        .iter()
-        .map(|source| (&source.path, source.identity))
-        .collect();
-    if let Some(published) = published {
-        ensure!(
-            identities.len() == published.len()
-                && identities.keys().copied().eq(changed.iter().copied()),
-            "Published configuration identities do not match the changed documents"
-        );
-    }
-    recheck_targets(&plan.source_targets)?;
-    for original in &plan.fingerprints {
-        let mut expected = original.clone();
-        let target = targets[&original.path];
-        if published.is_some()
-            && let Some(document) = documents.get(target)
-            && document.original != document.source
-        {
-            if !restored {
-                expected.sha256 = hex::encode(Sha256::digest(document.source.as_bytes()));
-            }
-            expected.identity = Some(identities[target]);
-        }
-        ensure!(
-            fingerprint(&expected.path, None)
-                .map_err(|_| anyhow!("Configuration source is unavailable"))?
-                == expected,
-            "Configuration source identity or contents changed during publication"
-        );
-    }
-    recheck_targets(&plan.source_targets)?;
-    Ok(())
+    let phase = match (identities, restored) {
+        (None, _) => ProfileSourceEditPhase::Original,
+        (Some(identities), false) => ProfileSourceEditPhase::Published(identities),
+        (Some(identities), true) => ProfileSourceEditPhase::Restored(identities),
+    };
+    verify_profile_source_edit(
+        &plan.documents,
+        &plan.fingerprints,
+        &plan.source_targets,
+        phase,
+    )
 }
 
 /// A successful guarded rollback restores bytes but acquires new identities.
