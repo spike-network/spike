@@ -13,9 +13,9 @@ pub(crate) mod effective;
 pub use editor_test::EditorTestInputs;
 #[cfg(unix)]
 pub use editor_test::{
-    EditorDraftConfiguration, EditorDraftTestRequest, EditorDraftTestSession,
-    EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus, EditorHttpProbeResult,
-    EditorProtocolProbeResult, EditorUdpProbeResult,
+    EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
+    EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

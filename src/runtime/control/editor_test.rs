@@ -22,6 +22,13 @@ pub use session::{
 #[cfg(unix)]
 pub use tasks::{EditorDraftTestRequest, EditorDraftTestTask, EditorDraftTestTaskStatus};
 
+#[cfg(unix)]
+#[derive(Default)]
+pub struct EditorDraftDependencies {
+    pub named_tunnel: Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
+    pub keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+}
+
 /// Process-local inputs, not a running test session or permission to publish.
 /// The profile may be an inactive configuration being edited. Runtime and
 /// network inputs always belong to the control plane that captured this object.
@@ -195,24 +202,58 @@ impl ControlPlane {
             crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
         >,
     ) -> Result<EditorDraftConfiguration> {
+        self.build_editor_draft_configuration_with_dependency_drafts(
+            inputs,
+            definition,
+            storage,
+            EditorDraftDependencies {
+                named_tunnel: named_tunnel_draft,
+                keystore: None,
+            },
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn build_editor_draft_configuration_with_dependency_drafts(
+        &self,
+        inputs: EditorTestInputs,
+        definition: &crate::profile::ProxyDefinition,
+        storage: crate::runtime::ProxyEditorStorageLease,
+        dependencies: EditorDraftDependencies,
+    ) -> Result<EditorDraftConfiguration> {
         use crate::runtime::snapshot::{
             RuntimeStores, SnapshotLoadOptions, load_editor_snapshot_with_draft,
         };
         self.verify_editor_test_inputs(&inputs).await?;
-        let dependency_namespace =
-            if let Some(draft) = named_tunnel_draft {
-                Some(inputs
-                .sources
-                .named_tunnel_draft_namespace(definition, draft)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Editor dependency draft is unavailable or invalid; reopen the editor"
-                    )
-                })?)
-            } else {
-                None
-            };
+        let dependency_namespace = if let Some(draft) = dependencies.named_tunnel {
+            Some(
+                inputs
+                    .sources
+                    .named_tunnel_draft_namespace(definition, draft, dependencies.keystore.as_ref())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Editor dependency draft is unavailable or invalid; reopen the editor"
+                        )
+                    })?,
+            )
+        } else if let Some(draft) = dependencies.keystore {
+            Some(
+                inputs
+                    .sources
+                    .keystore_draft_namespace(&draft)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Editor dependency draft is unavailable or invalid; reopen the editor"
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
         let namespace = dependency_namespace
             .as_ref()
             .unwrap_or_else(|| inputs.sources.namespace());
@@ -828,7 +869,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn session_request_text(stream: &mut tokio::net::TcpStream) -> String {
+    async fn session_request_text<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
         use tokio::io::AsyncReadExt;
         let mut request = Vec::new();
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -848,6 +889,7 @@ mod tests {
             expected_revision: 7,
             definition: crate::profile::parse_proxy_definition(definition).unwrap(),
             named_tunnel_draft: None,
+            keystore_draft: None,
             timeout: std::time::Duration::from_secs(5),
         }
     }
@@ -913,6 +955,142 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_keystore_dependency_task_authenticates_with_unsaved_client_certificate() {
+        use base64::Engine as _;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::AsyncWriteExt;
+        let fixture = Fixture::new();
+        let client =
+            rcgen::generate_simple_self_signed(vec!["client.example.test".into()]).unwrap();
+        let client_der = client.cert.der().clone();
+        let chain = p12_keystore::PrivateKeyChain::new(
+            "mock-client",
+            p12_keystore::PrivateKey::from_der(&client.signing_key.serialize_der()).unwrap(),
+            [p12_keystore::Certificate::from_der(client.cert.der()).unwrap()],
+        );
+        let mut store = p12_keystore::KeyStore::new();
+        store.add_entry(
+            "mock-client",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(chain),
+        );
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(store.writer("mock-pass").write().unwrap());
+        let saved = crate::runtime::policy::test_client_pkcs12("mock-pass");
+        let key_path = fixture.root.join("Keys.conf");
+        let key_source = format!(
+            "[Keystore]\r\nClient Identity = type=p12,base64={saved},password=mock-pass\r\n"
+        );
+        let source =
+            "[Proxy]\nDraft = direct\n[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&fixture.edited, source).unwrap();
+        std::fs::write(&key_path, &key_source).unwrap();
+        let mut trust = rustls::RootCertStore::empty();
+        trust.add(client_der.clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(trust))
+            .build()
+            .unwrap();
+        let server_cert =
+            rcgen::generate_simple_self_signed(vec!["proxy.example.test".into()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![server_cert.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    server_cert.signing_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            assert!(
+                acceptor.accept(stream).await.is_err(),
+                "saved certificate must not authenticate"
+            );
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            assert_eq!(tls.get_ref().1.peer_certificates().unwrap(), &[client_der]);
+            for _ in 0..2 {
+                assert!(session_request_text(&mut tls).await.starts_with("HEAD "));
+                tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let plane = Arc::new(fixture.plane().await);
+        let definition = format!(
+            "https,127.0.0.1,{port},skip-cert-verify=true,client-cert=Client Identity,test-url=http://probe.example.test/"
+        );
+        let baseline = plane
+            .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, &definition))
+            .unwrap();
+        let baseline = wait_editor_task(
+            &plane.editor_tests,
+            &baseline.id,
+            EditorDraftTestTaskStatus::Succeeded,
+        )
+        .await;
+        assert!(!baseline.result.unwrap().ok);
+        let mut request = task_request(&fixture, &definition);
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        request.expected_binding = Some(inputs.source_binding().into());
+        request.keystore_draft = Some(
+            crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                expected_binding: inputs.source_binding().into(),
+                sources: vec![
+                    crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
+                        path: key_path.clone(),
+                        original: key_source.clone(),
+                        mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                            line: 2,
+                            expected_raw_line: key_source
+                                .split_inclusive('\n')
+                                .nth(1)
+                                .unwrap()
+                                .into(),
+                            definition: crate::profile::parse_keystore_definition(&format!(
+                                "type=p12,base64={encoded},password=mock-pass"
+                            ))
+                            .unwrap(),
+                        }],
+                    },
+                ],
+            },
+        );
+        let tested = plane
+            .start_editor_protocol_test_in_temporary_storage(request)
+            .unwrap();
+        let tested = wait_editor_task(
+            &plane.editor_tests,
+            &tested.id,
+            EditorDraftTestTaskStatus::Succeeded,
+        )
+        .await;
+        assert!(tested.result.unwrap().ok);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_source);
+        assert_eq!(plane.state.load().revision, 7);
+        let temporary = plane.editor_tests.temporary_storage_root().unwrap();
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!temporary.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_named_tunnel_dependencies_compile_unsaved_fields_without_source_writes() {
         for (protocol, section, fields) in [
             (
@@ -925,7 +1103,7 @@ mod tests {
             let fixture = Fixture::new();
             let definition = format!("{protocol},section-name=mock-tunnel");
             let original = format!(
-                "[Proxy]\nDraft = {definition}\nShared = {definition}\n[{section} mock-tunnel]\n#!include Tunnel.conf\n[Rule]\nFINAL,DIRECT\n"
+                "[Proxy]\nDraft = {definition}\nShared = {definition}\n[Keystore]\nMockKey = type=openssh-private-key,base64=bW9jaw==\n[{section} mock-tunnel]\n#!include Tunnel.conf\n[Rule]\nFINAL,DIRECT\n"
             );
             std::fs::write(&fixture.edited, &original).unwrap();
             let tunnel_path = fixture.root.join("Tunnel.conf");
@@ -954,6 +1132,24 @@ mod tests {
                 .history_fingerprint()
                 .unwrap();
             let storage = draft_storage(&fixture);
+            let keystore = crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                expected_binding: inputs.source_binding().into(),
+                sources: vec![
+                    crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
+                        path: fixture.edited.clone(),
+                        original: original.clone(),
+                        mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                            line: 5,
+                            expected_raw_line:
+                                "MockKey = type=openssh-private-key,base64=bW9jaw==\n".into(),
+                            definition: crate::profile::parse_keystore_definition(
+                                "type=openssh-private-key,base64=bW9jay1uZXc=",
+                            )
+                            .unwrap(),
+                        }],
+                    },
+                ],
+            };
             let root = storage
                 .lease()
                 .unwrap()
@@ -963,11 +1159,14 @@ mod tests {
                 .unwrap()
                 .to_path_buf();
             let draft = plane
-                .build_editor_draft_configuration_with_dependencies(
+                .build_editor_draft_configuration_with_dependency_drafts(
                     inputs,
                     &request.definition,
                     storage.lease().unwrap(),
-                    request.named_tunnel_draft,
+                    EditorDraftDependencies {
+                        named_tunnel: request.named_tunnel_draft,
+                        keystore: Some(keystore),
+                    },
                 )
                 .await
                 .unwrap();
@@ -982,6 +1181,17 @@ mod tests {
                     .history_fingerprint()
                     .unwrap(),
                 base_fingerprint
+            );
+            assert!(
+                draft
+                    .snapshot
+                    .profile
+                    .sections_named("Keystore")
+                    .flat_map(|section| &section.entries)
+                    .any(
+                        |entry| matches!(entry, crate::profile::Entry::Named {name, body, ..}
+                        if name == "MockKey" && body.contains("bW9jay1uZXc="))
+                    )
             );
             assert_eq!(
                 base.find_leaf("Shared")
@@ -1064,6 +1274,43 @@ mod tests {
             assert!(!error.contains("mock-secret"));
             assert_eq!(std::fs::read(&fixture.edited).unwrap(), before);
             storage.cleanup().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_keystore_dependency_limits_precede_storage_creation() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        for oversized in [false, true] {
+            let mut request = task_request(&fixture, "direct");
+            request.keystore_draft = Some(
+                crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                    expected_binding: "mock-binding".into(),
+                    sources: vec![
+                        crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
+                            path: fixture.edited.clone(),
+                            original: if oversized {
+                                "x".repeat(4 * 1024 * 1024)
+                            } else {
+                                "[Keystore]\n".into()
+                            },
+                            mutations: (0..if oversized { 1 } else { 257 })
+                                .map(|_| crate::profile::KeystoreProfileMutation::Delete {
+                                    line: 2,
+                                    expected_raw_line: "MockKey = mock-secret\n".into(),
+                                })
+                                .collect(),
+                        },
+                    ],
+                },
+            );
+            assert!(
+                plane
+                    .start_editor_protocol_test_in_temporary_storage(request)
+                    .is_err()
+            );
+            assert!(plane.editor_tests.temporary_storage_root().is_none());
         }
     }
 

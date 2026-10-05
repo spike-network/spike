@@ -24,6 +24,7 @@ pub struct EditorDraftTestRequest {
     pub definition: ProxyDefinition,
     pub named_tunnel_draft:
         Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
+    pub keystore_draft: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
     pub timeout: Duration,
 }
 
@@ -194,9 +195,13 @@ impl EditorDraftTestTasks {
             "Editor test definition exceeds 64 KiB"
         );
         ensure!(
-            serde_json::to_vec(&request.named_tunnel_draft)?.len() <= 4 * 1024 * 1024,
+            serde_json::to_vec(&(&request.named_tunnel_draft, &request.keystore_draft))?.len()
+                <= 4 * 1024 * 1024,
             "Editor dependency draft exceeds 4 MiB"
         );
+        if let Some(draft) = &request.keystore_draft {
+            draft.validate_input()?;
+        }
         let executor =
             tokio::runtime::Handle::try_current().context("Editor test executor unavailable")?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -258,7 +263,10 @@ impl EditorDraftTestTasks {
                         expected_revision: request.expected_revision,
                     },
                     &request.definition,
-                    request.named_tunnel_draft,
+                    super::EditorDraftDependencies {
+                        named_tunnel: request.named_tunnel_draft,
+                        keystore: request.keystore_draft,
+                    },
                     deadline,
                     &cancel,
                 )

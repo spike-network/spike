@@ -390,7 +390,7 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * existing behavior. A mismatch fails without changing the runtime snapshot. */
 /* Unix-only private editor tasks:
  * start_editor_protocol_test {request:{path,expected_binding?,expected_revision,
- * definition,named_tunnel_draft?,named_tunnel_copy_origin?,timeout_ms}} tests an
+ * definition,named_tunnel_draft?,named_tunnel_copy_origin?,keystore_draft?,timeout_ms}} tests an
  * unsaved ProxyDefinition using a Core-owned
  * temporary namespace. timeout_ms is required, 1..60000, and covers preparation
  * plus probing; retirement has a separate bounded grace period. Makes real
@@ -399,12 +399,18 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * definition must match definition, and its binding must match the owning runtime's
  * cache-only source namespace. Core applies WireGuard/Tailscale edits in memory;
  * installed module directories are fixed by the runtime. The serialized dependency
- * draft is limited to 4 MiB. Shared-reference acknowledgement is not required for
+ * drafts together are limited to 4 MiB. Shared-reference acknowledgement is not required for
  * private testing; saving still uses the original publication confirmation rules.
  * named_tunnel_copy_origin optionally identifies the original WireGuard section
  * for an independent duplicate. It requires a dependency draft with a matching
  * duplicate mutation. Core validates the original node and reconstructs the seed
  * from bound sources; the client cannot provide replacement seed text.
+ * keystore_draft is {expected_binding,sources:[{path,original,mutations}]}.
+ * Mutations use the structured Keystore editor shape (operation add/update/
+ * duplicate/delete) and apply sequentially against original text. At most 128
+ * sources and 256 mutations; only bound, editable local Keystore sources qualify.
+ * Core composes Keystore and named tunnel edits without writes and rebinds
+ * physical row anchors when node/tunnel edits shift lines in the same file.
  * editor_protocol_test {id}, cancel_editor_protocol_test {id}, and
  * retry_editor_test_cleanup {id} return {id,status,result,error} in the standard
  * envelope. Status is running/cancelling/succeeded/failed/cancelled/

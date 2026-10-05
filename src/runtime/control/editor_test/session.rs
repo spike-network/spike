@@ -126,7 +126,7 @@ impl EditorDraftTestSession {
             control,
             source,
             definition,
-            None,
+            super::EditorDraftDependencies::default(),
             tokio::time::Instant::now() + timeout,
             cancellation,
         )
@@ -153,7 +153,7 @@ impl EditorDraftTestSession {
             control,
             source,
             definition,
-            None,
+            super::EditorDraftDependencies::default(),
             deadline,
             cancellation,
         )
@@ -165,9 +165,7 @@ impl EditorDraftTestSession {
         control: &ControlPlane,
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
-        named_tunnel_draft: Option<
-            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
-        >,
+        dependencies: super::EditorDraftDependencies,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
@@ -175,7 +173,7 @@ impl EditorDraftTestSession {
             control,
             source,
             definition,
-            named_tunnel_draft,
+            dependencies,
             deadline,
             cancellation,
         )
@@ -189,9 +187,7 @@ impl EditorDraftTestSession {
         control: &ControlPlane,
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
-        named_tunnel_draft: Option<
-            crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
-        >,
+        dependencies: super::EditorDraftDependencies,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<()> {
@@ -211,11 +207,11 @@ impl EditorDraftTestSession {
                     )
                     .await?;
                 control
-                    .build_editor_draft_configuration_with_dependencies(
+                    .build_editor_draft_configuration_with_dependency_drafts(
                         inputs,
                         definition,
                         storage,
-                        named_tunnel_draft,
+                        dependencies,
                     )
                     .await
             };

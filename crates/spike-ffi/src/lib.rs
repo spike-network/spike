@@ -137,6 +137,8 @@ struct EditorDraftProbeRequest {
         Option<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
+    #[serde(default)]
+    keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
     timeout_ms: u64,
 }
 
@@ -169,6 +171,7 @@ impl EditorDraftProbeRequest {
                     original_name: self.named_tunnel_copy_origin,
                 }
             }),
+            keystore_draft: self.keystore_draft,
             timeout: Duration::from_millis(self.timeout_ms),
         })
     }
@@ -261,7 +264,7 @@ enum RuntimeRequest {
     },
     #[cfg(unix)]
     StartEditorProtocolTest {
-        request: EditorDraftProbeRequest,
+        request: Box<EditorDraftProbeRequest>,
     },
     #[cfg(unix)]
     EditorProtocolTest {
@@ -1387,6 +1390,14 @@ mod tests {
             }]
         });
         request["named_tunnel_copy_origin"] = json!("mock-private-origin");
+        request["keystore_draft"] = json!({
+            "expected_binding":"mock-binding", "sources":[{
+                "path":"/mock-private/keys.conf", "original":"[Keystore]\nMock = base64=mock-key-material",
+                "mutations":[{"operation":"add","name":"MockNew","definition":{
+                    "parameters":[["base64","mock-key-material"],["password","mock-secret"]]
+                }}]
+            }]
+        });
         let parsed: EditorDraftProbeRequest = serde_json::from_value(request.clone()).unwrap();
         let debug = format!("{parsed:?}");
         for private in [
@@ -1395,14 +1406,21 @@ mod tests {
             "proxy.example.test",
             "mock-secret",
             "mock-private-origin",
+            "mock-key-material",
         ] {
             assert!(!debug.contains(private));
         }
-        let dependency = parsed.into_core().unwrap().named_tunnel_draft.unwrap();
+        let converted = parsed.into_core().unwrap();
+        assert_eq!(converted.keystore_draft.unwrap().sources.len(), 1);
+        let dependency = converted.named_tunnel_draft.unwrap();
         assert_eq!(
             dependency.original_name.as_deref(),
             Some("mock-private-origin")
         );
+        let mut unknown_keystore_field = request.clone();
+        unknown_keystore_field["keystore_draft"]["sources"][0]["replacement_text"] =
+            json!("mock-key-material");
+        assert!(serde_json::from_value::<EditorDraftProbeRequest>(unknown_keystore_field).is_err());
         let mut missing_draft = request.clone();
         missing_draft
             .as_object_mut()
@@ -1570,7 +1588,7 @@ mod tests {
             let path = root.join("Edited.conf");
             let raw_node = "Draft = wireguard,section-name=mock-tunnel";
             let source = format!(
-                "[Proxy]\n{raw_node}\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer={saved_peer}\n[Rule]\nFINAL,DIRECT\n"
+                "[Proxy]\n{raw_node}\n[Keystore]\nMockKey = type=openssh-private-key,base64=bW9jaw==\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer={saved_peer}\n[Rule]\nFINAL,DIRECT\n"
             );
             std::fs::write(&path, &source).unwrap();
             let entry = spike_core::profile::proxy_profile_entries(&source)
@@ -1629,8 +1647,32 @@ mod tests {
                         "changes":changes,
                         "declarations":[]
                     }]
+                }, "keystore_draft":{
+                    "expected_binding":sources["namespace_binding"], "sources":[{
+                        "path":path, "original":source, "mutations":[{
+                            "operation":"update", "line":4,
+                            "expected_raw_line":"MockKey = type=openssh-private-key,base64=bW9jaw==\n",
+                            "definition":{"parameters":[["type","openssh-private-key"],["base64","bW9jay1uZXc="]]}
+                        }]
+                    }]
                 }
             }});
+            if mode == "update" {
+                let mut invalid = command.clone();
+                invalid["request"]["keystore_draft"]["expected_binding"] =
+                    json!("mock-stale-keystore-binding");
+                let rejected = abi_request(&mut runtime, invalid);
+                assert_eq!(rejected["ok"], true, "{rejected}");
+                let failed = wait_editor_task(&mut runtime, &rejected["result"]["id"]);
+                assert_eq!(failed["result"]["status"], "failed", "{failed}");
+                assert!(!failed.to_string().contains("mock-stale-keystore-binding"));
+                edited.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    edited.recv_from(&mut [0; 2048]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                edited.set_nonblocking(false).unwrap();
+            }
             if mode == "duplicate" {
                 let mut invalid = command.clone();
                 invalid["request"]["named_tunnel_copy_origin"] = json!("mock-foreign-origin");

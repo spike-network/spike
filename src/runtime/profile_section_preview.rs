@@ -1816,6 +1816,30 @@ pub struct EditorKeystoreDraftSource {
     pub mutations: Vec<crate::profile::KeystoreProfileMutation>,
 }
 
+impl EditorKeystoreDraft {
+    pub(crate) fn validate_input(&self) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(self)?.len() <= 4 * 1024 * 1024
+                && self.expected_binding.len() <= 1024
+                && !self.sources.is_empty()
+                && self.sources.len() <= 128
+                && self
+                    .sources
+                    .iter()
+                    .all(|source| !source.mutations.is_empty()
+                        && source.path.as_os_str().as_encoded_bytes().len() <= 4096)
+                && self
+                    .sources
+                    .iter()
+                    .map(|source| source.mutations.len())
+                    .sum::<usize>()
+                    <= 256,
+            "Editor Keystore draft exceeds the input limit"
+        );
+        Ok(())
+    }
+}
+
 impl EditorTestSources {
     /// Preview Keystore edits in this bound namespace without changing sources.
     pub async fn keystore_draft_profile(&self, draft: &EditorKeystoreDraft) -> Result<Profile> {
@@ -1828,18 +1852,16 @@ impl EditorTestSources {
         &self,
         draft: &EditorKeystoreDraft,
     ) -> Result<remote_include::ProfileWithDocuments> {
-        ensure!(
-            serde_json::to_vec(draft)?.len() <= 4 * 1024 * 1024
-                && !draft.sources.is_empty()
-                && draft.sources.len() <= 128
-                && draft
-                    .sources
-                    .iter()
-                    .map(|source| source.mutations.len())
-                    .sum::<usize>()
-                    <= 256,
-            "Editor Keystore draft exceeds the input limit"
-        );
+        self.keystore_draft_namespace_with_documents(draft, &[])
+            .await
+    }
+
+    async fn keystore_draft_namespace_with_documents(
+        &self,
+        draft: &EditorKeystoreDraft,
+        dependencies: &[crate::profile::PolicyFileEdit],
+    ) -> Result<remote_include::ProfileWithDocuments> {
+        draft.validate_input()?;
         ensure!(
             draft.expected_binding == self.binding,
             "Editor Keystore draft binding changed"
@@ -1950,6 +1972,14 @@ impl EditorTestSources {
                 "Keystore namespace changed"
             );
             let mut edited = originals.clone();
+            for document in dependencies {
+                let path = document.path.canonicalize()?;
+                ensure!(
+                    originals.get(&path) == Some(&document.original),
+                    "Dependency source is not bound"
+                );
+                edited.insert(path, document.source.clone());
+            }
             let mut selected = BTreeSet::new();
             for source in &draft.sources {
                 ensure!(
@@ -1965,12 +1995,55 @@ impl EditorTestSources {
                     .get_mut(&path)
                     .context("Keystore source is not bound")?;
                 ensure!(
-                    *text == source.original && !source.mutations.is_empty(),
+                    originals.get(&path) == Some(&source.original) && !source.mutations.is_empty(),
                     "Keystore draft original changed"
                 );
+                let mut baseline = source.original.clone();
                 for mutation in &source.mutations {
-                    *text = crate::profile::edit_keystore_profile_entry(text, mutation)
+                    let original_entries = crate::profile::keystore_profile_entries(&baseline)
+                        .map_err(|_| anyhow!("Invalid Keystore original"))?;
+                    let candidate_entries = crate::profile::keystore_profile_entries(text)
+                        .map_err(|_| anyhow!("Invalid Keystore candidate"))?;
+                    ensure!(
+                        original_entries
+                            .iter()
+                            .map(|entry| &entry.raw_line)
+                            .eq(candidate_entries.iter().map(|entry| &entry.raw_line)),
+                        "Dependency edit changed Keystore declarations"
+                    );
+                    let mut rebased = mutation.clone();
+                    use crate::profile::KeystoreProfileMutation;
+                    match &mut rebased {
+                        KeystoreProfileMutation::Update {
+                            line,
+                            expected_raw_line,
+                            ..
+                        }
+                        | KeystoreProfileMutation::Duplicate {
+                            line,
+                            expected_raw_line,
+                            ..
+                        }
+                        | KeystoreProfileMutation::Delete {
+                            line,
+                            expected_raw_line,
+                        } => {
+                            let index = original_entries
+                                .iter()
+                                .position(|entry| {
+                                    entry.line == *line && entry.raw_line == *expected_raw_line
+                                })
+                                .context("Keystore draft row changed")?;
+                            // Node/tunnel inserts can shift physical line numbers.
+                            // Declaration order and exact raw text must stay bound.
+                            *line = candidate_entries[index].line;
+                        }
+                        KeystoreProfileMutation::Add { .. } => {}
+                    }
+                    baseline = crate::profile::edit_keystore_profile_entry(&baseline, mutation)
                         .map_err(|_| anyhow!("Invalid Keystore draft mutation"))?;
+                    *text = crate::profile::edit_keystore_profile_entry(text, &rebased)
+                        .map_err(|_| anyhow!("Invalid rebased Keystore draft mutation"))?;
                 }
             }
             Ok(remote_include::ProfileWithDocuments {
@@ -1992,6 +2065,7 @@ impl EditorTestSources {
         &self,
         definition: &crate::profile::ProxyDefinition,
         dependency: super::named_tunnel_proxy_sources::EditorNamedTunnelDraft,
+        keystore: Option<&EditorKeystoreDraft>,
     ) -> Result<remote_include::ProfileWithDocuments> {
         ensure!(
             serde_json::to_vec(&dependency)?.len() <= 4 * 1024 * 1024,
@@ -2023,6 +2097,15 @@ impl EditorTestSources {
                 plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft).await?
             }
         };
+        if let Some(keystore) = keystore {
+            verify_cached_named_tunnel_proxy_edit(&plan, None).await?;
+            let namespace = self
+                .keystore_draft_namespace_with_documents(keystore, &plan.plan.documents)
+                .await?;
+            verify_cached_named_tunnel_proxy_edit(&plan, None).await?;
+            self.verify().await?;
+            return Ok(namespace);
+        }
         let root = self.loaded.profile.path.as_deref().unwrap_or(&self.path);
         let remote: std::collections::HashMap<_, _> = self
             .loaded
