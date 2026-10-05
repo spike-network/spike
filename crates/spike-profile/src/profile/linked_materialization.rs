@@ -53,9 +53,9 @@ pub fn materialize_linked_profile_section(
                     let raw = sources[&document.path]
                         .get(line.saturating_sub(1))
                         .ok_or("Include annotation is not bound to its source")?;
-                    let (code, requirement) = super::comment::split_requirement(raw);
-                    if requirement.is_some() || super::strip_inline_comment(&code).1.is_some() {
-                        return Err("Unlinking annotated include directives requires preserving their source conditions and comments".into());
+                    let (_, requirement) = super::comment::split_requirement(raw);
+                    if requirement.is_some() {
+                        return Err("Unlinking conditional include directives requires preserving their source conditions".into());
                     }
                 }
             }
@@ -112,6 +112,32 @@ pub fn materialize_linked_profile_section(
                 .filter(|index| *index < lines.len())
                 .ok_or("Section declaration is not bound to its original document")?;
             let raw = lines[index];
+            // Expanded include comments retain the include's physical location.
+            // Serialize only the bound annotation, never the removed directive.
+            let annotation = if let Entry::Comment { text, .. } = entry {
+                let physical = parse_str(&format!("{header}{raw}"), &options)
+                    .map_err(|_| "Section declaration no longer matches its source")?;
+                if physical.sections.len() == 1
+                    && matches!(
+                        physical.sections[0].entries.as_slice(),
+                        [Entry::Include { .. }]
+                    )
+                {
+                    let (_, comment) = super::strip_inline_comment(raw.trim());
+                    if comment != Some(text.as_str()) {
+                        return Err("Include annotation is not bound to its source".into());
+                    }
+                    Some(format!(
+                        "{text}{}",
+                        if raw.ends_with("\r\n") { "\r\n" } else { "\n" }
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let raw = annotation.as_deref().unwrap_or(raw);
             let row = parse_str(&format!("{header}{raw}"), &options)
                 .map_err(|_| "Section declaration no longer matches its source")?;
             if row.sections.len() != 1
@@ -408,6 +434,109 @@ mod tests {
     }
 
     #[test]
+    fn include_comments_keep_nested_repeated_empty_and_multi_path_boundaries() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-include-comments-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Root.conf");
+        let texts = [
+            (
+                path.clone(),
+                "[Rule]\r\n#!include Empty.conf # empty\r\n#!include Child.conf, Empty.conf ; pair\r\n#!include Child.conf // repeated\r\nFINAL,DIRECT\r\n",
+            ),
+            (root.join("Empty.conf"), "[Rule]\r\n"),
+            (
+                root.join("Child.conf"),
+                "[Rule]\r\n#!include Leaf.conf # nested\r\nDOMAIN,child.example.test,DIRECT\r\n",
+            ),
+            (
+                root.join("Leaf.conf"),
+                "[Rule]\r\nDOMAIN,leaf.example.test,REJECT\r\n",
+            ),
+        ];
+        let documents = texts
+            .iter()
+            .map(|(path, text)| {
+                std::fs::write(path, text).unwrap();
+                PolicyFileEdit {
+                    path: path.clone(),
+                    original: (*text).into(),
+                    source: (*text).into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let profile = super::super::parse_file(&path, &options).unwrap();
+        let fragment =
+            materialize_linked_profile_section(&profile, &documents, &target("Rule")).unwrap();
+        assert_eq!(
+            fragment,
+            "[Rule]\r\n# empty\r\n; pair\r\n# nested\r\nDOMAIN,leaf.example.test,REJECT\r\nDOMAIN,child.example.test,DIRECT\r\n// repeated\r\n# nested\r\nDOMAIN,leaf.example.test,REJECT\r\nDOMAIN,child.example.test,DIRECT\r\nFINAL,DIRECT\r\n"
+        );
+        let without_comments = super::super::parse_file(&path, &ParseOptions::default()).unwrap();
+        assert_eq!(without_comments.sections[0].entries.len(), 5);
+        assert!(
+            without_comments.sections[0]
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry, Entry::Comment { .. }))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_include_annotation_is_bound_to_cached_original_text() {
+        let root =
+            std::env::temp_dir().join(format!("spike-remote-comments-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Root.conf");
+        let cached = root.join("Cached.conf");
+        let original = "[Rule]\n#!include https://config.example.test/base.conf # remote source\nFINAL,DIRECT\n";
+        let remote = "[Rule]\nDOMAIN,remote.example.test,REJECT\n";
+        std::fs::write(&path, original).unwrap();
+        let profile = super::super::parse_file_with_bound_sources(
+            &path,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+            HashMap::new(),
+            HashMap::from([(
+                "https://config.example.test/base.conf".into(),
+                super::super::RemoteIncludeDocument {
+                    source: cached.clone(),
+                    text: remote.into(),
+                },
+            )]),
+        )
+        .unwrap();
+        let mut documents = vec![
+            PolicyFileEdit {
+                path,
+                original: original.into(),
+                source: original.into(),
+            },
+            PolicyFileEdit {
+                path: cached,
+                original: remote.into(),
+                source: remote.into(),
+            },
+        ];
+        assert_eq!(
+            materialize_linked_profile_section(&profile, &documents, &target("Rule")).unwrap(),
+            "[Rule]\n# remote source\nDOMAIN,remote.example.test,REJECT\nFINAL,DIRECT\n"
+        );
+        documents[0].original = original.replace("# remote source", "# changed source");
+        assert!(materialize_linked_profile_section(&profile, &documents, &target("Rule")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn include_site_annotations_are_rejected_even_when_expansion_removed_them() {
         let profile = parse_str(
             "[Proxy]\nOne = direct\n",
@@ -418,11 +547,7 @@ mod tests {
             },
         )
         .unwrap();
-        for annotation in [
-            "#!MACOS-ONLY",
-            "#!REQUIREMENT CORE_VERSION>=22",
-            "# source note",
-        ] {
+        for annotation in ["#!MACOS-ONLY", "#!REQUIREMENT CORE_VERSION>=22"] {
             let source = format!("[Proxy]\n#!include Original.conf {annotation}\n");
             let document = PolicyFileEdit {
                 path: "<string>".into(),
@@ -431,7 +556,7 @@ mod tests {
             };
             let error = materialize_linked_profile_section(&profile, &[document], &target("Proxy"))
                 .unwrap_err();
-            assert!(error.contains("annotated include"), "{error}");
+            assert!(error.contains("conditional include"), "{error}");
         }
     }
 

@@ -281,7 +281,7 @@ impl Context {
                 continue;
             }
 
-            let (code_part, _) = strip_inline_comment(trimmed);
+            let (code_part, inline_comment) = strip_inline_comment(trimmed);
             let code_part = code_part.trim();
             if code_part.is_empty() {
                 continue;
@@ -304,6 +304,15 @@ impl Context {
                 if self.options.expand_includes
                     && include_section.is_none_or(|target| target.matches(sec))
                 {
+                    if self.options.keep_comments
+                        && let Some(comment) = inline_comment
+                    {
+                        sec.entries.push(Entry::Comment {
+                            text: comment.to_string(),
+                            line: line_no,
+                            file: Some(file_owned.clone()),
+                        });
+                    }
                     self.expand_include(
                         sec,
                         &paths,
@@ -340,6 +349,15 @@ impl Context {
                 if self.options.expand_includes
                     && include_section.is_none_or(|target| target.matches(sec))
                 {
+                    if self.options.keep_comments
+                        && let Some(comment) = inline_comment
+                    {
+                        sec.entries.push(Entry::Comment {
+                            text: comment.to_string(),
+                            line: line_no,
+                            file: Some(file_owned.clone()),
+                        });
+                    }
                     self.expand_include(
                         sec,
                         &paths,

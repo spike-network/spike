@@ -736,7 +736,7 @@ mod tests {
                 format!("[Proxy]\n#!include Nested.conf {annotation}\n"),
             )
             .unwrap();
-            let error = plan_cached_profile_unlink(
+            let plan = plan_cached_profile_unlink(
                 &fixture.path,
                 &fixture.cache,
                 None,
@@ -747,10 +747,13 @@ mod tests {
                 None,
             )
             .await
-            .err()
-            .expect("include-site annotation must remain intact")
-            .to_string();
-            assert!(error.contains("annotated include"), "{error}");
+            .unwrap();
+            assert!(
+                plan.document
+                    .source
+                    .contains(&format!("{annotation}\nOne = direct"))
+            );
+            verify_cached_profile_unlink(&plan, None).await.unwrap();
             assert!(
                 std::fs::read_to_string(&fixture.path)
                     .unwrap()
