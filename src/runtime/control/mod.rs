@@ -16,7 +16,10 @@ pub use editor_test::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
     EditorHttpProbeResult, EditorProtocolProbeResult, EditorTailscaleAuthorizationProgress,
-    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage, EditorUdpProbeResult,
+    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
+    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
+    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
+    EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;
@@ -306,6 +309,8 @@ pub struct ControlPlane {
     group_tests: Arc<GroupTestTaskManager>,
     #[cfg(unix)]
     editor_tests: editor_test::tasks::EditorDraftTestTasks,
+    #[cfg(unix)]
+    editor_authorizations: editor_test::authorization_tasks::EditorTailscaleAuthorizationTasks,
     throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,
     started_at_unix: u64,

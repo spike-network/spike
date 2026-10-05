@@ -47,6 +47,8 @@ impl ControlPlane {
             group_tests,
             #[cfg(unix)]
             editor_tests: Default::default(),
+            #[cfg(unix)]
+            editor_authorizations: Default::default(),
             throughput_tests,
             started_at,
             started_at_unix,

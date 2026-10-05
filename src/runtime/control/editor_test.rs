@@ -19,7 +19,16 @@ pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
 };
 #[cfg(unix)]
+pub use authorization::EditorTailscaleAuthorizationRequest;
+#[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
+#[cfg(unix)]
+pub(super) mod authorization_tasks;
+#[cfg(unix)]
+pub use authorization_tasks::{
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView,
+};
 #[cfg(unix)]
 pub(super) mod tasks;
 #[cfg(unix)]
@@ -827,6 +836,17 @@ mod tests {
         for path in [&daemon, &cli] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        for marker in [
+            "mock-daemon.started",
+            "mock-cli.approved",
+            "mock-cli.unexpected",
+            "mock-cli.up",
+        ] {
+            let path = fixture.root.join(marker);
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
         let storage = draft_storage(fixture);
         let lease = storage.lease().unwrap();
         let root = lease
@@ -1043,6 +1063,300 @@ mod tests {
         assert!(root.exists() && !session.is_authorized());
         session.discard().await.unwrap();
         assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
+    async fn authorization_request(
+        fixture: &Fixture,
+        plane: &ControlPlane,
+        owner: &str,
+        up: &str,
+    ) -> EditorTailscaleAuthorizationRequest {
+        let (mut session, _, daemon, cli) = authorization_session(fixture, plane, up).await;
+        session.discard().await.unwrap();
+        EditorTailscaleAuthorizationRequest {
+            owner: owner.to_string(),
+            path: fixture.edited.clone(),
+            source_path: fixture.edited.clone(),
+            expected_binding: None,
+            expected_revision: 7,
+            definition: crate::profile::parse_proxy_definition(
+                "tailscale,section-name=mock-tailnet",
+            )
+            .unwrap(),
+            named_tunnel_draft: None,
+            keystore_draft: None,
+            mock_binaries: Some((daemon, cli)),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_authorization_task(
+        tasks: &authorization_tasks::EditorTailscaleAuthorizationTasks,
+        owner: &str,
+        id: &str,
+        expected: EditorTailscaleAuthorizationTaskStatus,
+    ) -> EditorTailscaleAuthorizationTaskView {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let view = tasks.get(owner, id).expect("owned task");
+                if view.task.status == expected {
+                    return view;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("task transition timed out")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_bind_owners_and_retain_admission_until_cleanup() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        let fixture = Fixture::new();
+        let second = Fixture::new();
+        let third = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+            2,
+            3,
+            std::time::Duration::from_secs(10),
+        );
+        let up = "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30";
+        let owner = tasks.create_owner().unwrap();
+        let wrong = tasks.create_owner().unwrap();
+        let third_owner = tasks.create_owner().unwrap();
+        let first = tasks
+            .start(
+                Arc::clone(&plane),
+                authorization_request(&fixture, &plane, &owner, up).await,
+            )
+            .unwrap();
+        let view = wait_authorization_task(&tasks, &owner, &first.id, Status::WaitingForUser).await;
+        assert!(view.auth_url.is_some());
+        assert!(
+            !serde_json::to_string(&view.task)
+                .unwrap()
+                .contains("mock-secret")
+        );
+        assert!(
+            tasks.get(&wrong, &first.id).is_none() && tasks.cancel(&wrong, &first.id).is_none()
+        );
+        // Build a second request without overwriting files used by a running daemon.
+        let mut duplicate = authorization_request(&second, &plane, &wrong, up).await;
+        duplicate.path = fixture.edited.clone();
+        duplicate.source_path = fixture.edited.clone();
+        assert!(tasks.start(Arc::clone(&plane), duplicate).is_err());
+        let second_task = tasks
+            .start(
+                Arc::clone(&plane),
+                authorization_request(&second, &plane, &wrong, up).await,
+            )
+            .unwrap();
+        wait_authorization_task(&tasks, &wrong, &second_task.id, Status::WaitingForUser).await;
+        assert!(
+            tasks
+                .start(
+                    Arc::clone(&plane),
+                    authorization_request(&third, &plane, &third_owner, up).await
+                )
+                .is_err()
+        );
+        let root = tasks.storage_root(&first.id);
+        tasks.abort_worker(&first.id);
+        let view =
+            wait_authorization_task(&tasks, &owner, &first.id, Status::CleanupRequired).await;
+        assert!(view.auth_url.is_none() && root.exists());
+        assert!(tasks.retry_cleanup(&wrong, &first.id).await.is_err());
+        let view = tasks.retry_cleanup(&owner, &first.id).await.unwrap();
+        assert_eq!(view.status, Status::Failed);
+        assert!(!root.exists());
+        tasks.cancel(&wrong, &second_task.id).unwrap();
+        assert!(
+            tasks
+                .get(&wrong, &second_task.id)
+                .unwrap()
+                .auth_url
+                .is_none()
+        );
+        wait_authorization_task(&tasks, &wrong, &second_task.id, Status::Cancelled).await;
+        tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_expire_unpublished_identity_and_bound_terminal_records() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+            1,
+            2,
+            std::time::Duration::from_secs(2),
+        );
+        let up = "touch \"$0.approved\"";
+        let owner = tasks.create_owner().unwrap();
+        let mut oldest = None;
+        for _ in 0..3 {
+            let task = tasks
+                .start(
+                    Arc::clone(&plane),
+                    authorization_request(&fixture, &plane, &owner, up).await,
+                )
+                .unwrap();
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+            assert!(tasks.get(&owner, &task.id).unwrap().auth_url.is_none());
+            let root = tasks.storage_root(&task.id);
+            assert!(root.exists());
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Expired).await;
+            assert!(!root.exists());
+            oldest.get_or_insert(task.id);
+        }
+        assert!(tasks.get(&owner, oldest.as_ref().unwrap()).is_none());
+        tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_reject_readonly_or_unrelated_sources_before_login() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        for kind in ["managed", "unrelated", "tunnel-managed", "stale"] {
+            let fixture = Fixture::new();
+            let plane = Arc::new(fixture.plane().await);
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
+            let owner = tasks.create_owner().unwrap();
+            let mut request = authorization_request(&fixture, &plane, &owner, "exit 0").await;
+            match kind {
+                "managed" => {
+                    let text = std::fs::read_to_string(&fixture.edited).unwrap();
+                    std::fs::write(
+                        &fixture.edited,
+                        format!("#!MANAGED-CONFIG https://config.example.test/profile\n{text}"),
+                    )
+                    .unwrap();
+                }
+                "unrelated" => {
+                    request.source_path = fixture.root.join("Unrelated.conf");
+                    std::fs::write(&request.source_path, "[Proxy]\nOther=direct\n").unwrap();
+                }
+                "tunnel-managed" => {
+                    std::fs::write(&fixture.edited, "[Proxy]\nDraft=tailscale,section-name=mock-tailnet\n[Tailscale mock-tailnet]\n#!include Tunnel.dconf\n[Rule]\nFINAL,DIRECT\n").unwrap();
+                    std::fs::write(fixture.root.join("Tunnel.dconf"), "#!MANAGED-CONFIG https://config.example.test/profile\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
+                }
+                "stale" => request.expected_binding = Some("mock-stale".into()),
+                _ => unreachable!(),
+            }
+            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            let view = wait_authorization_task(&tasks, &owner, &task.id, Status::Failed).await;
+            assert!(view.auth_url.is_none());
+            assert!(!fixture.root.join("mock-daemon.started").exists());
+            assert!(!tasks.storage_root(&task.id).exists());
+            tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_close_owners_and_reject_late_requests() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
+        let owners: Vec<_> = (0..32).map(|_| tasks.create_owner().unwrap()).collect();
+        assert!(tasks.create_owner().is_err());
+        let owner = &owners[0];
+        let request = authorization_request(&fixture, &plane, owner,
+            "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30").await;
+        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        wait_authorization_task(&tasks, owner, &task.id, Status::WaitingForUser).await;
+        tasks.close_owner(owner);
+        assert!(tasks.get(owner, &task.id).unwrap().auth_url.is_none());
+        assert!(tasks.create_owner().is_ok());
+        wait_authorization_task(&tasks, owner, &task.id, Status::Cancelled).await;
+        let late = authorization_request(&fixture, &plane, owner, "exit 0").await;
+        assert!(tasks.start(Arc::clone(&plane), late).is_err());
+        assert!(!fixture.root.join("mock-daemon.started").exists());
+        tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_invalidate_unpublished_identity_on_source_change() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
+        let owner = tasks.create_owner().unwrap();
+        let request =
+            authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
+        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+        let root = tasks.storage_root(&task.id);
+        let text = std::fs::read_to_string(&fixture.edited).unwrap();
+        std::fs::write(&fixture.edited, format!("{text}\n# external change\n")).unwrap();
+        let view = wait_authorization_task(&tasks, &owner, &task.id, Status::Failed).await;
+        assert!(view.auth_url.is_none() && !root.exists());
+        tasks
+            .shutdown(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_authorization_tasks_shutdown_cancels_active_and_authorized_owners() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        let fixture = Fixture::new();
+        let second = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let other = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let pending = plane.start_editor_tailscale_authorization(authorization_request(&fixture, &plane, &owner,
+            "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30").await).unwrap();
+        let approved = plane
+            .start_editor_tailscale_authorization(
+                authorization_request(&second, &plane, &other, "touch \"$0.approved\"").await,
+            )
+            .unwrap();
+        wait_authorization_task(
+            &plane.editor_authorizations,
+            &owner,
+            &pending.id,
+            Status::WaitingForUser,
+        )
+        .await;
+        wait_authorization_task(
+            &plane.editor_authorizations,
+            &other,
+            &approved.id,
+            Status::Authorized,
+        )
+        .await;
+        let first_root = plane.editor_authorizations.storage_root(&pending.id);
+        let second_root = plane.editor_authorizations.storage_root(&approved.id);
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!first_root.exists() && !second_root.exists());
+        for (owner, id) in [(&owner, &pending.id), (&other, &approved.id)] {
+            let view = plane.editor_tailscale_authorization(owner, id).unwrap();
+            assert_eq!(view.task.status, Status::Cancelled);
+            assert!(view.auth_url.is_none());
+        }
     }
 
     #[cfg(unix)]

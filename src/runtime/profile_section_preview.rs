@@ -3007,6 +3007,86 @@ impl EditorTestSources {
         &self.binding
     }
 
+    pub(crate) async fn validate_tailscale_authorization_source(
+        &self,
+        selected: &Path,
+        definition: &crate::profile::ProxyDefinition,
+        candidate: &Profile,
+    ) -> Result<()> {
+        self.verify().await?;
+        ensure!(
+            definition.protocol.eq_ignore_ascii_case("tailscale"),
+            "Authorization requires a Tailscale draft"
+        );
+        let name = crate::profile::proxy_editor_presentation(definition)
+            .and_then(|presentation| presentation.effective_section_name)
+            .context("Authorization section is missing")?;
+        let modules = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
+            .into_iter()
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        let protected: Vec<_> = [
+            Some(self.cache_root.as_path()),
+            self.installed_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+        let writable = |section, arg| -> Result<BTreeSet<PathBuf>> {
+            let catalog = crate::profile::profile_section_source_catalog(&self.path, section, arg)
+                .map_err(|_| anyhow!("Authorization source catalog is unavailable"))?;
+            Ok(catalog
+                .sources
+                .into_iter()
+                .filter(|source| {
+                    !source.read_only
+                        && !modules.contains(&source.path)
+                        && !protected.iter().any(|root| source.path.starts_with(root))
+                })
+                .map(|source| source.path)
+                .collect())
+        };
+        let selected = selected
+            .canonicalize()
+            .map_err(|_| anyhow!("Authorization source is unavailable"))?;
+        ensure!(
+            writable("Proxy", None)?.contains(&selected),
+            "Authorization node source is read-only or unrelated"
+        );
+        let tunnel_sources = writable("Tailscale", Some(&name))?;
+        let mut found = false;
+        for section in candidate
+            .sections_named("Tailscale")
+            .filter(|section| section.arg.as_deref() == Some(name.as_str()))
+        {
+            found = true;
+            for origin in section
+                .file
+                .iter()
+                .chain(section.entries.iter().filter_map(|entry| entry.file()))
+            {
+                ensure!(
+                    !remote_cache::looks_like_url(&origin.to_string_lossy()),
+                    "Authorization tunnel source is read-only"
+                );
+                let origin = origin
+                    .canonicalize()
+                    .map_err(|_| anyhow!("Authorization tunnel source is unavailable"))?;
+                ensure!(
+                    tunnel_sources.contains(&origin),
+                    "Authorization tunnel source is read-only or unrelated"
+                );
+            }
+            ensure!(
+                section.file.is_some(),
+                "Authorization tunnel has no owned source"
+            );
+        }
+        ensure!(found, "Authorization tunnel is unavailable");
+        self.verify().await
+    }
+
     /// Recheck physical sources, module selection and current cache generation.
     /// This detects boundary changes, not an atomic transaction with execution.
     pub async fn verify(&self) -> Result<()> {

@@ -10,8 +10,25 @@ use tokio_util::sync::CancellationToken;
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[doc(hidden)]
+pub struct EditorTailscaleAuthorizationRequest {
+    pub owner: String,
+    pub path: std::path::PathBuf,
+    pub source_path: std::path::PathBuf,
+    pub expected_binding: Option<String>,
+    pub expected_revision: u64,
+    pub definition: crate::profile::ProxyDefinition,
+    pub named_tunnel_draft:
+        Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
+    pub keystore_draft: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+    #[cfg(test)]
+    pub(super) mock_binaries: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
 #[derive(PartialEq, Eq)]
 enum Phase {
+    Unprepared,
+    Building,
     Ready,
     Running,
     Retiring,
@@ -26,7 +43,7 @@ enum Phase {
 pub struct EditorTailscaleAuthorizationSession {
     draft: Option<EditorDraftConfiguration>,
     storage: ProxyEditorStorage,
-    login: DraftAuthorization,
+    login: Option<DraftAuthorization>,
     phase: Phase,
 }
 
@@ -46,13 +63,123 @@ impl EditorTailscaleAuthorizationSession {
         Ok(Self {
             draft: Some(draft),
             storage,
-            login,
+            login: Some(login),
             phase: Phase::Ready,
         })
     }
 
     pub fn is_authorized(&self) -> bool {
         self.phase == Phase::Authorized
+    }
+
+    pub(super) async fn verify_authorized_until(
+        &self,
+        control: &ControlPlane,
+        cancellation: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        verify_until(
+            control,
+            self.draft.as_ref().expect("authorized draft"),
+            cancellation,
+            deadline,
+        )
+        .await
+    }
+
+    pub fn unprepared(storage: ProxyEditorStorage) -> Self {
+        Self {
+            draft: None,
+            storage,
+            login: None,
+            phase: Phase::Unprepared,
+        }
+    }
+
+    pub(super) fn is_cleaned(&self) -> bool {
+        self.phase == Phase::Cleaned
+    }
+
+    pub(super) fn close_admission(&self) {
+        if let Some(draft) = &self.draft {
+            let _ = draft.snapshot.dns.close_proxy_editor_admission();
+        }
+    }
+
+    pub(super) async fn prepare_from_source_until(
+        &mut self,
+        control: &ControlPlane,
+        request: EditorTailscaleAuthorizationRequest,
+        cancellation: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Unprepared,
+            "Draft authorization session already prepared"
+        );
+        self.phase = Phase::Building;
+        let operation = async {
+            let inputs = control
+                .read_editor_test_inputs(
+                    &request.path,
+                    request.expected_binding.as_deref(),
+                    request.expected_revision,
+                )
+                .await?;
+            let draft = control
+                .build_editor_draft_configuration_with_dependency_drafts(
+                    inputs,
+                    &request.definition,
+                    self.storage.lease()?,
+                    super::EditorDraftDependencies {
+                        named_tunnel: request.named_tunnel_draft,
+                        keystore: request.keystore_draft,
+                    },
+                )
+                .await?;
+            // Hold the completed graph before any asynchronous admission check
+            // can fail or be cancelled. This owner always remains discardable.
+            self.draft = Some(draft);
+            let draft = self.draft.as_ref().expect("owned prepared draft");
+            draft
+                .inputs
+                .sources
+                .validate_tailscale_authorization_source(
+                    &request.source_path,
+                    &request.definition,
+                    &draft.snapshot.profile,
+                )
+                .await?;
+            self.login = Some(
+                draft
+                    .snapshot
+                    .engine
+                    .prepare_editor_tailscale_authorization(
+                        &draft.target,
+                        Arc::clone(&draft.snapshot.dns),
+                    )?,
+            );
+            #[cfg(test)]
+            if let Some((daemon, cli)) = &request.mock_binaries {
+                self.login
+                    .as_mut()
+                    .expect("prepared login")
+                    .set_test_binaries(daemon, cli);
+            }
+            control.verify_editor_draft_configuration(draft).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(anyhow!("Draft authorization cancelled")),
+            _ = control.stop_token.cancelled() => Err(anyhow!("Configuration runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow!("Draft authorization timed out")),
+            result = operation => result.map_err(|_| anyhow!("Draft authorization source is unavailable, read-only or invalid")),
+        };
+        if result.is_ok() {
+            self.phase = Phase::Ready;
+        }
+        result
     }
 
     /// Opening a session does not start a daemon. This explicit operation has
@@ -77,7 +204,7 @@ impl EditorTailscaleAuthorizationSession {
         control: &ControlPlane,
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
-        observe: impl FnMut(EditorTailscaleAuthorizationProgress) -> Result<()>,
+        mut observe: impl FnMut(EditorTailscaleAuthorizationProgress) -> Result<()>,
     ) -> Result<()> {
         ensure!(
             self.phase == Phase::Ready,
@@ -90,7 +217,12 @@ impl EditorTailscaleAuthorizationSession {
             draft
                 .snapshot
                 .dns
-                .scope_proxy_editor_connectors(self.login.authorize(deadline, observe))
+                .scope_proxy_editor_connectors(
+                    self.login
+                        .as_mut()
+                        .expect("prepared login")
+                        .authorize(deadline, &mut observe),
+                )
                 .await?
         };
         let outcome = {
@@ -111,6 +243,10 @@ impl EditorTailscaleAuthorizationSession {
             }
         };
         // Drop the complete root before closing children or touching storage.
+        let _ = observe(EditorTailscaleAuthorizationProgress {
+            stage: super::EditorTailscaleAuthorizationStage::Retiring,
+            auth_url: None,
+        });
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         let outcome = outcome.and_then(|()| {
             ensure!(
@@ -160,7 +296,9 @@ impl EditorTailscaleAuthorizationSession {
         }
         self.phase = Phase::Retiring;
         let deadline = tokio::time::Instant::now() + timeout;
-        self.login.retire(timeout).await?;
+        if let Some(login) = self.login.as_mut() {
+            login.retire(timeout).await?;
+        }
         if let Some(draft) = &self.draft {
             draft.snapshot.dns.close_proxy_editor_admission()?;
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -191,7 +329,10 @@ impl EditorTailscaleAuthorizationSession {
 
     #[cfg(test)]
     pub(super) fn set_test_binaries(&mut self, daemon: &std::path::Path, cli: &std::path::Path) {
-        self.login.set_test_binaries(daemon, cli);
+        self.login
+            .as_mut()
+            .expect("prepared login")
+            .set_test_binaries(daemon, cli);
     }
 }
 
@@ -214,7 +355,10 @@ impl Drop for EditorTailscaleAuthorizationSession {
     fn drop(&mut self) {
         if let Some(draft) = &self.draft {
             let _ = draft.snapshot.dns.close_proxy_editor_admission();
-            if matches!(self.phase, Phase::Running | Phase::Retiring) {
+            if matches!(
+                self.phase,
+                Phase::Building | Phase::Running | Phase::Retiring
+            ) {
                 draft.storage.mark_failed();
             }
         }

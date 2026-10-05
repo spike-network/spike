@@ -15,6 +15,7 @@ pub enum EditorTailscaleAuthorizationStage {
     Starting,
     WaitingForUser,
     Authorizing,
+    Retiring,
 }
 
 /// The address is private and deliberately has no Debug or Serialize view.

@@ -98,8 +98,24 @@ external directory replacement is restored. Cleanup failure never authorizes
 the identity. Discard after success removes the local draft identity without
 making server-side device deletion promises.
 
-This is a low-level session, not a complete native authorization task API.
-Task admission/owner limits, read-only source admission, private start/query/
-cancel integration, durable identity publication/recovery, and the native login
-UI are still pending. There is no new public Control API or automatic login
-when opening an editor. Tests use temporary profiles and mock binaries only.
+The internal task manager admits at most two concurrent tasks and retains at
+most 32 task records. Core issues at most 32 window owners; closing an owner
+immediately withdraws its URL, cancels its tasks and rejects late starts.
+Tasks require related writable local node and tunnel sources. Managed,
+remote, module and installed/cache sources cannot authorize an identity.
+Each configuration/tunnel pair has one writer, conservatively independent of
+realm changes until a durable identity registry is available.
+
+The original five-minute deadline includes preparation and the unpublished
+authorized identity. Source/network revalidation continues while that identity
+is retained. Cancellation, invalidation and expiry discard it; admission stays
+held until cleanup is acknowledged. Aborted workers retain cleanup ownership
+and support explicit retry. Runtime shutdown joins workers before removing the
+shared temporary namespace. URLs remain separate from serializable summaries
+and disappear before retirement or any terminal result.
+
+Private FFI start/query/cancel integration, typed failure categories, durable
+identity publication/recovery, and the native login UI are still pending.
+There is no new public Control API or automatic login when opening an editor.
+Tests use temporary profiles and mock binaries only; this is not evidence of
+real account authorization or reference interoperability.

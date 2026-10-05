@@ -1,0 +1,653 @@
+//! Window-bound login tasks. URLs never enter retained terminal summaries.
+
+use super::{
+    ControlPlane, EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
+    EditorTailscaleAuthorizationStage,
+};
+use crate::runtime::ProxyEditorStorage;
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTailscaleAuthorizationTaskStatus {
+    Starting,
+    WaitingForUser,
+    Authorizing,
+    Authorized,
+    Cancelling,
+    Cancelled,
+    Expired,
+    Failed,
+    CleanupRequired,
+    Retiring,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Serialize)]
+pub struct EditorTailscaleAuthorizationTask {
+    pub id: String,
+    pub status: EditorTailscaleAuthorizationTaskStatus,
+}
+
+/// Only the private query path returns this non-Debug/non-Serialize view.
+#[doc(hidden)]
+pub struct EditorTailscaleAuthorizationTaskView {
+    pub task: EditorTailscaleAuthorizationTask,
+    pub auth_url: Option<reqwest::Url>,
+}
+
+struct Entry {
+    owner: String,
+    identity_owner: (PathBuf, String),
+    task: EditorTailscaleAuthorizationTask,
+    url: Option<reqwest::Url>,
+    cancel: CancellationToken,
+    session: Arc<tokio::sync::Mutex<EditorTailscaleAuthorizationSession>>,
+    worker: Option<JoinHandle<()>>,
+    joining: bool,
+    permit: Option<OwnedSemaphorePermit>,
+    #[cfg(test)]
+    root: PathBuf,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    owners: BTreeSet<String>,
+    entries: VecDeque<Entry>,
+}
+
+pub(in crate::runtime::control) struct EditorTailscaleAuthorizationTasks {
+    state: Arc<Mutex<State>>,
+    storage: Mutex<Option<ProxyEditorStorage>>,
+    active: Arc<Semaphore>,
+    max_recent: usize,
+    lifetime: Duration,
+}
+
+struct CompletionGuard {
+    state: Arc<Mutex<State>>,
+    session: Arc<tokio::sync::Mutex<EditorTailscaleAuthorizationSession>>,
+    id: String,
+    completed: bool,
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(session) = self.session.try_lock() {
+            session.close_admission();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.task.id == self.id)
+        {
+            entry.cancel.cancel();
+            entry.url = None;
+            entry.task.status = EditorTailscaleAuthorizationTaskStatus::CleanupRequired;
+        }
+    }
+}
+
+struct JoinGuard {
+    state: Arc<Mutex<State>>,
+    id: String,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.task.id == self.id)
+        {
+            entry.joining = false;
+            entry.worker = self.worker.take();
+        }
+    }
+}
+
+impl Default for EditorTailscaleAuthorizationTasks {
+    fn default() -> Self {
+        Self::new(2, 32, Duration::from_secs(300))
+    }
+}
+
+impl EditorTailscaleAuthorizationTasks {
+    pub(super) fn create_owner(&self) -> Result<String> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            !state.closed && state.owners.len() < 32,
+            "Editor authorization owner limit reached or runtime is stopping"
+        );
+        let owner = format!("{:032x}", rand::random::<u128>());
+        state.owners.insert(owner.clone());
+        Ok(owner)
+    }
+
+    pub(super) fn close_owner(&self, owner: &str) -> Vec<EditorTailscaleAuthorizationTask> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.owners.remove(owner);
+        state
+            .entries
+            .iter_mut()
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| {
+                entry.url = None;
+                if entry.permit.is_some() {
+                    entry.cancel.cancel();
+                    if entry.task.status != EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+                    {
+                        entry.task.status = EditorTailscaleAuthorizationTaskStatus::Cancelling;
+                    }
+                }
+                entry.task.clone()
+            })
+            .collect()
+    }
+    pub(super) fn new(active: usize, recent: usize, lifetime: Duration) -> Self {
+        Self {
+            state: Default::default(),
+            storage: Default::default(),
+            active: Arc::new(Semaphore::new(active.max(1))),
+            max_recent: recent.max(active).max(1),
+            lifetime: lifetime.min(Duration::from_secs(300)),
+        }
+    }
+
+    pub(super) fn start(
+        &self,
+        control: Arc<ControlPlane>,
+        request: EditorTailscaleAuthorizationRequest,
+    ) -> Result<EditorTailscaleAuthorizationTask> {
+        let deadline = tokio::time::Instant::now() + self.lifetime;
+        ensure!(
+            valid_owner(&request.owner),
+            "Invalid editor authorization owner"
+        );
+        ensure!(
+            request.path.as_os_str().as_encoded_bytes().len() <= 4096
+                && request.source_path.as_os_str().as_encoded_bytes().len() <= 4096
+                && request
+                    .expected_binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.len() <= 1024),
+            "Editor authorization source exceeds its limit"
+        );
+        ensure!(
+            serde_json::to_vec(&request.definition)?.len() <= 64 * 1024,
+            "Editor authorization definition exceeds its limit"
+        );
+        ensure!(
+            serde_json::to_vec(&(&request.named_tunnel_draft, &request.keystore_draft))?.len()
+                <= 4 * 1024 * 1024,
+            "Editor authorization dependencies exceed their limit"
+        );
+        if let Some(keystore) = &request.keystore_draft {
+            keystore.validate_input()?;
+        }
+        ensure!(
+            request
+                .definition
+                .protocol
+                .eq_ignore_ascii_case("tailscale"),
+            "Authorization requires a Tailscale draft"
+        );
+        let section = crate::profile::proxy_editor_presentation(&request.definition)
+            .and_then(|presentation| presentation.effective_section_name)
+            .context("Authorization tunnel reference is missing")?;
+        let identity_owner = (
+            request
+                .path
+                .canonicalize()
+                .map_err(|_| anyhow::anyhow!("Authorization configuration is unavailable"))?,
+            section,
+        );
+        let executor =
+            tokio::runtime::Handle::try_current().context("Authorization executor unavailable")?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            !state.closed && !control.stop_token.is_cancelled(),
+            "Editor authorization is stopping"
+        );
+        ensure!(
+            !state
+                .entries
+                .iter()
+                .any(|entry| entry.permit.is_some() && entry.identity_owner == identity_owner),
+            "An authorization already owns this configuration tunnel"
+        );
+        ensure!(
+            state.owners.contains(&request.owner),
+            "Editor authorization owner is closed or unknown"
+        );
+        let permit = Arc::clone(&self.active)
+            .try_acquire_owned()
+            .context("Editor authorization concurrency limit reached")?;
+        while state.entries.len() >= self.max_recent {
+            let retired = state
+                .entries
+                .iter()
+                .position(|entry| {
+                    entry.permit.is_none()
+                        && !entry.joining
+                        && entry.worker.as_ref().is_none_or(JoinHandle::is_finished)
+                })
+                .context("Authorization records still own unfinished resources")?;
+            state.entries.remove(retired);
+        }
+        let storage = {
+            let mut namespace = self
+                .storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if namespace.is_none() {
+                *namespace = Some(ProxyEditorStorage::create_temporary(&control.directories)?);
+            }
+            ProxyEditorStorage::create_child(
+                namespace.as_ref().expect("owned namespace").lease()?,
+                &control.directories,
+            )?
+        };
+        #[cfg(test)]
+        let root = storage
+            .lease()?
+            .directories()
+            .state_dir
+            .parent()
+            .expect("private root")
+            .to_path_buf();
+        let session = Arc::new(tokio::sync::Mutex::new(
+            EditorTailscaleAuthorizationSession::unprepared(storage),
+        ));
+        let task = EditorTailscaleAuthorizationTask {
+            id: format!("{:032x}", rand::random::<u128>()),
+            status: EditorTailscaleAuthorizationTaskStatus::Starting,
+        };
+        let id = task.id.clone();
+        let cancel = CancellationToken::new();
+        state.entries.push_back(Entry {
+            owner: request.owner.clone(),
+            identity_owner,
+            task: task.clone(),
+            url: None,
+            cancel: cancel.clone(),
+            session: Arc::clone(&session),
+            worker: None,
+            joining: false,
+            permit: Some(permit),
+            #[cfg(test)]
+            root,
+        });
+        let shared = Arc::clone(&self.state);
+        let guard = CompletionGuard {
+            state: Arc::clone(&shared),
+            session: Arc::clone(&session),
+            id: id.clone(),
+            completed: false,
+        };
+        let worker = executor.spawn(async move {
+            let mut guard = guard;
+            let mut session = session.lock().await;
+            let preparation = session
+                .prepare_from_source_until(&control, request, &cancel, deadline)
+                .await;
+            let outcome = match preparation {
+                Ok(()) => {
+                    session
+                        .authorize_until(&control, &cancel, deadline, |progress| {
+                            let mut state =
+                                shared.lock().unwrap_or_else(|error| error.into_inner());
+                            let closed = state.closed;
+                            let entry = state
+                                .entries
+                                .iter_mut()
+                                .find(|entry| entry.task.id == id)
+                                .expect("owned authorization");
+                            if progress.stage == EditorTailscaleAuthorizationStage::Retiring {
+                                entry.url = None;
+                                entry.task.status =
+                                    EditorTailscaleAuthorizationTaskStatus::Retiring;
+                                return Ok(());
+                            }
+                            ensure!(
+                                !cancel.is_cancelled()
+                                    && !control.stop_token.is_cancelled()
+                                    && !closed,
+                                "Authorization cancelled"
+                            );
+                            entry.task.status = match progress.stage {
+                                EditorTailscaleAuthorizationStage::Starting => {
+                                    EditorTailscaleAuthorizationTaskStatus::Starting
+                                }
+                                EditorTailscaleAuthorizationStage::WaitingForUser => {
+                                    EditorTailscaleAuthorizationTaskStatus::WaitingForUser
+                                }
+                                EditorTailscaleAuthorizationStage::Authorizing => {
+                                    EditorTailscaleAuthorizationTaskStatus::Authorizing
+                                }
+                                EditorTailscaleAuthorizationStage::Retiring => {
+                                    unreachable!("retirement handled above")
+                                }
+                            };
+                            entry.url = if entry.task.status
+                                == EditorTailscaleAuthorizationTaskStatus::WaitingForUser
+                            {
+                                progress.auth_url
+                            } else {
+                                None
+                            };
+                            Ok(())
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if outcome.is_ok() && session.is_authorized() {
+                {
+                    let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    let entry = state
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.task.id == id)
+                        .expect("owned authorization");
+                    entry.url = None;
+                    if !cancel.is_cancelled() && !control.stop_token.is_cancelled() {
+                        entry.task.status = EditorTailscaleAuthorizationTaskStatus::Authorized;
+                    }
+                }
+                // An unpublished identity continues to own admission and its
+                // configuration tunnel. It cannot outlive the original deadline.
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = control.stop_token.cancelled() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if session.verify_authorized_until(&control, &cancel, deadline).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                let entry = state
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.task.id == id)
+                    .expect("owned authorization");
+                entry.url = None;
+                entry.task.status = EditorTailscaleAuthorizationTaskStatus::Retiring;
+            }
+            let cleaned = session.discard().await.is_ok() && session.is_cleaned();
+            drop(session);
+            let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            let entry = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.task.id == id)
+                .expect("owned authorization");
+            entry.url = None;
+            entry.task.status = if !cleaned {
+                EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+            } else if cancel.is_cancelled() || control.stop_token.is_cancelled() {
+                EditorTailscaleAuthorizationTaskStatus::Cancelled
+            } else if tokio::time::Instant::now() >= deadline {
+                EditorTailscaleAuthorizationTaskStatus::Expired
+            } else {
+                EditorTailscaleAuthorizationTaskStatus::Failed
+            };
+            if cleaned {
+                entry.permit.take();
+            }
+            guard.completed = true;
+        });
+        state.entries.back_mut().expect("new authorization").worker = Some(worker);
+        Ok(task)
+    }
+
+    pub(super) fn get(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Option<EditorTailscaleAuthorizationTaskView> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = state
+            .entries
+            .iter()
+            .find(|entry| entry.owner == owner && entry.task.id == id)?;
+        Some(EditorTailscaleAuthorizationTaskView {
+            task: entry.task.clone(),
+            auth_url: if state.owners.contains(owner)
+                && entry.task.status == EditorTailscaleAuthorizationTaskStatus::WaitingForUser
+            {
+                entry.url.clone()
+            } else {
+                None
+            },
+        })
+    }
+
+    pub(super) fn cancel(&self, owner: &str, id: &str) -> Option<EditorTailscaleAuthorizationTask> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.owner == owner && entry.task.id == id)?;
+        if entry.permit.is_some()
+            && entry.task.status != EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+        {
+            entry.cancel.cancel();
+            entry.url = None;
+            entry.task.status = EditorTailscaleAuthorizationTaskStatus::Cancelling;
+        }
+        Some(entry.task.clone())
+    }
+
+    pub(super) async fn retry_cleanup(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<EditorTailscaleAuthorizationTask> {
+        let session = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let entry = state
+                .entries
+                .iter_mut()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::CleanupRequired,
+                "Authorization does not require cleanup"
+            );
+            ensure!(
+                !entry.joining && entry.worker.as_ref().is_none_or(JoinHandle::is_finished),
+                "Authorization worker is still running"
+            );
+            entry.task.status = EditorTailscaleAuthorizationTaskStatus::Retiring;
+            Arc::clone(&entry.session)
+        };
+        let mut guard = CompletionGuard {
+            state: Arc::clone(&self.state),
+            session: Arc::clone(&session),
+            id: id.into(),
+            completed: false,
+        };
+        let cleaned = session.lock().await.discard().await.is_ok();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.task.id == id)
+            .expect("retained cleanup owner");
+        entry.task.status = if cleaned {
+            entry.permit.take();
+            EditorTailscaleAuthorizationTaskStatus::Failed
+        } else {
+            EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+        };
+        entry.url = None;
+        guard.completed = true;
+        Ok(entry.task.clone())
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.closed = true;
+        state.owners.clear();
+        for entry in &mut state.entries {
+            entry.cancel.cancel();
+            entry.url = None;
+        }
+    }
+
+    pub(super) async fn shutdown(&self, timeout: Duration) -> Result<()> {
+        self.close();
+        let deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(10));
+        loop {
+            let pending = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.entries.iter_mut().find_map(|entry| {
+                    entry.worker.take().map(|worker| {
+                        entry.joining = true;
+                        JoinGuard {
+                            state: Arc::clone(&self.state),
+                            id: entry.task.id.clone(),
+                            worker: Some(worker),
+                        }
+                    })
+                })
+            };
+            let Some(mut pending) = pending else {
+                break;
+            };
+            tokio::time::timeout_at(deadline, pending.worker.as_mut().expect("owned worker"))
+                .await
+                .context("Authorization workers have not acknowledged shutdown")?
+                .ok();
+            pending.worker.take();
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                state
+                    .entries
+                    .iter()
+                    .all(|entry| !entry.joining && entry.permit.is_none()),
+                "Authorization cleanup is still required"
+            );
+        }
+        let mut storage = self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(namespace) = storage.as_mut() {
+            namespace.cleanup()?;
+        }
+        storage.take();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn abort_worker(&self, id: &str) {
+        let state = self.state.lock().unwrap();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.task.id == id)
+            .unwrap()
+            .worker
+            .as_ref()
+            .unwrap()
+            .abort();
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage_root(&self, id: &str) -> PathBuf {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.task.id == id)
+            .unwrap()
+            .root
+            .clone()
+    }
+}
+
+fn valid_owner(owner: &str) -> bool {
+    owner.len() == 32 && owner.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl Drop for EditorTailscaleAuthorizationTasks {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl ControlPlane {
+    #[doc(hidden)]
+    pub fn create_editor_tailscale_authorization_owner(&self) -> Result<String> {
+        ensure!(
+            !self.stop_token.is_cancelled(),
+            "Editor authorization is stopping"
+        );
+        self.editor_authorizations.create_owner()
+    }
+    #[doc(hidden)]
+    pub fn close_editor_tailscale_authorization_owner(
+        &self,
+        owner: &str,
+    ) -> Vec<EditorTailscaleAuthorizationTask> {
+        self.editor_authorizations.close_owner(owner)
+    }
+    #[doc(hidden)]
+    pub fn start_editor_tailscale_authorization(
+        self: &Arc<Self>,
+        request: EditorTailscaleAuthorizationRequest,
+    ) -> Result<EditorTailscaleAuthorizationTask> {
+        self.editor_authorizations.start(Arc::clone(self), request)
+    }
+    #[doc(hidden)]
+    pub fn editor_tailscale_authorization(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Option<EditorTailscaleAuthorizationTaskView> {
+        self.editor_authorizations.get(owner, id)
+    }
+    #[doc(hidden)]
+    pub fn cancel_editor_tailscale_authorization(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Option<EditorTailscaleAuthorizationTask> {
+        self.editor_authorizations.cancel(owner, id)
+    }
+    #[doc(hidden)]
+    pub async fn retry_editor_tailscale_authorization_cleanup(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<EditorTailscaleAuthorizationTask> {
+        self.editor_authorizations.retry_cleanup(owner, id).await
+    }
+}

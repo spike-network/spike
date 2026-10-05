@@ -196,7 +196,10 @@ pub use control::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
     EditorHttpProbeResult, EditorProtocolProbeResult, EditorTailscaleAuthorizationProgress,
-    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage, EditorUdpProbeResult,
+    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
+    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
+    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
+    EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
