@@ -1769,18 +1769,18 @@ fn empty_profile() -> Profile {
     }
 }
 
-fn validate_editor_section(section: &str, arg: Option<&str>) -> Result<()> {
+pub(super) fn validate_editor_section(section: &str, arg: Option<&str>) -> Result<()> {
     crate::profile::profile_section_view_source(&empty_profile(), section, arg, None)
         .map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
-struct CachedSources {
-    root: PathBuf,
-    loaded: remote_include::ProfileWithDocuments,
-    binding: String,
+pub(super) struct CachedSources {
+    pub(super) root: PathBuf,
+    pub(super) loaded: remote_include::ProfileWithDocuments,
+    pub(super) binding: String,
     environment_binding: String,
-    lease: CacheRead,
+    pub(super) lease: CacheRead,
 }
 
 /// Immutable cache-only profile namespace for an editor test, separate from its draft.
@@ -2479,7 +2479,7 @@ fn resource_namespace(
     })
 }
 
-async fn resource_expand_options(
+pub(super) async fn resource_expand_options(
     cached: &CachedSources,
     installed_dir: Option<&Path>,
     documents: &[crate::profile::PolicyFileEdit],
@@ -2665,7 +2665,7 @@ fn validate_resource_namespace(
     Ok(())
 }
 
-fn resource_expansions<'a>(
+pub(super) fn resource_expansions<'a>(
     profile: &'a Profile,
     path: &'a Path,
     options: &'a crate::profile::ExpandOptions,
@@ -2710,7 +2710,7 @@ fn resource_expansions<'a>(
         .chain(hosts)
 }
 
-async fn load_cached_sources(
+pub(super) async fn load_cached_sources(
     path: &Path,
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -2779,7 +2779,7 @@ async fn load(
     .map_err(|_| anyhow::anyhow!("Cached configuration sources are unavailable or invalid; update the resources and retry"))
 }
 
-fn input_fingerprints(
+pub(super) fn input_fingerprints(
     profile: &Profile,
     root: &Path,
     cache_root: &Path,
@@ -3136,7 +3136,7 @@ pub async fn read_cached_resolved_local_rule_resource(
     })
 }
 
-fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
+pub(super) fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let canonical = path.canonicalize()?;
     let metadata = std::fs::metadata(path)?;
     let mut digest = Sha256::new();

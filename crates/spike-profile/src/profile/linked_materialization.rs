@@ -38,6 +38,29 @@ pub fn materialize_linked_profile_section(
         keep_comments: true,
         ..Default::default()
     };
+    // Expansion removes include-site annotations from the AST. Do not discard
+    // their meaning when converting the expanded declarations to local rows.
+    for document in documents {
+        let physical = parse_str(&document.original, &options)
+            .map_err(|_| "Section materialization source is invalid")?;
+        for block in physical
+            .sections
+            .iter()
+            .filter(|block| block.name == target.name && block.arg == target.arg)
+        {
+            for entry in &block.entries {
+                if let Entry::Include { line, .. } = entry {
+                    let raw = sources[&document.path]
+                        .get(line.saturating_sub(1))
+                        .ok_or("Include annotation is not bound to its source")?;
+                    let (code, requirement) = super::comment::split_requirement(raw);
+                    if requirement.is_some() || super::strip_inline_comment(&code).1.is_some() {
+                        return Err("Unlinking annotated include directives requires preserving their source conditions and comments".into());
+                    }
+                }
+            }
+        }
+    }
     let blocks: Vec<_> = profile
         .sections
         .iter()
@@ -381,6 +404,34 @@ mod tests {
                     .unwrap(),
                 format!("{source}\n")
             );
+        }
+    }
+
+    #[test]
+    fn include_site_annotations_are_rejected_even_when_expansion_removed_them() {
+        let profile = parse_str(
+            "[Proxy]\nOne = direct\n",
+            &ParseOptions {
+                keep_comments: true,
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for annotation in [
+            "#!MACOS-ONLY",
+            "#!REQUIREMENT CORE_VERSION>=22",
+            "# source note",
+        ] {
+            let source = format!("[Proxy]\n#!include Original.conf {annotation}\n");
+            let document = PolicyFileEdit {
+                path: "<string>".into(),
+                original: source.clone(),
+                source,
+            };
+            let error = materialize_linked_profile_section(&profile, &[document], &target("Proxy"))
+                .unwrap_err();
+            assert!(error.contains("annotated include"), "{error}");
         }
     }
 

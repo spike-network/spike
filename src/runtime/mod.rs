@@ -51,6 +51,8 @@ pub mod profile_rename;
 pub mod profile_section_preview;
 #[doc(hidden)]
 pub mod profile_unlink;
+#[doc(hidden)]
+pub mod profile_unlink_transaction;
 mod provider;
 mod reject;
 mod router;

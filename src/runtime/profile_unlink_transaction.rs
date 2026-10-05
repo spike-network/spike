@@ -1,0 +1,884 @@
+//! Cache-only unlink plans and verification around a native file transaction.
+
+use super::profile_section_preview as preview;
+use super::provider::{cache_generation::CacheRead, remote_cache, remote_include};
+use crate::profile::{self, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile};
+use anyhow::{Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedProfileUnlinkPlan {
+    pub requested_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub installed_dir: Option<PathBuf>,
+    pub section: LinkedProfileSection,
+    pub document: PolicyFileEdit,
+    pub root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
+    pub namespace_binding: String,
+    pub cache_generation: PathBuf,
+    pub source_documents: Vec<PolicyFileEdit>,
+    pub dependencies: BTreeMap<PathBuf, Option<String>>,
+    pub candidate_digest: String,
+    pub expanded_rule_digest: String,
+}
+
+/// Prepare a single local-root replacement. Does not fetch, publish or reload.
+pub async fn plan_cached_profile_unlink(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    section: &LinkedProfileSection,
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileUnlinkPlan> {
+    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    ensure!(
+        path.is_absolute(),
+        "Unlinking requires an absolute configuration path"
+    );
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    let root = &cached.root;
+    ensure!(
+        std::fs::symlink_metadata(root)?.is_file(),
+        "Unlinking requires a regular local configuration"
+    );
+    for protected in [
+        Some(cache_dir),
+        Some(cached.lease.root.as_path()),
+        installed_dir,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(protected) = protected.canonicalize() {
+            ensure!(
+                !root.starts_with(protected),
+                "Cached and installed source documents cannot be unlinked in place"
+            );
+        }
+    }
+    let options = ParseOptions {
+        keep_comments: true,
+        ..Default::default()
+    };
+    let remote = cached
+        .loaded
+        .remote_documents
+        .iter()
+        .map(|(url, document)| {
+            (
+                url.clone(),
+                profile::RemoteIncludeDocument {
+                    source: url.into(),
+                    text: document.text.to_string(),
+                },
+            )
+        })
+        .collect();
+    // Parse the include graph before modules; module overlays remain external.
+    let original = profile::parse_file_with_remote_includes(root, &options, remote)
+        .map_err(|_| anyhow!("Original include sources are unavailable"))?;
+    let mut origins = BTreeSet::from([root.clone()]);
+    origins.extend(original.expanded_includes.iter().cloned());
+    for block in &original.sections {
+        origins.extend(block.file.iter().cloned());
+        origins.extend(
+            block
+                .entries
+                .iter()
+                .filter_map(profile::Entry::file)
+                .cloned(),
+        );
+    }
+    ensure!(
+        origins.len() <= 128,
+        "Unlink sources exceed the document limit"
+    );
+    let mut source_documents = Vec::new();
+    let mut total = 0usize;
+    for path in origins {
+        let text = if let Some(document) = cached
+            .loaded
+            .remote_documents
+            .get(&path.to_string_lossy().to_string())
+        {
+            document.text.to_string()
+        } else {
+            String::from_utf8(super::profile_import::read_file(&path)?)?
+        };
+        total = total.saturating_add(text.len());
+        ensure!(
+            total <= 32 * 1024 * 1024,
+            "Unlink sources exceed the size limit"
+        );
+        source_documents.push(PolicyFileEdit {
+            path,
+            source: text.clone(),
+            original: text,
+        });
+    }
+    let original_source = &source_documents
+        .iter()
+        .find(|document| document.path == *root)
+        .ok_or_else(|| anyhow!("Original configuration source is missing"))?
+        .original;
+    let source = build_source(&original, &source_documents, section, root, original_source)?;
+    let candidate = candidate_profile(root, &source_documents, &source, installed_dir)?;
+    check_document_errors(&cached.loaded.profile, &candidate)?;
+    let mut resource_options =
+        preview::resource_expand_options(&cached, installed_dir, &[]).await?;
+    resource_options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    let original_rules = rule_digest(
+        &cached.loaded.profile,
+        root,
+        &mut resource_options,
+        &mut resources,
+    )?;
+    resource_options.local_texts_only = true;
+    ensure!(
+        original_rules == rule_digest(&candidate, root, &mut resource_options, &mut resources)?,
+        "Unlinking would change expanded rule resources"
+    );
+    let mut paths: BTreeSet<_> = preview::input_fingerprints(
+        &cached.loaded.profile,
+        root,
+        &cached.lease.root,
+        installed_dir,
+    )?
+    .into_keys()
+    .map(|path| dependency_path(&path, &cached.lease.root))
+    .collect();
+    paths.extend(resources);
+    if let Some(dir) = installed_dir {
+        paths.insert(dir.join("index.json"));
+    }
+    paths.remove(root);
+    let plan = CachedProfileUnlinkPlan {
+        requested_path: path.into(),
+        cache_dir: cache_dir.into(),
+        installed_dir: installed_dir.map(Path::to_path_buf),
+        section: section.clone(),
+        document: PolicyFileEdit {
+            path: root.clone(),
+            original: original_source.clone(),
+            source,
+        },
+        root_fingerprint: super::profile_file_management::fingerprint(
+            root,
+            Some(original_source.as_bytes()),
+        )?,
+        namespace_binding: cached.binding.clone(),
+        cache_generation: cached.lease.root.clone(),
+        source_documents,
+        dependencies: dependency_fingerprints(&paths)?,
+        candidate_digest: profile_digest(&candidate)?,
+        expanded_rule_digest: original_rules,
+    };
+    verify_source_documents(&plan)?;
+    preview::load_cached_sources(path, cache_dir, installed_dir, Some(&cached.binding)).await?;
+    ensure!(
+        plan.dependencies == dependency_fingerprints(&paths)?,
+        "Unlink dependencies changed during preparation"
+    );
+    Ok(plan)
+}
+
+/// Verify before publication, or after publication using its captured dev/inode.
+/// The native publisher owns the atomic replacement and guarded rollback.
+pub async fn verify_cached_profile_unlink(
+    plan: &CachedProfileUnlinkPlan,
+    published_identity: Option<[u64; 2]>,
+) -> Result<serde_json::Value> {
+    verify_unlink(plan, published_identity, false).await
+}
+
+/// Check the published source after a runtime reload. The old dependency files
+/// remain guarded, while the current loaded graph must match the candidate.
+pub async fn verify_cached_profile_unlink_publication(
+    plan: &CachedProfileUnlinkPlan,
+    published_identity: [u64; 2],
+) -> Result<serde_json::Value> {
+    verify_unlink(plan, Some(published_identity), true).await
+}
+
+async fn verify_unlink(
+    plan: &CachedProfileUnlinkPlan,
+    published_identity: Option<[u64; 2]>,
+    after_runtime_reload: bool,
+) -> Result<serde_json::Value> {
+    ensure!(
+        plan.dependencies.len() <= 1024
+            && plan.source_documents.len() <= 128
+            && plan
+                .document
+                .original
+                .len()
+                .saturating_add(plan.document.source.len())
+                <= 16 * 1024 * 1024,
+        "Unlink publication plan exceeds the size limit"
+    );
+    preview::validate_editor_section(&plan.section.name, plan.section.arg.as_deref())?;
+    ensure!(
+        plan.requested_path.canonicalize()? == plan.document.path,
+        "Configuration location changed during unlinking"
+    );
+    let lease = CacheRead::open(&plan.cache_dir).await?;
+    ensure!(
+        after_runtime_reload || lease.root == plan.cache_generation,
+        "Cached sources changed during unlinking"
+    );
+    verify_root(plan, published_identity)?;
+    let paths: BTreeSet<_> = plan.dependencies.keys().cloned().collect();
+    ensure!(
+        plan.dependencies == dependency_fingerprints(&paths)?,
+        "Unlink dependencies changed during publication"
+    );
+    verify_cache_successor(plan, &lease.root)?;
+    verify_source_documents(plan)?;
+    let original = original_profile(plan)?;
+    ensure!(
+        build_source(
+            &original,
+            &plan.source_documents,
+            &plan.section,
+            &plan.document.path,
+            &plan.document.original
+        )? == plan.document.source,
+        "Unlink source plan changed during publication"
+    );
+    let candidate = candidate_profile(
+        &plan.document.path,
+        &plan.source_documents,
+        &plan.document.source,
+        plan.installed_dir.as_deref(),
+    )?;
+    ensure!(
+        profile_digest(&candidate)? == plan.candidate_digest,
+        "Candidate configuration changed during unlinking"
+    );
+    let current = preview::load_cached_sources(
+        &plan.requested_path,
+        &plan.cache_dir,
+        plan.installed_dir.as_deref(),
+        published_identity
+            .is_none()
+            .then_some(plan.namespace_binding.as_str()),
+    )
+    .await?;
+    if published_identity.is_some() {
+        ensure!(
+            profile_digest(&current.loaded.profile)? == plan.candidate_digest,
+            "Published configuration does not match the unlink plan"
+        );
+    }
+    let mut options =
+        preview::resource_expand_options(&current, plan.installed_dir.as_deref(), &[]).await?;
+    options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    ensure!(
+        rule_digest(
+            &candidate,
+            &plan.document.path,
+            &mut options,
+            &mut resources
+        )? == plan.expanded_rule_digest
+            && resources
+                .iter()
+                .all(|path| plan.dependencies.contains_key(path)),
+        "Expanded rule resources changed during unlinking"
+    );
+    verify_root(plan, published_identity)?;
+    ensure!(
+        plan.dependencies == dependency_fingerprints(&paths)?,
+        "Unlink dependencies changed during publication"
+    );
+    verify_cache_successor(plan, &lease.root)?;
+    ensure!(
+        CacheRead::open(&plan.cache_dir).await?.root == lease.root,
+        "Cached sources changed during unlinking"
+    );
+    Ok(serde_json::json!({"valid": true, "binding": current.binding}))
+}
+
+fn verify_cache_successor(plan: &CachedProfileUnlinkPlan, current: &Path) -> Result<()> {
+    if current == plan.cache_generation {
+        return Ok(());
+    }
+    let mut total = 0usize;
+    for path in plan.dependencies.keys() {
+        let Ok(relative) = path.strip_prefix(&plan.cache_generation) else {
+            continue;
+        };
+        let previous = super::profile_import::read_file(path)?;
+        let successor = super::profile_import::read_file(&current.join(relative))?;
+        total = total
+            .saturating_add(previous.len())
+            .saturating_add(successor.len());
+        ensure!(
+            total <= 128 * 1024 * 1024,
+            "Unlink cache sources exceed the size limit"
+        );
+        ensure!(
+            previous == successor,
+            "Cached source contents changed during runtime reload"
+        );
+    }
+    Ok(())
+}
+
+fn verify_root(plan: &CachedProfileUnlinkPlan, published: Option<[u64; 2]>) -> Result<()> {
+    ensure!(
+        plan.root_fingerprint.path == plan.document.path
+            && plan.root_fingerprint.sha256
+                == hex::encode(Sha256::digest(plan.document.original.as_bytes()))
+            && std::fs::symlink_metadata(&plan.document.path)?.is_file(),
+        "Unlink root precondition is invalid"
+    );
+    let mut expected = plan.root_fingerprint.clone();
+    if let Some(identity) = published {
+        expected.identity = Some(identity);
+        expected.sha256 = hex::encode(Sha256::digest(plan.document.source.as_bytes()));
+    }
+    ensure!(
+        super::profile_file_management::fingerprint(&plan.document.path, None)? == expected,
+        "Configuration identity or contents changed during unlinking"
+    );
+    Ok(())
+}
+
+fn verify_source_documents(plan: &CachedProfileUnlinkPlan) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut size = 0usize;
+    for document in &plan.source_documents {
+        size = size.saturating_add(document.original.len());
+        ensure!(
+            seen.insert(&document.path)
+                && size <= 32 * 1024 * 1024
+                && document.source == document.original,
+            "Original unlink source snapshot is invalid"
+        );
+        if document.path == plan.document.path {
+            ensure!(
+                document.original == plan.document.original,
+                "Original unlink root snapshot is invalid"
+            );
+        } else {
+            let path = dependency_path(&document.path, &plan.cache_generation);
+            ensure!(
+                plan.dependencies.contains_key(&path)
+                    && super::profile_import::read_file(&path)? == document.original.as_bytes(),
+                "Original unlink source changed during publication"
+            );
+        }
+    }
+    ensure!(
+        seen.contains(&plan.document.path),
+        "Original unlink root snapshot is missing"
+    );
+    Ok(())
+}
+
+fn dependency_path(path: &Path, generation: &Path) -> PathBuf {
+    let value = path.to_string_lossy();
+    if let Some(url) = value.strip_prefix("ruleset:") {
+        remote_cache::cache_file(generation, "ruleset", url)
+    } else if remote_cache::looks_like_url(&value) {
+        remote_cache::cache_file(generation, "include", &value)
+    } else {
+        path.into()
+    }
+}
+
+fn dependency_fingerprints(paths: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, Option<String>>> {
+    ensure!(
+        paths.len() <= 1024,
+        "Unlink dependencies exceed the source limit"
+    );
+    let mut total = 0usize;
+    paths
+        .iter()
+        .map(|path| {
+            let value = match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    let bytes = super::profile_import::read_file(path)?;
+                    total = total.saturating_add(bytes.len());
+                    ensure!(
+                        total <= 64 * 1024 * 1024,
+                        "Unlink dependencies exceed the size limit"
+                    );
+                    Some(preview::fingerprint_bytes(path, &bytes)?)
+                }
+            };
+            Ok((path.clone(), value))
+        })
+        .collect()
+}
+
+fn parse_snapshot(
+    root: &Path,
+    documents: &[PolicyFileEdit],
+    source: &str,
+    comments: bool,
+) -> Result<Profile> {
+    let mut local = HashMap::new();
+    let mut remote = HashMap::new();
+    for document in documents {
+        if remote_cache::looks_like_url(&document.path.to_string_lossy()) {
+            remote.insert(
+                document.path.to_string_lossy().into_owned(),
+                profile::RemoteIncludeDocument {
+                    source: document.path.clone(),
+                    text: document.original.clone(),
+                },
+            );
+        } else {
+            let text = if document.path == root {
+                source
+            } else {
+                &document.original
+            };
+            let previous = local.insert(document.path.canonicalize()?, text.to_string());
+            ensure!(
+                previous.is_none_or(|previous| previous == text),
+                "Unlink source aliases have inconsistent contents"
+            );
+        }
+    }
+    profile::parse_file_with_bound_sources(
+        root,
+        &ParseOptions {
+            keep_comments: comments,
+            ..Default::default()
+        },
+        local,
+        remote,
+    )
+    .map_err(|_| anyhow!("Bound unlink source graph is invalid"))
+}
+
+fn original_profile(plan: &CachedProfileUnlinkPlan) -> Result<Profile> {
+    parse_snapshot(
+        &plan.document.path,
+        &plan.source_documents,
+        &plan.document.original,
+        true,
+    )
+}
+
+fn candidate_profile(
+    root: &Path,
+    documents: &[PolicyFileEdit],
+    source: &str,
+    installed: Option<&Path>,
+) -> Result<Profile> {
+    let parsed = parse_snapshot(root, documents, source, false)?;
+    remote_include::apply_loaded_modules(parsed, root, &ParseOptions::default(), installed, None)
+        .map_err(|_| anyhow!("Unlink module namespace is unavailable"))
+}
+
+fn build_source(
+    original: &Profile,
+    documents: &[PolicyFileEdit],
+    section: &LinkedProfileSection,
+    root: &Path,
+    source: &str,
+) -> Result<String> {
+    let fragment =
+        super::profile_unlink::materialize_unlinked_section(original, documents, section, root)?;
+    profile::unlink_materialized_profile_section(source, section, &fragment)
+        .map_err(anyhow::Error::msg)
+}
+
+fn check_document_errors(original: &Profile, candidate: &Profile) -> Result<()> {
+    let original = preview::document_errors(original);
+    ensure!(
+        preview::document_errors(candidate)
+            .iter()
+            .all(|error| original.contains(error)),
+        "Unlinking introduced invalid configuration declarations"
+    );
+    Ok(())
+}
+
+fn profile_digest(profile: &Profile) -> Result<String> {
+    fn strip_origins(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("file");
+                fields.remove("line");
+                for value in fields.values_mut() {
+                    strip_origins(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    strip_origins(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(profile)?;
+    strip_origins(&mut value);
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&value)?)))
+}
+
+fn rule_digest(
+    profile: &Profile,
+    root: &Path,
+    options: &mut profile::ExpandOptions,
+    paths: &mut BTreeSet<PathBuf>,
+) -> Result<String> {
+    let expansion_options = options.clone();
+    let mut digest = Sha256::new();
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for report in preview::resource_expansions(profile, root, &expansion_options) {
+        ensure!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == profile::Severity::Error)
+                && report
+                    .remote_refs
+                    .iter()
+                    .all(|url| options.remote_texts.contains_key(url)),
+            "Unlink rule resources are unavailable or invalid"
+        );
+        digest.update(report.rules.len().to_le_bytes());
+        paths.extend(report.loaded_files);
+        for (path, text) in report.loaded_local_texts {
+            let actual = super::profile_import::read_file(&path)?;
+            ensure!(
+                actual == text.as_bytes(),
+                "Local rule resource changed during unlinking"
+            );
+            let previous = options.local_texts.insert(path, text.to_string());
+            ensure!(
+                previous.is_none_or(|previous| previous == text.as_ref()),
+                "Local rule resource changed during unlinking"
+            );
+        }
+        for entry in report.rules {
+            let rule = entry.rule;
+            let value = serde_json::to_vec(&(
+                rule.rtype,
+                rule.value,
+                rule.policy,
+                rule.flags,
+                rule.params,
+            ))?;
+            count += 1;
+            bytes = bytes.saturating_add(value.len());
+            ensure!(
+                count <= 1_000_000 && bytes <= 64 * 1024 * 1024,
+                "Unlink expanded rules exceed the size limit"
+            );
+            digest.update(value.len().to_le_bytes());
+            digest.update(value);
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        path: PathBuf,
+        upstream: PathBuf,
+        cache: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "spike-unlink-transaction-{:x}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let path = root.join("Linked.conf");
+            let upstream = root.join("Original.conf");
+            let cache = root.join("cache");
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::write(
+                &path,
+                "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &upstream,
+                "[Proxy]\n# source annotation\nOne = direct #!MACOS-ONLY\n",
+            )
+            .unwrap();
+            Self {
+                root,
+                path,
+                upstream,
+                cache,
+            }
+        }
+        async fn plan(&self, name: &str) -> CachedProfileUnlinkPlan {
+            plan_cached_profile_unlink(
+                &self.path,
+                &self.cache,
+                None,
+                &LinkedProfileSection {
+                    name: name.into(),
+                    arg: None,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        }
+        fn publish(&self, plan: &CachedProfileUnlinkPlan) -> [u64; 2] {
+            let temporary = self.root.join("OwnedPublication.conf");
+            std::fs::write(&temporary, &plan.document.source).unwrap();
+            std::fs::rename(&temporary, &self.path).unwrap();
+            super::super::profile_file_management::file_identity(
+                &std::fs::metadata(&self.path).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_unlink_verifies_atomic_publication_and_keeps_original_untouched() {
+        let fixture = Fixture::new();
+        let original = std::fs::read(&fixture.upstream).unwrap();
+        let plan = fixture.plan("Proxy").await;
+        assert!(plan.document.source.contains("# source annotation"));
+        assert!(plan.document.source.contains("#!MACOS-ONLY"));
+        assert!(!plan.document.source.contains("#!include"));
+        // The native client returns the complete envelope for verification.
+        let plan: CachedProfileUnlinkPlan =
+            serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+        verify_cached_profile_unlink(&plan, None).await.unwrap();
+        let identity = fixture.publish(&plan);
+        verify_cached_profile_unlink(&plan, Some(identity))
+            .await
+            .unwrap();
+        assert!(verify_cached_profile_unlink(&plan, None).await.is_err());
+        assert!(
+            verify_cached_profile_unlink(&plan, Some([0, 0]))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&fixture.upstream).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn detached_dependency_is_still_guarded_after_publication() {
+        let fixture = Fixture::new();
+        let plan = fixture.plan("Proxy").await;
+        let identity = fixture.publish(&plan);
+        std::fs::write(&fixture.upstream, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            verify_cached_profile_unlink(&plan, Some(identity))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_verification_accepts_reload_generation_but_guards_old_sources() {
+        use super::super::provider::cache_generation::CacheGeneration;
+
+        let fixture = Fixture::new();
+        let initial = CacheGeneration::begin(&fixture.cache).await.unwrap();
+        initial.prepare_commit().unwrap();
+        initial.commit().unwrap();
+        let plan = fixture.plan("Proxy").await;
+        let identity = fixture.publish(&plan);
+        let next = CacheGeneration::begin(&fixture.cache).await.unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        assert_ne!(plan.cache_generation, next.directory());
+        assert!(
+            verify_cached_profile_unlink(&plan, Some(identity))
+                .await
+                .is_err()
+        );
+        verify_cached_profile_unlink_publication(&plan, identity)
+            .await
+            .unwrap();
+        std::fs::write(&fixture.upstream, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            verify_cached_profile_unlink_publication(&plan, identity)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn annotated_include_sites_are_not_silently_removed() {
+        let fixture = Fixture::new();
+        let nested = fixture.root.join("Nested.conf");
+        std::fs::write(&nested, "[Proxy]\nOne = direct\n").unwrap();
+        for annotation in ["# source note", "; source note", "// source note"] {
+            std::fs::write(
+                &fixture.upstream,
+                format!("[Proxy]\n#!include Nested.conf {annotation}\n"),
+            )
+            .unwrap();
+            let error = plan_cached_profile_unlink(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &LinkedProfileSection {
+                    name: "Proxy".into(),
+                    arg: None,
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("include-site annotation must remain intact")
+            .to_string();
+            assert!(error.contains("annotated include"), "{error}");
+            assert!(
+                std::fs::read_to_string(&fixture.path)
+                    .unwrap()
+                    .contains("#!include")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_rule_contents_and_new_fallback_shadow_are_guarded() {
+        let fixture = Fixture::new();
+        let nested = fixture.root.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            &fixture.path,
+            "[Proxy]\nOne = direct\n[Rule]\n#!include Nested/Original.conf\nFINAL,One\n",
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join("Original.conf"),
+            "[Rule]\nRULE-SET,rules.list,One\n",
+        )
+        .unwrap();
+        std::fs::write(nested.join("rules.list"), "RULE-SET,leaf.list\n").unwrap();
+        let leaf = fixture.root.join("leaf.list");
+        std::fs::write(&leaf, "DOMAIN,original.example.test\n").unwrap();
+        let plan = fixture.plan("Rule").await;
+        verify_cached_profile_unlink(&plan, None).await.unwrap();
+        std::fs::write(&leaf, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(verify_cached_profile_unlink(&plan, None).await.is_err());
+        std::fs::write(&leaf, "DOMAIN,original.example.test\n").unwrap();
+        // Writing restores bytes but not every platform's metadata; make a new plan.
+        let plan = fixture.plan("Rule").await;
+        let identity = fixture.publish(&plan);
+        std::fs::write(nested.join("leaf.list"), "DOMAIN,original.example.test\n").unwrap();
+        assert!(
+            verify_cached_profile_unlink(&plan, Some(identity))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_include_uses_bound_cache_without_upstream_requests() {
+        let fixture = Fixture::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/profile?token=mock-secret",
+            listener.local_addr().unwrap().port()
+        );
+        std::fs::write(
+            &fixture.path,
+            format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,One\n"),
+        )
+        .unwrap();
+        let cached = remote_cache::cache_file(&fixture.cache, "include", &url);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "[Proxy]\nOne = direct\n").unwrap();
+        let plan = fixture.plan("Proxy").await;
+        verify_cached_profile_unlink(&plan, None).await.unwrap();
+        let identity = fixture.publish(&plan);
+        verify_cached_profile_unlink(&plan, Some(identity))
+            .await
+            .unwrap();
+        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+            .await
+            .unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        verify_cached_profile_unlink_publication(&plan, identity)
+            .await
+            .unwrap();
+        let successor = remote_cache::cache_file(next.directory(), "include", &url);
+        // Even a comment-only update must not be accepted as the bound source.
+        std::fs::write(&successor, "[Proxy]\nOne = direct\n# changed upstream\n").unwrap();
+        assert!(
+            verify_cached_profile_unlink_publication(&plan, identity)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        std::fs::write(&cached, "[Proxy]\nOne = reject\n").unwrap();
+        let error = verify_cached_profile_unlink(&plan, Some(identity))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("mock-secret"));
+    }
+
+    #[tokio::test]
+    async fn unlink_does_not_materialize_enabled_module_overrides() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.path,
+            "[General]\n#!include Original.conf\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n",
+        )
+        .unwrap();
+        std::fs::write(&fixture.upstream, "[General]\nloglevel = info\n").unwrap();
+        let modules = fixture.root.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = debug\n",
+            )
+            .unwrap();
+        let plan = plan_cached_profile_unlink(
+            &fixture.path,
+            &fixture.cache,
+            Some(&modules),
+            &LinkedProfileSection {
+                name: "General".into(),
+                arg: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.document.source.contains("loglevel = info"));
+        assert!(!plan.document.source.contains("loglevel = debug"));
+        let identity = fixture.publish(&plan);
+        verify_cached_profile_unlink(&plan, Some(identity))
+            .await
+            .unwrap();
+    }
+}
