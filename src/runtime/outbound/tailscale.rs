@@ -37,6 +37,7 @@ mod daemon_output;
 pub(crate) mod identity;
 mod registration;
 mod registry;
+pub(crate) mod staging;
 mod status;
 
 #[cfg(all(test, feature = "scripting"))]

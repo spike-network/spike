@@ -38,6 +38,13 @@ pub struct EditorTailscaleAuthorizationTask {
     pub status: EditorTailscaleAuthorizationTaskStatus,
 }
 
+/// Opaque, process-local staging token. It is not permission to publish a profile.
+#[doc(hidden)]
+#[derive(Clone, Debug, Serialize)]
+pub struct EditorStagedTailscaleIdentity {
+    pub id: String,
+}
+
 /// Only the private query path returns this non-Debug/non-Serialize view.
 #[doc(hidden)]
 pub struct EditorTailscaleAuthorizationTaskView {
@@ -55,6 +62,7 @@ struct Entry {
     worker: Option<JoinHandle<()>>,
     joining: bool,
     permit: Option<OwnedSemaphorePermit>,
+    deadline: tokio::time::Instant,
     #[cfg(test)]
     root: PathBuf,
 }
@@ -290,6 +298,7 @@ impl EditorTailscaleAuthorizationTasks {
             worker: None,
             joining: false,
             permit: Some(permit),
+            deadline,
             #[cfg(test)]
             root,
         });
@@ -436,6 +445,72 @@ impl EditorTailscaleAuthorizationTasks {
         });
         state.entries.back_mut().expect("new authorization").worker = Some(worker);
         Ok(task)
+    }
+
+    pub(super) async fn stage_identity(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+    ) -> Result<EditorStagedTailscaleIdentity> {
+        let (session, cancel, deadline) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                !state.closed && state.owners.contains(owner),
+                "Authorization owner is closed"
+            );
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                    && entry.permit.is_some(),
+                "Authorization is not ready for staging"
+            );
+            (
+                Arc::clone(&entry.session),
+                entry.cancel.clone(),
+                entry.deadline,
+            )
+        };
+        let verify = || async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("Authorization staging cancelled")),
+                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Authorization staging expired")),
+                result = async {
+                    session.lock().await.verify_authorized_until(&control, &cancel, deadline).await
+                } => result,
+            }
+        };
+        verify().await?;
+        let staging_session = Arc::clone(&session);
+        let staging_control = Arc::clone(&control);
+        let staging_cancel = cancel.clone();
+        // The blocking worker retains the same session owner. Dropping this
+        // request cannot detach its file from cancellation and cleanup ownership.
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut session = staging_session.blocking_lock();
+            ensure!(
+                !staging_cancel.is_cancelled()
+                    && !staging_control.stop_token.is_cancelled()
+                    && tokio::time::Instant::now() < deadline,
+                "Authorization staging expired or cancelled"
+            );
+            session.stage_identity(&staging_control.directories.state_dir)
+        });
+        let staged = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Authorization staging cancelled")),
+            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Authorization staging expired")),
+            result = worker => result.map_err(|_| anyhow::anyhow!("Authorization staging worker interrupted"))??,
+        };
+        verify().await?;
+        Ok(EditorStagedTailscaleIdentity { id: staged })
     }
 
     pub(super) fn get(
@@ -643,6 +718,17 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn stage_editor_tailscale_identity(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+    ) -> Result<EditorStagedTailscaleIdentity> {
+        self.editor_authorizations
+            .stage_identity(Arc::clone(self), owner, id)
+            .await
+    }
+
     #[doc(hidden)]
     pub fn create_editor_tailscale_authorization_owner(&self) -> Result<String> {
         ensure!(

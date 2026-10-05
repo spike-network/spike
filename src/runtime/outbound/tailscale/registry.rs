@@ -21,14 +21,14 @@ struct Record {
     identity: String,
 }
 
-struct Anchor {
+pub(super) struct Anchor {
     path: PathBuf,
-    dir: Dir,
+    pub(super) dir: Dir,
     inode: (u64, u64),
 }
 
 impl Anchor {
-    fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
+    pub(super) fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
         let metadata = file
             .metadata()
             .map_err(|_| anyhow!("Identity directory unavailable"))?;
@@ -40,7 +40,7 @@ impl Anchor {
         })
     }
 
-    fn child(&self, name: &str) -> Result<Option<Self>> {
+    pub(super) fn child(&self, name: &str) -> Result<Option<Self>> {
         match self.dir.open_with(name, &directory_options()) {
             Ok(file) => Self::from_file(self.path.join(name), file).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -48,7 +48,7 @@ impl Anchor {
         }
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)

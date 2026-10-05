@@ -191,6 +191,38 @@ lookup, corrupt/unsafe records, key changes, snapshot isolation and a mock daemo
 actual state argument. No production registry writer, saved authorization or
 crash recovery has been added by this read-only integration.
 
+## Unpublished identity staging
+
+The Core-only `stage_editor_tailscale_identity` operation accepts an existing
+window owner and an authorized task ID. It returns only an opaque staging ID,
+not a file path, official state, authorization URL or permission to publish a
+profile. It is not exposed through public Control API, CLI or private FFI yet.
+Closed owners, cross-owner tasks and non-authorized tasks cannot stage state.
+Staging preserves the original five-minute task deadline and rechecks source,
+runtime, network and identity bindings before and after the blocking operation.
+
+The authorized session owns one independent, private file under
+`state/tailscale/pending-v1/<random-id>.state`. A bounded verified read of the
+retired official state precedes copying; no registry or registered identity is
+created. The blocking worker retains the same session even if the request is
+dropped. File writes are synchronized, but directory-entry durability, a
+prepared journal, publication and crash recovery are not implemented. A host
+crash can leave an unreferenced pending file; no automatic activation or cleanup
+of such files is promised.
+
+Repeated staging of a ready session returns the same ID. Cancellation, timeout
+and source invalidation use existing acknowledged retirement. Cleanup checks
+directory anchors, inode, ownership, private mode, hard-link count, length and
+contents before removing only the owned pending file. Replacements or external
+changes retain cleanup authority and admission until safely restored and retried.
+Write failure retains a guard for the exact written prefix, allowing cleanup
+without treating an externally modified artifact as the original.
+
+Filesystem staging and owner rejection regressions pass in isolated fixtures.
+The complete authorized-task staging/retirement regression requires loopback
+TCP binding for its mock daemon policy bridge; the current restricted environment
+denies that binding with `EPERM`, so that integration is not verified here.
+
 Typed failure categories, durable identity publication/recovery, and the native
 login UI are still pending. There is no new public Control API or automatic
 login when opening an editor. Tests use temporary profiles and mock binaries

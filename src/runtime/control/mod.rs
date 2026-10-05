@@ -15,11 +15,11 @@ pub use editor_test::EditorTestInputs;
 pub use editor_test::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorProtocolProbeResult, EditorTailscaleAuthorizationProgress,
-    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
-    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
-    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorUdpProbeResult,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorStagedTailscaleIdentity,
+    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
+    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

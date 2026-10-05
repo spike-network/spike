@@ -5,7 +5,7 @@ use crate::runtime::ProxyEditorStorageLease;
 use anyhow::{Context, Result, ensure};
 use cap_std::fs::{MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const MAX_IDENTITY_BYTES: u64 = 16 * 1024 * 1024;
@@ -66,6 +66,16 @@ struct IdentityFingerprint {
 }
 
 impl AuthorizedIdentity {
+    pub(super) fn read_verified_state(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let fingerprint = inspect_into(&self.storage, &self.directory, Some(&mut bytes))?;
+        ensure!(
+            fingerprint == self.fingerprint,
+            "Draft identity changed after authorization"
+        );
+        Ok(bytes)
+    }
+
     pub(super) fn capture(
         owner: &Path,
         config: &TailscaleConfig,
@@ -96,6 +106,14 @@ impl AuthorizedIdentity {
 }
 
 fn inspect(storage: &ProxyEditorStorageLease, identity: &str) -> Result<IdentityFingerprint> {
+    inspect_into(storage, identity, None)
+}
+
+fn inspect_into(
+    storage: &ProxyEditorStorageLease,
+    identity: &str,
+    mut output: Option<&mut dyn Write>,
+) -> Result<IdentityFingerprint> {
     let directory = storage.open_tailscale_identity(identity)?;
     let directory_metadata = directory.dir_metadata()?;
     let mut options = cap_std::fs::OpenOptions::new();
@@ -132,6 +150,11 @@ fn inspect(storage: &ProxyEditorStorageLease, identity: &str) -> Result<Identity
             "Retired draft identity exceeds its limit"
         );
         digest.update(&buffer[..read]);
+        if let Some(output) = &mut output {
+            output
+                .write_all(&buffer[..read])
+                .context("Retain verified draft identity")?;
+        }
     }
     let after = file.metadata()?;
     let named = directory.symlink_metadata("tailscaled.state")?;

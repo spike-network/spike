@@ -26,8 +26,8 @@ pub use authorization::EditorTailscaleAuthorizationSession;
 pub(super) mod authorization_tasks;
 #[cfg(unix)]
 pub use authorization_tasks::{
-    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
-    EditorTailscaleAuthorizationTaskView,
+    EditorStagedTailscaleIdentity, EditorTailscaleAuthorizationTask,
+    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
 };
 #[cfg(unix)]
 pub(super) mod tasks;
@@ -872,6 +872,132 @@ mod tests {
         session.set_test_binaries(&daemon, &cli);
         assert!(!daemon.with_extension("started").exists());
         (session, root, daemon, cli)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_identity_task_rejects_unowned_or_closed_requests_without_creating_storage() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let other = plane.create_editor_tailscale_authorization_owner().unwrap();
+        for candidate in [&owner, &other, "mock-unknown-owner"] {
+            assert!(
+                plane
+                    .stage_editor_tailscale_identity(candidate, "mock-unknown-task")
+                    .await
+                    .is_err()
+            );
+        }
+        plane.close_editor_tailscale_authorization_owner(&owner);
+        assert!(
+            plane
+                .stage_editor_tailscale_identity(&owner, "mock-unknown-task")
+                .await
+                .is_err()
+        );
+        assert!(
+            !fixture
+                .directories
+                .state_dir
+                .join("tailscale/pending-v1")
+                .exists()
+        );
+        assert!(
+            !fixture
+                .directories
+                .state_dir
+                .join("tailscale/registry-v1")
+                .exists()
+        );
+        plane.close_editor_tailscale_authorization_owner(&other);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_identity_task_keeps_owner_binding_and_acknowledged_cleanup() {
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        // This fixture starts the official-daemon policy bridge on loopback.
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("Authorization staging integration requires loopback TCP binding");
+        drop(listener);
+        for retirement in ["cancel", "replaced"] {
+            let fixture = Fixture::new();
+            let plane = Arc::new(fixture.plane().await);
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+                1,
+                4,
+                std::time::Duration::from_secs(10),
+            );
+            let owner = tasks.create_owner().unwrap();
+            let other = tasks.create_owner().unwrap();
+            let task = tasks
+                .start(
+                    Arc::clone(&plane),
+                    authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await,
+                )
+                .unwrap();
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+            let root = tasks.storage_root(&task.id);
+            let staged = tasks
+                .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                tasks
+                    .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                    .await
+                    .unwrap()
+                    .id,
+                staged.id
+            );
+            assert!(
+                tasks
+                    .stage_identity(Arc::clone(&plane), &other, &task.id)
+                    .await
+                    .is_err()
+            );
+            let directory = fixture.directories.state_dir.join("tailscale/pending-v1");
+            let path = directory.join(format!("{}.state", staged.id));
+            assert_eq!(std::fs::read(&path).unwrap(), b"mock-draft-identity");
+            assert_eq!(
+                serde_json::to_value(&staged).unwrap(),
+                serde_json::json!({"id": staged.id})
+            );
+            assert!(
+                !fixture
+                    .directories
+                    .state_dir
+                    .join("tailscale/registry-v1")
+                    .exists()
+            );
+            let held = directory.join("held.state");
+            if retirement == "replaced" {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::rename(&path, &held).unwrap();
+                std::fs::write(&path, b"mock-external-state").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            tasks.close_owner(&owner);
+            if retirement == "replaced" {
+                wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired).await;
+                assert_eq!(std::fs::read(&path).unwrap(), b"mock-external-state");
+                assert!(root.exists());
+                assert_eq!(tasks.available_permits(), 0);
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(&held, &path).unwrap();
+                tasks.retry_cleanup(&owner, &task.id).await.unwrap();
+            } else {
+                wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
+            }
+            assert!(!path.exists());
+            assert!(!root.exists());
+            assert_eq!(tasks.available_permits(), 1);
+            tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
     }
 
     #[cfg(unix)]

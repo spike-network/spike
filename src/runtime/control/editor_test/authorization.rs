@@ -45,6 +45,7 @@ pub struct EditorTailscaleAuthorizationSession {
     storage: ProxyEditorStorage,
     login: Option<DraftAuthorization>,
     identity: Option<crate::runtime::outbound::tailscale::identity::AuthorizedIdentity>,
+    staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
     phase: Phase,
 }
 
@@ -66,6 +67,7 @@ impl EditorTailscaleAuthorizationSession {
             storage,
             login: Some(login),
             identity: None,
+            staged: None,
             phase: Phase::Ready,
         })
     }
@@ -99,7 +101,41 @@ impl EditorTailscaleAuthorizationSession {
                     .sources
                     .path(),
                 self.identity.as_ref().expect("captured identity"),
-            )
+            )?;
+        if let Some(staged) = &self.staged {
+            staged.verify_file()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_identity(&mut self, state_root: &std::path::Path) -> Result<String> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| !staged.is_ready())
+        {
+            self.staged
+                .as_mut()
+                .expect("owned staging file")
+                .discard()?;
+            self.staged.take();
+        }
+        if self.staged.is_none() {
+            self.staged = Some(
+                crate::runtime::outbound::tailscale::staging::StagedIdentity::create(state_root)?,
+            );
+            self.staged
+                .as_mut()
+                .expect("owned staging file")
+                .populate(self.identity.as_ref().expect("authorized identity"))?;
+        }
+        Ok(self
+            .staged
+            .as_ref()
+            .expect("owned staging file")
+            .id()?
+            .to_string())
     }
 
     pub fn unprepared(storage: ProxyEditorStorage) -> Self {
@@ -108,6 +144,7 @@ impl EditorTailscaleAuthorizationSession {
             storage,
             login: None,
             identity: None,
+            staged: None,
             phase: Phase::Unprepared,
         }
     }
@@ -358,6 +395,10 @@ impl EditorTailscaleAuthorizationSession {
     pub async fn discard(&mut self) -> Result<()> {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
+        if let Some(staged) = self.staged.as_mut() {
+            staged.discard()?;
+        }
+        self.staged.take();
         self.draft.take();
         self.identity.take();
         self.storage.cleanup()?;
