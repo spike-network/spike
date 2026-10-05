@@ -2055,6 +2055,89 @@ pub async fn verify_editor_proxy_keystore_edit(
 }
 
 impl EditorTestSources {
+    pub(crate) async fn plan_tailscale_identity_save(
+        &self,
+        node: EditorProxySaveDraft,
+        keystore: Option<&EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<(EditorProxyKeystoreEditPlan, Profile)> {
+        let EditorProxySaveDraft::NamedTunnel { draft, .. } = &node else {
+            return Err(anyhow!("Identity save requires a bound named tunnel"));
+        };
+        ensure!(
+            draft
+                .mutation
+                .definition()
+                .protocol
+                .eq_ignore_ascii_case("tailscale"),
+            "Identity save requires a Tailscale node"
+        );
+        let plan = if let Some(keystore) = keystore {
+            self.plan_proxy_keystore_edit(node, keystore, acknowledge_shared_references)
+                .await?
+        } else {
+            let EditorProxySaveDraft::NamedTunnel {
+                mut draft,
+                original_name,
+            } = node
+            else {
+                unreachable!("named tunnel checked above")
+            };
+            ensure!(
+                draft.profile_path.canonicalize()? == self.path.canonicalize()?,
+                "Identity save profile changed"
+            );
+            draft.installed_dir = self.installed_dir.clone();
+            let envelope = if let Some(original_name) = original_name {
+                plan_cached_copied_named_tunnel_proxy_edit(
+                    &self.cache_root,
+                    &self.binding,
+                    draft,
+                    &original_name,
+                )
+                .await?
+            } else {
+                plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft).await?
+            };
+            verify_cached_named_tunnel_proxy_edit(&envelope, None).await?;
+            EditorProxyKeystoreEditPlan {
+                profile_path: envelope.profile_path,
+                cache_dir: envelope.cache_dir,
+                installed_dir: envelope.installed_dir,
+                namespace_binding: envelope.namespace_binding,
+                documents: envelope.plan.documents,
+                fingerprints: envelope.plan.fingerprints,
+                source_targets: envelope.plan.source_targets,
+                sections: vec![crate::profile::LinkedProfileSection {
+                    name: envelope.plan.section,
+                    arg: Some(envelope.plan.name),
+                }],
+                validation: envelope.validation,
+                shared_references: Vec::new(),
+                acknowledge_shared_references: false,
+            }
+        };
+        verify_editor_proxy_keystore_edit(
+            &plan,
+            super::profile_source_edit::ProfileSourceEditPhase::Original,
+            false,
+        )
+        .await?;
+        let candidate = self
+            .bound_document_draft_candidate(None, &plan.documents)
+            .await?;
+        let previous_errors: BTreeSet<_> =
+            document_errors(&self.loaded.profile).into_iter().collect();
+        ensure!(
+            document_errors(&candidate.namespace.profile)
+                .iter()
+                .all(|error| previous_errors.contains(error)),
+            "Identity save introduces invalid declarations or references"
+        );
+        self.verify().await?;
+        Ok((plan, candidate.namespace.profile))
+    }
+
     /// Repair UI selections after already validated rename steps. Use the same
     /// ASCII name matching as Keystore references, without compiling a node form.
     pub async fn resolve_keystore_draft_selections(
@@ -2570,7 +2653,26 @@ impl EditorTestSources {
         draft: &EditorKeystoreDraft,
         dependencies: &[crate::profile::PolicyFileEdit],
     ) -> Result<EditorKeystoreCandidate> {
-        draft.validate_input()?;
+        self.bound_document_draft_candidate(Some(draft), dependencies)
+            .await
+    }
+
+    async fn bound_document_draft_candidate(
+        &self,
+        draft: Option<&EditorKeystoreDraft>,
+        dependencies: &[crate::profile::PolicyFileEdit],
+    ) -> Result<EditorKeystoreCandidate> {
+        let empty = EditorKeystoreDraft {
+            expected_binding: self.binding.clone(),
+            sources: Vec::new(),
+            steps: Vec::new(),
+        };
+        let draft = if let Some(draft) = draft {
+            draft.validate_input()?;
+            draft
+        } else {
+            &empty
+        };
         ensure!(
             draft.expected_binding == self.binding,
             "Editor Keystore draft binding changed"
@@ -5017,6 +5119,147 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read_to_string(&root).unwrap(), eof);
+    }
+
+    #[tokio::test]
+    async fn tailscale_identity_save_candidate_preserves_joint_source_guards() {
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        for with_keystore in [false, true] {
+            let fixture = Fixture::new();
+            let root = fixture.0.join("Root.conf");
+            let cache = fixture.0.join("cache");
+            let text = "[Proxy]\nLocal = tailscale,section-name=mock-tunnel\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tunnel]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+            fs::write(&root, text).unwrap();
+            let sources = EditorTestSources::load(&root, &cache, None, None)
+                .await
+                .unwrap();
+            let entry = crate::profile::proxy_profile_entries(text)
+                .unwrap()
+                .remove(0);
+            let definition = entry.definition.unwrap();
+            let context = read_cached_named_tunnel_proxy_sources(
+                &root,
+                &root,
+                &cache,
+                None,
+                &definition,
+                Some(sources.binding()),
+            )
+            .await
+            .unwrap();
+            let node = || EditorProxySaveDraft::NamedTunnel {
+                original_name: None,
+                draft: super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                    profile_path: root.clone(),
+                    proxy_path: root.clone(),
+                    installed_dir: None,
+                    expected_binding: context.sources.binding.clone(),
+                    mutation: ProxyDraftMutation::Update {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line.clone(),
+                        definition: definition.clone(),
+                    },
+                    tunnel_sources: vec![NamedTunnelSourceDraft {
+                        path: context.sources.tunnel_sources[0].path.clone(),
+                        section: "Tailscale".into(),
+                        name: "mock-tunnel".into(),
+                        changes: vec![crate::profile::ProfileValueChange {
+                            key: "hostname".into(),
+                            expected_value: "mock-before".into(),
+                            value: Some("mock-after".into()),
+                        }],
+                        declarations: vec![],
+                        blocks: vec![],
+                    }],
+                    acknowledge_shared_references: false,
+                },
+            };
+            let keystore =
+                with_keystore.then(|| keystore_test_draft(sources.binding(), &root, text));
+            let (plan, candidate) = sources
+                .plan_tailscale_identity_save(node(), keystore.as_ref(), false)
+                .await
+                .unwrap();
+            super::super::outbound::tailscale::config_from_profile(&candidate, "mock-tunnel")
+                .unwrap();
+            assert!(
+                serde_json::to_string(&candidate)
+                    .unwrap()
+                    .contains("mock-after")
+            );
+            assert_eq!(plan.sections[0].arg.as_deref(), Some("mock-tunnel"));
+            assert_eq!(fs::read_to_string(&root).unwrap(), text);
+            assert_eq!(
+                plan.documents
+                    .iter()
+                    .any(|doc| doc.source.contains("DraftKey = ")),
+                with_keystore
+            );
+            let empty = EditorKeystoreDraft {
+                expected_binding: sources.binding().into(),
+                sources: vec![],
+                steps: vec![],
+            };
+            assert!(
+                sources
+                    .plan_tailscale_identity_save(node(), Some(&empty), false)
+                    .await
+                    .is_err()
+            );
+            let unrelated = fixture.0.join("Other.conf");
+            fs::write(&unrelated, text).unwrap();
+            let mut wrong_root = node();
+            if let EditorProxySaveDraft::NamedTunnel { draft, .. } = &mut wrong_root {
+                draft.profile_path = unrelated;
+            }
+            assert!(
+                sources
+                    .plan_tailscale_identity_save(wrong_root, keystore.as_ref(), false)
+                    .await
+                    .is_err()
+            );
+            for restored in [false, true] {
+                let mut identities = Vec::new();
+                for doc in plan
+                    .documents
+                    .iter()
+                    .filter(|doc| doc.original != doc.source)
+                {
+                    let stage = doc.path.with_extension("stage");
+                    fs::write(&stage, if restored { &doc.original } else { &doc.source }).unwrap();
+                    fs::rename(&stage, &doc.path).unwrap();
+                    identities.push(PublishedProfileSource {
+                        path: doc.path.clone(),
+                        identity: super::super::profile_file_management::fingerprint(
+                            &doc.path, None,
+                        )
+                        .unwrap()
+                        .identity
+                        .unwrap(),
+                    });
+                }
+                let phase = if restored {
+                    ProfileSourceEditPhase::Restored(&identities)
+                } else {
+                    ProfileSourceEditPhase::Published(&identities)
+                };
+                verify_editor_proxy_keystore_edit(&plan, phase, false)
+                    .await
+                    .unwrap();
+                fs::write(&root, "# external modification\n").unwrap();
+                let phase = if restored {
+                    ProfileSourceEditPhase::Restored(&identities)
+                } else {
+                    ProfileSourceEditPhase::Published(&identities)
+                };
+                assert!(
+                    verify_editor_proxy_keystore_edit(&plan, phase, false)
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[tokio::test]

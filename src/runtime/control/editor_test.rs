@@ -23,6 +23,8 @@ pub use authorization::EditorTailscaleAuthorizationRequest;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
 #[cfg(unix)]
+pub use authorization::EditorTailscaleSavePreview;
+#[cfg(unix)]
 pub(super) mod authorization_tasks;
 #[cfg(unix)]
 pub use authorization_tasks::{
@@ -911,6 +913,51 @@ mod tests {
                 .exists()
         );
         plane.close_editor_tailscale_authorization_owner(&other);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_preview_rejects_unowned_or_closed_requests_without_creating_storage() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let draft = || crate::runtime::profile_section_preview::EditorProxySaveDraft::Proxy {
+            proxy_path: fixture.edited.clone(),
+            mutation: crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation::Add {
+                name: "Mock".into(),
+                definition: crate::profile::parse_proxy_definition("reject").unwrap(),
+            },
+        };
+        for candidate in [&owner, "mock-unknown-owner"] {
+            assert!(
+                plane
+                    .prepare_editor_tailscale_save_preview(
+                        candidate,
+                        "mock-unknown-task",
+                        draft(),
+                        None,
+                        false,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        plane.close_editor_tailscale_authorization_owner(&owner);
+        assert!(
+            plane
+                .prepare_editor_tailscale_save_preview(
+                    &owner,
+                    "mock-unknown-task",
+                    draft(),
+                    None,
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        for directory in ["tailscale/pending-v1", "tailscale/registry-v1"] {
+            assert!(!fixture.directories.state_dir.join(directory).exists());
+        }
     }
 
     #[cfg(unix)]

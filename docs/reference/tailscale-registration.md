@@ -227,3 +227,34 @@ Typed failure categories, durable identity publication/recovery, and the native
 login UI are still pending. There is no new public Control API or automatic
 login when opening an editor. Tests use temporary profiles and mock binaries
 only; this is not evidence of real account authorization or interoperability.
+
+## Final save preview
+
+The Core-only `prepare_editor_tailscale_save_preview` operation requires a live
+window owner, an authorized task and an already-staged identity. It preserves
+the original cancellation, runtime-stop and five-minute deadline boundaries.
+Core generates and retains an immutable physical edit plan from the bound node,
+named tunnel and optional Keystore draft, then reconstructs the complete final
+candidate namespace. Omitting Keystore is supported internally; an explicitly
+empty public Keystore draft remains invalid.
+
+The actual selected final section must equal the authorized section. The final
+configuration must still use interactive login without an auth key, and its
+configuration root and control realm must match the guarded retired identity.
+Changes such as a hostname edit can remain in the candidate. Planning does not
+write configuration or state, publish a registry entry, reload a runtime or
+activate a node. Shared-reference and read-only checks remain those of the
+existing bound planners.
+
+The preview exposes a borrowed plan and physical/namespace phase verification.
+Such verification is not an identity publication receipt or authority to save:
+the authorization worker still checks its original source binding. A typed
+publication handoff, durable journal, joint rollback and recovery must precede
+final-save FFI and native UI integration.
+
+Three isolated filesystem/admission regressions cover optional Keystore plans,
+final root/section/realm and login-mode substitution, identity modification,
+physical publication/restoration guards and closed/unknown owners. Five existing
+joint-save regressions also pass. These tests do not authorize an account or
+exercise a fully authorized task's preview, cancellation or publication handoff;
+the loopback-dependent complete task integration remains unverified.

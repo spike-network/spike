@@ -35,6 +35,25 @@ pub(crate) struct DraftAuthorization {
 }
 
 impl DraftAuthorization {
+    pub(crate) fn verify_save_identity(
+        &self,
+        owner: &std::path::Path,
+        candidate: &crate::profile::Profile,
+        section: &str,
+        identity: &super::identity::AuthorizedIdentity,
+    ) -> Result<()> {
+        ensure!(
+            section == self.config.section_name,
+            "Identity save tunnel changed"
+        );
+        let config = super::config_from_profile(candidate, section)?;
+        ensure!(
+            config.interactive_login && config.auth_key.is_none(),
+            "Identity save requires interactive login without an auth key"
+        );
+        identity.verify(owner, &config)
+    }
+
     pub(crate) fn capture_identity(
         &self,
         owner: &std::path::Path,
@@ -185,5 +204,97 @@ impl DraftAuthorization {
             tailscaled: daemon.into(),
             tailscale: cli.into(),
         };
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn tailscale_save_identity_rejects_final_scope_or_login_substitution() {
+        let fixture = Fixture::new();
+        let owner = fixture.parent.join("Owner.conf");
+        let other = fixture.parent.join("Other.conf");
+        let text = "[Tailscale mock-tunnel]\ninteractive-login=true\ncontrol-url=https://control.example.test/service\n";
+        std::fs::write(&owner, text).unwrap();
+        std::fs::write(&other, text).unwrap();
+        let parse = |text: &str| {
+            crate::profile::parse_str(text, &crate::profile::ParseOptions::default()).unwrap()
+        };
+        let candidate = parse(text);
+        let config = super::super::config_from_profile(&candidate, "mock-tunnel").unwrap();
+        let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let lease = storage.lease().unwrap();
+        let directory = lease
+            .directories()
+            .state_dir
+            .join("tailscale")
+            .join(super::super::hex_prefix(&config.identity_digest, 32));
+        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+        let path = directory.join("tailscaled.state");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"mock-private-identity").unwrap();
+        drop(file);
+        let identity =
+            super::super::identity::AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
+        let login = DraftAuthorization {
+            config,
+            binaries: Binaries {
+                tailscaled: "mock-daemon".into(),
+                tailscale: "mock-cli".into(),
+            },
+            directories: fixture.active.clone(),
+            dial_options: super::super::super::DialOptions::default(),
+            transport: None,
+            daemon: None,
+        };
+        login
+            .verify_save_identity(&owner, &candidate, "mock-tunnel", &identity)
+            .unwrap();
+        assert!(
+            login
+                .verify_save_identity(&other, &candidate, "mock-tunnel", &identity)
+                .is_err()
+        );
+        let extra = parse(&format!(
+            "{text}[Tailscale other-tunnel]\ninteractive-login=true\ncontrol-url=https://control.example.test/service\n"
+        ));
+        assert!(
+            login
+                .verify_save_identity(&owner, &extra, "other-tunnel", &identity)
+                .is_err()
+        );
+        for changed in [
+            text.replace("/service", "/other"),
+            text.replace("interactive-login=true", "interactive-login=false"),
+            format!("{text}auth-key=mock-secret\n"),
+        ] {
+            assert!(
+                login
+                    .verify_save_identity(&owner, &parse(&changed), "mock-tunnel", &identity)
+                    .is_err()
+            );
+        }
+        let non_identity_change = parse(&format!("{text}hostname=mock-after\n"));
+        login
+            .verify_save_identity(&owner, &non_identity_change, "mock-tunnel", &identity)
+            .unwrap();
+        std::fs::write(&path, b"mock-external-identity").unwrap();
+        assert!(
+            login
+                .verify_save_identity(&owner, &candidate, "mock-tunnel", &identity)
+                .is_err()
+        );
+        drop(identity);
+        drop(login);
+        storage.cleanup().unwrap();
     }
 }

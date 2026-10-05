@@ -199,7 +199,7 @@ pub use control::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
     EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
     EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
-    EditorTailscaleAuthorizationTaskView, EditorUdpProbeResult,
+    EditorTailscaleAuthorizationTaskView, EditorTailscaleSavePreview, EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

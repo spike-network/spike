@@ -136,6 +136,63 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn prepare_save_preview(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<super::EditorTailscaleSavePreview> {
+        ensure!(
+            serde_json::to_vec(&(&node, &keystore))?.len() <= 4 * 1024 * 1024,
+            "Identity save draft exceeds the input limit"
+        );
+        let (session, cancel, deadline) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                !state.closed && state.owners.contains(owner),
+                "Authorization owner is closed"
+            );
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                    && entry.permit.is_some(),
+                "Authorization is not ready for save preview"
+            );
+            (
+                Arc::clone(&entry.session),
+                entry.cancel.clone(),
+                entry.deadline,
+            )
+        };
+        let operation = async {
+            let mut session = session.lock().await;
+            session
+                .verify_authorized_until(&control, &cancel, deadline)
+                .await?;
+            let preview = session
+                .prepare_save_preview(node, keystore.as_ref(), acknowledge_shared_references)
+                .await?;
+            session
+                .verify_authorized_until(&control, &cancel, deadline)
+                .await?;
+            Ok(preview)
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity save preview cancelled")),
+            _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity save preview expired")),
+            result = operation => result,
+        }
+    }
+
     pub(super) fn create_owner(&self) -> Result<String> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(
@@ -718,6 +775,27 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_save_preview(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<super::EditorTailscaleSavePreview> {
+        self.editor_authorizations
+            .prepare_save_preview(
+                Arc::clone(self),
+                owner,
+                id,
+                node,
+                keystore,
+                acknowledge_shared_references,
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn stage_editor_tailscale_identity(
         self: &Arc<Self>,

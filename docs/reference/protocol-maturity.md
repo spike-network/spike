@@ -173,6 +173,8 @@ Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只�
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |
 | `shadow-tls-password`, `shadow-tls-sni`, `shadow-tls-version` | 🟢 TCP 生效 | 支持 v2（默认）与 v3 strict；在 direct 或 stream `underlying-proxy` 建立的 TCP transport 上完成 camouflage TLS，再承载内层 HTTP(S)、SOCKS5(-TLS)、Shadowsocks、Trojan、Snell、AnyTLS、VMess、SSH 或 h2 系协议；v2 首帧 challenge response、v3 ClientHello/session-id 与逐帧 HMAC 均对官方 `shadow-tls v0.2.25` 做 reference CI。v3 必须配置 `shadow-tls-sni`；QUIC/L3 policy、Shadowsocks SIP003 plugin 与 ShadowTLS 组合会 fail closed。Shadowsocks 原生 UDP 不经过这个 TCP wrapper；使用独立 `udp-port` |
 
+Core-only 最终保存预览将绑定节点 / 命名隧道和可选 Keystore 草稿合成为完整候选，要求最终实际选中的 section、配置根及控制 realm 与授权身份相符，并保持无 auth-key 的交互登录方式。预览保留不可变物理计划及来源校验，不写配置、不发布 registry、不重载 runtime；物理 Published / Restored 校验不是身份发布 receipt。原来源守护向发布阶段的交接、持久 journal、联合回滚 / 恢复及 FFI / 登录窗口仍待完成，本项不提升协议成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

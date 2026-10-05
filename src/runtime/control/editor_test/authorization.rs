@@ -10,6 +10,36 @@ use tokio_util::sync::CancellationToken;
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Immutable Core-generated physical plan, not permission to publish identity state.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleSavePreview {
+    pub id: String,
+    plan: Arc<crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan>,
+}
+
+impl EditorTailscaleSavePreview {
+    pub fn plan(&self) -> &crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan {
+        &self.plan
+    }
+
+    /// Physical/namespace validation only; identity publication still requires
+    /// a live authorization owner and a future guarded publication transaction.
+    pub async fn verify_sources(
+        &self,
+        phase: crate::runtime::profile_source_edit::ProfileSourceEditPhase<'_>,
+        after_runtime_reload: bool,
+    ) -> Result<()> {
+        crate::runtime::profile_section_preview::verify_editor_proxy_keystore_edit(
+            &self.plan,
+            phase,
+            after_runtime_reload,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub struct EditorTailscaleAuthorizationRequest {
     pub owner: String,
@@ -46,6 +76,7 @@ pub struct EditorTailscaleAuthorizationSession {
     login: Option<DraftAuthorization>,
     identity: Option<crate::runtime::outbound::tailscale::identity::AuthorizedIdentity>,
     staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
+    save_preview: Option<EditorTailscaleSavePreview>,
     phase: Phase,
 }
 
@@ -68,6 +99,7 @@ impl EditorTailscaleAuthorizationSession {
             login: Some(login),
             identity: None,
             staged: None,
+            save_preview: None,
             phase: Phase::Ready,
         })
     }
@@ -138,6 +170,48 @@ impl EditorTailscaleAuthorizationSession {
             .to_string())
     }
 
+    pub(super) async fn prepare_save_preview(
+        &mut self,
+        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<&crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<EditorTailscaleSavePreview> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        self.staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("Identity is not staged"))?
+            .id()?;
+        let draft = self.draft.as_ref().expect("authorized draft");
+        let (plan, candidate) = draft
+            .inputs
+            .sources
+            .plan_tailscale_identity_save(node, keystore, acknowledge_shared_references)
+            .await
+            .map_err(|_| anyhow!("Identity save draft is unavailable, read-only or invalid"))?;
+        let section = plan
+            .sections
+            .first()
+            .filter(|section| plan.sections.len() == 1 && section.name == "Tailscale")
+            .and_then(|section| section.arg.as_deref())
+            .ok_or_else(|| anyhow!("Identity save tunnel is unavailable"))?;
+        self.login
+            .as_ref()
+            .expect("authorized login")
+            .verify_save_identity(
+                draft.inputs.sources.path(),
+                &candidate,
+                section,
+                self.identity.as_ref().expect("authorized identity"),
+            )
+            .map_err(|_| anyhow!("Identity save does not match the authorized scope"))?;
+        let preview = EditorTailscaleSavePreview {
+            id: format!("{:032x}", rand::random::<u128>()),
+            plan: Arc::new(plan),
+        };
+        self.save_preview = Some(preview.clone());
+        Ok(preview)
+    }
+
     pub fn unprepared(storage: ProxyEditorStorage) -> Self {
         Self {
             draft: None,
@@ -145,6 +219,7 @@ impl EditorTailscaleAuthorizationSession {
             login: None,
             identity: None,
             staged: None,
+            save_preview: None,
             phase: Phase::Unprepared,
         }
     }
@@ -398,6 +473,7 @@ impl EditorTailscaleAuthorizationSession {
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
+        self.save_preview.take();
         self.staged.take();
         self.draft.take();
         self.identity.take();
