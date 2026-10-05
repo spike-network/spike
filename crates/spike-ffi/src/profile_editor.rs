@@ -525,6 +525,14 @@ enum Request {
         changes: Vec<GeneralValueChange>,
     },
     GeneralSchema {},
+    ParseControllerAccess {
+        value: String,
+    },
+    SerializeControllerAccess {
+        host: String,
+        port: String,
+        password: String,
+    },
     UpdateGeneralEntryValues {
         source: String,
         changes: Vec<GeneralEntryValueChange>,
@@ -1669,6 +1677,30 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let source =
                 update_general_profile_values(&source, &changes).map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
+        }
+        Request::ParseControllerAccess { value } => {
+            let access = spike_core::runtime::ControllerAccess::parse(&value);
+            ensure!(value.trim().is_empty() || access.is_some(), "invalid controller access configuration");
+            Ok(json!({ "access": access.map(|access| json!({
+                "host": access.host, "port": access.port.to_string(),
+                "password": access.password.unwrap_or_default()
+            })) }))
+        }
+        Request::SerializeControllerAccess { host, port, password } => {
+            let port = port.parse::<u16>().map_err(|_| anyhow!("controller port must be between 1 and 65535"))?;
+            ensure!(port != 0, "controller port must be between 1 and 65535");
+            ensure!(!host.is_empty() && host == host.trim() && !host.contains(['@', '\r', '\n']), "invalid controller listen address");
+            ensure!(password == password.trim() && !password.contains(['@', '\r', '\n']), "controller password contains an unsupported separator");
+            let endpoint = format!("{host}:{port}");
+            let value = if password.is_empty() { endpoint } else { format!("{password}@{endpoint}") };
+            let parsed = spike_core::runtime::ControllerAccess::parse(&value)
+                .ok_or_else(|| anyhow!("invalid controller access configuration"))?;
+            ensure!(parsed.host == host && parsed.port == port && parsed.password.as_deref().unwrap_or_default() == password, "invalid controller access configuration");
+            // Reject values that the profile parser would reinterpret as comments or declarations.
+            let entries = general_profile_entries(&format!("[General]\nhttp-api = {value}\n"))
+                .map_err(|_| anyhow!("controller configuration cannot be represented on one profile line"))?;
+            ensure!(entries.len() == 1 && entries[0].value == value && entries[0].requirement.is_none(), "controller configuration cannot be represented on one profile line");
+            Ok(json!({ "value": value }))
         }
         Request::GeneralSchema {} => {
             use spike_core::runtime::{CapabilityCategory, capability_inventory};
@@ -4822,6 +4854,49 @@ mod tests {
         ] {
             assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"ipv6":"true"} }).to_string()).is_err());
             assert!(request(&json!({ "command": "validate_general_values", "source": source, "values": {"loglevel":"info"} }).to_string()).is_ok());
+        }
+    }
+
+    #[test]
+    fn controller_editor_values_roundtrip_and_reject_ambiguous_input() {
+        for (value, host, port, password) in [
+            ("6159", "127.0.0.1", "6159", ""),
+            ("mock-pass@127.0.0.1:6159", "127.0.0.1", "6159", "mock-pass"),
+            ("mock-pass@[::1]:6159", "[::1]", "6159", "mock-pass"),
+        ] {
+            let parsed = request(
+                &json!({ "command": "parse_controller_access", "value": value }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                parsed["access"],
+                json!({ "host": host, "port": port, "password": password })
+            );
+            let serialized = request(&json!({ "command": "serialize_controller_access", "host": host, "port": port, "password": password }).to_string()).unwrap();
+            let reparsed = request(
+                &json!({ "command": "parse_controller_access", "value": serialized["value"] })
+                    .to_string(),
+            )
+            .unwrap();
+            assert_eq!(parsed, reparsed);
+        }
+        assert!(
+            request(r#"{"command":"parse_controller_access","value":""}"#).unwrap()["access"]
+                .is_null()
+        );
+        assert!(request(r#"{"command":"parse_controller_access","value":"invalid"}"#).is_err());
+        for (host, port, password) in [
+            ("127.0.0.1", "0", "mock-pass"),
+            ("127.0.0.1", "65536", "mock-pass"),
+            ("127.0.0.1", "invalid", "mock-pass"),
+            ("127.0.0.1", "6159", "mock@pass"),
+            ("127.0.0.1", "6159", "mock\npass"),
+            ("127.0.0.1", "6159", "mock # comment"),
+            ("127.0.0.1\nhttp-api-tls=true", "6159", "mock-pass"),
+        ] {
+            let error = request(&json!({ "command": "serialize_controller_access", "host": host, "port": port, "password": password }).to_string()).unwrap_err().to_string();
+            assert!(!error.contains(password));
+            assert!(!error.contains(host));
         }
     }
 
