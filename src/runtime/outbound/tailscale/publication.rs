@@ -8,12 +8,16 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
-#[derive(Serialize)]
+pub(crate) mod recovery;
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceGuard {
     path: PathBuf,
     target: PathBuf,
@@ -22,10 +26,11 @@ struct SourceGuard {
     candidate_sha256: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PreparedRecord {
     version: u32,
-    phase: &'static str,
+    phase: String,
     id: String,
     preview: String,
     scope: String,
@@ -70,8 +75,19 @@ impl PreparedPublication {
             crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
         )?;
         ensure!(
-            preview.len() == 32 && preview.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            preview.len() == 32
+                && preview
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
             "Identity publication preview is invalid"
+        );
+        ensure!(
+            plan.cache_dir.is_absolute()
+                && plan
+                    .installed_dir
+                    .as_ref()
+                    .is_none_or(|path| path.is_absolute()),
+            "Identity publication cache storage must be absolute"
         );
         let section = plan
             .sections
@@ -123,7 +139,7 @@ impl PreparedPublication {
         // its digest. Neither official state nor configuration text enters JSON.
         let record = PreparedRecord {
             version: 1,
-            phase: "prepared",
+            phase: "prepared".into(),
             id: id.clone(),
             preview: preview.into(),
             scope: hex::encode(scope),
@@ -209,6 +225,10 @@ impl PreparedPublication {
         ensure!(
             !self.ready && !self.removed && self.written == 0,
             "Identity publication journal already used"
+        );
+        ensure!(
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "Identity publication journal is already in use"
         );
         self.verify()?;
         while self.written < self.bytes.len() {
@@ -570,9 +590,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prepared_publication_rejects_changed_sources_wrong_storage_and_unsafe_directory() {
-        for changed in ["sources", "storage", "directory", "state"] {
+        for changed in [
+            "sources",
+            "storage",
+            "directory",
+            "state",
+            "relative-cache",
+            "preview",
+        ] {
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, plan, owner, _) =
+            let (mut storage, identity, mut staged, mut plan, owner, _) =
                 prepared_fixture(&fixture).await;
             let other = fixture.parent.join("other-state");
             crate::runtime::directories::ensure_private_directory(&other).unwrap();
@@ -580,6 +607,8 @@ pub(crate) mod tests {
             match changed {
                 "sources" => std::fs::write(&owner, b"mock-external-profile").unwrap(),
                 "storage" => {}
+                "relative-cache" => plan.cache_dir = "relative-cache".into(),
+                "preview" => {}
                 "directory" => symlink(&other, &directory).unwrap(),
                 "state" => {
                     let path = fixture
@@ -601,7 +630,11 @@ pub(crate) mod tests {
                     root,
                     &staged,
                     identity.scope_digest(),
-                    &"1".repeat(32),
+                    &if changed == "preview" {
+                        "A".repeat(32)
+                    } else {
+                        "1".repeat(32)
+                    },
                     &plan
                 )
                 .is_err()

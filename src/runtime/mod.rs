@@ -200,7 +200,8 @@ pub use control::{
     EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
     EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
     EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorTailscaleSavePreview, EditorUdpProbeResult,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleSavePreview,
+    EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

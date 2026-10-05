@@ -291,7 +291,7 @@ This is preparation, not the publication handoff: the worker still verifies its
 original source binding. A configuration change therefore requires recovery,
 not automatic identity deletion. No registry entry or configuration is written,
 and no runtime is reloaded. Actual file-identity receipts, guarded registry/state
-publication and rollback, task/session handoff, startup journal discovery and
+publication and rollback, task/session handoff, automatic startup orchestration and
 crash recovery are still pending. The metadata record alone is not permission
 to replay edits or activate an identity. Private FFI and native UI remain unwired.
 
@@ -303,3 +303,44 @@ permission changes, failed writes and guarded cleanup retry. Session retirement
 is exercised with a controlled retired identity and real physical plan; this is
 not the complete authorized-task preparation/cancellation/deadline integration,
 startup recovery, real account authorization or power-loss testing.
+
+## Read-only restart inspection
+
+Core-only `inspect_editor_tailscale_publications` discovers up to 32 journal
+entries and returns only their opaque IDs and safe states. It does not require
+an old in-memory preview. Version 1 records are decoded with strict field,
+filename/ID, digest, root, source-count and alias-consistency validation. The
+stored configuration/cache roots must be absolute; preparation enforces the
+same requirement. Malformed, truncated and unsupported records are reported
+without returning their contents or paths.
+
+The prepared writer retains an exclusive journal file lease from population
+through retirement. Inspection tries a nonblocking lease first; a held lease
+reports `in_use`, including an owned empty file after write failure. A released
+lease permits inspection, but does not by itself prove that a transaction is
+orphaned. The reader verifies private artifacts, staged-state inode/length/hash,
+logical source targets and physical inode/content observations, then repeats
+source/state checks and verifies that the journal and anchored directories did
+not change during the observation. Discovery and aggregate reads are bounded;
+cancellation and exhausted read budgets fail explicitly.
+
+`original_sources`, `candidate_sources_unconfirmed`, `mixed_sources` and
+`source_changed` describe only the recorded physical sources. Identical original
+bytes with a replacement inode are external changes. Candidate bytes alone do
+not prove a Core-owned write or authorization scope: inspection does not check
+the complete current namespace/cache guards or mint a publication/restore
+receipt. Private-state changes and invalid journals have separate states.
+
+Six isolated inspection regressions and six prepared-journal regressions pass,
+including released/live leases, failed empty writes, source aliases, mixed
+documents, replaced original inodes, invalid/unknown fields and phases, staged
+identity changes, unsafe directories, entry limits and cancellation. The reader
+preserves every configuration, journal and identity and never writes a registry,
+replays an edit or activates a node. Automatic startup handling, safe adoption,
+publication/rollback and full crash/authorization/UI acceptance remain pending.
+
+The existing authorized-task staging regression was rerun successfully after
+the execution environment changed: it covers owner-bound staging, cancellation,
+external replacement retention and acknowledged cleanup retry. This supersedes
+the earlier loopback-permission failure for that test only; it does not verify
+final save preparation, publication or restart adoption for an authorized task.

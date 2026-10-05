@@ -10,12 +10,13 @@ use std::path::Path;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StagedIdentityGuard {
-    id: String,
-    inode: [u64; 2],
-    length: u64,
-    sha256: String,
+    pub(super) id: String,
+    pub(super) inode: [u64; 2],
+    pub(super) length: u64,
+    pub(super) sha256: String,
 }
 
 pub(crate) struct StagedIdentity {

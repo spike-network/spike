@@ -20,7 +20,8 @@ pub use editor_test::{
     EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
     EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
     EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorTailscaleSavePreview, EditorUdpProbeResult,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleSavePreview,
+    EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

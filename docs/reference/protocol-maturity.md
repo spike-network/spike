@@ -177,6 +177,8 @@ Core-only 最终保存预览将绑定节点 / 命名隧道和可选 Keystore 草
 
 Tailscale Core-only prepare publication 已增加私有 prepared journal：绑定 live owner、授权任务及准确 preview，记录身份 / 计划 / 命名空间摘要、物理原文与候选哈希，不保存官方 state、配置正文或 URL。返回不透明 ID 前同步暂存身份、journal 文件及受守护的目录层级；部分写入失败保留已写前缀清理权，来源或 journal 外部变化后退役拒绝清理并保留身份及 admission。原来源守护仍有效；该准备不写配置 / registry、不重载 runtime，也没有实现发布阶段交接、启动恢复或登录 UI，不能视为保存闭环或提升协议成熟度。
 
+Core-only journal 重启核验可在旧内存 owner 不存在时读取严格 version 1 metadata，只返回 ID / 安全状态；写入者保留 journal 文件独占租约，核验遇到活跃租约只报告 in-use，释放租约不证明事务已孤立。检查私有文件、暂存身份指纹、逻辑目标和物理原文 / 未确认候选 / 混合 / 外部变化，重复核对文件及目录，限制条目 / 读取量并支持取消。相同原文字节但 inode 替换仍是外部变化；候选匹配不构成发布 receipt，核验不校验完整当前命名空间 / 缓存、不清理、不写 registry 或激活身份。六项新增核验及六项 prepared 回归通过；自动启动恢复、安全收养、发布 / 回滚与真实授权 / 崩溃 / GUI 验收仍待完成，不提升成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

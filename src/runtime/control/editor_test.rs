@@ -19,6 +19,10 @@ pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
 };
 #[cfg(unix)]
+pub use crate::runtime::outbound::tailscale::publication::recovery::{
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState,
+};
+#[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationRequest;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
@@ -205,6 +209,20 @@ impl EditorTestInputs {
 }
 
 impl ControlPlane {
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn inspect_editor_tailscale_publications(
+        self: &Arc<Self>,
+    ) -> Result<Vec<EditorTailscaleJournalInspection>> {
+        let root = self.directories.state_dir.clone();
+        let cancel = self.stop_token.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::runtime::outbound::tailscale::publication::recovery::inspect_all(&root, &cancel)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Publication inspection worker interrupted"))?
+    }
+
     #[cfg(unix)]
     #[doc(hidden)]
     pub async fn build_editor_draft_configuration(

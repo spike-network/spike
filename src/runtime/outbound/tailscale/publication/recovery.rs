@@ -1,0 +1,667 @@
+//! Read-only restart inspection. Content matches never grant publication authority.
+
+use super::{MAX_JOURNAL_BYTES, PreparedRecord};
+use crate::runtime::outbound::tailscale::registry::Anchor;
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::{MetadataExt, OpenOptionsExt};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTailscaleJournalState {
+    InUse,
+    InvalidJournal,
+    IdentityChanged,
+    OriginalSources,
+    CandidateSourcesUnconfirmed,
+    MixedSources,
+    SourceChanged,
+}
+
+#[doc(hidden)]
+#[derive(Debug, serde::Serialize)]
+pub struct EditorTailscaleJournalInspection {
+    pub id: String,
+    pub state: EditorTailscaleJournalState,
+}
+
+struct Budget<'a> {
+    remaining: u64,
+    cancel: &'a CancellationToken,
+}
+
+impl Budget<'_> {
+    fn consume(&mut self, bytes: u64) -> Result<()> {
+        ensure!(
+            !self.cancel.is_cancelled(),
+            "Publication inspection cancelled"
+        );
+        let Some(remaining) = self.remaining.checked_sub(bytes) else {
+            self.remaining = 0;
+            return Err(anyhow!("Publication inspection exceeds the read limit"));
+        };
+        self.remaining = remaining;
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Observation {
+    inode: [u64; 2],
+    sha256: String,
+}
+
+fn hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
+    ensure!(
+        record.version == 1
+            && record.phase == "prepared"
+            && record.id == id
+            && hex(&record.preview, 32)
+            && hex(&record.scope, 64)
+            && hex(&record.plan_sha256, 64)
+            && hex(&record.namespace_binding, 64)
+            && hex(&record.generation_guard, 64)
+            && hex(&record.publication_guard, 64)
+            && hex(&record.staged.id, 32)
+            && hex(&record.staged.sha256, 64)
+            && record.staged.length > 0
+            && record.staged.length <= 16 * 1024 * 1024
+            && record.profile_path.is_absolute()
+            && record.cache_dir.is_absolute()
+            && record
+                .installed_dir
+                .as_ref()
+                .is_none_or(|path| path.is_absolute())
+            && !record.section.is_empty()
+            && !record.section.contains(['\n', '\r', '\0'])
+            && !record.sources.is_empty()
+            && record.sources.len() <= 1024,
+        "Invalid publication journal binding"
+    );
+    let mut paths = BTreeSet::new();
+    let mut targets = BTreeMap::new();
+    for source in &record.sources {
+        ensure!(
+            source.path.is_absolute()
+                && source.target.is_absolute()
+                && hex(&source.original_sha256, 64)
+                && hex(&source.candidate_sha256, 64)
+                && paths.insert(&source.path),
+            "Invalid publication source binding"
+        );
+        let guard = (
+            source.original_identity,
+            &source.original_sha256,
+            &source.candidate_sha256,
+        );
+        if let Some(previous) = targets.insert(&source.target, guard) {
+            ensure!(previous == guard, "Conflicting publication source aliases");
+        }
+    }
+    ensure!(
+        record.sources.iter().any(
+            |source| source.path == record.profile_path && source.target == record.profile_path
+        ),
+        "Publication root is missing"
+    );
+    Ok(())
+}
+
+fn read(
+    file: &mut cap_std::fs::File,
+    limit: u64,
+    budget: &mut Budget<'_>,
+    collect: bool,
+) -> Result<(Observation, Vec<u8>)> {
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file() && before.len() <= limit,
+        "Publication file is invalid or oversized"
+    );
+    budget.consume(before.len())?;
+    let mut bytes = Vec::new();
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    let mut length = 0u64;
+    loop {
+        ensure!(
+            !budget.cancel.is_cancelled(),
+            "Publication inspection cancelled"
+        );
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        length += count as u64;
+        ensure!(
+            length <= before.len(),
+            "Publication file changed during inspection"
+        );
+        digest.update(&buffer[..count]);
+        if collect {
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+    }
+    let after = file.metadata()?;
+    ensure!(
+        length == before.len()
+            && before.len() == after.len()
+            && before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.modified()? == after.modified()?
+            && before.mode() == after.mode()
+            && before.uid() == after.uid()
+            && before.nlink() == after.nlink(),
+        "Publication file changed during inspection"
+    );
+    Ok((
+        Observation {
+            inode: [after.dev(), after.ino()],
+            sha256: hex::encode(digest.finalize()),
+        },
+        bytes,
+    ))
+}
+
+fn private_file(anchor: &Anchor, name: &str, limit: u64) -> Result<cap_std::fs::File> {
+    anchor.verify()?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = anchor.dir.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1
+            && metadata.len() <= limit,
+        "Publication artifact is unsafe"
+    );
+    let named = anchor.dir.symlink_metadata(name)?;
+    ensure!(
+        named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
+        "Publication artifact changed"
+    );
+    Ok(file)
+}
+
+fn sources(record: &PreparedRecord, budget: &mut Budget<'_>) -> Result<Vec<Observation>> {
+    record
+        .sources
+        .iter()
+        .map(|source| {
+            ensure!(
+                source.path.canonicalize().ok().as_ref() == Some(&source.target),
+                "Publication source target changed"
+            );
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&source.target)?;
+            let mut file = cap_std::fs::File::from_std(file);
+            let (observed, _) = read(&mut file, 64 * 1024 * 1024, budget, false)?;
+            use std::os::unix::fs::MetadataExt as _;
+            let named = std::fs::symlink_metadata(&source.target)?;
+            ensure!(
+                named.is_file()
+                    && observed.inode == [named.dev(), named.ino()]
+                    && source.path.canonicalize().ok().as_ref() == Some(&source.target),
+                "Publication source changed"
+            );
+            Ok(observed)
+        })
+        .collect()
+}
+
+fn inspect(
+    anchors: &[Anchor],
+    id: &str,
+    budget: &mut Budget<'_>,
+) -> Result<EditorTailscaleJournalState> {
+    use EditorTailscaleJournalState::*;
+    let journal = &anchors[2];
+    let name = format!("{id}.json");
+    let Ok(mut file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
+        return Ok(InvalidJournal);
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return Ok(if error.kind() == std::io::ErrorKind::WouldBlock {
+            InUse
+        } else {
+            InvalidJournal
+        });
+    }
+    let (fingerprint, bytes) = match read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true) {
+        Ok(value) => value,
+        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
+        Err(_) => return Ok(InvalidJournal),
+    };
+    let record: PreparedRecord = match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        Err(_) => return Ok(InvalidJournal),
+    };
+    if validate(&record, id).is_err() {
+        return Ok(InvalidJournal);
+    }
+    let verify_identity = |budget: &mut Budget<'_>| -> Result<()> {
+        let pending = anchors[1]
+            .child("pending-v1")?
+            .ok_or_else(|| anyhow!("Pending identities missing"))?;
+        let mut state = private_file(
+            &pending,
+            &format!("{}.state", record.staged.id),
+            16 * 1024 * 1024,
+        )?;
+        ensure!(
+            state.metadata()?.len() == record.staged.length,
+            "Pending identity changed"
+        );
+        let (observed, _) = read(&mut state, 16 * 1024 * 1024, budget, false)?;
+        ensure!(
+            observed.inode == record.staged.inode && observed.sha256 == record.staged.sha256,
+            "Pending identity changed"
+        );
+        let named = pending
+            .dir
+            .symlink_metadata(format!("{}.state", record.staged.id))?;
+        ensure!(
+            named.is_file() && [named.dev(), named.ino()] == observed.inode,
+            "Pending identity name changed"
+        );
+        pending.verify()?;
+        Ok(())
+    };
+    if let Err(error) = verify_identity(budget) {
+        if budget.cancel.is_cancelled() || budget.remaining == 0 {
+            return Err(error);
+        }
+        return Ok(IdentityChanged);
+    }
+    let observed = match sources(&record, budget) {
+        Ok(value) => value,
+        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
+        Err(_) => return Ok(SourceChanged),
+    };
+    let mut original = false;
+    let mut candidate = false;
+    for (source, observed) in record.sources.iter().zip(&observed) {
+        if observed.sha256 == source.original_sha256 && observed.inode == source.original_identity {
+            original |= source.original_sha256 != source.candidate_sha256;
+        } else if source.original_sha256 != source.candidate_sha256
+            && observed.sha256 == source.candidate_sha256
+        {
+            candidate = true;
+        } else {
+            return Ok(SourceChanged);
+        }
+    }
+    if sources(&record, budget)? != observed {
+        return Ok(SourceChanged);
+    }
+    if let Err(error) = verify_identity(budget) {
+        if budget.cancel.is_cancelled() || budget.remaining == 0 {
+            return Err(error);
+        }
+        return Ok(IdentityChanged);
+    }
+    let mut reopened = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
+    if read(&mut reopened, MAX_JOURNAL_BYTES as u64, budget, false)?.0 != fingerprint {
+        return Ok(InvalidJournal);
+    }
+    for anchor in anchors {
+        anchor.verify()?;
+    }
+    Ok(match (original, candidate) {
+        (_, false) => OriginalSources,
+        (false, true) => CandidateSourcesUnconfirmed,
+        (true, true) => MixedSources,
+    })
+}
+
+pub(crate) fn inspect_all(
+    state_root: &Path,
+    cancel: &CancellationToken,
+) -> Result<Vec<EditorTailscaleJournalInspection>> {
+    ensure!(!cancel.is_cancelled(), "Publication inspection cancelled");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state_root)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(anyhow!("Publication storage unavailable")),
+    };
+    let root = Anchor::from_file(
+        state_root.canonicalize()?,
+        cap_std::fs::File::from_std(file),
+    )?;
+    root.verify()?;
+    let Some(tail) = root.child("tailscale")? else {
+        return Ok(Vec::new());
+    };
+    tail.verify()?;
+    let Some(journal) = tail.child("transactions-v1")? else {
+        return Ok(Vec::new());
+    };
+    journal.verify()?;
+    let mut ids = Vec::new();
+    for entry in journal.dir.entries()? {
+        ensure!(
+            ids.len() < 32,
+            "Publication journal count exceeds the limit"
+        );
+        let name = entry?
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow!("Unexpected publication journal entry"))?;
+        let id = name
+            .strip_suffix(".json")
+            .filter(|id| hex(id, 32))
+            .ok_or_else(|| anyhow!("Unexpected publication journal entry"))?;
+        ids.push(id.to_owned());
+    }
+    ids.sort();
+    let anchors = [root, tail, journal];
+    let mut budget = Budget {
+        remaining: 256 * 1024 * 1024,
+        cancel,
+    };
+    let inspections = ids
+        .into_iter()
+        .map(|id| {
+            budget.consume(0)?;
+            let state = inspect(&anchors, &id, &mut budget)?;
+            Ok(EditorTailscaleJournalInspection { id, state })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for anchor in &anchors {
+        anchor.verify()?;
+    }
+    ensure!(!cancel.is_cancelled(), "Publication inspection cancelled");
+    Ok(inspections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PreparedPublication, tests::prepared_fixture};
+    use super::*;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn state(fixture: &Fixture) -> EditorTailscaleJournalState {
+        let inspections =
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+        assert_eq!(inspections.len(), 1);
+        inspections[0].state
+    }
+
+    #[tokio::test]
+    async fn restart_inspection_distinguishes_live_original_candidate_mixed_and_external_sources() {
+        use EditorTailscaleJournalState::*;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, mut plan, owner, original) =
+            prepared_fixture(&fixture).await;
+        let dependency = fixture.parent.join("Dependency.conf");
+        std::fs::write(&dependency, "# mock-original\n").unwrap();
+        plan.documents.push(crate::profile::PolicyFileEdit {
+            path: dependency.clone(),
+            original: "# mock-original\n".into(),
+            source: "# mock-candidate\n".into(),
+        });
+        plan.fingerprints
+            .push(crate::runtime::profile_file_management::fingerprint(&dependency, None).unwrap());
+        plan.source_targets
+            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+                path: dependency.clone(),
+                target: dependency.clone(),
+            });
+        let alias = fixture.parent.join("Alias.conf");
+        symlink(&owner, &alias).unwrap();
+        plan.fingerprints
+            .push(crate::runtime::profile_file_management::fingerprint(&alias, None).unwrap());
+        plan.source_targets
+            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+                path: alias,
+                target: owner.clone(),
+            });
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        assert_eq!(state(&fixture), InUse);
+        let id = journal.id().unwrap().to_owned();
+        drop(journal);
+        assert_eq!(state(&fixture), OriginalSources);
+        std::fs::write(&owner, &plan.documents[0].source).unwrap();
+        assert_eq!(state(&fixture), MixedSources);
+        std::fs::write(&dependency, "# mock-candidate\n").unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        std::fs::write(&dependency, "# mock-foreign\n").unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::write(&owner, &original).unwrap();
+        std::fs::write(&dependency, "# mock-original\n").unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        let replacement = fixture.parent.join("Replacement.conf");
+        std::fs::write(&replacement, &original).unwrap();
+        std::fs::rename(replacement, &owner).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        let inspections =
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+        let summary = serde_json::to_string(&inspections).unwrap();
+        for private in [
+            "mock-private-state",
+            "mock-tailnet",
+            "Owner.conf",
+            "control.example.test",
+        ] {
+            assert!(!summary.contains(private));
+        }
+        assert_eq!(inspections[0].id, id);
+        assert!(
+            !fixture
+                .active
+                .state_dir
+                .join("tailscale/registry-v1")
+                .exists()
+        );
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_inspection_rejects_invalid_schema_and_preserves_all_journals() {
+        use EditorTailscaleJournalState::*;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{}.json", journal.id().unwrap()));
+        let original = std::fs::read(&path).unwrap();
+        drop(journal);
+        let base: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        for mutation in [
+            "version",
+            "phase",
+            "id",
+            "extra",
+            "stage-id",
+            "alias",
+            "alias-conflict",
+            "root",
+        ] {
+            let mut record = base.clone();
+            match mutation {
+                "version" => record["version"] = 2.into(),
+                "phase" => record["phase"] = "published".into(),
+                "id" => record["id"] = "2".repeat(32).into(),
+                "extra" => record["extra"] = true.into(),
+                "stage-id" => record["staged"]["id"] = "../mock".into(),
+                "alias" => {
+                    let duplicate = record["sources"][0].clone();
+                    record["sources"].as_array_mut().unwrap().push(duplicate);
+                }
+                "root" => record["profile_path"] = "relative.conf".into(),
+                "alias-conflict" => {
+                    let mut alias = record["sources"][0].clone();
+                    alias["path"] = fixture
+                        .parent
+                        .join("Alias.conf")
+                        .to_string_lossy()
+                        .to_string()
+                        .into();
+                    alias["candidate_sha256"] = "0".repeat(64).into();
+                    record["sources"].as_array_mut().unwrap().push(alias);
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&record).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(state(&fixture), InvalidJournal, "accepted {mutation}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            staged.id().unwrap();
+        }
+        std::fs::write(&path, b"{mock-truncated").unwrap();
+        assert_eq!(state(&fixture), InvalidJournal);
+        std::fs::write(&path, &original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(state(&fixture), InvalidJournal);
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_inspection_rejects_identity_changes_and_unsafe_storage_without_mutation() {
+        use EditorTailscaleJournalState::*;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let stage_path = fixture
+            .active
+            .state_dir
+            .join("tailscale/pending-v1")
+            .join(format!("{}.state", staged.id().unwrap()));
+        drop(journal);
+        std::fs::write(&stage_path, b"mock-foreign-state").unwrap();
+        assert_eq!(state(&fixture), IdentityChanged);
+        assert_eq!(std::fs::read(&stage_path).unwrap(), b"mock-foreign-state");
+        std::fs::write(&stage_path, b"mock-private-state").unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        let directory = fixture.active.state_dir.join("tailscale/transactions-v1");
+        let held = fixture.parent.join("held-journals");
+        std::fs::rename(&directory, &held).unwrap();
+        symlink(&held, &directory).unwrap();
+        assert!(inspect_all(&fixture.active.state_dir, &CancellationToken::new()).is_err());
+        assert!(
+            std::fs::symlink_metadata(&directory)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(inspect_all(&fixture.parent.join("missing"), &cancelled).is_err());
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[test]
+    fn restart_inspection_rejects_excess_or_unexpected_journal_entries() {
+        let fixture = Fixture::new();
+        let directory = fixture.active.state_dir.join("tailscale/transactions-v1");
+        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+        let unexpected = directory.join("mock-unexpected-entry");
+        std::fs::write(&unexpected, b"mock").unwrap();
+        assert!(inspect_all(&fixture.active.state_dir, &CancellationToken::new()).is_err());
+        assert!(unexpected.exists());
+        std::fs::remove_file(unexpected).unwrap();
+        for id in 0..33u128 {
+            std::fs::write(directory.join(format!("{id:032x}.json")), b"mock").unwrap();
+        }
+        assert!(inspect_all(&fixture.active.state_dir, &CancellationToken::new()).is_err());
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 33);
+    }
+
+    #[tokio::test]
+    async fn restart_inspection_keeps_live_failed_writes_in_use_until_owner_release() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.file = journal
+            .anchors
+            .last()
+            .unwrap()
+            .dir
+            .open(&journal.name)
+            .unwrap();
+        assert!(journal.populate().is_err());
+        assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+        drop(journal);
+        assert_eq!(state(&fixture), EditorTailscaleJournalState::InvalidJournal);
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[test]
+    fn restart_inspection_budget_exhaustion_is_explicit() {
+        let cancel = CancellationToken::new();
+        let mut budget = Budget {
+            remaining: 1,
+            cancel: &cancel,
+        };
+        assert!(budget.consume(2).is_err());
+        assert_eq!(budget.remaining, 0);
+    }
+}
