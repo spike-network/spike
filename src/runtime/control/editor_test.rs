@@ -1014,6 +1014,346 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn authorization_save_drafts(
+        fixture: &Fixture,
+        plane: &ControlPlane,
+        with_keystore: bool,
+    ) -> (
+        crate::runtime::profile_section_preview::EditorProxySaveDraft,
+        Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+    ) {
+        use crate::runtime::named_tunnel_proxy_editor::{
+            NamedTunnelSourceDraft, ProxyDraftMutation,
+        };
+        use crate::runtime::profile_section_preview::{
+            EditorKeystoreDraft, EditorKeystoreDraftSource, EditorProxySaveDraft,
+            read_cached_named_tunnel_proxy_sources,
+        };
+        let original = std::fs::read_to_string(&fixture.edited).unwrap();
+        let entry = crate::profile::proxy_profile_entries(&original)
+            .unwrap()
+            .remove(0);
+        let definition = entry.definition.unwrap();
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let context = read_cached_named_tunnel_proxy_sources(
+            &fixture.edited,
+            &fixture.edited,
+            &fixture.directories.cache_dir,
+            None,
+            &definition,
+            Some(inputs.sources.binding()),
+        )
+        .await
+        .unwrap();
+        let node = EditorProxySaveDraft::NamedTunnel {
+            original_name: None,
+            draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+                profile_path: fixture.edited.clone(),
+                proxy_path: fixture.edited.clone(),
+                installed_dir: None,
+                expected_binding: context.sources.binding,
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition,
+                },
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: context.sources.tunnel_sources[0].path.clone(),
+                    section: "Tailscale".into(),
+                    name: "mock-tailnet".into(),
+                    changes: vec![crate::profile::ProfileValueChange {
+                        key: "hostname".into(),
+                        expected_value: String::new(),
+                        value: Some("mock-editor-device".into()),
+                    }],
+                    declarations: vec![],
+                    blocks: vec![],
+                }],
+                acknowledge_shared_references: false,
+            },
+        };
+        let keystore = with_keystore.then(|| EditorKeystoreDraft {
+            expected_binding: inputs.sources.binding().into(),
+            sources: vec![EditorKeystoreDraftSource {
+                path: fixture.root.join("DraftKeys.conf").canonicalize().unwrap(),
+                original: std::fs::read_to_string(fixture.root.join("DraftKeys.conf")).unwrap(),
+                mutations: vec![crate::profile::KeystoreProfileMutation::Add {
+                    name: "DraftKey".into(),
+                    definition: crate::profile::parse_keystore_definition(
+                        "type=openssh-private-key,base64=bW9jay1rZXk=",
+                    )
+                    .unwrap(),
+                }],
+            }],
+            steps: vec![],
+        });
+        (node, keystore)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_publication_task_binds_final_preview_and_retains_joint_cleanup_ownership() {
+        use crate::runtime::outbound::tailscale::publication::recovery::{
+            EditorTailscaleJournalState, inspect_all,
+        };
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        for (retirement, with_keystore) in [
+            ("cancel", false),
+            ("source", true),
+            ("expire", true),
+            ("stop", true),
+        ] {
+            let fixture = Fixture::new();
+            let plane = Arc::new(fixture.plane().await);
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+                1,
+                4,
+                std::time::Duration::from_secs(if retirement == "expire" { 3 } else { 10 }),
+            );
+            let owner = tasks.create_owner().unwrap();
+            let other = tasks.create_owner().unwrap();
+            let request =
+                authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
+            let keys = fixture.root.join("DraftKeys.conf");
+            let key_original = "# mock independent source\n[Keystore]\n";
+            if with_keystore {
+                std::fs::write(&keys, key_original).unwrap();
+                let text = std::fs::read_to_string(&fixture.edited).unwrap();
+                std::fs::write(
+                    &fixture.edited,
+                    format!("{text}[Keystore]\n#!include DraftKeys.conf\n"),
+                )
+                .unwrap();
+            }
+            let original = std::fs::read(&fixture.edited).unwrap();
+            let original_revision = plane.state.load().revision;
+            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
+            let root = tasks.storage_root(&task.id);
+            let staged = tasks
+                .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                .await
+                .unwrap();
+            let (node, keystore) = authorization_save_drafts(&fixture, &plane, with_keystore).await;
+            let serialized_node = serde_json::to_vec(&node).unwrap();
+            for (key, expected_value, value) in [
+                ("auth-key", "", "mock-secret"),
+                (
+                    "control-url",
+                    "https://control.example.test",
+                    "https://other.example.test",
+                ),
+                ("interactive-login", "true", "false"),
+            ] {
+                let mut invalid: crate::runtime::profile_section_preview::EditorProxySaveDraft =
+                    serde_json::from_slice(&serialized_node).unwrap();
+                if let crate::runtime::profile_section_preview::EditorProxySaveDraft::NamedTunnel {
+                    draft, ..
+                } = &mut invalid {
+                    draft.tunnel_sources[0].changes.push(crate::profile::ProfileValueChange {
+                        key: key.into(),
+                        expected_value: expected_value.into(),
+                        value: Some(value.into()),
+                    });
+                }
+                assert!(
+                    tasks
+                        .prepare_save_preview(
+                            Arc::clone(&plane),
+                            &owner,
+                            &task.id,
+                            invalid,
+                            None,
+                            false,
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    tasks.get(&owner, &task.id).unwrap().task.status,
+                    Status::Authorized
+                );
+                assert_eq!(std::fs::read(&fixture.edited).unwrap(), original);
+            }
+            assert!(
+                tasks
+                    .prepare_save_preview(
+                        Arc::clone(&plane),
+                        &other,
+                        &task.id,
+                        serde_json::from_slice(&serialized_node).unwrap(),
+                        None,
+                        false,
+                    )
+                    .await
+                    .is_err()
+            );
+            let preview = tasks
+                .prepare_save_preview(Arc::clone(&plane), &owner, &task.id, node, keystore, false)
+                .await
+                .unwrap();
+            let edited_document = preview
+                .plan()
+                .documents
+                .iter()
+                .find(|document| document.path == fixture.edited.canonicalize().unwrap())
+                .unwrap();
+            assert!(edited_document.source.contains("mock-editor-device"));
+            assert_eq!(
+                preview
+                    .plan()
+                    .documents
+                    .iter()
+                    .any(|document| document.source.contains("DraftKey = ")),
+                with_keystore
+            );
+            assert_eq!(
+                preview.plan().documents.len(),
+                if with_keystore { 2 } else { 1 }
+            );
+            for (candidate_owner, preview_id) in [(&other, &preview.id), (&owner, &"0".repeat(32))]
+            {
+                assert!(
+                    tasks
+                        .prepare_publication(
+                            Arc::clone(&plane),
+                            candidate_owner,
+                            &task.id,
+                            preview_id
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(
+                inspect_all(&fixture.directories.state_dir, &plane.stop_token)
+                    .unwrap()
+                    .is_empty()
+            );
+            let journal = tasks
+                .prepare_publication(Arc::clone(&plane), &owner, &task.id, &preview.id)
+                .await
+                .unwrap();
+            assert_eq!(
+                tasks
+                    .prepare_publication(Arc::clone(&plane), &owner, &task.id, &preview.id)
+                    .await
+                    .unwrap()
+                    .id,
+                journal.id
+            );
+            assert!(
+                tasks
+                    .prepare_save_preview(
+                        Arc::clone(&plane),
+                        &owner,
+                        &task.id,
+                        serde_json::from_slice(&serialized_node).unwrap(),
+                        None,
+                        false,
+                    )
+                    .await
+                    .is_err()
+            );
+            let inspections =
+                inspect_all(&fixture.directories.state_dir, &plane.stop_token).unwrap();
+            assert_eq!(inspections.len(), 1);
+            assert_eq!(inspections[0].id, journal.id);
+            assert_eq!(inspections[0].state, EditorTailscaleJournalState::InUse);
+            let journal_path = fixture
+                .directories
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{}.json", journal.id));
+            let stage_path = fixture
+                .directories
+                .state_dir
+                .join("tailscale/pending-v1")
+                .join(format!("{}.state", staged.id));
+            let journal_bytes = std::fs::read(&journal_path).unwrap();
+            assert!(
+                !String::from_utf8(journal_bytes.clone())
+                    .unwrap()
+                    .contains("bW9jay1rZXk=")
+            );
+            assert_eq!(std::fs::read(&fixture.edited).unwrap(), original);
+            assert_eq!(plane.state.load().revision, original_revision);
+            assert!(
+                !fixture
+                    .directories
+                    .state_dir
+                    .join("tailscale/registry-v1")
+                    .exists()
+            );
+            match retirement {
+                "cancel" => {
+                    tasks.close_owner(&owner);
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
+                }
+                "expire" => {
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::Expired).await;
+                }
+                "stop" => {
+                    plane.stop_token.cancel();
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
+                    assert!(plane.inspect_editor_tailscale_publications().await.is_err());
+                }
+                "source" => {
+                    // Candidate bytes without a publication handoff remain foreign.
+                    let candidate = &edited_document.source;
+                    std::fs::write(&fixture.edited, candidate).unwrap();
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired)
+                        .await;
+                    assert_eq!(tasks.available_permits(), 0);
+                    assert!(root.exists());
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal_bytes);
+                    assert_eq!(std::fs::read(&stage_path).unwrap(), b"mock-draft-identity");
+                    assert_eq!(
+                        std::fs::read_to_string(&fixture.edited).unwrap(),
+                        *candidate
+                    );
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::CleanupRequired
+                    );
+                    assert_eq!(tasks.available_permits(), 0);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal_bytes);
+                    assert_eq!(std::fs::read(&stage_path).unwrap(), b"mock-draft-identity");
+                    assert_eq!(
+                        std::fs::read_to_string(&fixture.edited).unwrap(),
+                        *candidate
+                    );
+                    std::fs::write(&fixture.edited, &original).unwrap();
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::Failed
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(!root.exists() && !journal_path.exists() && !stage_path.exists());
+            assert_eq!(tasks.available_permits(), 1);
+            assert_eq!(std::fs::read(&fixture.edited).unwrap(), original);
+            if with_keystore {
+                assert_eq!(std::fs::read_to_string(&keys).unwrap(), key_original);
+            }
+            assert_eq!(plane.state.load().revision, original_revision);
+            assert!(
+                inspect_all(&fixture.directories.state_dir, &CancellationToken::new())
+                    .unwrap()
+                    .is_empty()
+            );
+            tasks
+                .shutdown(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn staging_identity_task_keeps_owner_binding_and_acknowledged_cleanup() {
         use EditorTailscaleAuthorizationTaskStatus as Status;

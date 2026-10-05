@@ -301,8 +301,8 @@ logical aliases sharing the physical candidate hash, unknown/closed owners,
 wrong storage, changed sources/state, file/directory replacements, hard links,
 permission changes, failed writes and guarded cleanup retry. Session retirement
 is exercised with a controlled retired identity and real physical plan; this is
-not the complete authorized-task preparation/cancellation/deadline integration,
-startup recovery, real account authorization or power-loss testing.
+not startup recovery, real account authorization or power-loss testing. The
+complete mock authorized-task preparation lifecycle is covered below.
 
 ## Read-only restart inspection
 
@@ -344,3 +344,28 @@ the execution environment changed: it covers owner-bound staging, cancellation,
 external replacement retention and acknowledged cleanup retry. This supersedes
 the earlier loopback-permission failure for that test only; it does not verify
 final save preparation, publication or restart adoption for an authorized task.
+
+## Authorized-task preparation lifecycle
+
+An isolated task regression now runs explicit authorization, retirement, identity
+staging, final save planning and prepared-journal creation together. It covers a
+single physical configuration and a two-file node/tunnel plus independent
+Keystore draft. Wrong owners and preview IDs are rejected; final auth-key,
+control-realm or interactive-login substitutions are rejected without changing
+the authorized task or disk. Preparing the same preview reuses the journal;
+another save preview cannot replace it. Inspection sees the live file lease.
+
+The regression covers owner closure, the original deadline and runtime stop
+with acknowledged cleanup of both identity and journal. Candidate bytes written
+without a publication handoff remain an external source change: the task retains
+its journal, private identity and admission, including after a failed cleanup
+retry. Restoring the original physical source allows acknowledged cleanup. Disk
+sources and active runtime revision otherwise remain unchanged, and no registry
+is created. Journal metadata does not contain the synthetic key material.
+
+The fixture uses private temporary files, a loopback policy bridge and mock
+daemon/CLI processes with explicit approval. It proves the preparation lifecycle,
+not actual file publication, a publication/restore receipt, real account login,
+registry activation, runtime reload or crash recovery. The original-source
+watchdog is still active; final writing must first implement the guarded
+publication handoff rather than bypassing or disabling that check.
