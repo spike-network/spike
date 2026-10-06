@@ -2614,7 +2614,7 @@ impl ControlPlane {
                 RuntimeStores::open_for_reload(&profile_path, &self.directories.state_dir).await,
             )
         };
-        let mut snap = load_snapshot_at_revision(
+        let snap = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
             revision,
@@ -2657,6 +2657,31 @@ impl ControlPlane {
         snap.prepare_remote_cache()
             .await
             .context("prepare remote resource caches")?;
+        self.activate_prepared_snapshot_locked(
+            current,
+            snap,
+            candidate_stores,
+            same_profile,
+            scheduled_provider_refresh,
+        )
+        .await
+    }
+
+    // Callers retain the reload and device locks through preparation and activation.
+    pub(super) async fn activate_prepared_snapshot_locked(
+        &self,
+        current: Arc<RuntimeSnapshot>,
+        mut snap: Arc<RuntimeSnapshot>,
+        candidate_stores: Arc<RuntimeStores>,
+        same_profile: bool,
+        scheduled_provider_refresh: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        ensure!(
+            Arc::ptr_eq(&current, &self.state.load_full())
+                && self.active_profile_path() == current.profile_path,
+            "Prepared activation runtime changed"
+        );
+        let profile_path = snap.profile_path.clone();
         let activation_plan = super::reload::SnapshotActivationPlan::new(
             &current,
             &snap,

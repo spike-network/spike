@@ -1106,6 +1106,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_activation_rejects_stale_runtime_before_side_effects() {
+        for invalid in 0..3 {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let current = plane.state.load_full();
+            let stores = plane.current_stores();
+            std::fs::write(
+                &fixture.active,
+                "[General]\nhttp-listen=127.0.0.1:0\n[Rule]\nFINAL,REJECT\n",
+            )
+            .unwrap();
+            let candidate = fixture.snapshot(if invalid == 2 { 9 } else { 8 }).await;
+            let baseline = if invalid == 0 {
+                // The same revision and path are insufficient to prove graph ownership.
+                fixture.snapshot(7).await
+            } else {
+                Arc::clone(&current)
+            };
+            if invalid == 1 {
+                *plane.active_profile.lock().unwrap() = fixture.edited.clone();
+            }
+            let selected = plane.active_profile_path();
+            let startup = plane
+                .transparent
+                .reload_config
+                .startup
+                .lock()
+                .unwrap()
+                .clone();
+            let _reload_guard = plane.reload_lock.lock().await;
+            let _device_guard = plane.device_lock.lock().await;
+            assert!(
+                plane
+                    .activate_prepared_snapshot_locked(
+                        baseline,
+                        candidate,
+                        Arc::clone(&stores),
+                        true,
+                        false,
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(Arc::ptr_eq(&plane.state.load_full(), &current));
+            assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+            assert_eq!(plane.active_profile_path(), selected);
+            assert_eq!(plane.readiness.snapshot().listeners.active, 0);
+            assert_eq!(
+                *plane.transparent.reload_config.startup.lock().unwrap(),
+                startup
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn snapshot_activation_plan_matches_reload_and_retains_inactive_candidates() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
