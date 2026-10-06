@@ -652,6 +652,13 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
     },
+    PrepareCachedLinkedCopy {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        sections: Vec<spike_core::profile::LinkedProfileSection>,
+        expected_binding: String,
+    },
     ValidateCachedDocumentEdit {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -2573,6 +2580,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 &cache_dir,
                 installed_dir.as_deref(),
             )
+            .await
+        }),
+        Request::PrepareCachedLinkedCopy {
+            path,
+            cache_dir,
+            installed_dir,
+            sections,
+            expected_binding,
+        } => cached_editor_request(move || async move {
+            Box::pin(spike_core::runtime::profile_unlink_transaction::prepare_cached_linked_copy(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &sections,
+                &expected_binding,
+            ))
             .await
         }),
         Request::ValidateCachedDocument {
@@ -5765,6 +5788,58 @@ mod tests {
             std::fs::read_to_string(candidate).unwrap(),
             copy["source"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    fn cached_linked_copy_materializes_independent_sections_and_requires_original_binding() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-linked-preparation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let path = directory.join("Original.conf");
+        let child = directory.join("Child.conf");
+        let cache = directory.join("cache");
+        let source = "[Proxy]\r\n#!include Child.conf\r\n[Rule]\r\n#!include Child.conf\r\n";
+        let child_source = "[Proxy]\r\nOne = direct # retained\r\n[Rule]\r\nFINAL,One\r\n";
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        let checked = request(
+            &json!({"command":"validate_cached_document", "path":path, "cache_dir":cache})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(checked["valid"], true);
+        let input = json!({"command":"prepare_cached_linked_copy", "path":path, "cache_dir":cache,
+            "sections":[{"name":"Proxy","arg":null}], "expected_binding":checked["binding"]});
+        let prepared = request(&input.to_string()).unwrap();
+        assert_eq!(prepared["binding"], checked["binding"]);
+        let text = prepared["source"].as_str().unwrap();
+        assert!(text.contains("[Proxy]\r\n#!include Original.conf\r\n"));
+        assert!(text.contains("FINAL,One\r\n"));
+        assert!(!text.contains("Child.conf"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        assert!(!cache.exists());
+        let mut invalid = input.clone();
+        invalid.as_object_mut().unwrap().remove("expected_binding");
+        assert!(request(&invalid.to_string()).is_err());
+        invalid = input.clone();
+        invalid["sections"] = json!([{"name":"Missing","arg":null}]);
+        assert!(request(&invalid.to_string()).is_err());
+        std::fs::write(&child, format!("{child_source}# changed\n")).unwrap();
+        assert!(request(&input.to_string()).is_err());
     }
 
     #[test]

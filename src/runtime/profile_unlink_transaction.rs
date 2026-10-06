@@ -39,6 +39,74 @@ impl CachedProfileMaterializationPlan {
     }
 }
 
+/// Prepare a same-folder linked copy from a bound original, without creating it.
+pub async fn prepare_cached_linked_copy(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    sections: &[LinkedProfileSection],
+    expected_binding: &str,
+) -> Result<serde_json::Value> {
+    ensure!(sections.len() <= 128, "Too many synchronized sections");
+    let checked =
+        preview::validate_cached_document(path, cache_dir, installed_dir, Some(expected_binding))
+            .await?;
+    ensure!(
+        checked["valid"] == true,
+        "Original configuration is invalid"
+    );
+    let root = path.canonicalize()?;
+    let reference = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("Original filename cannot be represented"))?;
+    let original = String::from_utf8(super::profile_import::read_file(&root)?)?;
+    let physical = profile::parse_str(
+        &original,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let detached = physical
+        .sections
+        .iter()
+        .flat_map(|section| &section.entries)
+        .any(|entry| matches!(entry, profile::Entry::Include { .. }));
+    let materialized = if detached {
+        Some(
+            plan_cached_profile_materialization(
+                path,
+                cache_dir,
+                installed_dir,
+                Some(expected_binding),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let source = profile::linked_profile_copy(
+        materialized
+            .as_ref()
+            .map_or(original.as_str(), |plan| plan.source()),
+        reference,
+        sections,
+    )
+    .map_err(anyhow::Error::msg)?;
+    if let Some(plan) = &materialized {
+        verify_cached_profile_materialization(plan).await?;
+    }
+    ensure!(
+        super::profile_import::read_file(&root)? == original.as_bytes(),
+        "Original configuration changed during copy preparation"
+    );
+    preview::validate_cached_document(path, cache_dir, installed_dir, Some(expected_binding))
+        .await?;
+    Ok(serde_json::json!({"source": source, "binding": expected_binding}))
+}
+
 /// Materialize every detached section of a local original in one candidate.
 /// Modules remain external; no source, cache or runtime is published here.
 pub async fn plan_cached_profile_materialization(
