@@ -944,6 +944,35 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "scripting")]
+    async fn retired_snapshot_releases_script_runtime_dependencies() {
+        let fixture = Fixture::new();
+        let snapshot = fixture.snapshot(7).await;
+        let router = Arc::downgrade(&snapshot.router);
+        let engine = Arc::downgrade(&snapshot.engine);
+        let dns = Arc::downgrade(&snapshot.dns);
+        let scripts = Arc::clone(&snapshot.scripts);
+        drop(snapshot);
+        assert!(
+            router.upgrade().is_none(),
+            "script runtime retains retired router"
+        );
+        assert!(
+            engine.upgrade().is_none(),
+            "script runtime retains retired engine"
+        );
+        assert!(
+            dns.upgrade().is_none(),
+            "script runtime retains retired DNS"
+        );
+        let error = scripts
+            .evaluate_text("$done({});", "", None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Script router is retired"));
+    }
+
+    #[tokio::test]
     async fn production_save_plan_distinguishes_reload_from_inactive_save() {
         use authorization::ProductionSavePlan;
         let fixture = Fixture::new();

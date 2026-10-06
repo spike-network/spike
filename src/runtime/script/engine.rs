@@ -187,6 +187,14 @@ struct ScriptDeps {
     geoip: Option<Arc<GeoDb>>,
     control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
     editor: Option<EditorScriptDeps>,
+    runtime: Option<RuntimeScriptDeps>,
+}
+
+#[derive(Clone)]
+struct RuntimeScriptDeps {
+    router: Weak<Router>,
+    engine: Weak<PolicyEngine>,
+    dns: Weak<DnsResolver>,
 }
 
 #[derive(Clone)]
@@ -266,12 +274,14 @@ impl ScriptRuntime {
     ) {
         *self.deps.lock().unwrap_or_else(|error| error.into_inner()) = ScriptDeps {
             events: Some(events),
-            router: Some(router),
-            engine: Some(engine),
-            dns: Some(dns),
             geoip: Some(geoip),
             control_plane,
-            editor: None,
+            runtime: Some(RuntimeScriptDeps {
+                router: Arc::downgrade(&router),
+                engine: Arc::downgrade(&engine),
+                dns: Arc::downgrade(&dns),
+            }),
+            ..ScriptDeps::default()
         };
     }
 
@@ -301,6 +311,21 @@ impl ScriptRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        if let Some(runtime) = &deps.runtime {
+            deps.router = Some(
+                runtime
+                    .router
+                    .upgrade()
+                    .context("Script router is retired")?,
+            );
+            deps.engine = Some(
+                runtime
+                    .engine
+                    .upgrade()
+                    .context("Script engine is retired")?,
+            );
+            deps.dns = Some(runtime.dns.upgrade().context("Script DNS is retired")?);
+        }
         if let Some(editor) = &deps.editor {
             deps.router = Some(
                 editor
@@ -405,6 +430,9 @@ impl ScriptRuntime {
         if !self.enabled() {
             bail!("scripting is disabled");
         }
+        // Pin this invocation before admission can await; retained scripts alone
+        // must not keep an entire retired routing graph alive.
+        let deps = self.deps()?;
         let timeout = input
             .deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
@@ -430,7 +458,7 @@ impl ScriptRuntime {
         }
         let result = tokio::time::timeout(
             timeout,
-            spawn_blocking_with_permit(permit, move || run_session(runtime, script, input))?,
+            spawn_blocking_with_permit(permit, move || run_session(runtime, script, input, deps))?,
         )
         .await;
         match result {
@@ -464,7 +492,10 @@ fn block_on_script(
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(runtime.evaluate(&script, input)))
         }
-        _ => run_session(runtime, script, input),
+        _ => {
+            let deps = runtime.deps()?;
+            run_session(runtime, script, input, deps)
+        }
     }
 }
 
@@ -472,9 +503,9 @@ fn run_session(
     runtime: ScriptRuntime,
     script: ScriptDefinition,
     input: ScriptInput,
+    deps: ScriptDeps,
 ) -> Result<ScriptOutput> {
     let handle = tokio::runtime::Handle::try_current().ok();
-    let deps = runtime.deps()?;
     let deadline = input
         .deadline
         .unwrap_or_else(|| Instant::now() + script.timeout);
@@ -1556,6 +1587,47 @@ pub(crate) fn next_request_id() -> String {
 #[cfg(test)]
 mod permit_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runtime_script_invocation_pins_dependencies_across_admission_wait() {
+        let harness = EditorHarness::new().await;
+        let scripts = Arc::clone(&harness.source_scripts);
+        scripts.attach(
+            Arc::clone(&harness.source_router),
+            Arc::clone(&harness.source),
+            Arc::clone(&harness.source_dns),
+            GeoDb::empty(),
+            Arc::clone(&harness.source_events),
+            None,
+        );
+        let router = Arc::downgrade(&harness.source_router);
+        let dns = Arc::downgrade(&harness.source_dns);
+        let held = Arc::clone(&scripts.permits)
+            .acquire_many_owned(MAX_CONCURRENT as u32)
+            .await
+            .unwrap();
+        let invocation = scripts.evaluate_text("$done({pinned: true});", "", None);
+        tokio::pin!(invocation);
+        tokio::select! {
+            biased;
+            result = &mut invocation => panic!("Invocation bypassed admission: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(harness);
+        assert!(router.upgrade().is_some());
+        assert!(dns.upgrade().is_some());
+        drop(held);
+        let output = invocation.await.unwrap();
+        assert_eq!(output.value["pinned"], true);
+        assert!(router.upgrade().is_none());
+        assert!(dns.upgrade().is_none());
+        let error = scripts
+            .evaluate_text("$done({});", "", None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Script router is retired"));
+    }
 
     #[cfg(unix)]
     struct EditorHarness {

@@ -57,6 +57,14 @@ authentication fingerprints are compared even when redacted display summaries
 are identical; neither the fingerprints nor an activation permit are returned
 to clients.
 
+Script runtime attachments hold weak routing/DNS dependencies, avoiding a
+Router-to-script-to-Router ownership cycle. Each invocation pins its dependency
+graph before waiting for session admission and retains it through worker
+completion. Retaining a script handle alone does not retain a retired snapshot;
+new invocations against retired dependencies fail rather than borrowing the
+current runtime's graph. This does not transfer prepared identity ownership or
+complete an editor publication transaction.
+
 ## Runtime shutdown
 
 `POST /spike/stop` (also exposed as `POST /stop` by the compatibility API)
