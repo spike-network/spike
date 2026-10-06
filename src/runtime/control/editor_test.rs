@@ -19,6 +19,8 @@ pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
 };
 #[cfg(unix)]
+pub use crate::runtime::outbound::tailscale::publication::files::EditorTailscaleCandidateFile;
+#[cfg(unix)]
 pub use crate::runtime::outbound::tailscale::publication::recovery::{
     EditorTailscaleJournalInspection, EditorTailscaleJournalState,
 };
@@ -26,6 +28,8 @@ pub use crate::runtime::outbound::tailscale::publication::recovery::{
 pub use authorization::EditorTailscaleAuthorizationRequest;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
+#[cfg(unix)]
+pub use authorization::EditorTailscaleFileReceipt;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleSavePreview;
 #[cfg(unix)]
@@ -1100,11 +1104,14 @@ mod tests {
             EditorTailscaleJournalState, inspect_all,
         };
         use EditorTailscaleAuthorizationTaskStatus as Status;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt as _;
         for (retirement, with_keystore) in [
             ("cancel", false),
             ("source", true),
             ("expire", true),
             ("stop", true),
+            ("candidate", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
@@ -1263,6 +1270,92 @@ mod tests {
             assert_eq!(inspections.len(), 1);
             assert_eq!(inspections[0].id, journal.id);
             assert_eq!(inspections[0].state, EditorTailscaleJournalState::InUse);
+            let candidate_files: Vec<_> = preview
+                .plan()
+                .documents
+                .iter()
+                .filter(|document| document.original != document.source)
+                .map(|document| {
+                    let path = document.path.with_file_name(format!(
+                        ".mock-native-candidate-{:032x}",
+                        rand::random::<u128>()
+                    ));
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .unwrap();
+                    file.write_all(document.source.as_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                    EditorTailscaleCandidateFile {
+                        target: document.path.clone(),
+                        path,
+                    }
+                })
+                .collect();
+            for (candidate_owner, preview_id, publication_id) in [
+                (&other, &preview.id, &journal.id),
+                (&owner, &"0".repeat(32), &journal.id),
+                (&owner, &preview.id, &"0".repeat(32)),
+            ] {
+                assert!(
+                    tasks
+                        .seal_candidate_files(
+                            Arc::clone(&plane),
+                            candidate_owner,
+                            &task.id,
+                            preview_id,
+                            publication_id,
+                            candidate_files.clone(),
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            let file_receipt = tasks
+                .seal_candidate_files(
+                    Arc::clone(&plane),
+                    &owner,
+                    &task.id,
+                    &preview.id,
+                    &journal.id,
+                    candidate_files.clone(),
+                )
+                .await
+                .unwrap();
+            file_receipt.verify_staged().await.unwrap();
+            assert!(file_receipt.verify_published(false).await.is_err());
+            assert_eq!(
+                tasks
+                    .seal_candidate_files(
+                        Arc::clone(&plane),
+                        &owner,
+                        &task.id,
+                        &preview.id,
+                        &journal.id,
+                        candidate_files.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .id,
+                file_receipt.id
+            );
+            let mut changed_files = candidate_files.clone();
+            changed_files[0].path = changed_files[0].path.with_extension("different");
+            assert!(
+                tasks
+                    .seal_candidate_files(
+                        Arc::clone(&plane),
+                        &owner,
+                        &task.id,
+                        &preview.id,
+                        &journal.id,
+                        changed_files,
+                    )
+                    .await
+                    .is_err()
+            );
             let journal_path = fixture
                 .directories
                 .state_dir
@@ -1301,10 +1394,16 @@ mod tests {
                     wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
                     assert!(plane.inspect_editor_tailscale_publications().await.is_err());
                 }
+                "candidate" => {
+                    std::fs::write(&candidate_files[0].path, b"mock-external-candidate").unwrap();
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::Failed).await;
+                    assert!(file_receipt.verify_staged().await.is_err());
+                }
                 "source" => {
                     // Candidate bytes without a publication handoff remain foreign.
                     let candidate = &edited_document.source;
                     std::fs::write(&fixture.edited, candidate).unwrap();
+                    assert!(file_receipt.verify_published(false).await.is_err());
                     wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired)
                         .await;
                     assert_eq!(tasks.available_permits(), 0);
@@ -1341,6 +1440,40 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&keys).unwrap(), key_original);
             }
             assert_eq!(plane.state.load().revision, original_revision);
+            if retirement == "candidate" {
+                assert!(file_receipt.verify_staged().await.is_err());
+            } else {
+                file_receipt.verify_staged().await.unwrap();
+            }
+            assert!(
+                tasks
+                    .seal_candidate_files(
+                        Arc::clone(&plane),
+                        &owner,
+                        &task.id,
+                        &preview.id,
+                        &journal.id,
+                        candidate_files.clone(),
+                    )
+                    .await
+                    .is_err()
+            );
+            for candidate in &candidate_files {
+                let document = preview
+                    .plan()
+                    .documents
+                    .iter()
+                    .find(|document| document.path == candidate.target)
+                    .unwrap();
+                let expected =
+                    if retirement == "candidate" && candidate.path == candidate_files[0].path {
+                        "mock-external-candidate"
+                    } else {
+                        &document.source
+                    };
+                assert_eq!(std::fs::read_to_string(&candidate.path).unwrap(), expected);
+                std::fs::remove_file(&candidate.path).unwrap();
+            }
             assert!(
                 inspect_all(&fixture.directories.state_dir, &CancellationToken::new())
                     .unwrap()

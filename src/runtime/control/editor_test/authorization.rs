@@ -40,6 +40,42 @@ impl EditorTailscaleSavePreview {
     }
 }
 
+/// Process-local physical-file proof, not identity publication authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleFileReceipt {
+    pub id: String,
+    publication_id: String,
+    preview: EditorTailscaleSavePreview,
+    files: Arc<crate::runtime::outbound::tailscale::publication::files::CandidateFiles>,
+}
+
+impl EditorTailscaleFileReceipt {
+    pub async fn verify_staged(&self) -> Result<()> {
+        self.files.verify_staged(self.preview.plan())?;
+        self.preview
+            .verify_sources(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                false,
+            )
+            .await?;
+        self.files.verify_staged(self.preview.plan())
+    }
+
+    /// Physical diagnosis remains possible after retirement, not activation.
+    pub async fn verify_published(&self, after_runtime_reload: bool) -> Result<()> {
+        let identities = self.files.published_sources(self.preview.plan())?;
+        self.preview
+            .verify_sources(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Published(&identities),
+                after_runtime_reload,
+            )
+            .await?;
+        self.files.published_sources(self.preview.plan())?;
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub struct EditorTailscaleAuthorizationRequest {
     pub owner: String,
@@ -78,6 +114,7 @@ pub struct EditorTailscaleAuthorizationSession {
     staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
     save_preview: Option<EditorTailscaleSavePreview>,
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
+    file_receipt: Option<EditorTailscaleFileReceipt>,
     phase: Phase,
 }
 
@@ -102,6 +139,7 @@ impl EditorTailscaleAuthorizationSession {
             staged: None,
             save_preview: None,
             publication: None,
+            file_receipt: None,
             phase: Phase::Ready,
         })
     }
@@ -142,7 +180,58 @@ impl EditorTailscaleAuthorizationSession {
         if let Some(publication) = &self.publication {
             publication.verify()?;
         }
+        if let Some(receipt) = &self.file_receipt {
+            ensure!(
+                self.publication.as_ref().expect("receipt journal").id()? == receipt.publication_id,
+                "Candidate publication changed"
+            );
+            receipt.files.verify_staged(receipt.preview.plan())?;
+        }
         Ok(())
+    }
+
+    pub(super) fn seal_candidate_files(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        files: &[super::EditorTailscaleCandidateFile],
+    ) -> Result<EditorTailscaleFileReceipt> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
+        ensure!(
+            self.publication
+                .as_ref()
+                .ok_or_else(|| anyhow!("Identity publication is not prepared"))?
+                .id()?
+                == publication_id,
+            "Candidate publication changed"
+        );
+        if let Some(receipt) = &self.file_receipt {
+            ensure!(
+                receipt.files.matches_inputs(files),
+                "Candidate files are already sealed"
+            );
+            receipt.files.verify_staged(preview.plan())?;
+            return Ok(receipt.clone());
+        }
+        let receipt = EditorTailscaleFileReceipt {
+            id: format!("{:032x}", rand::random::<u128>()),
+            publication_id: publication_id.into(),
+            preview: preview.clone(),
+            files: Arc::new(
+                crate::runtime::outbound::tailscale::publication::files::CandidateFiles::seal(
+                    preview.plan(),
+                    files,
+                )
+                .map_err(|_| anyhow!("Candidate files are unavailable, unsafe or changed"))?,
+            ),
+        };
+        self.file_receipt = Some(receipt.clone());
+        Ok(receipt)
     }
 
     pub(super) fn prepare_publication(
@@ -281,6 +370,7 @@ impl EditorTailscaleAuthorizationSession {
             staged: None,
             save_preview: None,
             publication: None,
+            file_receipt: None,
             phase: Phase::Unprepared,
         }
     }
@@ -543,6 +633,7 @@ impl EditorTailscaleAuthorizationSession {
             publication.discard()?;
         }
         self.publication.take();
+        self.file_receipt.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
+pub(crate) mod files;
 pub(crate) mod recovery;
 
 #[derive(Serialize, serde::Deserialize)]

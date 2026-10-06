@@ -142,6 +142,90 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn seal_candidate_files(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        files: Vec<super::EditorTailscaleCandidateFile>,
+    ) -> Result<super::EditorTailscaleFileReceipt> {
+        ensure!(
+            preview_id.len() == 32 && publication_id.len() == 32,
+            "Candidate preview or publication ID is invalid"
+        );
+        ensure!(
+            files.len() <= 256
+                && files.iter().all(
+                    |file| file.path.as_os_str().as_encoded_bytes().len() <= 4096
+                        && file.target.as_os_str().as_encoded_bytes().len() <= 4096
+                )
+                && serde_json::to_vec(&files)?.len() <= 1024 * 1024,
+            "Candidate file request exceeds the input limit"
+        );
+        let (session, cancel, deadline) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                !state.closed && state.owners.contains(owner),
+                "Authorization owner is closed"
+            );
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                    && entry.permit.is_some(),
+                "Authorization is not ready for candidate files"
+            );
+            (
+                Arc::clone(&entry.session),
+                entry.cancel.clone(),
+                entry.deadline,
+            )
+        };
+        let verify = || async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate sealing cancelled")),
+                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate sealing expired")),
+                result = async {
+                    let session = session.lock().await;
+                    session.verify_authorized_until(&control, &cancel, deadline).await?;
+                    session.verify_save_preview(preview_id).await
+                } => result,
+            }
+        };
+        verify().await?;
+        let worker_session = Arc::clone(&session);
+        let worker_control = Arc::clone(&control);
+        let worker_cancel = cancel.clone();
+        let preview = preview_id.to_owned();
+        let publication = publication_id.to_owned();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut session = worker_session.blocking_lock();
+            ensure!(
+                !worker_cancel.is_cancelled()
+                    && !worker_control.stop_token.is_cancelled()
+                    && tokio::time::Instant::now() < deadline,
+                "Candidate sealing expired or cancelled"
+            );
+            session.seal_candidate_files(&preview, &publication, &files)
+        });
+        let receipt = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Candidate sealing cancelled")),
+            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Candidate sealing expired")),
+            result = worker => result.map_err(|_| anyhow::anyhow!("Candidate sealing worker interrupted"))??,
+        };
+        verify().await?;
+        Ok(receipt)
+    }
+
     pub(super) async fn prepare_publication(
         &self,
         control: Arc<ControlPlane>,
@@ -849,6 +933,27 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn seal_editor_tailscale_candidate_files(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        files: Vec<super::EditorTailscaleCandidateFile>,
+    ) -> Result<super::EditorTailscaleFileReceipt> {
+        self.editor_authorizations
+            .seal_candidate_files(
+                Arc::clone(self),
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                files,
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_publication(
         self: &Arc<Self>,

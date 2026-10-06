@@ -169,7 +169,7 @@ Profile schema 接受的参数多于运行时消费的参数。以下规则适�
 
 Tailscale 注册身份的增量实现：runtime snapshot 可按规范配置根、准确 section 和控制 realm 读取私有 version 1 registry，注册 ID 参与 session key 与健康历史；没有记录时保留旧目录和旧 key，损坏记录或缺失注册 state 明确失败。daemon 启动对注册目录复核，并持有到子进程退出确认的独占写入锁；锁描述符仅由指定 daemon 跨 exec 继承，host 关闭描述符后仍由持有它的 child 保留，不泄漏给无关子进程；隔离编辑器不借用该身份。这部分目前仅有临时配置、文件守护、snapshot、mock daemon 参数 / 生命周期及描述符继承回归，未增加真实注册身份互操作或成熟度声明。官方 daemon 是否持续保留继承描述符的崩溃互操作、生产 registry 发布、配置 / 身份联合恢复和 macOS host 崩溃后的 orphan 处理仍待实现，不能用既有 Linux legacy identity 的 Stable 证据替代。详见 [Tailscale registration](tailscale-registration.md)。
 
-Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；完整授权任务暂存 / 退役回归因当前环境拒绝 loopback TCP bind 尚未验收。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
+Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；后续环境变更后，完整 mock 授权任务暂存及最终保存准备 / 退役联动通过。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |
 | `shadow-tls-password`, `shadow-tls-sni`, `shadow-tls-version` | 🟢 TCP 生效 | 支持 v2（默认）与 v3 strict；在 direct 或 stream `underlying-proxy` 建立的 TCP transport 上完成 camouflage TLS，再承载内层 HTTP(S)、SOCKS5(-TLS)、Shadowsocks、Trojan、Snell、AnyTLS、VMess、SSH 或 h2 系协议；v2 首帧 challenge response、v3 ClientHello/session-id 与逐帧 HMAC 均对官方 `shadow-tls v0.2.25` 做 reference CI。v3 必须配置 `shadow-tls-sni`；QUIC/L3 policy、Shadowsocks SIP003 plugin 与 ShadowTLS 组合会 fail closed。Shadowsocks 原生 UDP 不经过这个 TCP wrapper；使用独立 `udp-port` |
 
@@ -178,6 +178,8 @@ Core-only 最终保存预览将绑定节点 / 命名隧道和可选 Keystore 草
 Tailscale Core-only prepare publication 已增加私有 prepared journal：绑定 live owner、授权任务及准确 preview，记录身份 / 计划 / 命名空间摘要、物理原文与候选哈希，不保存官方 state、配置正文或 URL。返回不透明 ID 前同步暂存身份、journal 文件及受守护的目录层级；部分写入失败保留已写前缀清理权，来源或 journal 外部变化后退役拒绝清理并保留身份及 admission。原来源守护仍有效；该准备不写配置 / registry、不重载 runtime，也没有实现发布阶段交接、启动恢复或登录 UI，不能视为保存闭环或提升协议成熟度。
 
 Core-only journal 重启核验可在旧内存 owner 不存在时读取严格 version 1 metadata，只返回 ID / 安全状态；写入者保留 journal 文件独占租约，核验遇到活跃租约只报告 in-use，释放租约不证明事务已孤立。检查私有文件、暂存身份指纹、逻辑目标和物理原文 / 未确认候选 / 混合 / 外部变化，重复核对文件及目录，限制条目 / 读取量并支持取消。相同原文字节但 inode 替换仍是外部变化；候选匹配不构成发布 receipt，核验不校验完整当前命名空间 / 缓存、不清理、不写 registry 或激活身份。六项新增核验及六项 prepared 回归通过；自动启动恢复、安全收养、发布 / 回滚与真实授权 / 崩溃 / GUI 验收仍待完成，不提升成熟度。
+
+Core-only 候选文件 receipt 在原来源仍有效时封存原生发布器的私有临时文件，保留目录及 inode 描述符并绑定准确 preview / journal；文件计数、路径和请求大小有界。发布核验只接受封存 inode，不能用同内容复制品冒充；支持恢复封存时记录的原权限，并拒绝其余权限变化。六项隔离物理文件回归及完整 mock 授权任务联动覆盖别名、半发布、目录替换、损坏候选、退役与原生文件保留；receipt 仅在当前进程存在，不写配置或 registry，不参与重启收养，且没有接入正式发布交接 / 恢复或 FFI / 原生发布器。本项不增加真实授权、崩溃恢复或协议成熟度证据。
 
 ## 上线判断
 

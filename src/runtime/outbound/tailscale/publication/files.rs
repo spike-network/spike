@@ -1,0 +1,643 @@
+//! Pin native-publisher candidate inodes before any original source changes.
+//! Receipts validate files only; they do not authorize identity publication.
+
+use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
+use crate::runtime::profile_source_edit::{
+    ProfileSourceEditPhase, PublishedProfileSource, verify_profile_source_edit,
+};
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::{Dir, MetadataExt, OpenOptionsExt};
+use cap_std::time::SystemTime;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+#[doc(hidden)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorTailscaleCandidateFile {
+    pub target: PathBuf,
+    pub path: PathBuf,
+}
+
+struct Directory {
+    path: PathBuf,
+    dir: Dir,
+    inode: [u64; 2],
+    mode: u32,
+}
+
+impl Directory {
+    fn open(path: &Path) -> Result<Self> {
+        ensure!(
+            path.is_absolute() && path.canonicalize()? == path,
+            "Candidate directory is not physical"
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let dir = Dir::from_std_file(file);
+        let metadata = dir.dir_metadata()?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o022 == 0,
+            "Candidate directory is not safely owned"
+        );
+        Ok(Self {
+            path: path.to_owned(),
+            dir,
+            inode: [metadata.dev(), metadata.ino()],
+            mode: metadata.mode(),
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        let observed = Self::open(&self.path)?;
+        ensure!(
+            self.inode == observed.inode && self.mode == observed.mode,
+            "Candidate directory changed"
+        );
+        Ok(())
+    }
+}
+
+struct Candidate {
+    target: PathBuf,
+    name: OsString,
+    directory: Directory,
+    file: cap_std::fs::File,
+    inode: [u64; 2],
+    length: u64,
+    modified: SystemTime,
+    mode: u32,
+    digest: [u8; 32],
+    original_mode: u32,
+}
+
+fn file_options() -> cap_std::fs::OpenOptions {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options
+}
+
+impl Candidate {
+    fn safe(&self, metadata: &cap_std::fs::Metadata, published: bool) -> bool {
+        metadata.is_file()
+            && [metadata.dev(), metadata.ino()] == self.inode
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.nlink() == 1
+            && (metadata.mode() == self.mode || published && metadata.mode() == self.original_mode)
+            && (published || metadata.mode() & 0o077 == 0)
+            && metadata.len() == self.length
+            && metadata.modified().ok() == Some(self.modified)
+    }
+
+    fn verify_original_mode(&self) -> Result<()> {
+        self.directory.verify()?;
+        let name = self
+            .target
+            .file_name()
+            .ok_or_else(|| anyhow!("Candidate target is invalid"))?;
+        ensure!(
+            self.directory.dir.symlink_metadata(name)?.mode() == self.original_mode,
+            "Original source permissions changed"
+        );
+        Ok(())
+    }
+
+    fn verify_at(&self, name: &std::ffi::OsStr, published: bool) -> Result<()> {
+        self.directory.verify()?;
+        ensure!(
+            self.safe(&self.file.metadata()?, published),
+            "Candidate handle changed"
+        );
+        let mut observed = self.directory.dir.open_with(name, &file_options())?;
+        ensure!(
+            self.safe(&observed.metadata()?, published),
+            "Candidate file identity changed"
+        );
+        let mut digest = Sha256::new();
+        let mut remaining = self.length;
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = observed.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or_else(|| anyhow!("Candidate file grew during verification"))?;
+            digest.update(&buffer[..count]);
+        }
+        ensure!(
+            remaining == 0
+                && <[u8; 32]>::from(digest.finalize()) == self.digest
+                && self.safe(&observed.metadata()?, published)
+                && self.safe(&self.file.metadata()?, published)
+                && self.safe(&self.directory.dir.symlink_metadata(name)?, published),
+            "Candidate file contents or ownership changed"
+        );
+        self.directory.verify()
+    }
+}
+
+/// Retained descriptors prevent inode reuse from impersonating this receipt.
+/// No file is created, moved, removed or automatically adopted by this owner.
+pub(crate) struct CandidateFiles {
+    files: Vec<Candidate>,
+    inputs: BTreeMap<PathBuf, PathBuf>,
+    plan_digest: [u8; 32],
+}
+
+impl CandidateFiles {
+    pub(crate) fn seal(
+        plan: &EditorProxyKeystoreEditPlan,
+        inputs: &[EditorTailscaleCandidateFile],
+    ) -> Result<Self> {
+        ensure!(
+            inputs.len() <= 256,
+            "Candidate file count exceeds the limit"
+        );
+        verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            ProfileSourceEditPhase::Original,
+        )?;
+        let changed: BTreeMap<_, _> = plan
+            .documents
+            .iter()
+            .filter(|document| document.original != document.source)
+            .map(|document| (document.path.clone(), document))
+            .collect();
+        let mapping: BTreeMap<_, _> = inputs
+            .iter()
+            .map(|input| (input.target.clone(), input.path.clone()))
+            .collect();
+        ensure!(
+            mapping.len() == inputs.len() && mapping.keys().eq(changed.keys()),
+            "Candidate files do not match the changed documents"
+        );
+        let mut paths = BTreeSet::new();
+        let original_inodes: BTreeSet<_> = plan
+            .fingerprints
+            .iter()
+            .filter_map(|file| file.identity)
+            .collect();
+        let original_paths: BTreeSet<_> = plan
+            .source_targets
+            .iter()
+            .flat_map(|source| [&source.path, &source.target])
+            .collect();
+        let mut inodes = BTreeSet::new();
+        let mut files = Vec::new();
+        for (target, path) in &mapping {
+            ensure!(
+                path.is_absolute()
+                    && path.parent() == target.parent()
+                    && path != target
+                    && !original_paths.contains(path)
+                    && paths.insert(path),
+                "Candidate file must be separate from sources in the target directory"
+            );
+            let directory = Directory::open(
+                target
+                    .parent()
+                    .ok_or_else(|| anyhow!("Candidate target is invalid"))?,
+            )?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow!("Candidate file name is invalid"))?
+                .to_owned();
+            let file = directory.dir.open_with(&name, &file_options())?;
+            let metadata = file.metadata()?;
+            let inode = [metadata.dev(), metadata.ino()];
+            ensure!(
+                !original_inodes.contains(&inode) && inodes.insert(inode),
+                "Candidate file aliases an original or another candidate"
+            );
+            let document = changed[target];
+            let original = directory.dir.symlink_metadata(
+                target
+                    .file_name()
+                    .ok_or_else(|| anyhow!("Candidate target is invalid"))?,
+            )?;
+            ensure!(
+                original.is_file()
+                    && plan
+                        .fingerprints
+                        .iter()
+                        .find(|file| file.path == *target)
+                        .and_then(|file| file.identity)
+                        == Some([original.dev(), original.ino()]),
+                "Original source identity changed"
+            );
+            let candidate = Candidate {
+                target: target.clone(),
+                name,
+                directory,
+                file,
+                inode,
+                length: document.source.len() as u64,
+                modified: metadata.modified()?,
+                mode: metadata.mode(),
+                digest: Sha256::digest(document.source.as_bytes()).into(),
+                original_mode: original.mode(),
+            };
+            candidate.verify_at(&candidate.name, false)?;
+            files.push(candidate);
+        }
+        let result = Self {
+            files,
+            inputs: mapping,
+            plan_digest: Self::digest(plan)?,
+        };
+        result.verify_staged(plan)?;
+        Ok(result)
+    }
+
+    fn digest(plan: &EditorProxyKeystoreEditPlan) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(plan)?).into())
+    }
+
+    pub(crate) fn matches_inputs(&self, inputs: &[EditorTailscaleCandidateFile]) -> bool {
+        inputs.len() == self.inputs.len()
+            && inputs
+                .iter()
+                .all(|input| self.inputs.get(&input.target) == Some(&input.path))
+            && inputs
+                .iter()
+                .map(|input| &input.target)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == inputs.len()
+    }
+
+    pub(crate) fn verify_staged(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+        ensure!(
+            Self::digest(plan)? == self.plan_digest,
+            "Candidate save plan changed"
+        );
+        verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            ProfileSourceEditPhase::Original,
+        )?;
+        for file in &self.files {
+            file.verify_original_mode()?;
+            file.verify_at(&file.name, false)?;
+        }
+        verify_profile_source_edit(
+            &plan.documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            ProfileSourceEditPhase::Original,
+        )?;
+        for file in &self.files {
+            file.verify_original_mode()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn published_sources(
+        &self,
+        plan: &EditorProxyKeystoreEditPlan,
+    ) -> Result<Vec<PublishedProfileSource>> {
+        ensure!(
+            Self::digest(plan)? == self.plan_digest,
+            "Candidate save plan changed"
+        );
+        let identities: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| PublishedProfileSource {
+                path: file.target.clone(),
+                identity: file.inode,
+            })
+            .collect();
+        let verify = || -> Result<()> {
+            for file in &self.files {
+                file.verify_at(
+                    file.target
+                        .file_name()
+                        .ok_or_else(|| anyhow!("Candidate target is invalid"))?,
+                    true,
+                )?;
+            }
+            verify_profile_source_edit(
+                &plan.documents,
+                &plan.fingerprints,
+                &plan.source_targets,
+                ProfileSourceEditPhase::Published(&identities),
+            )
+        };
+        verify()?;
+        verify()?;
+        Ok(identities)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::prepared_fixture;
+    use super::*;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::profile_file_management::fingerprint;
+    use crate::runtime::profile_source_edit::ProfileSourceTarget;
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    async fn plan(fixture: &Fixture) -> EditorProxyKeystoreEditPlan {
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(fixture).await;
+        staged.discard().unwrap();
+        drop(staged);
+        drop(identity);
+        storage.cleanup().unwrap();
+        plan
+    }
+
+    fn stage(plan: &EditorProxyKeystoreEditPlan) -> Vec<EditorTailscaleCandidateFile> {
+        plan.documents
+            .iter()
+            .filter(|document| document.original != document.source)
+            .map(|document| {
+                let path = document
+                    .path
+                    .with_file_name(format!(".mock-candidate-{:032x}", rand::random::<u128>()));
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(document.source.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+                EditorTailscaleCandidateFile {
+                    target: document.path.clone(),
+                    path,
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_requires_the_pinned_inode_not_candidate_bytes() {
+        let fixture = Fixture::new();
+        let plan = plan(&fixture).await;
+        let input = stage(&plan);
+        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        assert!(receipt.matches_inputs(&input));
+        receipt.verify_staged(&plan).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        // In-place writes keep the old source inode, not the sealed candidate.
+        std::fs::write(&input[0].target, &plan.documents[0].source).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        std::fs::rename(&input[0].path, &input[0].target).unwrap();
+        assert!(receipt.verify_staged(&plan).is_err());
+        let sources = receipt.published_sources(&plan).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].identity,
+            fingerprint(&input[0].target, None)
+                .unwrap()
+                .identity
+                .unwrap()
+        );
+        let foreign = input[0].path.with_extension("foreign");
+        std::fs::write(&foreign, &plan.documents[0].source).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&foreign, &input[0].target).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&input[0].target).unwrap(),
+            plan.documents[0].source
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_rejects_mapping_and_original_source_changes() {
+        let fixture = Fixture::new();
+        let mut plan = plan(&fixture).await;
+        let input = stage(&plan);
+        let original = std::fs::read(&input[0].target).unwrap();
+        for invalid in [
+            vec![],
+            vec![input[0].clone(), input[0].clone()],
+            vec![EditorTailscaleCandidateFile {
+                target: input[0].target.with_extension("unknown"),
+                path: input[0].path.clone(),
+            }],
+            vec![EditorTailscaleCandidateFile {
+                target: input[0].target.clone(),
+                path: input[0].target.clone(),
+            }],
+            vec![EditorTailscaleCandidateFile {
+                target: input[0].target.clone(),
+                path: fixture.active.cache_dir.join("not-a-sibling"),
+            }],
+        ] {
+            assert!(CandidateFiles::seal(&plan, &invalid).is_err());
+            assert_eq!(std::fs::read(&input[0].target).unwrap(), original);
+            assert!(input[0].path.exists());
+        }
+        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        plan.acknowledge_shared_references = !plan.acknowledge_shared_references;
+        assert!(receipt.verify_staged(&plan).is_err());
+        assert!(receipt.published_sources(&plan).is_err());
+        plan.acknowledge_shared_references = !plan.acknowledge_shared_references;
+        std::fs::write(&input[0].target, b"# mock external source\n").unwrap();
+        assert!(CandidateFiles::seal(&plan, &input).is_err());
+        assert!(receipt.verify_staged(&plan).is_err());
+        assert_eq!(
+            std::fs::read(&input[0].target).unwrap(),
+            b"# mock external source\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_rejects_unsafe_or_replaced_staged_files_without_mutation() {
+        for alteration in [
+            "symlink",
+            "hardlink",
+            "permissions",
+            "content",
+            "replacement",
+            "original-alias",
+        ] {
+            let fixture = Fixture::new();
+            let plan = plan(&fixture).await;
+            let input = stage(&plan);
+            let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+            let path = &input[0].path;
+            match alteration {
+                "symlink" => {
+                    std::fs::remove_file(path).unwrap();
+                    symlink(&input[0].target, path).unwrap();
+                }
+                "hardlink" => {
+                    std::fs::hard_link(path, path.with_extension("alias")).unwrap();
+                }
+                "permissions" => {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "content" => {
+                    std::fs::write(path, b"mock external candidate").unwrap();
+                }
+                "replacement" => {
+                    let replacement = path.with_extension("replacement");
+                    std::fs::write(&replacement, &plan.documents[0].source).unwrap();
+                    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    std::fs::rename(replacement, path).unwrap();
+                }
+                "original-alias" => {
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::hard_link(&input[0].target, path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            assert!(receipt.verify_staged(&plan).is_err());
+            if alteration != "replacement" {
+                assert!(CandidateFiles::seal(&plan, &input).is_err());
+            }
+            let after = std::fs::symlink_metadata(path).unwrap();
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                (metadata.dev(), metadata.ino(), metadata.mode()),
+                (after.dev(), after.ino(), after.mode())
+            );
+            assert_eq!(
+                std::fs::read_to_string(&input[0].target).unwrap(),
+                plan.documents[0].original
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_verifies_the_whole_batch_and_logical_aliases() {
+        let fixture = Fixture::new();
+        let mut plan = plan(&fixture).await;
+        let extra = fixture.parent.join("Extra.conf");
+        let dependency = fixture.parent.join("Dependency.conf");
+        std::fs::write(&extra, "# mock before\n").unwrap();
+        std::fs::write(&dependency, "# mock dependency\n").unwrap();
+        plan.documents.push(crate::profile::PolicyFileEdit {
+            path: extra.clone(),
+            original: "# mock before\n".into(),
+            source: "# mock after\n".into(),
+        });
+        for path in [&extra, &dependency] {
+            plan.fingerprints.push(fingerprint(path, None).unwrap());
+            plan.source_targets.push(ProfileSourceTarget {
+                path: path.clone(),
+                target: path.clone(),
+            });
+        }
+        let alias = fixture.parent.join("Alias.conf");
+        symlink(&plan.documents[0].path, &alias).unwrap();
+        plan.fingerprints.push(fingerprint(&alias, None).unwrap());
+        plan.source_targets.push(ProfileSourceTarget {
+            path: alias.clone(),
+            target: plan.documents[0].path.clone(),
+        });
+        let mut input = stage(&plan);
+        input.reverse();
+        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        receipt.verify_staged(&plan).unwrap();
+        std::fs::rename(&input[0].path, &input[0].target).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        std::fs::rename(&input[1].path, &input[1].target).unwrap();
+        assert_eq!(receipt.published_sources(&plan).unwrap().len(), 2);
+        std::fs::write(&dependency, "# mock external dependency\n").unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        std::fs::write(&dependency, "# mock dependency\n").unwrap();
+        receipt.published_sources(&plan).unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&extra, &alias).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_pins_directory_entries_not_only_file_inodes() {
+        let fixture = Fixture::new();
+        let plan = plan(&fixture).await;
+        let input = stage(&plan);
+        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        std::fs::set_permissions(&fixture.parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(receipt.verify_staged(&plan).is_err());
+        assert!(CandidateFiles::seal(&plan, &input).is_err());
+        std::fs::set_permissions(&fixture.parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for replacement in ["directory", "symlink"] {
+            let held = fixture.parent.with_extension("held");
+            let foreign = fixture.parent.with_extension("foreign");
+            std::fs::rename(&fixture.parent, &held).unwrap();
+            let actual = if replacement == "symlink" {
+                std::fs::create_dir(&foreign).unwrap();
+                symlink(&foreign, &fixture.parent).unwrap();
+                &foreign
+            } else {
+                std::fs::create_dir(&fixture.parent).unwrap();
+                &fixture.parent
+            };
+            std::fs::set_permissions(actual, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Preserve both file inodes while replacing their containing directory.
+            for path in [&input[0].path, &input[0].target] {
+                let name = path.file_name().unwrap();
+                std::fs::rename(held.join(name), actual.join(name)).unwrap();
+            }
+            assert!(receipt.verify_staged(&plan).is_err());
+            assert!(receipt.files[0].directory.verify().is_err());
+            let sentinel = actual.join("mock-foreign-marker");
+            std::fs::write(&sentinel, b"mock-preserve").unwrap();
+            assert!(receipt.published_sources(&plan).is_err());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"mock-preserve");
+            for path in [&input[0].path, &input[0].target] {
+                let name = path.file_name().unwrap();
+                std::fs::rename(actual.join(name), held.join(name)).unwrap();
+            }
+            std::fs::remove_file(sentinel).unwrap();
+            if replacement == "symlink" {
+                std::fs::remove_file(&fixture.parent).unwrap();
+                std::fs::remove_dir(&foreign).unwrap();
+            } else {
+                std::fs::remove_dir(&fixture.parent).unwrap();
+            }
+            std::fs::rename(&held, &fixture.parent).unwrap();
+            receipt.verify_staged(&plan).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_file_receipt_allows_only_recorded_permission_restoration_after_publication()
+    {
+        let fixture = Fixture::new();
+        let plan = plan(&fixture).await;
+        let target = &plan.documents[0].path;
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let input = stage(&plan);
+        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(receipt.verify_staged(&plan).is_err());
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        receipt.verify_staged(&plan).unwrap();
+        std::fs::rename(&input[0].path, target).unwrap();
+        receipt.published_sources(&plan).unwrap();
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        receipt.published_sources(&plan).unwrap();
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(receipt.published_sources(&plan).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            plan.documents[0].source
+        );
+    }
+}

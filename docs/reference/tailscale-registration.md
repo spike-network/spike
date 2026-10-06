@@ -369,3 +369,55 @@ not actual file publication, a publication/restore receipt, real account login,
 registry activation, runtime reload or crash recovery. The original-source
 watchdog is still active; final writing must first implement the guarded
 publication handoff rather than bypassing or disabling that check.
+
+## Process-local candidate-file receipts
+
+Core-only `seal_editor_tailscale_candidate_files` binds native-publisher staging
+files to a live authorized owner, the exact retained preview and its prepared
+journal. The request is limited to 256 files, 4 KiB per path and 1 MiB serialized;
+preview/publication IDs are fixed-length. Every changed physical document must
+have exactly one candidate; aliases, unrelated sources and unchanged documents
+cannot become additional write targets. Original physical sources and the full
+cached namespace are verified before and after sealing. The blocking reader
+retains the session through request cancellation and the original deadline.
+
+Candidates must be separate regular files in the physical target directory,
+owned by the current user, private and singly linked. The containing directory
+must be owned by that user and not writable by group/other. Core pins both the
+directory and candidate descriptors, records exact inode, length, modification
+time, mode and content digest, and binds the complete immutable plan. It rejects
+symlink/unsafe directory changes, reused original inodes, hard links, replacements
+and changed contents. Candidate reads are bounded by the existing 64 MiB
+changed-document plan limit;
+these are boundary observations, not filesystem locks across a later operation.
+
+The non-Debug/non-Serialize receipt provides `verify_staged` and
+`verify_published` physical/namespace checks. Published identities are derived
+only from the retained descriptors: copying identical bytes or rewriting an
+original inode cannot satisfy them. Whole-batch publication and all logical
+source targets must agree. Native publication may keep the private candidate
+mode or restore the original file mode captured at sealing; any other final
+mode is rejected, and original mode changes before publication invalidate the
+staged check. This preserves the native publisher's permission-restoration
+behavior without relaxing staging-file privacy.
+
+Repeating the same sealing request reuses the receipt; the sealed inputs cannot
+be replaced. Candidate changes retire an otherwise-authorized task. Original
+source changes still retain identity/journal/admission until guarded cleanup is
+acknowledged. Core never creates, renames or deletes these native-owned files;
+the caller remains responsible for them. Receipt clones can outlive task
+retirement for diagnosis, but do not carry authorization or activation rights.
+
+Six isolated file regressions cover exact inodes versus identical bytes, partial
+batches, source aliases/dependencies, malformed mappings, replaced directories
+with preserved file inodes, symlinks, hard links, contents and permissions. The
+complete mock task regression additionally verifies owner/preview/journal gates,
+idempotence, rejected resealing, cancellation, expiry, stop, candidate damage and
+native-file preservation. These are not real account or native GUI tests.
+
+The receipt is process-local and is not yet recorded in the durable journal.
+There is still no publication-phase handoff, restore receipt, registry/state
+writer, joint rollback, restart adoption or native publisher/FFI wiring. The
+original-source watchdog remains active: actual source writes before that
+handoff still require cleanup/recovery. Passing `verify_published` alone cannot
+authorize identity publication, including after owner closure or a restart.
