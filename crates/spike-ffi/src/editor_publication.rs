@@ -78,7 +78,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub(super) async fn execute(self, plane: &Arc<ControlPlane>) -> Result<Value> {
-        self.execute_inner(plane)
+        Box::pin(self.execute_inner(plane))
             .await
             .map_err(|_| anyhow!("Editor save preparation unavailable or changed"))
     }
@@ -86,7 +86,7 @@ impl Request {
     async fn execute_inner(self, plane: &Arc<ControlPlane>) -> Result<Value> {
         match self.0 {
             Operation::StageIdentity { owner, id } => {
-                let staged = plane.stage_editor_tailscale_identity(&owner, &id).await?;
+                let staged = Box::pin(plane.stage_editor_tailscale_identity(&owner, &id)).await?;
                 Ok(json!({"id": staged.id}))
             }
             Operation::PreparePreview {
@@ -96,15 +96,14 @@ impl Request {
                 keystore,
                 acknowledge_shared_references,
             } => {
-                let preview = plane
-                    .prepare_editor_tailscale_save_preview(
-                        &owner,
-                        &id,
-                        *node,
-                        keystore,
-                        acknowledge_shared_references,
-                    )
-                    .await?;
+                let preview = Box::pin(plane.prepare_editor_tailscale_save_preview(
+                    &owner,
+                    &id,
+                    *node,
+                    keystore,
+                    acknowledge_shared_references,
+                ))
+                .await?;
                 // This private document channel intentionally carries the plan;
                 // task summaries and receipt responses never carry its materials.
                 let bytes = serde_json::to_vec(preview.plan())?;
@@ -120,9 +119,9 @@ impl Request {
                 id,
                 preview_id,
             } => {
-                let journal = plane
-                    .prepare_editor_tailscale_publication(&owner, &id, &preview_id)
-                    .await?;
+                let journal =
+                    Box::pin(plane.prepare_editor_tailscale_publication(&owner, &id, &preview_id))
+                        .await?;
                 Ok(json!({"id": journal.id}))
             }
             Operation::SealCandidates {
@@ -132,15 +131,14 @@ impl Request {
                 publication_id,
                 files,
             } => {
-                let receipt = plane
-                    .seal_editor_tailscale_candidate_files(
-                        &owner,
-                        &id,
-                        &preview_id,
-                        &publication_id,
-                        files,
-                    )
-                    .await?;
+                let receipt = Box::pin(plane.seal_editor_tailscale_candidate_files(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    files,
+                ))
+                .await?;
                 Ok(json!({"id": receipt.id}))
             }
             Operation::SealRestores {
@@ -150,15 +148,14 @@ impl Request {
                 publication_id,
                 files,
             } => {
-                let receipt = plane
-                    .seal_editor_tailscale_restore_files(
-                        &owner,
-                        &id,
-                        &preview_id,
-                        &publication_id,
-                        files,
-                    )
-                    .await?;
+                let receipt = Box::pin(plane.seal_editor_tailscale_restore_files(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    files,
+                ))
+                .await?;
                 Ok(json!({"id": receipt.id}))
             }
             Operation::Checkpoint {
@@ -169,16 +166,15 @@ impl Request {
                 candidate_id,
                 restore_id,
             } => {
-                let journal = plane
-                    .checkpoint_editor_tailscale_publication_files(
-                        &owner,
-                        &id,
-                        &preview_id,
-                        &publication_id,
-                        &candidate_id,
-                        &restore_id,
-                    )
-                    .await?;
+                let journal = Box::pin(plane.checkpoint_editor_tailscale_publication_files(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &candidate_id,
+                    &restore_id,
+                ))
+                .await?;
                 Ok(json!({"id": journal.id}))
             }
             Operation::BeginFiles {
@@ -189,16 +185,15 @@ impl Request {
                 candidate_id,
                 restore_id,
             } => {
-                let token = plane
-                    .begin_editor_tailscale_file_publication(
-                        &owner,
-                        &id,
-                        &preview_id,
-                        &publication_id,
-                        &candidate_id,
-                        &restore_id,
-                    )
-                    .await?;
+                let token = Box::pin(plane.begin_editor_tailscale_file_publication(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &candidate_id,
+                    &restore_id,
+                ))
+                .await?;
                 Ok(json!({"token": token}))
             }
         }

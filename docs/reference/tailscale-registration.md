@@ -571,3 +571,10 @@ the C ABI with unchanged profile/revision and no identity staging. The complete
 and native file sealing still require integration evidence; Core mock lifecycle
 tests alone do not prove that native handoff. There is still no production
 registry/state publication, joint rollback/reload transaction or login/save UI.
+
+The transport boxes its low-frequency preparation futures at the operation
+boundaries. This keeps the optimized FFI static-library build within the default
+compiler layout-query depth; debug check/test alone did not expose that limit.
+The release `spike-ffi` static library builds without raising the crate recursion
+limit. This allocation boundary does not change task ownership or data-plane
+execution.
