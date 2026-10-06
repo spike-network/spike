@@ -1632,7 +1632,7 @@ mod tests {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt as _;
-        for (retirement, with_keystore) in [
+        'scenarios: for (retirement, with_keystore) in [
             ("cancel", false),
             ("source", true),
             ("expire", true),
@@ -1652,6 +1652,8 @@ mod tests {
             ("publish-candidate-production", true),
             ("publish-candidate-production-exchange", true),
             ("publish-candidate-production-exchange-network", true),
+            ("publish-candidate-production-exchange-save", true),
+            ("publish-candidate-production-exchange-save-cleanup", true),
             ("publish-candidate-network", true),
             ("publish-candidate-drop", true),
             ("publish-candidate-inflight-cancel", true),
@@ -2759,6 +2761,135 @@ mod tests {
                                                 .scripts
                                                 .enabled()
                                         );
+                                        if mode.starts_with(
+                                            "publish-candidate-production-exchange-save",
+                                        ) {
+                                            for (request_owner, request_intent) in [
+                                                (&other, intent.as_str()),
+                                                (&owner, "22222222222222222222222222222222"),
+                                            ] {
+                                                assert!(
+                                                    tasks
+                                                        .commit_save_only(
+                                                            Arc::clone(&plane),
+                                                            request_owner,
+                                                            &task.id,
+                                                            registration_ids,
+                                                            request_intent,
+                                                        )
+                                                        .await
+                                                        .is_err()
+                                                );
+                                            }
+                                            let cleanup_lease = if mode.ends_with("cleanup") {
+                                                Some(session.lock().await.retained_storage_lease())
+                                            } else {
+                                                None
+                                            };
+                                            assert_eq!(
+                                                tasks
+                                                    .commit_save_only(
+                                                        Arc::clone(&plane),
+                                                        &owner,
+                                                        &task.id,
+                                                        registration_ids,
+                                                        &intent,
+                                                    )
+                                                    .await
+                                                    .unwrap(),
+                                                intent
+                                            );
+                                            if cleanup_lease.is_some() {
+                                                wait_authorization_task(
+                                                    &tasks,
+                                                    &owner,
+                                                    &task.id,
+                                                    Status::SavedCleanupRequired,
+                                                )
+                                                .await;
+                                                assert_eq!(tasks.available_permits(), 0);
+                                                assert_eq!(
+                                                    tasks.cancel(&owner, &task.id).unwrap().status,
+                                                    Status::SavedCleanupRequired
+                                                );
+                                                drop(cleanup_lease);
+                                                assert_eq!(
+                                                    tasks
+                                                        .retry_cleanup(&owner, &task.id)
+                                                        .await
+                                                        .unwrap()
+                                                        .status,
+                                                    Status::Saved
+                                                );
+                                            }
+                                            wait_authorization_task(
+                                                &tasks,
+                                                &owner,
+                                                &task.id,
+                                                Status::Saved,
+                                            )
+                                            .await;
+                                            assert_eq!(tasks.available_permits(), 1);
+                                            assert_eq!(
+                                                tasks.cancel(&owner, &task.id).unwrap().status,
+                                                Status::Saved
+                                            );
+                                            assert!(
+                                                !root.exists()
+                                                    && !journal_path.exists()
+                                                    && !stage_path.exists()
+                                            );
+                                            assert_eq!(plane.active_profile_path(), fixture.active);
+                                            assert_eq!(
+                                                plane.state.load().revision,
+                                                original_revision
+                                            );
+                                            assert!(Arc::ptr_eq(
+                                                &original_stores,
+                                                &plane.current_stores()
+                                            ));
+                                            for document in &preview.plan().documents {
+                                                assert_eq!(
+                                                    std::fs::read_to_string(&document.path)
+                                                        .unwrap(),
+                                                    document.source
+                                                );
+                                            }
+                                            let registered = fixture
+                                                .directories
+                                                .state_dir
+                                                .join("tailscale/registered-v1");
+                                            let entries = registered
+                                                .read_dir()
+                                                .unwrap()
+                                                .collect::<std::io::Result<Vec<_>>>()
+                                                .unwrap();
+                                            assert_eq!(entries.len(), 1);
+                                            assert!(
+                                                entries[0].path().join("tailscaled.state").exists()
+                                            );
+                                            assert!(
+                                                !entries[0]
+                                                    .path()
+                                                    .join("spike-pending-publication")
+                                                    .exists()
+                                            );
+                                            assert!(
+                                                !entries[0]
+                                                    .path()
+                                                    .join("spike-writer.lock")
+                                                    .exists()
+                                            );
+                                            assert!(
+                                                inspect_all(
+                                                    &fixture.directories.state_dir,
+                                                    &plane.stop_token
+                                                )
+                                                .unwrap()
+                                                .is_empty()
+                                            );
+                                            continue 'scenarios;
+                                        }
                                     }
                                 }
                             }

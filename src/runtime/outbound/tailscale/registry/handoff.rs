@@ -12,6 +12,21 @@ pub(super) struct Relocation {
     owner: Weak<()>,
     replacement: RecordFingerprint,
     alternatives: [String; 2],
+    committed: std::sync::atomic::AtomicBool,
+}
+
+pub(super) enum RelocationBinding {
+    Prepared(Weak<Relocation>),
+    Committed(Arc<Relocation>),
+}
+
+impl RelocationBinding {
+    fn upgrade(&self) -> Option<Arc<Relocation>> {
+        match self {
+            Self::Prepared(binding) => binding.upgrade(),
+            Self::Committed(binding) => Some(Arc::clone(binding)),
+        }
+    }
 }
 
 pub(in crate::runtime) struct PreviousSelectionHandoff {
@@ -73,6 +88,7 @@ impl PreviousSelectionHandoff {
                 format!(".{}.pending", guard.scope),
                 format!(".{}.{}.retired", guard.scope, guard.transaction),
             ],
+            committed: std::sync::atomic::AtomicBool::new(false),
         });
         let observed = {
             let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
@@ -102,10 +118,13 @@ impl PreviousSelectionHandoff {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
                     ensure!(
-                        attached.as_ref().and_then(Weak::upgrade).is_none(),
+                        attached
+                            .as_ref()
+                            .and_then(RelocationBinding::upgrade)
+                            .is_none(),
                         "Compiled identity already has a live handoff"
                     );
-                    *attached = Some(Arc::downgrade(&relocation));
+                    *attached = Some(RelocationBinding::Prepared(Arc::downgrade(&relocation)));
                     drop(attached);
                     bindings.push(binding);
                 }
@@ -120,18 +139,27 @@ impl PreviousSelectionHandoff {
     }
 
     pub(in crate::runtime) fn verify(&self) -> Result<()> {
-        let _owner = self
+        let _owner = if self
             .relocation
-            .owner
-            .upgrade()
-            .ok_or_else(|| anyhow!("Identity handoff owner retired"))?;
+            .committed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            None
+        } else {
+            Some(
+                self.relocation
+                    .owner
+                    .upgrade()
+                    .ok_or_else(|| anyhow!("Identity handoff owner retired"))?,
+            )
+        };
         for binding in &self.bindings {
             let attached = binding
                 .selection_handoff
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
-                .and_then(Weak::upgrade);
+                .and_then(RelocationBinding::upgrade);
             ensure!(
                 attached
                     .as_ref()
@@ -140,6 +168,33 @@ impl PreviousSelectionHandoff {
             );
             binding.state_directory(&binding.anchors[0].path)?;
         }
+        Ok(())
+    }
+
+    pub(in crate::runtime::outbound::tailscale) fn retain_committed(
+        &self,
+        owner: &Arc<()>,
+    ) -> Result<()> {
+        self.verify_owner(owner)?;
+        for binding in &self.bindings {
+            ensure!(
+                read_record(&binding.anchors[2].dir, &self.relocation.alternatives[1])?
+                    .is_some_and(|(_, fingerprint)| fingerprint == binding.record),
+                "Committed identity relocation changed"
+            );
+        }
+        // Old identities own only the relocation, never the bindings vector.
+        // Connections can outlive both the transaction and its new snapshot.
+        for binding in &self.bindings {
+            *binding
+                .selection_handoff
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) =
+                Some(RelocationBinding::Committed(Arc::clone(&self.relocation)));
+        }
+        self.relocation
+            .committed
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -161,8 +216,20 @@ impl RegisteredIdentity {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .and_then(Weak::upgrade)
+            .and_then(RelocationBinding::upgrade)
             .ok_or_else(|| anyhow!("Identity registry changed after compilation"))?;
+        if relocation
+            .committed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            ensure!(
+                !self.candidate_only
+                    && read_record(&self.anchors[2].dir, &relocation.alternatives[1])?
+                        .is_some_and(|(_, fingerprint)| fingerprint == self.record),
+                "Committed identity relocation changed"
+            );
+            return Ok(());
+        }
         let _owner = relocation
             .owner
             .upgrade()

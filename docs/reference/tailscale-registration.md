@@ -823,9 +823,9 @@ changes, and ordinary loopback reload
 rollback followed by successful retry. This is not Linux privileged-network,
 real-account, restart/adoption or GUI acceptance evidence.
 
-This prepares production dependencies, not a production commit. Public registry
-handoff, pending-gate removal, writer admission, runtime swap, post-swap cleanup,
-crash adoption and FFI/native-save integration remain unfinished. It adds no
+This stage only prepares production dependencies. Inactive-profile finalization
+is a separate operation described below; current-profile runtime swap, crash
+adoption and final FFI/native-save integration remain unfinished. It adds no
 real-account, GUI or actual crash-recovery acceptance evidence.
 
 ## Retaining prior compiled identity bindings
@@ -916,10 +916,55 @@ contention as invalidation. The authorization's original deadline, cancellation
 and source/network checks still govern that wait; changed dependencies remain
 invalid. This does not permit ordinary compilation of an uncommitted identity.
 
-Final identity admission, production snapshot swap, post-commit ownership,
-crash recovery/adoption and native save UI integration remain unfinished. These
+Current-profile identity admission and snapshot swap, crash recovery/adoption
+and native save UI integration remain unfinished. These
 preparation and exchange stages are available through the private embedded
 channel described above, not through public Control API or CLI. The
 Linux primitive is implemented but this stage's filesystem execution evidence
 is macOS-local; no real-account, daemon handoff or actual process-crash acceptance
 is added.
+
+## Committing an inactive profile
+
+Core-only `commit_editor_tailscale_inactive_save` consumes the original live
+owner/task, final preview, journal, publishing token and intent. It requires an
+exchanged registration and a verified `SaveOnly` production plan; current-profile
+plans are rejected. The operation holds reload admission, verifies the original
+runtime/network binding and complete published sources, and synchronizes sealed
+configuration files and their parent directories before recording its decision.
+
+The seventh journal record, `save_only_committed`, binds the sixth record's digest,
+intent, active profile and original revision. It never claims that the virtual
+candidate revision became active. A typed, live-journal permit then moves the
+old pending record to its transaction's no-replace retired slot, synchronizes it,
+and removes the new identity's pending marker. Only fresh ordinary registry
+bindings may use the saved state and acquire a writer; prepared bindings remain
+candidate-only. Saving does not select the target, swap the active graph/stores,
+start a daemon or enable candidate scripts/listeners.
+
+Old compiled identities independently retain their exact committed relocation,
+without retaining the transaction, the new snapshot or a bindings ownership
+cycle. They verify the original retired inode/digest even after later public
+selection changes. Retired records and old identity directories are retained;
+automatic garbage collection is not implemented.
+
+After successful finalization the task retires private artifacts and reports
+`saved`, releasing admission. Cleanup failure reports `saved_cleanup_required`;
+an explicit cleanup retry preserves the saved outcome and never rolls it back.
+Cancellation after completion cannot change `saved` into `cancelled`. A request
+that stops waiting may have an unknown result, but its blocking worker retains
+session ownership. An uncertain decision append or failed finalization retains
+the owner/artifacts and requires recovery, not original-source rollback.
+
+Restart inspection accepts strictly bound seven-record journals and reports
+`save_commit_unconfirmed`, without repairing or adopting them. Admitted official
+state may change contents; inspection still checks private storage, public and
+retired record fingerprints, source guards and journal bytes. Unknown fields,
+wrong active profile/revision or exchange digest remain invalid. Local mock and
+filesystem regressions cover fresh admission, unchanged active state, joint
+cleanup, foreign replacements and old compiled-binding lifetime; they are not real
+account, actual process-crash, Linux filesystem or GUI acceptance evidence.
+
+This final operation is not exposed through the C ABI or native editor yet.
+Current-profile activation, retry/adoption of uncertain decisions, old artifact
+collection and final native save integration remain required work.

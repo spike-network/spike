@@ -204,7 +204,7 @@ pub(super) struct RegisteredIdentity {
     record: RecordFingerprint,
     binding: [u8; 32],
     candidate_only: bool,
-    selection_handoff: std::sync::Mutex<Option<std::sync::Weak<handoff::Relocation>>>,
+    selection_handoff: std::sync::Mutex<Option<handoff::RelocationBinding>>,
 }
 
 pub(super) struct IdentityWriter {

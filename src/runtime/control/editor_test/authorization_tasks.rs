@@ -30,6 +30,8 @@ pub enum EditorTailscaleAuthorizationTaskStatus {
     WaitingForUser,
     Authorizing,
     Authorized,
+    Saved,
+    SavedCleanupRequired,
     Cancelling,
     Cancelled,
     Expired,
@@ -347,6 +349,49 @@ impl EditorTailscaleAuthorizationTasks {
         .await
     }
 
+    pub(super) async fn commit_save_only(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+        intent: &str,
+    ) -> Result<String> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token, intent]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Save receipt ID is invalid"
+        );
+        let owned = [
+            preview.to_owned(),
+            publication.to_owned(),
+            token.to_owned(),
+            intent.to_owned(),
+        ];
+        let worker_control = Arc::clone(&control);
+        self.with_prepared_session_operation(
+            control,
+            owner,
+            id,
+            preview,
+            false,
+            move |session, check| {
+                let _reload_guard = worker_control.reload_lock.blocking_lock();
+                session.commit_save_only(
+                    &worker_control,
+                    &owned[0],
+                    &owned[1],
+                    &owned[2],
+                    &owned[3],
+                    check,
+                )
+            },
+        )
+        .await
+    }
+
     pub(super) async fn prepare_runtime_commit(
         &self,
         control: Arc<ControlPlane>,
@@ -517,6 +562,24 @@ impl EditorTailscaleAuthorizationTasks {
         + Send
         + 'static,
     ) -> Result<T> {
+        self.with_prepared_session_operation(control, owner, id, preview_id, true, operation)
+            .await
+    }
+
+    async fn with_prepared_session_operation<T: Send + 'static>(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        verify_after: bool,
+        operation: impl FnOnce(
+            &mut EditorTailscaleAuthorizationSession,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let (session, cancel, deadline) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ensure!(
@@ -577,7 +640,9 @@ impl EditorTailscaleAuthorizationTasks {
             _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("File sealing expired")),
             result = worker => result.map_err(|_| anyhow::anyhow!("File sealing worker interrupted"))??,
         };
-        verify().await?;
+        if verify_after {
+            verify().await?;
+        }
         Ok(receipt)
     }
 
@@ -728,8 +793,11 @@ impl EditorTailscaleAuthorizationTasks {
                 entry.url = None;
                 if entry.permit.is_some() {
                     entry.cancel.cancel();
-                    if entry.task.status != EditorTailscaleAuthorizationTaskStatus::CleanupRequired
-                    {
+                    if !matches!(
+                        entry.task.status,
+                        EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+                            | EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
+                    ) {
                         entry.task.status = EditorTailscaleAuthorizationTaskStatus::Cancelling;
                     }
                 }
@@ -991,6 +1059,7 @@ impl EditorTailscaleAuthorizationTasks {
                 entry.task.status = EditorTailscaleAuthorizationTaskStatus::Retiring;
             }
             let mut session = session_owner.lock().await;
+            let saved = session.is_saved();
             let cleaned = session.discard().await.is_ok() && session.is_cleaned();
             drop(session);
             let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -1000,7 +1069,11 @@ impl EditorTailscaleAuthorizationTasks {
                 .find(|entry| entry.task.id == id)
                 .expect("owned authorization");
             entry.url = None;
-            entry.task.status = if !cleaned {
+            entry.task.status = if saved && cleaned {
+                EditorTailscaleAuthorizationTaskStatus::Saved
+            } else if saved {
+                EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
+            } else if !cleaned {
                 EditorTailscaleAuthorizationTaskStatus::CleanupRequired
             } else if cancel.is_cancelled() || control.stop_token.is_cancelled() {
                 EditorTailscaleAuthorizationTaskStatus::Cancelled
@@ -1113,7 +1186,11 @@ impl EditorTailscaleAuthorizationTasks {
             .iter_mut()
             .find(|entry| entry.owner == owner && entry.task.id == id)?;
         if entry.permit.is_some()
-            && entry.task.status != EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+            && !matches!(
+                entry.task.status,
+                EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+                    | EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
+            )
         {
             entry.cancel.cancel();
             entry.url = None;
@@ -1135,7 +1212,11 @@ impl EditorTailscaleAuthorizationTasks {
                 .find(|entry| entry.owner == owner && entry.task.id == id)
                 .context("Unknown authorization")?;
             ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::CleanupRequired,
+                matches!(
+                    entry.task.status,
+                    EditorTailscaleAuthorizationTaskStatus::CleanupRequired
+                        | EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
+                ),
                 "Authorization does not require cleanup"
             );
             ensure!(
@@ -1151,7 +1232,10 @@ impl EditorTailscaleAuthorizationTasks {
             id: id.into(),
             completed: false,
         };
-        let cleaned = session.lock().await.discard().await.is_ok();
+        let mut session = session.lock().await;
+        let saved = session.is_saved();
+        let cleaned = session.discard().await.is_ok();
+        drop(session);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let entry = state
             .entries
@@ -1160,7 +1244,13 @@ impl EditorTailscaleAuthorizationTasks {
             .expect("retained cleanup owner");
         entry.task.status = if cleaned {
             entry.permit.take();
-            EditorTailscaleAuthorizationTaskStatus::Failed
+            if saved {
+                EditorTailscaleAuthorizationTaskStatus::Saved
+            } else {
+                EditorTailscaleAuthorizationTaskStatus::Failed
+            }
+        } else if saved {
+            EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
         } else {
             EditorTailscaleAuthorizationTaskStatus::CleanupRequired
         };
@@ -1289,6 +1379,28 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    /// Commits only an inactive profile's saved identity, never selecting it.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_editor_tailscale_inactive_save(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+    ) -> Result<String> {
+        self.editor_authorizations
+            .commit_save_only(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+                intent,
+            )
+            .await
+    }
     /// Reversible record exchange only; the new identity remains non-runnable.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]

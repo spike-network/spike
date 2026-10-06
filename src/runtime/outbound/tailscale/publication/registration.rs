@@ -945,6 +945,7 @@ pub(crate) struct Registration {
     cleaned: bool,
     directory_removed: bool,
     selection_exchanged: Arc<std::sync::atomic::AtomicBool>,
+    save_decided: bool,
 }
 
 impl Registration {
@@ -1088,6 +1089,7 @@ impl Registration {
             cleaned: false,
             directory_removed: false,
             selection_exchanged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            save_decided: false,
         })
     }
 
@@ -1240,6 +1242,7 @@ impl Registration {
     }
 
     pub(crate) fn rollback(&mut self) -> Result<()> {
+        ensure!(!self.save_decided, "Saved identity cannot be rolled back");
         if !self.published {
             self.verify_previous()?;
             return self.anchors[2].sync();
@@ -1261,6 +1264,7 @@ impl Registration {
     }
 
     pub(crate) fn discard(&mut self) -> Result<()> {
+        ensure!(!self.save_decided, "Saved identity cannot be discarded");
         if self.cleaned {
             return Ok(());
         }

@@ -2,7 +2,7 @@
 
 use super::{
     FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord, RegistrationCheckpoint,
-    RuntimeCommitRecord, SelectionExchangeRecord,
+    RuntimeCommitRecord, SaveOnlyRecord, SelectionExchangeRecord,
 };
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
@@ -30,6 +30,7 @@ pub enum EditorTailscaleJournalState {
     RegistrationUnconfirmed,
     RuntimeCommitUnconfirmed,
     SelectionExchangeUnconfirmed,
+    SaveCommitUnconfirmed,
 }
 
 #[doc(hidden)]
@@ -133,12 +134,14 @@ struct DecodedJournal {
     registration: Option<RegistrationCheckpoint>,
     runtime_commit: Option<RuntimeCommitRecord>,
     selection_exchange: Option<SelectionExchangeRecord>,
+    save_only: Option<SaveOnlyRecord>,
 }
 
 fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     let mut registration_checkpoint = None;
     let mut runtime_commit = None;
     let mut selection_exchange = None;
+    let mut save_only = None;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
@@ -198,8 +201,18 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                     validate_runtime_commit(&record, &registration, &commit)?;
                     let remaining = &remaining[commits.byte_offset()..];
                     if !remaining.iter().all(u8::is_ascii_whitespace) {
-                        let exchange: SelectionExchangeRecord = serde_json::from_slice(remaining)?;
+                        let mut exchanges = serde_json::Deserializer::from_slice(remaining)
+                            .into_iter::<SelectionExchangeRecord>();
+                        let exchange = exchanges
+                            .next()
+                            .ok_or_else(|| anyhow!("Selection exchange missing"))??;
                         validate_selection_exchange(&commit, &exchange)?;
+                        let remaining = &remaining[exchanges.byte_offset()..];
+                        if !remaining.iter().all(u8::is_ascii_whitespace) {
+                            let saved: SaveOnlyRecord = serde_json::from_slice(remaining)?;
+                            validate_save_only(&record, &commit, &exchange, &saved)?;
+                            save_only = Some(saved);
+                        }
                         selection_exchange = Some(exchange);
                     }
                     runtime_commit = Some(commit);
@@ -214,7 +227,29 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         registration: registration_checkpoint,
         runtime_commit,
         selection_exchange,
+        save_only,
     })
+}
+
+pub(super) fn validate_save_only(
+    prepared: &PreparedRecord,
+    commit: &RuntimeCommitRecord,
+    exchange: &SelectionExchangeRecord,
+    saved: &SaveOnlyRecord,
+) -> Result<()> {
+    ensure!(
+        saved.phase == "save_only_committed"
+            && saved.id == prepared.id
+            && saved.preview == exchange.preview
+            && saved.intent == exchange.intent
+            && saved.selection_exchange_sha256
+                == hex::encode(Sha256::digest(serde_json::to_vec(exchange)?))
+            && saved.active_profile.is_absolute()
+            && saved.active_profile != prepared.profile_path
+            && saved.active_revision == commit.runtime_revision,
+        "Invalid inactive save decision"
+    );
+    Ok(())
 }
 
 pub(super) fn validate_selection_exchange(
@@ -470,6 +505,7 @@ fn registration_artifacts(
     checkpoint: &RegistrationCheckpoint,
     budget: &mut Budget<'_>,
     allow_exchange: bool,
+    allow_saved: bool,
 ) -> Result<()> {
     let guard = &checkpoint.registration;
     let root = anchors[0].dir.dir_metadata()?;
@@ -496,10 +532,15 @@ fn registration_artifacts(
         let mut count = 0;
         for entry in identity.dir.entries()? {
             count += 1;
-            ensure!(count <= 2, "Unexpected registered identity entry");
+            ensure!(
+                count <= if allow_saved { 3 } else { 2 },
+                "Unexpected registered identity entry"
+            );
             let name = entry?.file_name();
             ensure!(
-                name == "tailscaled.state" || name == "spike-pending-publication",
+                name == "tailscaled.state"
+                    || name == "spike-pending-publication"
+                    || (allow_saved && name == "spike-writer.lock"),
                 "Unexpected registered identity entry"
             );
         }
@@ -532,13 +573,24 @@ fn registration_artifacts(
         );
         anchor.verify()
     };
-    verify_file(
-        &identity,
-        "tailscaled.state",
-        &guard.state,
-        16 * 1024 * 1024,
-    )?;
-    verify_file(&identity, "spike-pending-publication", &guard.marker, 1024)?;
+    let admitted = allow_saved
+        && identity
+            .dir
+            .symlink_metadata("spike-pending-publication")
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if admitted {
+        // Committed official state is mutable; a changed content hash is not
+        // permission to discard a live identity or undo the save decision.
+        private_file(&identity, "tailscaled.state", 16 * 1024 * 1024)?;
+    } else {
+        verify_file(
+            &identity,
+            "tailscaled.state",
+            &guard.state,
+            16 * 1024 * 1024,
+        )?;
+        verify_file(&identity, "spike-pending-publication", &guard.marker, 1024)?;
+    }
     let pending = format!(".{}.pending", guard.scope);
     let public = format!("{}.json", guard.scope);
     let exchanged = allow_exchange
@@ -546,6 +598,7 @@ fn registration_artifacts(
             .dir
             .symlink_metadata(&public)
             .is_ok_and(|metadata| [metadata.dev(), metadata.ino()] == guard.candidate.inode);
+    ensure!(!allow_saved || exchanged, "Saved public selection changed");
     // Version-1 journals also exist from the earlier public-record preparation.
     // Recognize that layout only through exact sealed artifact fingerprints.
     let private = match registry.dir.symlink_metadata(&pending) {
@@ -565,9 +618,12 @@ fn registration_artifacts(
     )?;
     if let Some(previous) = &guard.previous {
         let displaced = format!(".{}.new", guard.identity);
+        let retired = format!(".{}.{}.retired", guard.scope, guard.transaction);
         verify_file(
             &registry,
-            if exchanged {
+            if allow_saved && !private {
+                &retired
+            } else if exchanged {
                 &pending
             } else if private {
                 &public
@@ -577,6 +633,10 @@ fn registration_artifacts(
             previous,
             1024,
         )?;
+        ensure!(
+            !admitted || !private,
+            "Admitted identity retains a pending selection"
+        );
     } else if private && !exchanged {
         ensure!(
             registry
@@ -658,6 +718,7 @@ fn inspect(
         registration,
         runtime_commit,
         selection_exchange,
+        save_only,
     } = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
@@ -697,8 +758,13 @@ fn inspect(
         return Ok(IdentityChanged);
     }
     if let Some(checkpoint) = &registration
-        && let Err(error) =
-            registration_artifacts(anchors, checkpoint, budget, selection_exchange.is_some())
+        && let Err(error) = registration_artifacts(
+            anchors,
+            checkpoint,
+            budget,
+            selection_exchange.is_some(),
+            save_only.is_some(),
+        )
     {
         if budget.cancel.is_cancelled() || budget.remaining == 0 {
             return Err(error);
@@ -733,8 +799,13 @@ fn inspect(
         return Ok(IdentityChanged);
     }
     if let Some(checkpoint) = &registration
-        && let Err(error) =
-            registration_artifacts(anchors, checkpoint, budget, selection_exchange.is_some())
+        && let Err(error) = registration_artifacts(
+            anchors,
+            checkpoint,
+            budget,
+            selection_exchange.is_some(),
+            save_only.is_some(),
+        )
     {
         if budget.cancel.is_cancelled() || budget.remaining == 0 {
             return Err(error);
@@ -750,6 +821,7 @@ fn inspect(
     }
     Ok(match (original, candidate) {
         (true, true) => MixedSources,
+        _ if save_only.is_some() => SaveCommitUnconfirmed,
         _ if selection_exchange.is_some() => SelectionExchangeUnconfirmed,
         _ if runtime_commit.is_some() => RuntimeCommitUnconfirmed,
         _ if registration.is_some() => RegistrationUnconfirmed,

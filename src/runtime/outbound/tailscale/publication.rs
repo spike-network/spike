@@ -17,6 +17,7 @@ const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 pub(crate) mod files;
 pub(crate) mod recovery;
 pub(crate) mod registration;
+mod save;
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,22 @@ struct SelectionExchangeRecord {
     preview: String,
     intent: String,
     runtime_commit_sha256: String,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveOnlyRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    intent: String,
+    selection_exchange_sha256: String,
+    active_profile: PathBuf,
+    active_revision: u64,
+}
+
+pub(super) struct SaveOnlyPermit {
+    journal: SelectionExchangePermit,
 }
 
 pub(super) struct SelectionExchangePermit {
@@ -167,6 +184,8 @@ pub(crate) struct PreparedPublication {
     runtime_commit_ready: bool,
     selection_exchange: Option<Vec<u8>>,
     selection_exchange_ready: bool,
+    save_only: Option<Vec<u8>>,
+    save_only_complete: bool,
 }
 
 impl PreparedPublication {
@@ -336,6 +355,8 @@ impl PreparedPublication {
             runtime_commit_ready: false,
             selection_exchange: None,
             selection_exchange_ready: false,
+            save_only: None,
+            save_only_complete: false,
             lifetime: std::sync::Arc::new(()),
         })
     }
@@ -804,6 +825,230 @@ pub(crate) mod tests {
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inactive_save_commit_admits_only_fresh_bindings_and_retains_old_connections() {
+        use super::super::registry;
+        use recovery::{EditorTailscaleJournalState, inspect_all};
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        for previous in [false, true] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, owner, text) =
+                prepared_fixture(&fixture).await;
+            let config = super::super::config_from_profile(
+                &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default())
+                    .unwrap(),
+                "mock-tailnet",
+            )
+            .unwrap();
+            if previous {
+                registry::tests::install_fixture(
+                    &owner,
+                    &config,
+                    &fixture.active.state_dir,
+                    &"2".repeat(32),
+                );
+            }
+            let old = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            let old_directory = old.state_directory(&fixture.active).unwrap();
+            let old_binding = old.registered_identity.as_ref().map(Arc::downgrade);
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &"4".repeat(32),
+                &plan,
+            )
+            .unwrap();
+            journal.populate().unwrap();
+            let transaction = journal.id().unwrap().to_owned();
+            let candidates = stage_contents(&plan, false);
+            let restores = stage_contents(&plan, true);
+            let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
+            let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+            journal
+                .checkpoint_files(&"4".repeat(32), &plan, &files, &restore_files)
+                .unwrap();
+            journal.begin_file_publication(&"4".repeat(32)).unwrap();
+            for file in &candidates {
+                std::fs::rename(&file.path, &file.target).unwrap();
+            }
+            let scope = hex::encode(identity.scope_digest());
+            let mut registration =
+                registration::Registration::create(&fixture.active.state_dir, &scope, &transaction)
+                    .unwrap();
+            registration.populate(&staged).unwrap();
+            journal
+                .publish_registration(&mut registration, &plan, &files)
+                .unwrap();
+            let intent = journal
+                .prepare_runtime_commit(
+                    &registration,
+                    &plan,
+                    &files,
+                    7,
+                    &hex::encode(Sha256::digest(b"mock-profile")),
+                )
+                .unwrap();
+            let prepared = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let candidate = prepared
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+            journal
+                .exchange_registration_selection(
+                    &mut registration,
+                    &handoff,
+                    &plan,
+                    &files,
+                    &|| Ok(()),
+                )
+                .unwrap();
+            let active = fixture.parent.join("Active.conf");
+            private_write(&active, b"[Rule]\nFINAL,DIRECT\n");
+            for invalid in [(plan.profile_path.as_path(), 7), (active.as_path(), 8)] {
+                assert!(
+                    journal
+                        .commit_save_only(
+                            &mut registration,
+                            &handoff,
+                            &plan,
+                            &files,
+                            invalid,
+                            &|| Ok(())
+                        )
+                        .is_err()
+                );
+                assert!(candidate.state_directory(&fixture.active).is_err());
+                assert!(journal.save_only.is_none());
+            }
+            assert!(
+                journal
+                    .commit_save_only(
+                        &mut registration,
+                        &handoff,
+                        &plan,
+                        &files,
+                        (&active, 7),
+                        &|| Err(anyhow!("mock-expired"))
+                    )
+                    .is_err()
+            );
+            assert!(journal.save_only.is_none());
+            assert_eq!(
+                journal
+                    .commit_save_only(
+                        &mut registration,
+                        &handoff,
+                        &plan,
+                        &files,
+                        (&active, 7),
+                        &|| Ok(())
+                    )
+                    .unwrap(),
+                intent
+            );
+            assert!(registration.rollback().is_err());
+            assert!(registration.discard().is_err());
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            let saved = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            let saved_directory = saved.state_directory(&fixture.active).unwrap();
+            assert_ne!(saved_directory, old_directory);
+            drop(
+                saved
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .unwrap(),
+            );
+            private_write(
+                &saved_directory.join("tailscaled.state"),
+                b"mock-updated-official-state",
+            );
+            saved.state_directory(&fixture.active).unwrap();
+            assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+            drop(registration);
+            drop(handoff);
+            assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+            let journal_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{transaction}.json"));
+            let journal_bytes = std::fs::read(&journal_path).unwrap();
+            let records = serde_json::Deserializer::from_slice(&journal_bytes)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 7);
+            assert_eq!(records[6]["phase"], "save_only_committed");
+            assert_eq!(records[6]["active_revision"], 7);
+            private_write(&journal_path, b"mock-foreign-journal");
+            assert!(journal.finish_saved().is_err());
+            assert!(saved_directory.join("tailscaled.state").exists());
+            private_write(&journal_path, &journal_bytes);
+            drop(journal);
+            let inspections =
+                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+            assert_eq!(inspections.len(), 1);
+            assert_eq!(
+                inspections[0].state,
+                EditorTailscaleJournalState::SaveCommitUnconfirmed
+            );
+            for (key, value) in [
+                ("active_profile", serde_json::json!(plan.profile_path)),
+                ("active_revision", serde_json::json!(8)),
+                (
+                    "selection_exchange_sha256",
+                    serde_json::json!("0".repeat(64)),
+                ),
+                ("unexpected", serde_json::json!(true)),
+            ] {
+                let mut altered = records.clone();
+                altered[6][key] = value;
+                let bytes = altered
+                    .iter()
+                    .map(serde_json::to_string)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+                    .join("\n");
+                private_write(&journal_path, bytes.as_bytes());
+                assert_eq!(
+                    inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                        .state,
+                    EditorTailscaleJournalState::InvalidJournal
+                );
+                assert!(saved_directory.join("tailscaled.state").exists());
+            }
+            private_write(&journal_path, &journal_bytes);
+            let registry_directory = fixture.active.state_dir.join("tailscale/registry-v1");
+            if previous {
+                let retired = registry_directory.join(format!(".{scope}.{transaction}.retired"));
+                let held = retired.with_extension("held");
+                std::fs::rename(&retired, &held).unwrap();
+                private_write(&retired, &std::fs::read(&held).unwrap());
+                assert!(old.state_directory(&fixture.active).is_err());
+                std::fs::remove_file(&retired).unwrap();
+                std::fs::rename(&held, &retired).unwrap();
+                // Later public selection changes must not strand old connections.
+                std::fs::remove_file(registry_directory.join(format!("{scope}.json"))).unwrap();
+                assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+            }
+            drop(old);
+            assert!(old_binding.is_none_or(|binding| binding.upgrade().is_none()));
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
     }
 
     #[tokio::test]

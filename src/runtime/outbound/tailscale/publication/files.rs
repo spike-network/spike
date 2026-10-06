@@ -294,18 +294,7 @@ impl SealedFiles {
             "File checkpoint role changed"
         );
         self.verify_staged(plan)?;
-        for file in &self.files {
-            file.file
-                .sync_all()
-                .map_err(|_| anyhow!("Sync sealed file failed"))?;
-            file.directory.verify()?;
-            file.directory
-                .dir
-                .try_clone()?
-                .into_std_file()
-                .sync_all()
-                .map_err(|_| anyhow!("Sync sealed file directory failed"))?;
-        }
+        self.sync_files()?;
         self.verify_staged(plan)?;
         Ok(self
             .files
@@ -323,6 +312,29 @@ impl SealedFiles {
                 sha256: hex::encode(file.digest),
             })
             .collect())
+    }
+
+    fn sync_files(&self) -> Result<()> {
+        for file in &self.files {
+            file.file
+                .sync_all()
+                .map_err(|_| anyhow!("Sync sealed file failed"))?;
+            file.directory.verify()?;
+            file.directory
+                .dir
+                .try_clone()?
+                .into_std_file()
+                .sync_all()
+                .map_err(|_| anyhow!("Sync sealed file directory failed"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_published_sources(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+        self.published_sources(plan)?;
+        self.sync_files()?;
+        self.published_sources(plan)?;
+        Ok(())
     }
 
     pub(crate) fn seal(

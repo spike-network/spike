@@ -137,6 +137,8 @@ enum Phase {
     Drained,
     Authorized,
     Publishing,
+    CommitDecided,
+    Saved,
     Cleaned,
 }
 
@@ -161,6 +163,7 @@ pub struct EditorTailscaleAuthorizationSession {
     >,
     candidate_runtime: Option<super::EditorDraftBuildGraph>,
     production_candidate: Option<ProductionCandidate>,
+    saved_intent: Option<String>,
     #[cfg(test)]
     candidate_build_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     phase: Phase,
@@ -267,6 +270,7 @@ impl EditorTailscaleAuthorizationSession {
             prepared_identity: None,
             candidate_runtime: None,
             production_candidate: None,
+            saved_intent: None,
             #[cfg(test)]
             candidate_build_gate: None,
             phase: Phase::Ready,
@@ -275,6 +279,81 @@ impl EditorTailscaleAuthorizationSession {
 
     pub fn is_authorized(&self) -> bool {
         matches!(self.phase, Phase::Authorized | Phase::Publishing)
+    }
+
+    pub(super) fn is_saved(&self) -> bool {
+        self.saved_intent.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_save_only(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+        timed_check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Inactive save is not authorized"
+        );
+        self.verify_production_candidate(control)?;
+        let candidate = self
+            .production_candidate
+            .as_ref()
+            .expect("verified production candidate");
+        let ProductionSavePlan::SaveOnly {
+            original_profile,
+            original_revision,
+            ..
+        } = &candidate.save_plan
+        else {
+            return Err(anyhow!("Current profile requires a runtime commit"));
+        };
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Inactive save preview changed"))?;
+        let publication = self.publication.as_mut().expect("verified journal");
+        ensure!(
+            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
+            "Inactive save intent changed"
+        );
+        let files = &self.file_receipt.as_ref().expect("verified files").files;
+        let inputs = &self.draft.as_ref().expect("verified draft").inputs;
+        let check = || {
+            timed_check()?;
+            control.read_editor_test_runtime_snapshot(inputs)?;
+            files.published_sources(preview.plan())?;
+            Ok(())
+        };
+        check()?;
+        // Any uncertain append is retained for recovery, never interpreted as
+        // cancellation authority to restore files or delete registered state.
+        self.phase = Phase::CommitDecided;
+        let result = publication.commit_save_only(
+            self.registration.as_mut().expect("verified registration"),
+            &candidate.previous_selection,
+            preview.plan(),
+            files,
+            (original_profile, *original_revision),
+            &check,
+        );
+        let saved = match result {
+            Ok(saved) => saved,
+            Err(error) => {
+                if !publication.has_save_decision() {
+                    self.phase = Phase::Publishing;
+                }
+                return Err(error);
+            }
+        };
+        self.saved_intent = Some(saved.clone());
+        self.phase = Phase::Saved;
+        Ok(saved)
     }
 
     pub(super) async fn verify_authorized_until(
@@ -1236,6 +1315,7 @@ impl EditorTailscaleAuthorizationSession {
             prepared_identity: None,
             candidate_runtime: None,
             production_candidate: None,
+            saved_intent: None,
             #[cfg(test)]
             candidate_build_gate: None,
             phase: Phase::Unprepared,
@@ -1495,6 +1575,13 @@ impl EditorTailscaleAuthorizationSession {
     /// Cancellation and interrupted operations use the same acknowledged
     /// retirement path. Failure retains the owner for a later cleanup retry.
     pub async fn discard(&mut self) -> Result<()> {
+        if self.is_saved() {
+            return self.finish_saved_cleanup().await;
+        }
+        ensure!(
+            self.phase != Phase::CommitDecided,
+            "Save decision requires recovery, not rollback"
+        );
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
         if let Some(publication) = self.publication.as_mut() {
@@ -1542,6 +1629,42 @@ impl EditorTailscaleAuthorizationSession {
         self.storage.cleanup()?;
         self.phase = Phase::Cleaned;
         Ok(())
+    }
+
+    async fn finish_saved_cleanup(&mut self) -> Result<()> {
+        if self.is_cleaned() {
+            return Ok(());
+        }
+        self.retire_workers(RETIREMENT_TIMEOUT).await?;
+        self.candidate_runtime.take();
+        self.production_candidate.take();
+        self.prepared_identity.take();
+        // Registration is now durable. Dropping its locks is not rollback.
+        self.registration.take();
+        if let Some(publication) = &mut self.publication {
+            publication.finish_saved()?;
+        }
+        self.publication.take();
+        self.file_receipt.take();
+        self.restore_receipt.take();
+        self.publication_token.take();
+        if let Some(staged) = &mut self.staged {
+            staged.discard()?;
+        }
+        self.staged.take();
+        self.save_preview.take();
+        self.draft.take();
+        self.identity.take();
+        self.storage.cleanup()?;
+        self.phase = Phase::Cleaned;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_storage_lease(
+        &self,
+    ) -> crate::runtime::editor_storage::ProxyEditorStorageLease {
+        self.storage.lease().expect("owned test storage")
     }
 
     #[cfg(test)]
