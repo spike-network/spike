@@ -946,9 +946,37 @@ validates the exact schema and reports `runtime_activation_unconfirmed`, without
 repairing, adopting or enabling anything. Filesystem tests cover durability,
 binding/tamper rejection, closed admission and mutual exclusion with SaveOnly;
 owner rejection and an authorized inactive-plan rejection are separately covered.
-A successful authorized current-profile task, final admission/snapshot/owner
-handoff, completion record, FFI/UI and crash recovery remain unimplemented or
-unverified. These tests are not real-account or operating-system crash acceptance.
+The final Core-only operation below now covers the authorized current-profile
+handoff. FFI/UI and crash recovery remain unfinished. These tests are not
+real-account or operating-system crash acceptance.
+
+## Committing the current profile
+
+`commit_editor_tailscale_current_save` consumes the original owner/task and exact
+preview/journal/token/intent under the reload/device locks. After the durable
+decision, its owning blocking worker continues even if the caller cancels or
+stops waiting. The committed permit admits the precompiled identity, retires the
+previous selection and removes the pending marker before production activation.
+The unique production graph enables scripts and prepares dynamic routes and DNS
+hijack bindings, then transfers its snapshot to the ordinary reload activation
+implementation. Its draft guard no longer owns or closes the transferred DNS.
+
+Only after verifying the actual active snapshot and stores does the transaction
+append an eighth `runtime_activated` record, binding the decision digest, exact
+canonical profile, target revision and candidate profile digest. Errors after
+the decision retain the transaction instead of restoring configuration over a
+potentially active runtime. The task reports `saved` only after this receipt;
+cleanup failure retains the existing `saved_cleanup_required` behavior.
+
+Restart inspection recognizes the strictly validated eighth record as
+`runtime_activated_unconfirmed`, not authority to adopt or repair a transaction.
+The mock authorized-task regression covers normal completion, caller cancellation
+and request drop, real loopback listener publication, production stores/scripts,
+joint cleanup, and completion-record field/hash/duplicate-key rejection. It also
+exercises macOS path aliases: decision and completion records use the same
+canonical profile binding as preparation. Post-decision fault injection, actual
+process-crash recovery, authorized FFI success and native current-profile login
+integration remain unverified or unfinished; current-profile login stays hidden.
 
 ## Committing an inactive profile
 
@@ -1006,5 +1034,6 @@ dispatch. Lost replies remain uncertain until the original task reports `saved`;
 `saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
 A valid late acknowledgement remains valid after caller cancellation. This
 plumbing is not connected to the node-editor windows yet.
-Current-profile activation, retry/adoption of uncertain decisions, old artifact
-collection and final native save integration remain required work.
+Current-profile FFI/UI integration, post-decision fault acceptance,
+retry/adoption of uncertain decisions and old artifact collection remain required
+work. Core-only current-profile activation is described above.

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl SaveOnlyPermit {
+impl CommittedIdentityPermit {
     pub(in crate::runtime::outbound::tailscale) fn verify_journal(&self) -> Result<()> {
         let journal = &self.journal;
         let _owner = journal
@@ -31,7 +31,7 @@ impl PreparedPublication {
     }
     pub(crate) fn finish_saved(&mut self) -> Result<()> {
         ensure!(
-            self.save_only_complete,
+            self.save_only_complete || self.runtime_activated_ready,
             "Saved journal has no completed identity handoff"
         );
         self.discard()
@@ -103,7 +103,7 @@ impl PreparedPublication {
         }
         self.write_pending_metadata()?;
         // Once this decision is durable, cancellation cannot turn it into rollback.
-        let permit = SaveOnlyPermit {
+        let permit = CommittedIdentityPermit {
             journal: SelectionExchangePermit {
                 owner: std::sync::Arc::downgrade(&self.lifetime),
                 anchors: self
@@ -117,7 +117,7 @@ impl PreparedPublication {
                 registration: checkpoint.registration,
             },
         };
-        registration.finalize_saved_identity(&permit, handoff)?;
+        registration.finalize_committed_identity(&permit, handoff)?;
         candidates.published_sources(plan)?;
         permit.verify_journal()?;
         self.save_only_complete = true;

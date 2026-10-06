@@ -82,7 +82,20 @@ struct RuntimeActivationDecisionRecord {
     candidate_profile_sha256: String,
 }
 
-pub(super) struct SaveOnlyPermit {
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeActivatedRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    intent: String,
+    decision_sha256: String,
+    active_profile: PathBuf,
+    active_revision: u64,
+    candidate_profile_sha256: String,
+}
+
+pub(super) struct CommittedIdentityPermit {
     journal: SelectionExchangePermit,
 }
 
@@ -203,6 +216,9 @@ pub(crate) struct PreparedPublication {
     save_only: Option<Vec<u8>>,
     save_only_complete: bool,
     runtime_activation: Option<Vec<u8>>,
+    runtime_identity_ready: bool,
+    runtime_activated: Option<Vec<u8>>,
+    runtime_activated_ready: bool,
 }
 
 impl PreparedPublication {
@@ -375,6 +391,9 @@ impl PreparedPublication {
             save_only: None,
             save_only_complete: false,
             runtime_activation: None,
+            runtime_identity_ready: false,
+            runtime_activated: None,
+            runtime_activated_ready: false,
             lifetime: std::sync::Arc::new(()),
         })
     }
@@ -810,7 +829,7 @@ impl PreparedPublication {
     /// A failed sync retains deletion ownership without deleting a replacement.
     pub(crate) fn discard(&mut self) -> Result<()> {
         ensure!(
-            !self.has_save_decision() || self.save_only_complete,
+            !self.has_save_decision() || self.save_only_complete || self.runtime_activated_ready,
             "Durable identity decision requires a completed handoff"
         );
         if self.cleaned {
@@ -1031,6 +1050,28 @@ pub(crate) mod tests {
             inspect(),
             EditorTailscaleJournalState::RuntimeActivationUnconfirmed
         );
+        assert!(candidate.state_directory(&fixture.active).is_err());
+        let decision: RuntimeActivationDecisionRecord =
+            serde_json::from_value(records[6].clone()).unwrap();
+        let activated = RuntimeActivatedRecord {
+            phase: "runtime_activated".into(),
+            id: decision.id.clone(),
+            preview: decision.preview.clone(),
+            intent: decision.intent.clone(),
+            decision_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&decision).unwrap())),
+            active_profile: decision.active_profile.clone(),
+            active_revision: decision.target_revision,
+            candidate_profile_sha256: decision.candidate_profile_sha256.clone(),
+        };
+        let mut completed = bytes.clone();
+        completed.push(b'\n');
+        completed.extend(serde_json::to_vec(&activated).unwrap());
+        private_write(&path, &completed);
+        assert_eq!(
+            inspect(),
+            EditorTailscaleJournalState::RuntimeActivatedUnconfirmed
+        );
+        // A syntactically valid completion is not activation authority.
         assert!(candidate.state_directory(&fixture.active).is_err());
         staged.discard().unwrap();
         drop(identity);

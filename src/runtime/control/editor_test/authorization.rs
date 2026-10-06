@@ -166,6 +166,10 @@ pub struct EditorTailscaleAuthorizationSession {
     saved_intent: Option<String>,
     #[cfg(test)]
     candidate_build_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
+    #[cfg(test)]
+    activation_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
+    #[cfg(test)]
+    activation_complete_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     phase: Phase,
 }
 
@@ -273,6 +277,10 @@ impl EditorTailscaleAuthorizationSession {
             saved_intent: None,
             #[cfg(test)]
             candidate_build_gate: None,
+            #[cfg(test)]
+            activation_gate: None,
+            #[cfg(test)]
+            activation_complete_gate: None,
             phase: Phase::Ready,
         })
     }
@@ -283,6 +291,107 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) fn is_saved(&self) -> bool {
         self.saved_intent.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn commit_current(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+        timed_check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        self.verify_production_candidate(control)?;
+        let current = control.read_editor_test_runtime_snapshot(
+            &self.draft.as_ref().expect("verified draft").inputs,
+        )?;
+        self.production_candidate
+            .as_ref()
+            .expect("verified candidate")
+            .graph
+            .prepare_remote_cache()
+            .await?;
+        self.decide_current_activation(
+            control,
+            preview_id,
+            publication_id,
+            token,
+            intent,
+            timed_check,
+        )?;
+        #[cfg(test)]
+        if let Some((started, gate)) = self.activation_gate.take() {
+            started.notify_one();
+            gate.acquire_owned().await?.forget();
+        }
+        let preview = self.save_preview.as_ref().expect("verified preview");
+        let files = &self.file_receipt.as_ref().expect("verified files").files;
+        let publication = self.publication.as_mut().expect("decided journal");
+        publication.finalize_runtime_identity(
+            self.registration.as_mut().expect("verified registration"),
+            &self
+                .production_candidate
+                .as_ref()
+                .expect("verified candidate")
+                .previous_selection,
+            preview.plan(),
+            files,
+        )?;
+        // The owning blocking worker completes this handoff even when its caller
+        // stops waiting. A durable decision no longer grants cancellation rollback.
+        let candidate = self
+            .production_candidate
+            .as_mut()
+            .expect("decided candidate");
+        candidate.save_plan.verify(
+            &current,
+            &candidate.graph,
+            &control.transparent.reload_config,
+        )?;
+        candidate
+            .graph
+            .engine
+            .warm_dynamic_policy_routes(Arc::clone(&candidate.graph.dns))
+            .await;
+        control
+            .read_editor_test_runtime_snapshot(&self.draft.as_ref().expect("owned draft").inputs)?;
+        files.published_sources(preview.plan())?;
+        let expected_address =
+            Arc::as_ptr(candidate.graph.0.as_ref().expect("owned graph")) as usize;
+        let snapshot = Arc::get_mut(candidate.graph.0.as_mut().expect("owned graph"))
+            .ok_or_else(|| anyhow!("Activation candidate is no longer exclusively owned"))?;
+        snapshot.hijack = crate::runtime::dns::spawn_hijack_servers(
+            Arc::clone(&snapshot.dns),
+            control.transparent.reload_config.transparent_hijack_port,
+        );
+        snapshot.scripts.set_enabled(true);
+        let mut candidate = self.production_candidate.take().expect("owned candidate");
+        let snapshot = candidate.graph.0.take().expect("unique graph transfer");
+        let stores = Arc::clone(&candidate.stores);
+        let reload = control
+            .activate_prepared_snapshot_locked(current, snapshot, Arc::clone(&stores), true, false)
+            .await?;
+        let active = control.state.load_full();
+        ensure!(
+            Arc::as_ptr(&active) as usize == expected_address
+                && Arc::ptr_eq(&control.current_stores(), &stores),
+            "Activated runtime ownership changed"
+        );
+        control.provider_refresh_notify.notify_one();
+        control.events.publish("runtime.reloaded", &reload);
+        control.managed_notify.notify_one();
+        files.published_sources(preview.plan())?;
+        let saved = publication.record_runtime_activation(&active)?;
+        #[cfg(test)]
+        if let Some((started, gate)) = self.activation_complete_gate.take() {
+            started.notify_one();
+            gate.acquire_owned().await?.forget();
+        }
+        self.saved_intent = Some(saved.clone());
+        self.phase = Phase::Saved;
+        Ok(saved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1382,6 +1491,10 @@ impl EditorTailscaleAuthorizationSession {
             saved_intent: None,
             #[cfg(test)]
             candidate_build_gate: None,
+            #[cfg(test)]
+            activation_gate: None,
+            #[cfg(test)]
+            activation_complete_gate: None,
             phase: Phase::Unprepared,
         }
     }
@@ -1738,6 +1851,24 @@ impl EditorTailscaleAuthorizationSession {
         gate: Arc<tokio::sync::Semaphore>,
     ) {
         self.candidate_build_gate = Some((started, gate));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_current_activation(
+        &mut self,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.activation_gate = Some((started, gate));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_current_completion(
+        &mut self,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.activation_complete_gate = Some((started, gate));
     }
 
     #[cfg(test)]

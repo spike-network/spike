@@ -2,7 +2,8 @@
 
 use super::{
     FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord, RegistrationCheckpoint,
-    RuntimeActivationDecisionRecord, RuntimeCommitRecord, SaveOnlyRecord, SelectionExchangeRecord,
+    RuntimeActivatedRecord, RuntimeActivationDecisionRecord, RuntimeCommitRecord, SaveOnlyRecord,
+    SelectionExchangeRecord,
 };
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
@@ -32,6 +33,7 @@ pub enum EditorTailscaleJournalState {
     SelectionExchangeUnconfirmed,
     SaveCommitUnconfirmed,
     RuntimeActivationUnconfirmed,
+    RuntimeActivatedUnconfirmed,
 }
 
 #[doc(hidden)]
@@ -137,6 +139,7 @@ struct DecodedJournal {
     selection_exchange: Option<SelectionExchangeRecord>,
     save_only: Option<SaveOnlyRecord>,
     runtime_activation: Option<RuntimeActivationDecisionRecord>,
+    runtime_activated: Option<RuntimeActivatedRecord>,
 }
 
 fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
@@ -145,6 +148,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     let mut selection_exchange = None;
     let mut save_only = None;
     let mut runtime_activation = None;
+    let mut runtime_activated = None;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
@@ -212,17 +216,28 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                         validate_selection_exchange(&commit, &exchange)?;
                         let remaining = &remaining[exchanges.byte_offset()..];
                         if !remaining.iter().all(u8::is_ascii_whitespace) {
-                            let decision: serde_json::Value = serde_json::from_slice(remaining)?;
+                            let mut decisions = serde_json::Deserializer::from_slice(remaining)
+                                .into_iter::<serde_json::Value>();
+                            let decision = decisions
+                                .next()
+                                .ok_or_else(|| anyhow!("Activation decision missing"))??;
                             if decision.get("phase").and_then(serde_json::Value::as_str)
                                 == Some("runtime_activation_decided")
                             {
-                                let activation = serde_json::from_slice(remaining)?;
+                                let activation =
+                                    serde_json::from_slice(&remaining[..decisions.byte_offset()])?;
                                 validate_runtime_activation_decision(
                                     &record,
                                     &commit,
                                     &exchange,
                                     &activation,
                                 )?;
+                                let completed = &remaining[decisions.byte_offset()..];
+                                if !completed.iter().all(u8::is_ascii_whitespace) {
+                                    let activated = serde_json::from_slice(completed)?;
+                                    validate_runtime_activated(&activation, &activated)?;
+                                    runtime_activated = Some(activated);
+                                }
                                 runtime_activation = Some(activation);
                             } else {
                                 let saved = serde_json::from_slice(remaining)?;
@@ -246,7 +261,36 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         selection_exchange,
         save_only,
         runtime_activation,
+        runtime_activated,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn validate_activated_journal_for_test(bytes: &[u8], id: &str) -> Result<()> {
+    ensure!(
+        decode(bytes, id)?.runtime_activated.is_some(),
+        "Activation receipt missing"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_runtime_activated(
+    decision: &RuntimeActivationDecisionRecord,
+    activated: &RuntimeActivatedRecord,
+) -> Result<()> {
+    ensure!(
+        activated.phase == "runtime_activated"
+            && activated.id == decision.id
+            && activated.preview == decision.preview
+            && activated.intent == decision.intent
+            && activated.decision_sha256
+                == hex::encode(Sha256::digest(serde_json::to_vec(decision)?))
+            && activated.active_profile == decision.active_profile
+            && activated.active_revision == decision.target_revision
+            && activated.candidate_profile_sha256 == decision.candidate_profile_sha256,
+        "Invalid activated runtime receipt"
+    );
+    Ok(())
 }
 
 pub(super) fn validate_runtime_activation_decision(
@@ -762,6 +806,7 @@ fn inspect(
         selection_exchange,
         save_only,
         runtime_activation,
+        runtime_activated,
     } = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
@@ -806,7 +851,7 @@ fn inspect(
             checkpoint,
             budget,
             selection_exchange.is_some(),
-            save_only.is_some(),
+            save_only.is_some() || runtime_activation.is_some(),
         )
     {
         if budget.cancel.is_cancelled() || budget.remaining == 0 {
@@ -847,7 +892,7 @@ fn inspect(
             checkpoint,
             budget,
             selection_exchange.is_some(),
-            save_only.is_some(),
+            save_only.is_some() || runtime_activation.is_some(),
         )
     {
         if budget.cancel.is_cancelled() || budget.remaining == 0 {
@@ -865,6 +910,7 @@ fn inspect(
     Ok(match (original, candidate) {
         (true, true) => MixedSources,
         _ if save_only.is_some() => SaveCommitUnconfirmed,
+        _ if runtime_activated.is_some() => RuntimeActivatedUnconfirmed,
         _ if runtime_activation.is_some() => RuntimeActivationUnconfirmed,
         _ if selection_exchange.is_some() => SelectionExchangeUnconfirmed,
         _ if runtime_commit.is_some() => RuntimeCommitUnconfirmed,

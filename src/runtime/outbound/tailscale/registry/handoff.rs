@@ -60,9 +60,9 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn admit_saved(
+pub(super) fn admit_committed(
     identity: &Arc<RegisteredIdentity>,
-    permit: &super::super::publication::SaveOnlyPermit,
+    permit: &super::super::publication::CommittedIdentityPermit,
 ) -> Result<()> {
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
     permit.verify_journal()?;

@@ -221,6 +221,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 当前配置激活另有 Core-only 持久决定 `runtime_activation_decided`，绑定准确当前 profile、原 / 下一 revision、候选摘要与第五 / 六条 journal 摘要；reload / device 守护下复核唯一生产候选，非当前 SaveOnly 计划拒绝。文件及目录同步后才追加，未知结果保留事务并禁止原文回滚和未完成交接的 journal 删除。此决定不移除 marker、开放 writer、发布 snapshot 或报告 saved；重启检查只报告 `runtime_activation_unconfirmed`，不接管或恢复。文件回归覆盖幂等、混用拒绝、错误 revision / profile / 摘要、未知字段与关闭准入；未知 / 关闭 owner 和已授权非当前计划另有拒绝回归。完整当前授权成功链、正式身份 / snapshot / owner 交接、完成确认记录、FFI / UI 和崩溃恢复仍待完成，不提升协议成熟度。
 
+后续 Core-only `commit_editor_tailscale_current_save` 已补齐 mock 授权成功链：持久决定后由原 blocking worker 继续持有 session / reload / device 守护，调用方取消或退出不撤销提交；正式 permit 准入预编译身份并完成 registry 交接，再将唯一生产 snapshot 移交共享 reload 激活，开启脚本并准备 route / hijack。确认实际 snapshot / stores 后追加第八条 `runtime_activated`，绑定决定摘要、规范化 profile、目标 revision 和候选摘要，才报告 saved 并清理。正常 / 取消 / drop 回归验证实际 loopback listener、正式存储、脚本、清理和完成记录字段 / 摘要 / 重复键拒绝；重启只读检查显示 `runtime_activated_unconfirmed`，不收养或修复。此项取代前段的成功链 / 完成记录缺口，但提交后的故障注入、实际进程崩溃恢复、已授权 FFI 成功与当前配置原生入口仍未完成或未验证，不增加真实账号、GUI、Linux 特权网络或协议成熟度声明。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

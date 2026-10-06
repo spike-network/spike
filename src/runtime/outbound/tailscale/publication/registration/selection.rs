@@ -71,9 +71,9 @@ impl Registration {
         self.verify()
     }
 
-    pub(in crate::runtime::outbound::tailscale::publication) fn finalize_saved_identity(
+    pub(in crate::runtime::outbound::tailscale::publication) fn finalize_committed_identity(
         &mut self,
-        permit: &super::super::SaveOnlyPermit,
+        permit: &super::super::CommittedIdentityPermit,
         handoff: &PreviousSelectionHandoff,
     ) -> Result<()> {
         permit.verify_journal()?;
@@ -87,7 +87,7 @@ impl Registration {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
         {
-            identity.admit_saved(permit)?;
+            identity.admit_committed(permit)?;
         }
         let scope = self.record_name.trim_end_matches(".json");
         let pending = format!(".{scope}.pending");

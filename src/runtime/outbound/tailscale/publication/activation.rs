@@ -1,8 +1,90 @@
-//! A durable current-profile decision is not a completed runtime activation.
+//! Current-profile decisions, committed identity admission and activation receipts.
 
 use super::*;
 
 impl PreparedPublication {
+    pub(crate) fn finalize_runtime_identity(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+    ) -> Result<()> {
+        ensure!(
+            self.runtime_activation.is_some() && self.save_only.is_none(),
+            "Current activation decision missing"
+        );
+        self.verify()?;
+        candidates.published_sources(plan)?;
+        let checkpoint: RegistrationCheckpoint =
+            serde_json::from_slice(self.registration.as_ref().expect("decided registration"))?;
+        let permit = CommittedIdentityPermit {
+            journal: SelectionExchangePermit {
+                owner: std::sync::Arc::downgrade(&self.lifetime),
+                anchors: self
+                    .anchors
+                    .iter()
+                    .map(Anchor::try_clone)
+                    .collect::<Result<_>>()?,
+                name: self.name.clone(),
+                inode: self.inode,
+                bytes: self.bytes.clone(),
+                registration: checkpoint.registration,
+            },
+        };
+        registration.finalize_committed_identity(&permit, handoff)?;
+        candidates.published_sources(plan)?;
+        permit.verify_journal()?;
+        self.runtime_identity_ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn record_runtime_activation(
+        &mut self,
+        active: &crate::runtime::snapshot::RuntimeSnapshot,
+    ) -> Result<String> {
+        ensure!(
+            self.runtime_identity_ready,
+            "Current identity handoff is incomplete"
+        );
+        let decision: RuntimeActivationDecisionRecord = serde_json::from_slice(
+            self.runtime_activation
+                .as_ref()
+                .ok_or_else(|| anyhow!("Current activation decision missing"))?,
+        )?;
+        let record = RuntimeActivatedRecord {
+            phase: "runtime_activated".into(),
+            id: self.id.clone(),
+            preview: decision.preview.clone(),
+            intent: decision.intent.clone(),
+            decision_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&decision)?)),
+            active_profile: active
+                .profile_path
+                .canonicalize()
+                .map_err(|_| anyhow!("Activated profile unavailable"))?,
+            active_revision: active.revision,
+            candidate_profile_sha256: hex::encode(Sha256::digest(serde_json::to_vec(
+                active.profile.as_ref(),
+            )?)),
+        };
+        recovery::validate_runtime_activated(&decision, &record)?;
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(&record)?);
+        if let Some(expected) = &self.runtime_activated {
+            ensure!(expected == &bytes, "Activated runtime receipt changed");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Activation receipt exceeds journal limit"
+            );
+            self.bytes.extend_from_slice(&bytes);
+            self.runtime_activated = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        self.runtime_activated_ready = true;
+        Ok(record.intent)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decide_runtime_activation(
         &mut self,
@@ -49,7 +131,10 @@ impl PreparedPublication {
             intent: exchange.intent.clone(),
             selection_exchange_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&exchange)?)),
             runtime_commit_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&commit)?)),
-            active_profile: active.0.to_path_buf(),
+            active_profile: active
+                .0
+                .canonicalize()
+                .map_err(|_| anyhow!("Activation profile unavailable"))?,
             active_revision: active.1,
             target_revision: commit.target_revision,
             candidate_profile_sha256: commit.candidate_profile_sha256.clone(),

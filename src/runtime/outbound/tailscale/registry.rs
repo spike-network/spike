@@ -258,11 +258,11 @@ impl RegisteredIdentity {
         handoff::track(self)
     }
 
-    pub(super) fn admit_saved(
+    pub(super) fn admit_committed(
         self: &std::sync::Arc<Self>,
-        permit: &super::publication::SaveOnlyPermit,
+        permit: &super::publication::CommittedIdentityPermit,
     ) -> Result<()> {
-        handoff::admit_saved(self, permit)
+        handoff::admit_committed(self, permit)
     }
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
