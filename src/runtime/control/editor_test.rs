@@ -1912,7 +1912,7 @@ mod tests {
                                     .unwrap()
                                     .path()
                                     .extension()
-                                    .is_some_and(|extension| extension == "json"))
+                                    .is_some_and(|extension| extension == "pending"))
                         );
                     }
                     match mode {
@@ -2064,11 +2064,11 @@ mod tests {
                         .join("tailscale/registry-v1")
                         .read_dir()
                         .unwrap()
-                        .any(|entry| entry
-                            .unwrap()
-                            .path()
-                            .extension()
-                            .is_some_and(|extension| extension == "json"))
+                        .any(|entry| {
+                            entry.unwrap().path().extension().is_some_and(|extension| {
+                                extension == "json" || extension == "pending"
+                            })
+                        })
                 );
                 assert_eq!(
                     fixture

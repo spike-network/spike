@@ -546,29 +546,33 @@ Journal tests cover idempotent intent, partial-append retry and strict restart
 schema rejection. These temporary-file/mock-daemon results are not native Mac
 publication, power-loss recovery or real-account authorization evidence.
 
-## Provisional registry publication
+## Private provisional registry preparation
 
 Core-only `publish_editor_tailscale_registration` requires the live authorized
 owner/task, exact preview/journal and durable file-publication token. The whole
 sealed candidate batch must already be published and valid. Core copies the
 verified retired official state into a new private registered directory and
-prepares a strict version-1 registry record. A nonblocking registry writer lock
+prepares a strict version-1 registry record at `registry-v1/.<scope>.pending`,
+without replacing the public `<scope>.json` selection. A nonblocking registry writer lock
 serializes cooperating publishers. Existing records retain their original inode,
 bytes and private permissions for rollback.
 
-Before moving the record, Core appends and synchronizes a bounded
+Before confirming the preparation, Core appends and synchronizes a bounded
 `identity_prepared` journal record containing only transaction/scope/identity IDs,
 directory identity and file fingerprints. The record is bound to the authorized
-staged-state digest, storage root and immutable plan. Publication uses exclusive
-rename for an absent record or atomic exchange for an existing one on macOS and
-Linux; other Unix platforms explicitly reject the operation. Post-exchange
-verification retains displaced entries on an external race instead of deleting
-them. This is not a compare-and-swap against noncooperating writers.
+staged-state digest, storage root and immutable plan. The candidate record is
+created exclusively; an existing scope-specific pending entry blocks a later
+publisher until recovery or retirement. Public selection is checked against its
+original inode, content and permissions throughout preparation and rollback.
+Foreign replacements are retained, not overwritten. This is not a
+compare-and-swap against noncooperating writers.
 
-The new directory keeps a pending-publication marker. Runtime registry resolution
-rejects it; this step does not activate the identity, reload the runtime or
+The new directory keeps a pending-publication marker. Fresh ordinary registry
+resolution rejects a scope with a pending entry, while already compiled old
+identities retain their unchanged state access and daemon writer admission.
+This step does not activate the identity, reload the runtime or
 complete save. Cancellation retains admission until the complete owned source
-restore is verified, then restores the exact previous registry record and removes
+restore is verified, then revokes candidate bindings and removes
 only owned new artifacts. Foreign file/directory changes retain cleanup ownership;
 partial cleanup is retryable. Dropping an owner does not implicitly delete files.
 
@@ -579,7 +583,7 @@ activation authority. Committed publication, runtime/lease handoff, full crash
 recovery and native login/save UI remain required. This operation is not yet
 exposed through the private embedded transport.
 
-Verification: 44 publication-filtered regressions passed, including the complete
+Historical verification: 44 publication-filtered regressions passed, including the complete
 mock authorization task's owner rejection, idempotent provisional publication,
 watchdog retention and joint cleanup after owned source restoration. Artifact
 tests cover absent/existing records, original private permissions, writer
@@ -607,11 +611,13 @@ swap a complete runtime snapshot, issue activation authority or remove the
 marker. Auth-key configurations and already-bound configurations cannot borrow
 the receipt.
 
-Runtime state access and writer admission still require committed publication.
+Candidate-only bindings reject runtime state access and writer admission even if
+the pending marker is removed externally. Ordinary committed bindings retain
+their existing runtime gates. Runtime state access and writer admission still require committed publication.
 Writer admission checks that gate before creating its lock file, so rejected
 candidate startup cannot leave a runtime file that obstructs transaction cleanup.
 A new publisher also rejects a previous registry record whose identity retains a
-pending marker; an orphan transaction must be recovered or explicitly retired
+pending marker or a scope-specific private pending entry; an orphan transaction must be recovered or explicitly retired
 before a later save can replace it. Native/FFI save wiring and the formal
 commit/reload handoff remain unfinished.
 
@@ -623,6 +629,16 @@ rollback and foreign changes. The complete mock authorization-task regression
 continues to exercise provisional publication and background verification.
 All 92 Tailscale-filtered regressions subsequently passed, including committed
 identity daemon startup and writer inheritance/retirement behavior.
+
+The private-preparation correction adds regressions for live old registered and
+legacy identities, fresh reload rejection, candidate marker removal, rollback
+lifetime revocation and foreign public selection. It replaces the earlier record
+exchange during preparation, which invalidated an existing compiled identity.
+Formal public selection publication and runtime commit handoff remain unimplemented.
+
+Current verification: six registration artifact tests, all 47 publication-filtered
+tests and all 94 Tailscale-filtered tests passed with the private pending selection.
+These are mock and filesystem regressions, not real-account or crash recovery evidence.
 
 ## Validating the complete candidate before activation
 

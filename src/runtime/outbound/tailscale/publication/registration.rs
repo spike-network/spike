@@ -9,7 +9,6 @@ use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _},
     path::Path,
@@ -84,6 +83,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provisional_registration_preserves_live_identity_and_legacy_selection() {
+        for previous in [true, false] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, _, owner, text) =
+                super::super::tests::prepared_fixture(&fixture).await;
+            let profile =
+                crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
+            let config = config_from_profile(&profile, "mock-tailnet").unwrap();
+            if previous {
+                registry::tests::install_fixture(
+                    &owner,
+                    &config,
+                    &fixture.active.state_dir,
+                    &"2".repeat(32),
+                );
+            }
+            let active = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            let original_directory = active.state_directory(&fixture.active).unwrap();
+            let original_key = active.history_fingerprint();
+            let writer = active
+                .registered_identity
+                .as_ref()
+                .map(|identity| identity.acquire_writer())
+                .transpose()
+                .unwrap();
+            let scope = hex::encode(identity.scope_digest());
+            let mut registration =
+                Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+            registration.populate(&staged).unwrap();
+            registration.publish().unwrap();
+            assert_eq!(
+                active.state_directory(&fixture.active).unwrap(),
+                original_directory
+            );
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_err()
+            );
+            drop(writer);
+            if let Some(identity) = &active.registered_identity {
+                drop(identity.acquire_writer().unwrap());
+            }
+            let prepared = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let candidate = prepared
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            assert_ne!(candidate.history_fingerprint(), original_key);
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            let directory = fixture
+                .active
+                .state_dir
+                .join("tailscale/registered-v1")
+                .join(&registration.id);
+            let marker = directory.join("spike-pending-publication");
+            let held = directory.join("mock-held-marker");
+            std::fs::rename(&marker, &held).unwrap();
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            assert!(
+                candidate
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .is_err()
+            );
+            assert!(!directory.join("spike-writer.lock").exists());
+            assert!(prepared.verify(&fixture.active.state_dir).is_err());
+            std::fs::rename(&held, &marker).unwrap();
+            prepared.verify(&fixture.active.state_dir).unwrap();
+            registration.rollback().unwrap();
+            registration.discard().unwrap();
+            assert_eq!(
+                active.state_directory(&fixture.active).unwrap(),
+                original_directory
+            );
+            let reloaded = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            assert_eq!(reloaded.history_fingerprint(), original_key);
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn private_preparation_rejects_foreign_public_selection_without_overwriting_it() {
+        for previous in [false, true] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, _, owner, text) =
+                super::super::tests::prepared_fixture(&fixture).await;
+            let profile =
+                crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
+            let config = config_from_profile(&profile, "mock-tailnet").unwrap();
+            if previous {
+                registry::tests::install_fixture(
+                    &owner,
+                    &config,
+                    &fixture.active.state_dir,
+                    &"2".repeat(32),
+                );
+            }
+            let scope = hex::encode(identity.scope_digest());
+            let mut registration =
+                Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+            registration.populate(&staged).unwrap();
+            registration.publish().unwrap();
+            let prepared = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let public = fixture
+                .active
+                .state_dir
+                .join("tailscale/registry-v1")
+                .join(format!("{scope}.json"));
+            let held = public.with_extension("mock-held");
+            if previous {
+                std::fs::rename(&public, &held).unwrap();
+            }
+            let foreign = serde_json::to_vec(&Record {
+                version: 1,
+                scope,
+                identity: "3".repeat(32),
+            })
+            .unwrap();
+            private_write(&public, &foreign);
+            assert!(registration.verify().is_err());
+            assert!(prepared.verify(&fixture.active.state_dir).is_err());
+            assert!(registration.rollback().is_err());
+            assert!(registration.discard().is_err());
+            assert_eq!(std::fs::read(&public).unwrap(), foreign);
+            std::fs::remove_file(&public).unwrap();
+            if previous {
+                std::fs::rename(&held, &public).unwrap();
+            }
+            prepared.verify(&fixture.active.state_dir).unwrap();
+            registration.rollback().unwrap();
+            registration.discard().unwrap();
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn registration_preserves_previous_record_and_blocks_pending_activation() {
         for previous_mode in [None, Some(0o600), Some(0o400)] {
             let previous = previous_mode.is_some();
@@ -140,8 +289,10 @@ mod tests {
             registration.publish().unwrap();
             registration.publish().unwrap();
             registration.verify_checkpoint(&checkpoint).unwrap();
+            assert_eq!(record.exists(), previous);
+            let pending = record.parent().unwrap().join(format!(".{scope}.pending"));
             let published: Record =
-                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+                serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
             assert_eq!(published.identity, registration.id);
             let config = config_from_profile(
                 &crate::profile::parse_str(
@@ -221,21 +372,18 @@ mod tests {
                     previous_mode.unwrap()
                 );
                 assert_eq!(std::fs::read(&old_state).unwrap(), b"mock-old-state");
-                assert!(
-                    registry::resolve(&owner, &config, &fixture.active.state_dir)
-                        .unwrap()
-                        .is_some()
-                );
             } else {
                 assert!(!record.exists());
-                assert!(
-                    registry::resolve(&owner, &config, &fixture.active.state_dir)
-                        .unwrap()
-                        .is_none()
-                );
             }
+            assert!(registry::resolve(&owner, &config, &fixture.active.state_dir).is_err());
             registration.discard().unwrap();
             registration.discard().unwrap();
+            assert_eq!(
+                registry::resolve(&owner, &config, &fixture.active.state_dir)
+                    .unwrap()
+                    .is_some(),
+                previous
+            );
             assert!(!new_dir.exists());
             drop(registration);
             staged.discard().unwrap();
@@ -324,7 +472,7 @@ mod tests {
                 .active
                 .state_dir
                 .join("tailscale/registry-v1")
-                .join(format!("{scope}.json"))
+                .join(format!(".{scope}.pending"))
                 .exists()
         );
         staged.discard().unwrap();
@@ -353,7 +501,7 @@ mod tests {
                 .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
                 .unwrap();
             let tail = fixture.active.state_dir.join("tailscale");
-            let record = tail.join("registry-v1").join(format!("{scope}.json"));
+            let record = tail.join("registry-v1").join(format!(".{scope}.pending"));
             let directory = tail.join("registered-v1").join(&registration.id);
             let target = match changed {
                 "record" => record.clone(),
@@ -637,47 +785,7 @@ fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
     Ok(child)
 }
 
-fn move_record(anchor: &Anchor, from: &str, to: &str, exchange: bool) -> Result<()> {
-    let from = CString::new(from)?;
-    let to = CString::new(to)?;
-    #[cfg(target_os = "macos")]
-    let result = unsafe {
-        libc::renameatx_np(
-            anchor.dir.as_raw_fd(),
-            from.as_ptr(),
-            anchor.dir.as_raw_fd(),
-            to.as_ptr(),
-            if exchange {
-                libc::RENAME_SWAP
-            } else {
-                libc::RENAME_EXCL
-            },
-        )
-    };
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::renameat2(
-            anchor.dir.as_raw_fd(),
-            from.as_ptr(),
-            anchor.dir.as_raw_fd(),
-            to.as_ptr(),
-            if exchange {
-                libc::RENAME_EXCHANGE
-            } else {
-                libc::RENAME_NOREPLACE
-            },
-        )
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = {
-        let _ = (anchor, from, to, exchange);
-        -1
-    };
-    ensure!(result == 0, "Guarded registry move failed");
-    Ok(())
-}
-
-/// Only a live journal owner may publish. The pending marker blocks activation.
+/// Only a live journal owner may prepare a candidate; public selection is untouched.
 /// Drop releases locks but never removes unacknowledged artifacts.
 pub(crate) struct Registration {
     lifetime: Arc<()>,
@@ -715,7 +823,7 @@ impl Registration {
             hex::encode(scope.0) == guard.scope,
             "Prepared identity scope changed"
         );
-        let identity = super::super::registry::resolve_prepared(owner, config, state_root)?
+        let identity = super::super::registry::resolve_prepared(owner, config, state_root, &guard)?
             .ok_or_else(|| anyhow!("Prepared identity registry missing"))?;
         identity.verify_prepared(state_root, &guard)?;
         self.verify()?;
@@ -773,6 +881,13 @@ impl Registration {
         );
         let record_name = format!("{scope}.json");
         let previous = File::previous(&registry, record_name.clone(), scope)?;
+        ensure!(
+            registry
+                .dir
+                .symlink_metadata(format!(".{scope}.pending"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Previous identity preparation needs recovery"
+        );
         let identities = child(&tail, "registered-v1", false)?;
         if let Some(previous) = &previous {
             let record: Record = serde_json::from_slice(&previous.bytes)
@@ -833,7 +948,10 @@ impl Registration {
             scope: self.record_name.trim_end_matches(".json").into(),
             identity: self.id.clone(),
         };
-        self.candidate = Some(File::create(&self.anchors[2], format!(".{}.new", self.id))?);
+        self.candidate = Some(File::create(
+            &self.anchors[2],
+            format!(".{}.pending", record.scope),
+        )?);
         self.candidate
             .as_mut()
             .expect("owned record")
@@ -868,7 +986,7 @@ impl Registration {
         for file in [&self.candidate, &self.previous].into_iter().flatten() {
             file.verify(&self.anchors[2])?;
         }
-        if self.previous.is_none() && !self.published {
+        if self.previous.is_none() {
             ensure!(
                 self.anchors[2]
                     .dir
@@ -941,20 +1059,9 @@ impl Registration {
             "Registration cannot be published"
         );
         self.verify()?;
-        if !self.published {
-            let candidate = self.candidate.as_mut().expect("owned record");
-            move_record(
-                &self.anchors[2],
-                &candidate.name,
-                &self.record_name,
-                self.previous.is_some(),
-            )?;
-            if let Some(previous) = &mut self.previous {
-                previous.name = candidate.name.clone();
-            }
-            candidate.name = self.record_name.clone();
-            self.published = true;
-        }
+        // Preparation is visible only through a live typed binding. The public
+        // record must remain unchanged until the runtime commit boundary.
+        self.published = true;
         self.anchors[2].sync()?;
         self.verify()
     }
@@ -966,17 +1073,9 @@ impl Registration {
         }
         self.verify()?;
         if self.published && !self.restored {
-            let candidate = self.candidate.as_mut().expect("owned record");
-            let staging = format!(".{}.new", self.id);
-            if let Some(previous) = &mut self.previous {
-                move_record(&self.anchors[2], &previous.name, &candidate.name, true)?;
-                previous.name = self.record_name.clone();
-            } else {
-                move_record(&self.anchors[2], &candidate.name, &staging, false)?;
-            }
-            candidate.name = staging;
             self.restored = true;
             self.published = false;
+            self.lifetime = Arc::new(());
         }
         self.anchors[2].sync()?;
         self.verify()

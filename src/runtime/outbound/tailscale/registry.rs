@@ -191,6 +191,7 @@ pub(super) struct RegisteredIdentity {
     record_name: String,
     record: RecordFingerprint,
     binding: [u8; 32],
+    candidate_only: bool,
 }
 
 pub(super) struct IdentityWriter {
@@ -302,6 +303,10 @@ impl RegisteredIdentity {
         );
         let identity = &self.anchors[4];
         if !prepared {
+            ensure!(
+                !self.candidate_only,
+                "Candidate identity requires a runtime commit handoff"
+            );
             match identity.dir.symlink_metadata("spike-pending-publication") {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return Err(anyhow!("Registered identity publication is not committed")),
@@ -320,6 +325,7 @@ impl RegisteredIdentity {
         guard: &super::publication::registration::RegistrationGuard,
     ) -> Result<()> {
         self.checked_state_directory(state_root, true)?;
+        self.verify_previous_selection(guard)?;
         let root = self.anchors[0].dir.dir_metadata()?;
         let identity = &self.anchors[4];
         let directory = identity.dir.dir_metadata()?;
@@ -331,7 +337,8 @@ impl RegisteredIdentity {
                     .path
                     .file_name()
                     .is_some_and(|name| name == guard.identity.as_str())
-                && self.record_name == format!("{}.json", guard.scope)
+                && self.candidate_only
+                && self.record_name == format!(".{}.pending", guard.scope)
                 && [self.record.inode.0, self.record.inode.1] == guard.candidate.inode
                 && hex::encode(self.record.digest) == guard.candidate.sha256,
             "Prepared identity binding changed"
@@ -377,6 +384,27 @@ impl RegisteredIdentity {
             );
         }
         self.checked_state_directory(state_root, true)?;
+        self.verify_previous_selection(guard)?;
+        Ok(())
+    }
+
+    fn verify_previous_selection(
+        &self,
+        guard: &super::publication::registration::RegistrationGuard,
+    ) -> Result<()> {
+        let current = read_record(&self.anchors[2].dir, &format!("{}.json", guard.scope))?;
+        ensure!(
+            match (current, &guard.previous) {
+                (None, None) => true,
+                (Some((record, fingerprint)), Some(previous)) => {
+                    record.scope == guard.scope
+                        && [fingerprint.inode.0, fingerprint.inode.1] == previous.inode
+                        && hex::encode(fingerprint.digest) == previous.sha256
+                }
+                _ => false,
+            },
+            "Public identity selection changed during preparation"
+        );
         Ok(())
     }
 }
@@ -386,22 +414,23 @@ pub(super) fn resolve(
     config: &TailscaleConfig,
     state_root: &Path,
 ) -> Result<Option<RegisteredIdentity>> {
-    resolve_binding(owner, config, state_root, false)
+    resolve_binding(owner, config, state_root, None)
 }
 
 pub(super) fn resolve_prepared(
     owner: &Path,
     config: &TailscaleConfig,
     state_root: &Path,
+    guard: &super::publication::registration::RegistrationGuard,
 ) -> Result<Option<RegisteredIdentity>> {
-    resolve_binding(owner, config, state_root, true)
+    resolve_binding(owner, config, state_root, Some(guard))
 }
 
 fn resolve_binding(
     owner: &Path,
     config: &TailscaleConfig,
     state_root: &Path,
-    prepared: bool,
+    candidate: Option<&super::publication::registration::RegistrationGuard>,
 ) -> Result<Option<RegisteredIdentity>> {
     let root = match std::fs::OpenOptions::new()
         .read(true)
@@ -424,7 +453,24 @@ fn resolve_binding(
     };
     let scope = IdentityScope::new(owner, config)?;
     let scope_name = hex_prefix(&scope.0, 64);
-    let record_name = format!("{scope_name}.json");
+    if candidate.is_none() {
+        ensure!(
+            registry
+                .dir
+                .symlink_metadata(format!(".{scope_name}.pending"))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            "Identity preparation requires a commit or recovery handoff"
+        );
+    }
+    let record_name = if let Some(guard) = candidate {
+        ensure!(
+            guard.scope == scope_name,
+            "Prepared identity scope mismatch"
+        );
+        format!(".{scope_name}.pending")
+    } else {
+        format!("{scope_name}.json")
+    };
     let Some((record, fingerprint)) = read_record(&registry.dir, &record_name)? else {
         return Ok(None);
     };
@@ -447,8 +493,12 @@ fn resolve_binding(
         record_name,
         record: fingerprint,
         binding: digest.finalize().into(),
+        candidate_only: candidate.is_some(),
     };
-    result.checked_state_directory(state_root, prepared)?;
+    result.checked_state_directory(state_root, candidate.is_some())?;
+    if let Some(guard) = candidate {
+        result.verify_prepared(state_root, guard)?;
+    }
     Ok(Some(result))
 }
 

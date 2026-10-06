@@ -1317,7 +1317,7 @@ mod publication_tests {
             .active
             .state_dir
             .join("tailscale/registry-v1")
-            .join(format!("{scope}.json"));
+            .join(format!(".{scope}.pending"));
         let registry_before = std::fs::read(&record).unwrap();
         assert!(session.discard().await.is_err());
         assert_eq!(std::fs::read(&record).unwrap(), registry_before);
