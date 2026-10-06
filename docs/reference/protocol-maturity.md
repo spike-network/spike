@@ -8,6 +8,8 @@
 
 ## 成熟度定义
 
+编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::run_protocol` 使用未保存 SSH 端口和密码，与本地 russh 服务执行真实公钥 pin、密码认证及 `direct-tcpip` 中的两轮 HEAD；错误密码拒绝，已保存端口不收到连接，结果不回显认证材料。探测退役后服务端连接退出，私有临时目录删除，原配置、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明未保存 Keystore 私钥认证、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。
+
 | 等级 | 含义 |
 |------|------|
 | **Stable** | 目标范围明确，主路径有端到端 CI 覆盖，可作为当前默认路径使用 |

@@ -5745,6 +5745,162 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_protocol_probe_authenticates_unsaved_ssh_and_retires_the_connection() {
+        use russh::keys::{PrivateKey, PublicKeyBase64};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Server {
+            channels: Vec<russh::Channel<russh::server::Msg>>,
+            requests: std::collections::HashMap<russh::ChannelId, Vec<u8>>,
+            authentications: Arc<AtomicUsize>,
+            heads: Arc<AtomicUsize>,
+        }
+
+        impl russh::server::Handler for Server {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                self.authentications.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(user, "mock-user");
+                Ok(if password == "mock-draft-pass" {
+                    russh::server::Auth::Accept
+                } else {
+                    russh::server::Auth::reject()
+                })
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: russh::Channel<russh::server::Msg>,
+                host: &str,
+                port: u32,
+                _originator_address: &str,
+                _originator_port: u32,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                assert_eq!((host, port), ("probe.example.test", 80));
+                self.channels.push(channel);
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                let request = self.requests.entry(channel).or_default();
+                request.extend_from_slice(data);
+                assert!(request.len() <= 8192);
+                while let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    assert!(request.starts_with(b"HEAD /check HTTP/1.1\r\n"));
+                    request.drain(..end + 4);
+                    self.heads.fetch_add(1, Ordering::SeqCst);
+                    session.data(channel, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_vec())?;
+                }
+                Ok(())
+            }
+        }
+
+        for accepted in [true, false] {
+            let fixture = Fixture::new();
+            let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let saved_endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let key =
+                PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+            let fingerprint = format!(
+                "{} {}",
+                key.algorithm().as_str(),
+                key.public_key().public_key_base64()
+            );
+            let source = format!(
+                "[Proxy]\nDraft = ssh,127.0.0.1,{},username=mock-user,password=mock-saved-pass,server-fingerprint={fingerprint}\n[Rule]\nFINAL,Draft\n",
+                saved_endpoint.local_addr().unwrap().port()
+            );
+            std::fs::write(&fixture.edited, &source).unwrap();
+            let plane = fixture.plane().await;
+            let active = plane.state.load_full();
+            let active_groups = active.engine.group_runtime_state().await;
+            let password = if accepted {
+                "mock-draft-pass"
+            } else {
+                "mock-wrong-pass"
+            };
+            let definition = format!(
+                "ssh,127.0.0.1,{},username=mock-user,password={password},server-fingerprint={fingerprint},test-url=http://probe.example.test/check",
+                endpoint.local_addr().unwrap().port()
+            );
+            let (mut draft, root) = prepared_protocol_session(&fixture, &plane, &definition).await;
+            let authentications = Arc::new(AtomicUsize::new(0));
+            let heads = Arc::new(AtomicUsize::new(0));
+            let handler = Server {
+                channels: Vec::new(),
+                requests: Default::default(),
+                authentications: Arc::clone(&authentications),
+                heads: Arc::clone(&heads),
+            };
+            let config = Arc::new(russh::server::Config {
+                keys: vec![key],
+                preferred: russh::Preferred {
+                    cipher: std::borrow::Cow::Borrowed(&[russh::cipher::AES_128_GCM]),
+                    ..Default::default()
+                },
+                auth_rejection_time: std::time::Duration::ZERO,
+                ..Default::default()
+            });
+            let mut server = tokio::spawn(async move {
+                let (stream, _) = endpoint.accept().await.unwrap();
+                russh::server::run_stream(config, stream, handler)
+                    .await
+                    .unwrap()
+                    .await
+            });
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let result = tokio::select! {
+                result = draft.run_protocol(&plane, std::time::Duration::from_secs(5), &cancellation) => result.unwrap(),
+                connection = saved_endpoint.accept() => panic!("saved SSH endpoint was used: {connection:?}"),
+            };
+            assert_eq!(
+                result.ok,
+                accepted,
+                "{result:?}; authentication attempts={}, HTTP rounds={}",
+                authentications.load(Ordering::SeqCst),
+                heads.load(Ordering::SeqCst)
+            );
+            assert!(result.latency_ms.is_some());
+            assert_eq!(heads.load(Ordering::SeqCst), if accepted { 2 } else { 0 });
+            assert!(authentications.load(Ordering::SeqCst) > 0);
+            if !accepted {
+                assert_eq!(result.error.as_deref(), Some("Editor policy probe failed"));
+            }
+            let summary = serde_json::to_string(&result).unwrap();
+            assert!(!summary.contains("mock-") && !summary.contains("probe.example.test"));
+            assert!(!root.exists());
+            assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
+            assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
+            assert_eq!(active.engine.group_runtime_state().await, active_groups);
+            match tokio::time::timeout(std::time::Duration::from_secs(3), &mut server).await {
+                Ok(joined) => {
+                    let _ = joined.unwrap();
+                }
+                Err(_) => {
+                    server.abort();
+                    let _ = server.await;
+                    panic!("editor SSH connection did not retire");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_protocol_probe_uses_native_wireguard_without_an_http_fallback() {
         let fixture = Fixture::new();
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
