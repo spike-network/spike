@@ -822,6 +822,105 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelled_profile_switch_retains_the_active_selection_and_runtime() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let original = plane.state.load_full();
+        let original_stores = plane.current_stores();
+        let writer = crate::runtime::provider::cache_generation::CacheGeneration::begin(
+            &fixture.directories.cache_dir,
+        )
+        .await
+        .unwrap();
+        let worker = Arc::clone(&plane);
+        let mut switching =
+            tokio::spawn(async move { worker.switch_named_profile("Edited").await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut switching)
+                .await
+                .is_err(),
+            "profile switching must wait for the owned cache writer"
+        );
+        assert_eq!(plane.active_profile_path(), fixture.active);
+        switching.abort();
+        assert!(switching.await.err().unwrap().is_cancelled());
+        assert_eq!(plane.active_profile_path(), fixture.active);
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+        assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+        assert!(plane.reload_lock.try_lock().is_ok());
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn profile_switch_publishes_selection_only_after_successful_activation() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let original = plane.state.load_full();
+        let original_stores = plane.current_stores();
+        std::fs::write(
+            &fixture.edited,
+            "[Rule]\nRULE-SET,missing.example.test.list,DIRECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        assert!(plane.switch_named_profile("Edited").await.is_err());
+        assert_eq!(plane.active_profile_path(), fixture.active);
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+        assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+        std::fs::write(&fixture.edited, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(
+            plane
+                .switch_named_profile_if_matches("Edited", Some(&fixture.edited))
+                .await
+                .is_err()
+        );
+        let writer = crate::runtime::provider::cache_generation::CacheGeneration::begin(
+            &fixture.directories.cache_dir,
+        )
+        .await
+        .unwrap();
+        let worker = Arc::clone(&plane);
+        let expected = fixture.active.clone();
+        let mut switching = tokio::spawn(async move {
+            worker
+                .switch_named_profile_if_matches("Edited", Some(&expected))
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut switching)
+                .await
+                .is_err()
+        );
+        assert_eq!(plane.active_profile_path(), fixture.active);
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+        assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+        drop(writer);
+        let switched = tokio::time::timeout(std::time::Duration::from_secs(2), switching)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched["revision"], 8);
+        assert_eq!(plane.active_profile_path(), fixture.edited);
+        assert_eq!(plane.state.load().profile_path, fixture.edited);
+        assert!(plane.current_stores().is_profile(&fixture.edited).await);
+        let switched_stores = plane.current_stores();
+        assert!(
+            plane
+                .reload_if_profile_matches(Some(&fixture.active))
+                .await
+                .is_err()
+        );
+        let reloaded = plane
+            .reload_if_profile_matches(Some(&fixture.edited))
+            .await
+            .unwrap();
+        assert_eq!(reloaded.revision, 9);
+        assert_eq!(plane.active_profile_path(), fixture.edited);
+        assert_eq!(plane.state.load().profile_path, fixture.edited);
+        assert!(Arc::ptr_eq(&plane.current_stores(), &switched_stores));
+    }
+
     #[cfg(unix)]
     fn draft_storage(fixture: &Fixture) -> crate::runtime::ProxyEditorStorage {
         let parent = fixture.root.join("drafts");

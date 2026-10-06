@@ -1,5 +1,10 @@
 use super::*;
 
+struct ReloadCacheTarget {
+    profile_path: PathBuf,
+    targeted_provider_refresh: bool,
+}
+
 impl ControlPlane {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -2437,7 +2442,10 @@ impl ControlPlane {
                 true,
                 false,
                 true,
-                true,
+                ReloadCacheTarget {
+                    profile_path: self.active_profile_path(),
+                    targeted_provider_refresh: true,
+                },
                 None,
                 cache_generation,
             )
@@ -2499,6 +2507,7 @@ impl ControlPlane {
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
         self.reload_snapshot_with_provider_and_progress_locked(
+            &self.active_profile_path(),
             scheduled_provider_refresh,
             force_provider_refresh,
             provider_cache_only,
@@ -2531,6 +2540,7 @@ impl ControlPlane {
         provider: Option<&ExternalProvider>,
     ) -> Result<crate::runtime::ControlReload> {
         self.reload_snapshot_with_provider_and_progress_locked(
+            &self.active_profile_path(),
             scheduled_provider_refresh,
             force_provider_refresh,
             provider_cache_only,
@@ -2542,6 +2552,7 @@ impl ControlPlane {
 
     async fn reload_snapshot_with_provider_and_progress_locked(
         &self,
+        profile_path: &Path,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
         provider_cache_only: bool,
@@ -2562,7 +2573,10 @@ impl ControlPlane {
             scheduled_provider_refresh,
             force_provider_refresh,
             provider_cache_only,
-            provider.is_some(),
+            ReloadCacheTarget {
+                profile_path: profile_path.to_path_buf(),
+                targeted_provider_refresh: provider.is_some(),
+            },
             progress,
             cache_generation,
         )
@@ -2574,7 +2588,7 @@ impl ControlPlane {
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
         provider_cache_only: bool,
-        targeted_provider_refresh: bool,
+        target: ReloadCacheTarget,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
         cache_generation: Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
     ) -> Result<crate::runtime::ControlReload> {
@@ -2585,7 +2599,10 @@ impl ControlPlane {
             .checked_add(1)
             .context("runtime revision exhausted")?;
         let runtime_metrics = self.conn_log.runtime_metrics();
-        let profile_path = self.active_profile_path();
+        let ReloadCacheTarget {
+            profile_path,
+            targeted_provider_refresh,
+        } = target;
         let current_stores = self.current_stores();
         let gateway_config = self.transparent.gateway_config();
         let same_profile = current_stores.is_profile(&profile_path).await;
@@ -2858,6 +2875,12 @@ impl ControlPlane {
             let previous = self.state.swap(snap);
             self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));
+            // No await separates activation from publishing its selected path.
+            // A cancelled candidate build must never change active selection.
+            *self
+                .active_profile
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = profile_path;
             (previous, selection_warnings)
         };
         // Abort previous hijack listeners so :53 can re-bind.
@@ -3765,15 +3788,12 @@ impl ControlPlane {
         );
         self.check_named_profile(name).await?;
         let next = self.resolve_named_profile(name)?;
-        let previous = self.active_profile_path();
+        match self
+            .reload_snapshot_with_provider_and_progress_locked(
+                &next, false, false, false, None, None,
+            )
+            .await
         {
-            let mut guard = self
-                .active_profile
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *guard = next;
-        }
-        match self.reload_snapshot_locked(false, false, false).await {
             Ok(reload) => {
                 self.provider_refresh_notify.notify_one();
                 self.events.publish("runtime.reloaded", &reload);
@@ -3784,11 +3804,6 @@ impl ControlPlane {
                 }))
             }
             Err(error) => {
-                let mut guard = self
-                    .active_profile
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *guard = previous;
                 self.events.publish(
                     "runtime.reload-failed",
                     serde_json::json!({ "error": format!("{error:#}") }),

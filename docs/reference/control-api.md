@@ -37,6 +37,17 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Runtime profile switching
+
+Named profile switching builds against an explicit candidate path. The selected
+path stays on the active configuration while validation and candidate loading
+wait; it is published only after snapshot activation and store selection, with
+no intervening await. Failed validation or cancellation while waiting for the
+cache writer therefore cannot leave a new selected path paired with the old
+runtime. Expected-profile checks still reject stale callers. This guarantee
+does not establish cancellation-safe rollback of partially reconciled network
+or listener resources later in activation.
+
 ## Runtime shutdown
 
 `POST /spike/stop` (also exposed as `POST /stop` by the compatibility API)
