@@ -627,6 +627,9 @@ async fn load_snapshot_inner(
         .await
     }
     .context("load rulesets")?;
+    router
+        .validate_policy_references(engine.table())
+        .context("validate routing policy references")?;
     let ruleset_content_binding = ruleset_sources.content_binding();
     let local_ruleset_texts = ruleset_sources.local_texts;
     let ruleset_texts = ruleset_sources.texts;
@@ -1042,6 +1045,38 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_validates_rule_targets_after_loading_policy_resources() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let rules = fixture.0.join("Rules.conf");
+        std::fs::write(fixture.0.join("nodes.list"), "NodeA = direct\n").unwrap();
+        let text = "[Proxy Group]\nProvider = select,policy-path=nodes.list\n[Rule]\n#!include Rules.conf\n";
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(&rules, "[Rule]\nFINAL,NodeA\n").unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut options = editor_options(&source, &security, &metrics);
+        options.editor_source_directories = None;
+        let baseline = build_editor_fixture(&path, &stores, &source, options)
+            .await
+            .unwrap();
+        assert!(baseline.engine.table().has_policy("NodeA"));
+        std::fs::write(&rules, "[Rule]\nFINAL,Missing\n").unwrap();
+        let error = build_editor_fixture(&path, &stores, &source, options)
+            .await
+            .err()
+            .expect("unknown routing target must reject the candidate");
+        assert!(format!("{error:#}").contains("validate routing policy references"));
+        assert!(!format!("{error:#}").contains("Missing"));
+        assert_eq!(baseline.revision, 1);
+        assert!(baseline.engine.table().has_policy("NodeA"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[cfg(unix)]

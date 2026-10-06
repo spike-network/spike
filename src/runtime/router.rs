@@ -218,6 +218,22 @@ pub struct MatchDetail {
 }
 
 impl Router {
+    pub(crate) fn validate_policy_references(
+        &self,
+        table: &crate::runtime::policy::PolicyTable,
+    ) -> Result<()> {
+        for (index, rule) in self.compiled.rules.iter().enumerate() {
+            if let Some(policy) = compiled::rule_policy(&rule.matcher) {
+                anyhow::ensure!(
+                    table.has_policy(policy),
+                    "routing rule {} references an unavailable policy",
+                    index + 1
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)] // used by unit tests
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(resources::expand_local(profile, base_dir), profile)

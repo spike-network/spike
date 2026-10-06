@@ -823,6 +823,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_rejects_unknown_rule_target_without_replacing_runtime() {
+        let fixture = Fixture::new();
+        let text = "[General]\nmixed-port=0\n[Rule]\n#!include Rules.conf\n";
+        let rules = fixture.root.join("Rules.conf");
+        std::fs::write(&fixture.active, text).unwrap();
+        std::fs::write(&rules, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let plane = fixture.plane().await;
+        let baseline = plane.state.load_full();
+        let stores = plane.current_stores();
+        std::fs::write(&rules, "[Rule]\nFINAL,Missing\n").unwrap();
+        for force in [false, true] {
+            let error = plane.refresh_providers(force, None).await.unwrap_err();
+            assert!(format!("{error:#}").contains("validate routing policy references"));
+            assert!(!format!("{error:#}").contains("Missing"));
+            assert!(Arc::ptr_eq(&plane.state.load_full(), &baseline));
+            assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+            assert_eq!(plane.active_profile_path(), fixture.active);
+        }
+        std::fs::write(&rules, "[Rule]\nFINAL,REJECT\n").unwrap();
+        plane.refresh_providers(true, None).await.unwrap();
+        assert_eq!(plane.state.load_full().revision, baseline.revision + 1);
+        assert!(!Arc::ptr_eq(&plane.state.load_full(), &baseline));
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), text);
+    }
+
+    #[tokio::test]
     async fn cancelled_profile_switch_retains_the_active_selection_and_runtime() {
         let fixture = Fixture::new();
         std::fs::write(

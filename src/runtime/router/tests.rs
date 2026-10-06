@@ -5,6 +5,37 @@ use crate::runtime::geoip::GeoDb;
 use std::path::Path;
 
 #[test]
+fn routing_policy_references_require_loaded_targets() {
+    for rule in [
+        "FINAL,Missing",
+        "DOMAIN,blocked.example.test,Missing",
+        "AND,((DOMAIN,blocked.example.test),(DEST-PORT,443)),Missing",
+        "RULE-SET,Local,Missing",
+    ] {
+        let profile = parse_str(
+            &format!("[Rule]\n{rule}\n[Ruleset Local]\nDOMAIN,blocked.example.test\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let error = router.validate_policy_references(&table).unwrap_err();
+        assert!(error.to_string().contains("unavailable policy"), "{rule}");
+        assert!(!error.to_string().contains("Missing"));
+        assert!(!error.to_string().contains("blocked.example.test"));
+    }
+    let profile = parse_str(
+        "[Proxy]\nOne = direct\n[Proxy Group]\nChoice = select,One\n[Rule]\nDOMAIN,local.example.test,One\nDOMAIN-SUFFIX,group.example.test,Choice\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+    Router::from_profile(&profile, PathBuf::from("."))
+        .validate_policy_references(&table)
+        .unwrap();
+}
+
+#[test]
 fn editor_router_fork_keeps_loaded_rules_and_isolates_mutable_state() {
     let root = std::env::temp_dir().join(format!(
         "spike-editor-router-{}-{:016x}",
