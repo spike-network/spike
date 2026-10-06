@@ -573,128 +573,254 @@ pub(crate) mod tests {
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    fn private_write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     #[tokio::test]
     async fn registration_intent_is_durable_bound_private_and_unconfirmed_after_owner_drop() {
-        let fixture = Fixture::new();
-        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
-        let preview = "1".repeat(32);
-        let scope = hex::encode(identity.scope_digest());
-        let mut journal = PreparedPublication::create(
-            &fixture.active.state_dir,
-            &staged,
-            identity.scope_digest(),
-            &preview,
-            &plan,
-        )
-        .unwrap();
-        journal.populate().unwrap();
-        let id = journal.id().unwrap().to_owned();
-        let candidates = stage_contents(&plan, false);
-        let restores = stage_contents(&plan, true);
-        let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
-        let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
-        journal
-            .checkpoint_files(&preview, &plan, &candidate, &restore)
+        for previous in [false, true] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, owner, text) =
+                prepared_fixture(&fixture).await;
+            if previous {
+                let profile =
+                    crate::profile::parse_str(&text, &crate::profile::ParseOptions::default())
+                        .unwrap();
+                let config = super::super::config_from_profile(&profile, "mock-tailnet").unwrap();
+                super::super::registry::tests::install_fixture(
+                    &owner,
+                    &config,
+                    &fixture.active.state_dir,
+                    &"2".repeat(32),
+                );
+            }
+            let preview = "1".repeat(32);
+            let scope = hex::encode(identity.scope_digest());
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &preview,
+                &plan,
+            )
             .unwrap();
-        journal.begin_file_publication(&preview).unwrap();
-        let mut registration =
-            registration::Registration::create(&fixture.active.state_dir, &scope, &id).unwrap();
-        registration.populate(&staged).unwrap();
-        assert!(
+            journal.populate().unwrap();
+            let id = journal.id().unwrap().to_owned();
+            let candidates = stage_contents(&plan, false);
+            let restores = stage_contents(&plan, true);
+            let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
+            let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+            journal
+                .checkpoint_files(&preview, &plan, &candidate, &restore)
+                .unwrap();
+            journal.begin_file_publication(&preview).unwrap();
+            let mut registration =
+                registration::Registration::create(&fixture.active.state_dir, &scope, &id).unwrap();
+            registration.populate(&staged).unwrap();
+            assert!(
+                journal
+                    .publish_registration(&mut registration, &plan, &candidate)
+                    .is_err()
+            );
+            assert!(journal.registration.is_none());
+            for file in &candidates {
+                std::fs::rename(&file.path, &file.target).unwrap();
+            }
             journal
                 .publish_registration(&mut registration, &plan, &candidate)
-                .is_err()
-        );
-        assert!(journal.registration.is_none());
-        for file in &candidates {
-            std::fs::rename(&file.path, &file.target).unwrap();
-        }
-        journal
-            .publish_registration(&mut registration, &plan, &candidate)
+                .unwrap();
+            let bytes = std::fs::read(
+                fixture
+                    .active
+                    .state_dir
+                    .join("tailscale/transactions-v1")
+                    .join(format!("{id}.json")),
+            )
             .unwrap();
-        let bytes = std::fs::read(
-            fixture
+            let records = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 4);
+            assert_eq!(records[3]["phase"], "identity_prepared");
+            for marker in [
+                "mock-private-state",
+                "control.example.test",
+                "bW9jaw==",
+                "mock-before",
+            ] {
+                assert!(!String::from_utf8(bytes.clone()).unwrap().contains(marker));
+            }
+            let cancel = tokio_util::sync::CancellationToken::new();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::InUse
+            );
+            drop(journal);
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+            );
+            let registered = records[3]["registration"]["identity"].as_str().unwrap();
+            let tail = fixture.active.state_dir.join("tailscale");
+            let directory = tail.join("registered-v1").join(registered);
+            let registry = tail.join("registry-v1");
+            for (path, contents) in [
+                (
+                    directory.join("tailscaled.state"),
+                    b"mock-changed-state".as_slice(),
+                ),
+                (
+                    directory.join("spike-pending-publication"),
+                    b"mock-changed-marker".as_slice(),
+                ),
+            ] {
+                let original = std::fs::read(&path).unwrap();
+                std::fs::write(&path, contents).unwrap();
+                assert_eq!(
+                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    recovery::EditorTailscaleJournalState::RegistrationChanged
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), contents);
+                std::fs::write(&path, original).unwrap();
+            }
+            for path in [
+                directory.join("tailscaled.state"),
+                directory.join("spike-pending-publication"),
+                registry.join(format!(".{scope}.pending")),
+            ] {
+                let held = path.with_extension("mock-held");
+                std::fs::rename(&path, &held).unwrap();
+                let original = std::fs::read(&held).unwrap();
+                private_write(&path, &original);
+                assert_eq!(
+                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    recovery::EditorTailscaleJournalState::RegistrationChanged
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(held, path).unwrap();
+            }
+            let public = registry.join(format!("{scope}.json"));
+            let extra = directory.join("mock-foreign-entry");
+            private_write(&extra, b"mock-extra");
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationChanged
+            );
+            assert_eq!(std::fs::read(&extra).unwrap(), b"mock-extra");
+            std::fs::remove_file(extra).unwrap();
+            let held_directory = directory.with_extension("mock-held");
+            std::fs::rename(&directory, &held_directory).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationChanged
+            );
+            std::fs::remove_dir(&directory).unwrap();
+            std::fs::rename(held_directory, &directory).unwrap();
+            let old_public = public.with_extension("mock-held");
+            if previous {
+                std::fs::rename(&public, &old_public).unwrap();
+            }
+            private_write(&public, b"mock-foreign-record");
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationChanged
+            );
+            assert_eq!(std::fs::read(&public).unwrap(), b"mock-foreign-record");
+            std::fs::remove_file(&public).unwrap();
+            if previous {
+                std::fs::rename(&old_public, &public).unwrap();
+            }
+            let source = &plan.documents[0];
+            std::fs::write(&source.path, "mock-foreign-source").unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::SourceChanged
+            );
+            assert_eq!(
+                std::fs::read_to_string(&source.path).unwrap(),
+                "mock-foreign-source"
+            );
+            std::fs::write(&source.path, &source.source).unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+            );
+            // Older version-1 transactions prepared directly in the public slot.
+            let pending = registry.join(format!(".{scope}.pending"));
+            let displaced = registry.join(format!(".{registered}.new"));
+            if previous {
+                std::fs::rename(&public, &displaced).unwrap();
+            }
+            std::fs::rename(&pending, &public).unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+            );
+            std::fs::rename(&public, pending).unwrap();
+            if previous {
+                std::fs::rename(displaced, &public).unwrap();
+            }
+            let journal_path = fixture
                 .active
                 .state_dir
                 .join("tailscale/transactions-v1")
-                .join(format!("{id}.json")),
-        )
-        .unwrap();
-        let records = serde_json::Deserializer::from_slice(&bytes)
-            .into_iter::<serde_json::Value>()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(records.len(), 4);
-        assert_eq!(records[3]["phase"], "identity_prepared");
-        for marker in [
-            "mock-private-state",
-            "control.example.test",
-            "bW9jaw==",
-            "mock-before",
-        ] {
-            assert!(!String::from_utf8(bytes.clone()).unwrap().contains(marker));
-        }
-        let cancel = tokio_util::sync::CancellationToken::new();
-        assert_eq!(
-            recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-            recovery::EditorTailscaleJournalState::InUse
-        );
-        drop(journal);
-        assert_eq!(
-            recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-            recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
-        );
-        let journal_path = fixture
-            .active
-            .state_dir
-            .join("tailscale/transactions-v1")
-            .join(format!("{id}.json"));
-        for kind in [
-            "token",
-            "scope",
-            "state",
-            "transaction",
-            "unknown",
-            "trailing",
-        ] {
-            let mut changed = records.clone();
-            match kind {
-                "token" => changed[3]["token"] = serde_json::json!("2".repeat(32)),
-                "scope" => changed[3]["registration"]["scope"] = serde_json::json!("2".repeat(64)),
-                "state" => {
-                    changed[3]["registration"]["state"]["sha256"] =
-                        serde_json::json!("2".repeat(64))
+                .join(format!("{id}.json"));
+            for kind in [
+                "token",
+                "scope",
+                "state",
+                "transaction",
+                "unknown",
+                "trailing",
+            ] {
+                let mut changed = records.clone();
+                match kind {
+                    "token" => changed[3]["token"] = serde_json::json!("2".repeat(32)),
+                    "scope" => {
+                        changed[3]["registration"]["scope"] = serde_json::json!("2".repeat(64))
+                    }
+                    "state" => {
+                        changed[3]["registration"]["state"]["sha256"] =
+                            serde_json::json!("2".repeat(64))
+                    }
+                    "transaction" => {
+                        changed[3]["registration"]["transaction"] =
+                            serde_json::json!("2".repeat(32))
+                    }
+                    "unknown" => changed[3]["unexpected"] = serde_json::json!(true),
+                    "trailing" => changed.push(serde_json::json!({})),
+                    _ => unreachable!(),
                 }
-                "transaction" => {
-                    changed[3]["registration"]["transaction"] = serde_json::json!("2".repeat(32))
+                let mut malformed = Vec::new();
+                for record in changed {
+                    malformed.extend(serde_json::to_vec(&record).unwrap());
+                    malformed.push(b'\n');
                 }
-                "unknown" => changed[3]["unexpected"] = serde_json::json!(true),
-                "trailing" => changed.push(serde_json::json!({})),
-                _ => unreachable!(),
+                std::fs::write(&journal_path, malformed).unwrap();
+                assert_eq!(
+                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    recovery::EditorTailscaleJournalState::InvalidJournal,
+                    "accepted {kind}"
+                );
             }
-            let mut malformed = Vec::new();
-            for record in changed {
-                malformed.extend(serde_json::to_vec(&record).unwrap());
-                malformed.push(b'\n');
+            std::fs::write(&journal_path, &bytes).unwrap();
+            // Matching persisted metadata remains diagnostic, never permission to adopt.
+            registration.rollback().unwrap();
+            registration.discard().unwrap();
+            drop(registration);
+            for file in &restores {
+                std::fs::rename(&file.path, &file.target).unwrap();
             }
-            std::fs::write(&journal_path, malformed).unwrap();
-            assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-                recovery::EditorTailscaleJournalState::InvalidJournal,
-                "accepted {kind}"
-            );
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
         }
-        std::fs::write(&journal_path, &bytes).unwrap();
-        // Matching persisted metadata remains diagnostic, never permission to adopt.
-        registration.rollback().unwrap();
-        registration.discard().unwrap();
-        drop(registration);
-        for file in &restores {
-            std::fs::rename(&file.path, &file.target).unwrap();
-        }
-        staged.discard().unwrap();
-        drop(identity);
-        storage.cleanup().unwrap();
     }
 
     #[tokio::test]

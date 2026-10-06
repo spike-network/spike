@@ -576,8 +576,18 @@ restore is verified, then revokes candidate bindings and removes
 only owned new artifacts. Foreign file/directory changes retain cleanup ownership;
 partial cleanup is retryable. Dropping an owner does not implicitly delete files.
 
-Restart inspection recognizes the fourth journal record as
-`registration_unconfirmed`. It validates metadata binding but does not adopt the
+Restart inspection recognizes the fourth journal record and rechecks the storage
+root, registered directory identity/mode, state, marker, candidate registry and
+previous public selection against the sealed inode/length/digest guards. Only
+private single-link artifacts are read; extra registered-directory entries are
+rejected. New private pending and earlier version-1 public provisional layouts
+are recognized only through the exact guards. Registry/state changes report
+`registration_changed`, changed configuration reports `source_changed`, and mixed
+sources remain `mixed_sources`; an intact provisional transaction remains
+`registration_unconfirmed`. Registration, staged identity, source files and the
+journal are rechecked rather than returning early at the fourth record. Reads
+share the existing 256 MiB/cancellation budget and do not return paths or state.
+Inspection does not adopt the
 registry/state artifacts, remove the pending marker, clean orphan files or issue
 activation authority. Committed publication, runtime/lease handoff, full crash
 recovery and native login/save UI remain required. This operation is not yet
@@ -591,6 +601,14 @@ exclusion, foreign changes and partial cleanup retry; journal tests reject six
 malformed fourth-record variants. These fixtures use temporary files and mock
 official processes, not real-account authorization, runtime activation or
 power-loss recovery.
+
+The expanded registration-intent regression covers absent/existing public
+identities, changed state/marker content, same-content inode replacements,
+registered-directory replacement, extra entries, foreign public selection and
+changed configuration, plus both version-1 layouts. Inspection preserves each
+foreign file. All 47 publication-filtered and 94 Tailscale-filtered tests pass.
+These reconstruct the read-only inspector after releasing the mock journal owner;
+they are not actual process-crash, native save or automatic recovery acceptance.
 
 ## Compiling a provisional identity without activating it
 

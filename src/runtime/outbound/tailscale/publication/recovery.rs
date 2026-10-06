@@ -25,6 +25,7 @@ pub enum EditorTailscaleJournalState {
     CandidateSourcesUnconfirmed,
     MixedSources,
     SourceChanged,
+    RegistrationChanged,
     RegistrationUnconfirmed,
 }
 
@@ -124,8 +125,15 @@ fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoint>, bool)> {
-    let mut has_registration = false;
+fn decode(
+    bytes: &[u8],
+    id: &str,
+) -> Result<(
+    PreparedRecord,
+    Option<FileCheckpoint>,
+    Option<RegistrationCheckpoint>,
+)> {
+    let mut registration_checkpoint = None;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
@@ -158,7 +166,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoi
             );
             let remaining = &transition[transitions.byte_offset()..];
             if !remaining.iter().all(u8::is_ascii_whitespace) {
-                has_registration = true;
                 let registration: RegistrationCheckpoint = serde_json::from_slice(remaining)?;
                 ensure!(
                     registration.id == record.id
@@ -172,11 +179,12 @@ fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoi
                         && registration.registration.state.sha256 == record.staged.sha256,
                     "Registration state does not match authorized identity"
                 );
+                registration_checkpoint = Some(registration);
             }
         }
         Some(checkpoint)
     };
-    Ok((record, checkpoint, has_registration))
+    Ok((record, checkpoint, registration_checkpoint))
 }
 
 pub(super) fn validate_registration(
@@ -389,6 +397,118 @@ fn private_file(anchor: &Anchor, name: &str, limit: u64) -> Result<cap_std::fs::
     Ok(file)
 }
 
+fn registration_artifacts(
+    anchors: &[Anchor],
+    checkpoint: &RegistrationCheckpoint,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    let guard = &checkpoint.registration;
+    let root = anchors[0].dir.dir_metadata()?;
+    ensure!(
+        [root.dev(), root.ino()] == guard.storage_inode,
+        "Registration storage changed"
+    );
+    let registry = anchors[1]
+        .child("registry-v1")?
+        .ok_or_else(|| anyhow!("Registration registry missing"))?;
+    let identities = anchors[1]
+        .child("registered-v1")?
+        .ok_or_else(|| anyhow!("Registered identities missing"))?;
+    let identity = identities
+        .child(&guard.identity)?
+        .ok_or_else(|| anyhow!("Registered identity missing"))?;
+    let verify_directory = || -> Result<()> {
+        let metadata = identity.dir.dir_metadata()?;
+        ensure!(
+            [metadata.dev(), metadata.ino()] == guard.directory_inode
+                && metadata.mode() == guard.directory_mode,
+            "Registered identity directory changed"
+        );
+        let mut count = 0;
+        for entry in identity.dir.entries()? {
+            count += 1;
+            ensure!(count <= 2, "Unexpected registered identity entry");
+            let name = entry?.file_name();
+            ensure!(
+                name == "tailscaled.state" || name == "spike-pending-publication",
+                "Unexpected registered identity entry"
+            );
+        }
+        Ok(())
+    };
+    verify_directory()?;
+    let mut verify_file = |anchor: &Anchor,
+                           name: &str,
+                           expected: &super::registration::FileGuard,
+                           limit: u64|
+     -> Result<()> {
+        let mut file = private_file(anchor, name, limit)?;
+        ensure!(
+            file.metadata()?.len() == expected.length,
+            "Registration artifact length changed"
+        );
+        let (observed, _) = read(&mut file, limit, budget, false)?;
+        let held = file.metadata()?;
+        let named = anchor.dir.symlink_metadata(name)?;
+        ensure!(
+            observed.inode == expected.inode
+                && observed.sha256 == expected.sha256
+                && named.is_file()
+                && [named.dev(), named.ino()] == observed.inode
+                && named.len() == expected.length
+                && named.uid() == held.uid()
+                && named.mode() == held.mode()
+                && named.nlink() == held.nlink(),
+            "Registration artifact changed"
+        );
+        anchor.verify()
+    };
+    verify_file(
+        &identity,
+        "tailscaled.state",
+        &guard.state,
+        16 * 1024 * 1024,
+    )?;
+    verify_file(&identity, "spike-pending-publication", &guard.marker, 1024)?;
+    let pending = format!(".{}.pending", guard.scope);
+    let public = format!("{}.json", guard.scope);
+    // Version-1 journals also exist from the earlier public-record preparation.
+    // Recognize that layout only through exact sealed artifact fingerprints.
+    let private = match registry.dir.symlink_metadata(&pending) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    verify_file(
+        &registry,
+        if private { &pending } else { &public },
+        &guard.candidate,
+        1024,
+    )?;
+    if let Some(previous) = &guard.previous {
+        let displaced = format!(".{}.new", guard.identity);
+        verify_file(
+            &registry,
+            if private { &public } else { &displaced },
+            previous,
+            1024,
+        )?;
+    } else if private {
+        ensure!(
+            registry
+                .dir
+                .symlink_metadata(&public)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Public registration appeared"
+        );
+    }
+    verify_directory()?;
+    for anchor in anchors.iter().chain([&registry, &identities, &identity]) {
+        anchor.verify()?;
+    }
+    Ok(())
+}
+
 fn sources(record: &PreparedRecord, budget: &mut Budget<'_>) -> Result<Vec<Observation>> {
     record
         .sources
@@ -441,7 +561,7 @@ fn inspect(
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(InvalidJournal),
     };
-    let (record, _checkpoint, has_registration) = match decode(&bytes, id) {
+    let (record, _checkpoint, registration) = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
     };
@@ -479,10 +599,13 @@ fn inspect(
         }
         return Ok(IdentityChanged);
     }
-    if has_registration {
-        // The current inspector does not adopt registry artifacts or infer a
-        // commit from matching source bytes. A future recovery owner must do so.
-        return Ok(RegistrationUnconfirmed);
+    if let Some(checkpoint) = &registration
+        && let Err(error) = registration_artifacts(anchors, checkpoint, budget)
+    {
+        if budget.cancel.is_cancelled() || budget.remaining == 0 {
+            return Err(error);
+        }
+        return Ok(RegistrationChanged);
     }
     let observed = match sources(&record, budget) {
         Ok(value) => value,
@@ -511,6 +634,14 @@ fn inspect(
         }
         return Ok(IdentityChanged);
     }
+    if let Some(checkpoint) = &registration
+        && let Err(error) = registration_artifacts(anchors, checkpoint, budget)
+    {
+        if budget.cancel.is_cancelled() || budget.remaining == 0 {
+            return Err(error);
+        }
+        return Ok(RegistrationChanged);
+    }
     let mut reopened = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
     if read(&mut reopened, MAX_JOURNAL_BYTES as u64, budget, false)?.0 != fingerprint {
         return Ok(InvalidJournal);
@@ -519,9 +650,10 @@ fn inspect(
         anchor.verify()?;
     }
     Ok(match (original, candidate) {
+        (true, true) => MixedSources,
+        _ if registration.is_some() => RegistrationUnconfirmed,
         (_, false) => OriginalSources,
         (false, true) => CandidateSourcesUnconfirmed,
-        (true, true) => MixedSources,
     })
 }
 
