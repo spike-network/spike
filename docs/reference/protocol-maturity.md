@@ -201,6 +201,8 @@ Core-only runtime commit 准备要求完整候选预检、live owner / task 和�
 
 Core-only 生产候选准备在同一 intent 下另建完整 graph，读取目标配置的正式状态存储、保持实际目录和 DNS 持久化关联；未激活配置不被选中，私有测试 graph 不被提升。仅使用封存 namespace 与 cache-only 资源，构建前后复核身份 / 内容；脚本禁用、依赖弱绑定，不启动 route warming、listener、hijack 或 daemon writer。候选仅由事务持有，请求中断不放弃 worker / session 所有权，重复请求复用候选；mock 回归检查正式状态文件、活动 revision / stores 不变。公共 registry / runtime 交接、writer 准入、崩溃恢复及 FFI / 原生保存仍未实现，不增加真实账号、GUI 或成熟度证据。
 
+生产候选另持有进程内旧身份绑定交接：弱目录追踪独立编译的历史身份对象，仅捕获准确 storage inode / scope / 原记录 inode / 摘要；只有公共记录为封存的新 inode / 摘要时，才允许旧对象在事务 pending / retired 槽验证原记录。交接释放或 owner 回滚撤销搬移权限，候选仍不允许运行；迟到挂接及重复交接拒绝，另一状态根和同内容换 inode 不获授权。文件 fixture 验证两种槽、多个旧对象、拒绝及撤销；生产中仍未移动公共记录或执行 runtime swap，不能代替真实 daemon、重启接管或成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

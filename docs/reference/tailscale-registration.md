@@ -798,3 +798,34 @@ This prepares production dependencies, not a production commit. Public registry
 handoff, pending-gate removal, writer admission, runtime swap, post-swap cleanup,
 crash adoption and FFI/native-save integration remain unfinished. It adds no
 real-account, GUI or actual crash-recovery acceptance evidence.
+
+## Retaining prior compiled identity bindings
+
+Production preparation also retains a process-local, non-serializable
+`PreviousSelectionHandoff`. Ordinary registered bindings enter a weak catalogue
+when attached to a configuration. Retired weak entries are pruned at attachment
+and handoff capture; the catalogue does not retain runtime graphs or daemons.
+Capture includes independently compiled older bindings, not just leaves in the
+current snapshot. Only the exact storage inode, scope, prior record inode and
+digest qualify, so an identical scope in another state root is excluded.
+
+The live handoff permits an old binding to follow its original record through
+the transaction's pending or retired slot only when the public record matches
+the separately pinned replacement inode and digest. It does not accept arbitrary
+replacement records, copies with identical content but different inodes, unsafe
+files or another scope. Dropping the handoff or revoking the registration owner's
+lifetime disables relocation; restoring the original public record restores
+ordinary validation. Candidate identity admission remains closed.
+
+A late attachment resolved before pending publication but attached after it
+began is rejected. Attachment and catalogue capture use the same short catalogue
+lock, closing the window where an old binding could otherwise be missed. A
+second live handoff cannot overwrite an existing binding's authority. Production
+candidate verification checks the retained handoff as well as candidate sources.
+
+The filesystem fixture models both record relocation slots, two independent
+older compiled bindings, another storage root, late attachment, replacement
+inodes, handoff release and owner rollback. Record moves remain test-only: there
+is no new production exchange, public publication, daemon handoff or runtime
+swap. The lifetime cannot survive host restart and is not crash-adoption proof.
+Formal publication, post-commit ownership and recovery remain required.

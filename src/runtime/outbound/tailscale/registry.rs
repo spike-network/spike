@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 const MAX_RECORD_BYTES: u64 = 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
+mod handoff;
+pub(in crate::runtime) use handoff::PreviousSelectionHandoff;
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
@@ -192,6 +195,7 @@ pub(super) struct RegisteredIdentity {
     record: RecordFingerprint,
     binding: [u8; 32],
     candidate_only: bool,
+    selection_handoff: std::sync::Mutex<Option<std::sync::Weak<handoff::Relocation>>>,
 }
 
 pub(super) struct IdentityWriter {
@@ -224,6 +228,9 @@ impl IdentityWriter {
 }
 
 impl RegisteredIdentity {
+    pub(super) fn track(self: &std::sync::Arc<Self>) -> Result<()> {
+        handoff::track(self)
+    }
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
     }
@@ -295,12 +302,7 @@ impl RegisteredIdentity {
         for anchor in &self.anchors {
             anchor.verify()?;
         }
-        let (_, record) = read_record(&self.anchors[2].dir, &self.record_name)?
-            .ok_or_else(|| anyhow!("Identity registry disappeared"))?;
-        ensure!(
-            record == self.record,
-            "Identity registry changed after compilation"
-        );
+        self.verify_record_selection()?;
         let identity = &self.anchors[4];
         if !prepared {
             ensure!(
@@ -494,6 +496,7 @@ fn resolve_binding(
         record: fingerprint,
         binding: digest.finalize().into(),
         candidate_only: candidate.is_some(),
+        selection_handoff: std::sync::Mutex::new(None),
     };
     result.checked_state_directory(state_root, candidate.is_some())?;
     if let Some(guard) = candidate {

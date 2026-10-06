@@ -1,5 +1,6 @@
 //! Guarded provisional registry publication. No activation or crash adoption.
 
+pub(in crate::runtime) use super::super::registry::PreviousSelectionHandoff;
 use super::super::{
     registry::{Anchor, Record},
     staging::StagedIdentity,
@@ -80,6 +81,134 @@ mod tests {
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn previous_runtime_handoff_preserves_all_compiled_bindings_only_for_pinned_relocation() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, _, owner, text) =
+            super::super::tests::prepared_fixture(&fixture).await;
+        let profile =
+            crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
+        let config = config_from_profile(&profile, "mock-tailnet").unwrap();
+        registry::tests::install_fixture(
+            &owner,
+            &config,
+            &fixture.active.state_dir,
+            &"2".repeat(32),
+        );
+        let first = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        let second = config
+            .with_registered_identity(&owner, &fixture.active.state_dir)
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            first.registered_identity.as_ref().unwrap(),
+            second.registered_identity.as_ref().unwrap()
+        ));
+        let old_directory = first.state_directory(&fixture.active).unwrap();
+        let late_identity = registry::resolve(&owner, &config, &fixture.active.state_dir)
+            .unwrap()
+            .unwrap();
+        let other_root = fixture.parent.join("other-state");
+        crate::runtime::directories::ensure_private_directory(&other_root).unwrap();
+        registry::tests::install_fixture(&owner, &config, &other_root, &"2".repeat(32));
+        let other = config
+            .with_registered_identity(&owner, &other_root)
+            .unwrap();
+        let scope = hex::encode(identity.scope_digest());
+        let transaction = "1".repeat(32);
+        let mut registration =
+            Registration::create(&fixture.active.state_dir, &scope, &transaction).unwrap();
+        registration.populate(&staged).unwrap();
+        registration.publish().unwrap();
+        let mut late_config = config.as_ref().clone();
+        assert!(
+            late_config
+                .attach_registered_identity(Arc::new(late_identity))
+                .is_err()
+        );
+        let prepared = registration
+            .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        let candidate = prepared
+            .bind(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+        assert_eq!(handoff.binding_count(), 2);
+        assert!(registration.prepare_previous_runtime_handoff().is_err());
+        let registry_dir = fixture.active.state_dir.join("tailscale/registry-v1");
+        let public = registry_dir.join(format!("{scope}.json"));
+        let pending = registry_dir.join(format!(".{scope}.pending"));
+        let retired = registry_dir.join(format!(".{scope}.{transaction}.retired"));
+        let old_bytes = std::fs::read(&public).unwrap();
+        let replacement_bytes = std::fs::read(&pending).unwrap();
+        std::fs::rename(&public, &retired).unwrap();
+        std::fs::rename(&pending, &public).unwrap();
+        handoff.verify().unwrap();
+        std::fs::rename(&retired, &pending).unwrap();
+        handoff.verify().unwrap();
+        assert_eq!(
+            first.state_directory(&fixture.active).unwrap(),
+            old_directory
+        );
+        std::fs::rename(&pending, &retired).unwrap();
+        for old in [&first, &second] {
+            assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+            drop(
+                old.registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .unwrap(),
+            );
+        }
+        assert!(candidate.state_directory(&fixture.active).is_err());
+        assert!(
+            config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .is_err()
+        );
+        other
+            .registered_identity
+            .as_ref()
+            .unwrap()
+            .state_directory(&other_root)
+            .unwrap();
+        for path in [&retired, &public] {
+            let held = path.with_extension("held");
+            std::fs::rename(path, &held).unwrap();
+            private_write(path, &std::fs::read(&held).unwrap());
+            assert!(handoff.verify().is_err());
+            assert!(first.state_directory(&fixture.active).is_err());
+            std::fs::remove_file(path).unwrap();
+            std::fs::rename(held, path).unwrap();
+            handoff.verify().unwrap();
+        }
+        assert_eq!(std::fs::read(&retired).unwrap(), old_bytes);
+        assert_eq!(std::fs::read(&public).unwrap(), replacement_bytes);
+        drop(handoff);
+        assert!(first.state_directory(&fixture.active).is_err());
+        std::fs::rename(&public, &pending).unwrap();
+        std::fs::rename(&retired, &public).unwrap();
+        assert_eq!(
+            first.state_directory(&fixture.active).unwrap(),
+            old_directory
+        );
+        let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+        assert_eq!(handoff.binding_count(), 2);
+        registration.rollback().unwrap();
+        assert!(handoff.verify().is_err());
+        assert_eq!(
+            second.state_directory(&fixture.active).unwrap(),
+            old_directory
+        );
+        drop(handoff);
+        registration.discard().unwrap();
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
     }
 
     #[tokio::test]
@@ -806,6 +935,22 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(in crate::runtime) fn prepare_previous_runtime_handoff(
+        &self,
+    ) -> Result<super::super::registry::PreviousSelectionHandoff> {
+        ensure!(
+            self.ready && self.published && !self.restored,
+            "Registration is not ready for runtime handoff"
+        );
+        self.verify()?;
+        let handoff = super::super::registry::PreviousSelectionHandoff::prepare(
+            &self.lifetime,
+            &self.guard()?,
+        )?;
+        self.verify()?;
+        Ok(handoff)
+    }
+
     pub(crate) fn prepare_runtime_binding(
         &self,
         owner: &Path,

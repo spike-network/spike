@@ -258,6 +258,7 @@ impl TailscaleConfig {
         digest.update(self.config_digest);
         digest.update(identity.binding());
         self.config_digest = digest.finalize().into();
+        identity.track()?;
         self.registered_identity = Some(identity);
         Ok(())
     }

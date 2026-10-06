@@ -171,6 +171,8 @@ struct ProductionCandidate {
     stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     original_stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     intent: String,
+    previous_selection:
+        crate::runtime::outbound::tailscale::publication::registration::PreviousSelectionHandoff,
 }
 
 impl EditorTailscaleAuthorizationSession {
@@ -578,6 +580,7 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Production candidate missing"))?;
         self.verify_candidate_snapshot(&control.directories.state_dir, &candidate.graph)?;
+        candidate.previous_selection.verify()?;
         let preview = self.save_preview.as_ref().expect("verified preview");
         let revision = self
             .draft
@@ -633,6 +636,11 @@ impl EditorTailscaleAuthorizationSession {
             "Production candidate intent changed"
         );
         if self.production_candidate.is_none() {
+            let previous_selection = self
+                .registration
+                .as_ref()
+                .expect("verified registration")
+                .prepare_previous_runtime_handoff()?;
             #[cfg(test)]
             if let Some((started, gate)) = self.candidate_build_gate.take() {
                 started.notify_one();
@@ -691,6 +699,7 @@ impl EditorTailscaleAuthorizationSession {
                 stores,
                 original_stores,
                 intent: intent.into(),
+                previous_selection,
             });
         }
         self.verify_production_candidate(control)?;

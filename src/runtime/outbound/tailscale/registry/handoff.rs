@@ -1,0 +1,173 @@
+//! Live compiled bindings may follow only a transaction-pinned record relocation.
+
+use super::{RecordFingerprint, RegisteredIdentity, read_record};
+use crate::runtime::outbound::tailscale::publication::registration::RegistrationGuard;
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::MetadataExt as _;
+use std::sync::{Arc, Mutex, Weak};
+
+static COMPILED: Mutex<Vec<Weak<RegisteredIdentity>>> = Mutex::new(Vec::new());
+
+pub(super) struct Relocation {
+    owner: Weak<()>,
+    replacement: RecordFingerprint,
+    alternatives: [String; 2],
+}
+
+pub(in crate::runtime) struct PreviousSelectionHandoff {
+    relocation: Arc<Relocation>,
+    bindings: Vec<Arc<RegisteredIdentity>>,
+}
+
+pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
+    if identity.candidate_only {
+        return Ok(());
+    }
+    let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
+    compiled.retain(|binding| binding.strong_count() > 0);
+    // Publication admission and the catalogue snapshot cannot miss a binding
+    // resolved before pending appeared but attached after handoff preparation.
+    ensure!(
+        identity.anchors[2]
+            .dir
+            .symlink_metadata(format!(
+                ".{}.pending",
+                identity.record_name.trim_end_matches(".json")
+            ))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "Identity publication began before compilation completed"
+    );
+    identity.state_directory(&identity.anchors[0].path)?;
+    let binding = Arc::downgrade(identity);
+    if !compiled.iter().any(|existing| existing.ptr_eq(&binding)) {
+        compiled.push(binding);
+    }
+    Ok(())
+}
+
+impl PreviousSelectionHandoff {
+    pub(in crate::runtime::outbound::tailscale) fn prepare(
+        owner: &Arc<()>,
+        guard: &RegistrationGuard,
+    ) -> Result<Self> {
+        let replacement = RecordFingerprint {
+            inode: (guard.candidate.inode[0], guard.candidate.inode[1]),
+            digest: hex::decode(&guard.candidate.sha256)?
+                .try_into()
+                .map_err(|_| anyhow!("Invalid replacement digest"))?,
+        };
+        let relocation = Arc::new(Relocation {
+            owner: Arc::downgrade(owner),
+            replacement,
+            alternatives: [
+                format!(".{}.pending", guard.scope),
+                format!(".{}.{}.retired", guard.scope, guard.transaction),
+            ],
+        });
+        let observed = {
+            let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
+            compiled.retain(|binding| binding.strong_count() > 0);
+            compiled
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
+        };
+        let mut bindings = Vec::new();
+        if let Some(previous) = &guard.previous {
+            let fingerprint = RecordFingerprint {
+                inode: (previous.inode[0], previous.inode[1]),
+                digest: hex::decode(&previous.sha256)?
+                    .try_into()
+                    .map_err(|_| anyhow!("Invalid previous digest"))?,
+            };
+            for binding in observed {
+                let root = binding.anchors[0].dir.dir_metadata()?;
+                if [root.dev(), root.ino()] == guard.storage_inode
+                    && binding.record_name == format!("{}.json", guard.scope)
+                    && binding.record == fingerprint
+                {
+                    binding.state_directory(&binding.anchors[0].path)?;
+                    let mut attached = binding
+                        .selection_handoff
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    ensure!(
+                        attached.as_ref().and_then(Weak::upgrade).is_none(),
+                        "Compiled identity already has a live handoff"
+                    );
+                    *attached = Some(Arc::downgrade(&relocation));
+                    drop(attached);
+                    bindings.push(binding);
+                }
+            }
+        }
+        let result = Self {
+            relocation,
+            bindings,
+        };
+        result.verify()?;
+        Ok(result)
+    }
+
+    pub(in crate::runtime) fn verify(&self) -> Result<()> {
+        let _owner = self
+            .relocation
+            .owner
+            .upgrade()
+            .ok_or_else(|| anyhow!("Identity handoff owner retired"))?;
+        for binding in &self.bindings {
+            let attached = binding
+                .selection_handoff
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(Weak::upgrade);
+            ensure!(
+                attached
+                    .as_ref()
+                    .is_some_and(|attached| Arc::ptr_eq(attached, &self.relocation)),
+                "Identity handoff binding changed"
+            );
+            binding.state_directory(&binding.anchors[0].path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::outbound::tailscale) fn binding_count(&self) -> usize {
+        self.bindings.len()
+    }
+}
+
+impl RegisteredIdentity {
+    pub(super) fn verify_record_selection(&self) -> Result<()> {
+        let current = read_record(&self.anchors[2].dir, &self.record_name)?
+            .map(|(_, fingerprint)| fingerprint);
+        if current.as_ref() == Some(&self.record) {
+            return Ok(());
+        }
+        let relocation = self
+            .selection_handoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| anyhow!("Identity registry changed after compilation"))?;
+        let _owner = relocation
+            .owner
+            .upgrade()
+            .ok_or_else(|| anyhow!("Identity handoff owner retired"))?;
+        ensure!(
+            !self.candidate_only && current.as_ref() == Some(&relocation.replacement),
+            "Identity handoff replacement changed"
+        );
+        for name in &relocation.alternatives {
+            if read_record(&self.anchors[2].dir, name)?
+                .is_some_and(|(_, fingerprint)| fingerprint == self.record)
+            {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("Identity handoff previous record changed"))
+    }
+}
