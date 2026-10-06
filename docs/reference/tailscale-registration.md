@@ -704,13 +704,22 @@ recovery.
 
 ## Preparing save through the private embedded channel
 
-The embedded `editor_tailscale_save` command transports seven strictly tagged
+The embedded `editor_tailscale_save` command transports twelve strictly tagged
 operations: `stage_identity`, `prepare_preview`, `prepare_publication`,
-`seal_candidates`, `seal_restores`, `checkpoint` and `begin_files`. Each delegates
+`seal_candidates`, `seal_restores`, `checkpoint`, `begin_files`,
+`prepare_registration`, `prepare_candidate_runtime`, `prepare_runtime_commit`,
+`prepare_production_runtime` and `exchange_registration_selection`. Each delegates
 to the same Core-owned task methods; the transport cannot supply a timeout,
 storage root, activation flag or replacement receipt authority. Owner/task and
 all applicable preview/journal/receipt IDs remain mandatory. This is not an HTTP
-Control API command or a registry publication endpoint.
+Control API command or a general-purpose registry publication endpoint.
+
+The final five operations require the same preview, journal and publishing token;
+production preparation and selection exchange additionally require the exact
+durable commit intent. They expose the existing transaction stages, not new
+activation authority. The prepared registration is still private, the production
+graph remains inactive, and selection exchange leaves candidate identity/writer
+admission closed. All responses from these stages contain only an opaque `id`.
 
 Responses expose only `id`, except the private preview document response
 (`id` plus the immutable Core-generated `plan`, limited to 60 MiB) and the
@@ -720,13 +729,12 @@ it must never become a task summary, log or CLI status. Requests have opaque
 Debug formatting; nested decoding and execution errors use fixed messages,
 without paths, submitted IDs or parser materials.
 
-Two transport regressions cover all seven request shapes, missing/unknown
+Two transport regressions cover all twelve request shapes, missing/unknown
 fields, private Debug output, scrubbed nested decode errors, and rejection across
-the C ABI with unchanged profile/revision and no identity staging. The complete
-122-test FFI suite passed. Successful authorized preparation across the C ABI
+the C ABI with unchanged profile/revision and no identity staging. Successful authorized preparation across the C ABI
 and native file sealing still require integration evidence; Core mock lifecycle
-tests alone do not prove that native handoff. There is still no production
-registry/state publication, joint rollback/reload transaction or login/save UI.
+tests alone do not prove that native handoff. Final identity admission,
+snapshot switching, joint rollback/reload and login/save UI remain unfinished.
 
 The transport boxes its low-frequency preparation futures at the operation
 boundaries. This keeps the optimized FFI static-library build within the default
@@ -881,7 +889,9 @@ owner/intent rejection, idempotence and owner/network cancellation followed by
 joint restored-source cleanup.
 
 Final identity admission, production snapshot swap, post-commit ownership,
-crash recovery/adoption and FFI/native save integration remain unfinished. The
+crash recovery/adoption and native save UI integration remain unfinished. These
+preparation and exchange stages are available through the private embedded
+channel described above, not through public Control API or CLI. The
 Linux primitive is implemented but this stage's filesystem execution evidence
 is macOS-local; no real-account, daemon handoff or actual process-crash acceptance
 is added.

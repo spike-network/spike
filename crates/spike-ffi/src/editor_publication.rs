@@ -56,6 +56,43 @@ enum Operation {
         candidate_id: String,
         restore_id: String,
     },
+    PrepareRegistration {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+    },
+    PrepareCandidateRuntime {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+    },
+    PrepareRuntimeCommit {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+    },
+    PrepareProductionRuntime {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+        intent: String,
+    },
+    ExchangeRegistrationSelection {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+        intent: String,
+    },
 }
 
 pub(super) struct Request(Operation);
@@ -195,6 +232,95 @@ impl Request {
                 ))
                 .await?;
                 Ok(json!({"token": token}))
+            }
+            Operation::PrepareRegistration {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+            } => {
+                let receipt = Box::pin(plane.publish_editor_tailscale_registration(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                ))
+                .await?;
+                Ok(json!({"id": receipt.id}))
+            }
+            Operation::PrepareCandidateRuntime {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+            } => {
+                let receipt = Box::pin(plane.prepare_editor_tailscale_candidate_runtime(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                ))
+                .await?;
+                Ok(json!({"id": receipt.id}))
+            }
+            Operation::PrepareRuntimeCommit {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+            } => {
+                let intent = Box::pin(plane.prepare_editor_tailscale_runtime_commit(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                ))
+                .await?;
+                Ok(json!({"id": intent}))
+            }
+            Operation::PrepareProductionRuntime {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+                intent,
+            } => {
+                let receipt = Box::pin(plane.prepare_editor_tailscale_production_runtime(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                    &intent,
+                ))
+                .await?;
+                Ok(json!({"id": receipt.id}))
+            }
+            Operation::ExchangeRegistrationSelection {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+                intent,
+            } => {
+                let receipt = Box::pin(plane.exchange_editor_tailscale_registration_selection(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                    &intent,
+                ))
+                .await?;
+                Ok(json!({"id": receipt}))
             }
         }
     }

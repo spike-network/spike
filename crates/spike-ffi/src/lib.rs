@@ -1525,6 +1525,11 @@ mod tests {
             "seal_restores",
             "checkpoint",
             "begin_files",
+            "prepare_registration",
+            "prepare_candidate_runtime",
+            "prepare_runtime_commit",
+            "prepare_production_runtime",
+            "exchange_registration_selection",
         ] {
             let mut request = json!({"operation":operation,"owner":owner,"id":"1".repeat(32)});
             match operation {
@@ -1550,6 +1555,21 @@ mod tests {
                     request["publication_id"] = json!("3".repeat(32));
                     request["candidate_id"] = json!("4".repeat(32));
                     request["restore_id"] = json!("5".repeat(32));
+                }
+                "prepare_registration"
+                | "prepare_candidate_runtime"
+                | "prepare_runtime_commit"
+                | "prepare_production_runtime"
+                | "exchange_registration_selection" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                    request["publication_id"] = json!("3".repeat(32));
+                    request["token"] = json!("4".repeat(32));
+                    if matches!(
+                        operation,
+                        "prepare_production_runtime" | "exchange_registration_selection"
+                    ) {
+                        request["intent"] = json!("5".repeat(32));
+                    }
                 }
                 _ => {}
             }
@@ -1579,6 +1599,13 @@ mod tests {
                 let mut missing = value.clone();
                 missing["request"].as_object_mut().unwrap().remove(required);
                 assert!(serde_json::from_value::<RuntimeRequest>(missing).is_err());
+            }
+            for required in ["preview_id", "publication_id", "token", "intent"] {
+                if value["request"].get(required).is_some() {
+                    let mut missing = value.clone();
+                    missing["request"].as_object_mut().unwrap().remove(required);
+                    assert!(serde_json::from_value::<RuntimeRequest>(missing).is_err());
+                }
             }
         }
     }
