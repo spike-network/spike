@@ -39,6 +39,205 @@ impl CachedProfileMaterializationPlan {
     }
 }
 
+/// Private preparation for a managed editing layer and its initial upstream
+/// snapshot. Neither text grants permission to publish files or cache state.
+pub struct CachedManagedLinkedCopyPlan {
+    requested_path: PathBuf,
+    cache_dir: PathBuf,
+    installed_dir: Option<PathBuf>,
+    selected: Vec<LinkedProfileSection>,
+    editable: Vec<LinkedProfileSection>,
+    binding: String,
+    root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
+    dependencies: BTreeMap<PathBuf, Option<String>>,
+    source: String,
+    upstream_seed: String,
+    expanded_rule_digest: String,
+}
+
+impl CachedManagedLinkedCopyPlan {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn upstream_seed(&self) -> &str {
+        &self.upstream_seed
+    }
+}
+
+/// Plan a same-folder local editing layer without fetching or publishing.
+pub async fn plan_cached_managed_linked_copy(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    selected: &[LinkedProfileSection],
+    editable: &[LinkedProfileSection],
+    expected_binding: &str,
+) -> Result<CachedManagedLinkedCopyPlan> {
+    ensure!(
+        path.is_absolute() && selected.len() <= 128 && editable.len() <= 128,
+        "Managed copy requires bounded sections and an absolute path"
+    );
+    let checked =
+        preview::validate_cached_document(path, cache_dir, installed_dir, Some(expected_binding))
+            .await?;
+    ensure!(
+        checked["valid"] == true,
+        "Original configuration is invalid"
+    );
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, Some(expected_binding))
+            .await?;
+    let root = &cached.root;
+    ensure!(
+        std::fs::symlink_metadata(path)?.is_file(),
+        "Managed copy requires a regular original configuration"
+    );
+    for protected in [
+        Some(cache_dir),
+        Some(cached.lease.root.as_path()),
+        installed_dir,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(protected) = protected.canonicalize() {
+            ensure!(
+                !root.starts_with(protected),
+                "Cached and installed sources cannot be converted directly"
+            );
+        }
+    }
+    let (original, documents) = include_source_documents(&cached)?;
+    let original_source = &documents
+        .iter()
+        .find(|document| document.path == *root)
+        .ok_or_else(|| anyhow!("Original configuration source is missing"))?
+        .original;
+    let physical = profile::parse_str(
+        original_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let managed = profile::ManagedConfig::from_profile(&physical)
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+    let root_fingerprint =
+        super::profile_file_management::fingerprint(root, Some(original_source.as_bytes()))?;
+    let sections: BTreeSet<_> = physical
+        .sections
+        .iter()
+        .filter(|section| {
+            section
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, profile::Entry::Include { .. }))
+        })
+        .map(|section| LinkedProfileSection {
+            name: section.name.clone(),
+            arg: section.arg.clone(),
+        })
+        .collect();
+    ensure!(sections.len() <= 128, "Too many detached sections");
+    let mut local = profile::local_profile_copy(original_source).map_err(anyhow::Error::msg)?;
+    for section in sections {
+        local = build_source(&original, &documents, &section, root, &local)?;
+    }
+    let candidate = candidate_profile(root, &documents, &local, installed_dir)?;
+    check_document_errors(&cached.loaded.profile, &candidate)?;
+    let mut options = preview::resource_expand_options(&cached, installed_dir, &[]).await?;
+    options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    let expanded_rule_digest =
+        rule_digest(&cached.loaded.profile, root, &mut options, &mut resources)?;
+    options.local_texts_only = true;
+    ensure!(
+        expanded_rule_digest == rule_digest(&candidate, root, &mut options, &mut resources)?,
+        "Managed materialization would change expanded rule resources"
+    );
+    // Only this internal template carries managed metadata; the editing layer
+    // and seed both contain the bound materialized content without that header.
+    let template = format!("#!MANAGED-CONFIG {}\n{local}", managed.url);
+    let source = profile::linked_managed_profile_edit_copy(&template, selected, editable)
+        .map_err(anyhow::Error::msg)?;
+    let upstream = profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+    let mut linked_documents = documents.clone();
+    linked_documents.retain(|document| document.path != Path::new(&upstream));
+    linked_documents.push(PolicyFileEdit {
+        path: upstream.into(),
+        original: local.clone(),
+        source: local.clone(),
+    });
+    let linked = candidate_profile(root, &linked_documents, &source, installed_dir)?;
+    check_document_errors(&cached.loaded.profile, &linked)?;
+    ensure!(
+        expanded_rule_digest == rule_digest(&linked, root, &mut options, &mut resources)?,
+        "Managed seed would change linked rule resources"
+    );
+    let mut paths: BTreeSet<_> = preview::input_fingerprints(
+        &cached.loaded.profile,
+        root,
+        &cached.lease.root,
+        installed_dir,
+    )?
+    .into_keys()
+    .map(|path| dependency_path(&path, &cached.lease.root))
+    .collect();
+    paths.extend(resources);
+    if let Some(directory) = installed_dir {
+        paths.insert(directory.join("index.json"));
+    }
+    paths.remove(root);
+    let dependencies = dependency_fingerprints(&paths)?;
+    preview::load_cached_sources(path, cache_dir, installed_dir, Some(expected_binding)).await?;
+    ensure!(
+        super::profile_file_management::fingerprint(root, Some(original_source.as_bytes()))?
+            == root_fingerprint
+            && dependencies == dependency_fingerprints(&paths)?,
+        "Managed copy sources changed during preparation"
+    );
+    Ok(CachedManagedLinkedCopyPlan {
+        requested_path: path.into(),
+        cache_dir: cache_dir.into(),
+        installed_dir: installed_dir.map(Path::to_path_buf),
+        selected: selected.into(),
+        editable: editable.into(),
+        binding: expected_binding.into(),
+        root_fingerprint,
+        dependencies,
+        source,
+        upstream_seed: local,
+        expanded_rule_digest,
+    })
+}
+
+/// Re-plan from the same original namespace; this is not a publication receipt.
+pub async fn verify_cached_managed_linked_copy(plan: &CachedManagedLinkedCopyPlan) -> Result<()> {
+    let current = plan_cached_managed_linked_copy(
+        &plan.requested_path,
+        &plan.cache_dir,
+        plan.installed_dir.as_deref(),
+        &plan.selected,
+        &plan.editable,
+        &plan.binding,
+    )
+    .await?;
+    ensure!(
+        current.root_fingerprint == plan.root_fingerprint
+            && current.dependencies == plan.dependencies
+            && current.source == plan.source
+            && current.upstream_seed == plan.upstream_seed
+            && current.expanded_rule_digest == plan.expanded_rule_digest,
+        "Managed copy sources changed; reopen the conversion"
+    );
+    Ok(())
+}
+
 /// Prepare a same-folder linked copy from a bound original, without creating it.
 pub async fn prepare_cached_linked_copy(
     path: &Path,
@@ -297,66 +496,7 @@ pub async fn plan_cached_profile_unlink(
             );
         }
     }
-    let options = ParseOptions {
-        keep_comments: true,
-        ..Default::default()
-    };
-    let remote = cached
-        .loaded
-        .remote_documents
-        .iter()
-        .map(|(url, document)| {
-            (
-                url.clone(),
-                profile::RemoteIncludeDocument {
-                    source: url.into(),
-                    text: document.text.to_string(),
-                },
-            )
-        })
-        .collect();
-    // Parse the include graph before modules; module overlays remain external.
-    let original = profile::parse_file_with_remote_includes(root, &options, remote)
-        .map_err(|_| anyhow!("Original include sources are unavailable"))?;
-    let mut origins = BTreeSet::from([root.clone()]);
-    origins.extend(original.expanded_includes.iter().cloned());
-    for block in &original.sections {
-        origins.extend(block.file.iter().cloned());
-        origins.extend(
-            block
-                .entries
-                .iter()
-                .filter_map(profile::Entry::file)
-                .cloned(),
-        );
-    }
-    ensure!(
-        origins.len() <= 128,
-        "Unlink sources exceed the document limit"
-    );
-    let mut source_documents = Vec::new();
-    let mut total = 0usize;
-    for path in origins {
-        let text = if let Some(document) = cached
-            .loaded
-            .remote_documents
-            .get(&path.to_string_lossy().to_string())
-        {
-            document.text.to_string()
-        } else {
-            String::from_utf8(super::profile_import::read_file(&path)?)?
-        };
-        total = total.saturating_add(text.len());
-        ensure!(
-            total <= 32 * 1024 * 1024,
-            "Unlink sources exceed the size limit"
-        );
-        source_documents.push(PolicyFileEdit {
-            path,
-            source: text.clone(),
-            original: text,
-        });
-    }
+    let (original, source_documents) = include_source_documents(&cached)?;
     let original_source = &source_documents
         .iter()
         .find(|document| document.path == *root)
@@ -422,6 +562,73 @@ pub async fn plan_cached_profile_unlink(
         "Unlink dependencies changed during preparation"
     );
     Ok(plan)
+}
+
+fn include_source_documents(
+    cached: &preview::CachedSources,
+) -> Result<(Profile, Vec<PolicyFileEdit>)> {
+    let root = &cached.root;
+    let options = ParseOptions {
+        keep_comments: true,
+        ..Default::default()
+    };
+    let remote = cached
+        .loaded
+        .remote_documents
+        .iter()
+        .map(|(url, document)| {
+            (
+                url.clone(),
+                profile::RemoteIncludeDocument {
+                    source: url.into(),
+                    text: document.text.to_string(),
+                },
+            )
+        })
+        .collect();
+    // Parse the include graph before modules; module overlays remain external.
+    let original = profile::parse_file_with_remote_includes(root, &options, remote)
+        .map_err(|_| anyhow!("Original include sources are unavailable"))?;
+    let mut origins = BTreeSet::from([root.clone()]);
+    origins.extend(original.expanded_includes.iter().cloned());
+    for block in &original.sections {
+        origins.extend(block.file.iter().cloned());
+        origins.extend(
+            block
+                .entries
+                .iter()
+                .filter_map(profile::Entry::file)
+                .cloned(),
+        );
+    }
+    ensure!(
+        origins.len() <= 128,
+        "Unlink sources exceed the document limit"
+    );
+    let mut source_documents = Vec::new();
+    let mut total = 0usize;
+    for path in origins {
+        let text = if let Some(document) = cached
+            .loaded
+            .remote_documents
+            .get(&path.to_string_lossy().to_string())
+        {
+            document.text.to_string()
+        } else {
+            String::from_utf8(super::profile_import::read_file(&path)?)?
+        };
+        total = total.saturating_add(text.len());
+        ensure!(
+            total <= 32 * 1024 * 1024,
+            "Unlink sources exceed the size limit"
+        );
+        source_documents.push(PolicyFileEdit {
+            path,
+            source: text.clone(),
+            original: text,
+        });
+    }
+    Ok((original, source_documents))
 }
 
 /// Verify before publication, or after publication using its captured dev/inode.
@@ -891,6 +1098,305 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn managed_copy_materializes_bound_layers_and_seed_without_publishing() {
+        let fixture = Fixture::new();
+        let sub = fixture.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let child = sub.join("Child.conf");
+        let leaf = sub.join("Leaf.conf");
+        let resource = sub.join("nested.rules");
+        let root_source = "#!MANAGED-CONFIG https://profiles.example.test/managed\r\n#!REQUIREMENT mock-condition\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\n#!include sub/Child.conf\r\n[Rule]\r\n#!include sub/Child.conf\r\n";
+        let child_source = "[Proxy]\r\n#!include Leaf.conf\r\n[Rule]\r\nRULE-SET,nested.rules,DIRECT # preserved\r\nFINAL,One\r\n";
+        let leaf_source = "[Proxy]\r\n# annotation\r\nOne = direct #!MACOS-ONLY\r\n";
+        for (path, text) in [
+            (&fixture.path, root_source),
+            (&child, child_source),
+            (&leaf, leaf_source),
+            (&resource, "DOMAIN,nested.example.test\n"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        let binding = checked["binding"].as_str().unwrap();
+        let selected = [LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        }];
+        let editable = [LinkedProfileSection {
+            name: "Rule".into(),
+            arg: None,
+        }];
+        let plan = plan_cached_managed_linked_copy(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &selected,
+            &editable,
+            binding,
+        )
+        .await
+        .unwrap();
+        assert!(
+            plan.source()
+                .contains("[Proxy]\r\n#!include https://profiles.example.test/managed\r\n")
+        );
+        assert!(
+            plan.source()
+                .contains("RULE-SET,sub/nested.rules,DIRECT # preserved\r\n")
+        );
+        assert!(plan.source().contains("#!REQUIREMENT mock-condition\r\n"));
+        assert!(!plan.source().contains("MANAGED-CONFIG"));
+        assert!(!plan.source().contains("Child.conf"));
+        assert!(!plan.upstream_seed().contains("#!include"));
+        assert!(
+            plan.upstream_seed()
+                .contains("One = direct #!MACOS-ONLY\r\n")
+        );
+        assert!(plan.upstream_seed().contains("# annotation\r\n"));
+        verify_cached_managed_linked_copy(&plan).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), root_source);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        assert!(std::fs::read_dir(&fixture.cache).unwrap().next().is_none());
+        std::fs::write(&leaf, format!("{leaf_source}# external\r\n")).unwrap();
+        assert!(verify_cached_managed_linked_copy(&plan).await.is_err());
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        let plan = plan_cached_managed_linked_copy(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &selected,
+            &editable,
+            checked["binding"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let replacement = sub.join("Replacement.conf");
+        std::fs::write(&replacement, leaf_source).unwrap();
+        std::fs::rename(&replacement, &leaf).unwrap();
+        assert!(verify_cached_managed_linked_copy(&plan).await.is_err());
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        let plan = plan_cached_managed_linked_copy(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &selected,
+            &editable,
+            checked["binding"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        std::fs::write(&resource, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(verify_cached_managed_linked_copy(&plan).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_copy_keeps_modules_external_and_rejects_invalid_selections() {
+        let fixture = Fixture::new();
+        let source = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\nloglevel = info\n[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        let modules = fixture.root.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = debug\n",
+            )
+            .unwrap();
+        let checked =
+            preview::validate_cached_document(&fixture.path, &fixture.cache, Some(&modules), None)
+                .await
+                .unwrap();
+        let binding = checked["binding"].as_str().unwrap();
+        let selected = [LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        }];
+        let editable = [LinkedProfileSection {
+            name: "General".into(),
+            arg: None,
+        }];
+        let plan = plan_cached_managed_linked_copy(
+            &fixture.path,
+            &fixture.cache,
+            Some(&modules),
+            &selected,
+            &editable,
+            binding,
+        )
+        .await
+        .unwrap();
+        assert!(plan.source().contains("loglevel = info"));
+        assert!(!plan.upstream_seed().contains("loglevel = debug"));
+        assert!(
+            plan_cached_managed_linked_copy(
+                &fixture.path,
+                &fixture.cache,
+                Some(&modules),
+                &editable,
+                &editable,
+                binding
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            plan_cached_managed_linked_copy(
+                &fixture.path,
+                &fixture.cache,
+                Some(&modules),
+                &[],
+                &[],
+                binding
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            plan_cached_managed_linked_copy(
+                &fixture.path,
+                &fixture.cache,
+                Some(&modules),
+                &[LinkedProfileSection {
+                    name: "Missing".into(),
+                    arg: None
+                }],
+                &editable,
+                binding
+            )
+            .await
+            .is_err()
+        );
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = warning\n",
+            )
+            .unwrap();
+        assert!(verify_cached_managed_linked_copy(&plan).await.is_err());
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn managed_copy_uses_complete_offline_remote_sources_and_rejects_cache_changes() {
+        let fixture = Fixture::new();
+        let child_url = "https://sources.example.test/folder/child";
+        let leaf_url = "https://sources.example.test/folder/leaf";
+        let source = format!(
+            "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\nloglevel = info\n[Proxy]\n#!include {child_url}\n[Rule]\nFINAL,One\n"
+        );
+        std::fs::write(&fixture.path, &source).unwrap();
+        let child = remote_cache::cache_file(&fixture.cache, "include", child_url);
+        let leaf = remote_cache::cache_file(&fixture.cache, "include", leaf_url);
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, "[Proxy]\n#!include leaf\n").unwrap();
+        let leaf_source = "[Proxy]\n# offline source\nOne = direct\n";
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        let selected = [LinkedProfileSection {
+            name: "Rule".into(),
+            arg: None,
+        }];
+        let editable = [LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        }];
+        let plan = plan_cached_managed_linked_copy(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &selected,
+            &editable,
+            checked["binding"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(plan.source().contains("# offline source\nOne = direct\n"));
+        assert!(!plan.source().contains(child_url));
+        verify_cached_managed_linked_copy(&plan).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        std::fs::write(&leaf, format!("{leaf_source}# changed\n")).unwrap();
+        assert!(verify_cached_managed_linked_copy(&plan).await.is_err());
+        std::fs::remove_file(&leaf).unwrap();
+        assert!(
+            preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            plan_cached_managed_linked_copy(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &selected,
+                &editable,
+                &plan.binding
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_copy_rejects_conditional_includes_and_nonmanaged_originals() {
+        let fixture = Fixture::new();
+        let editable = [LinkedProfileSection {
+            name: "General".into(),
+            arg: None,
+        }];
+        for (invalid_include, source) in [
+            (
+                true,
+                "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,One\n",
+            ),
+            (
+                false,
+                "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n",
+            ),
+        ] {
+            std::fs::write(&fixture.path, source).unwrap();
+            let checked =
+                preview::validate_cached_document(&fixture.path, &fixture.cache, None, None).await;
+            let binding = if invalid_include {
+                assert!(checked.is_err());
+                "unavailable-binding".to_string()
+            } else {
+                let checked = checked.unwrap();
+                assert_eq!(checked["valid"], true);
+                checked["binding"].as_str().unwrap().to_string()
+            };
+            assert!(
+                plan_cached_managed_linked_copy(
+                    &fixture.path,
+                    &fixture.cache,
+                    None,
+                    &[],
+                    &editable,
+                    &binding
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        }
+        assert!(std::fs::read_dir(&fixture.cache).unwrap().next().is_none());
     }
 
     #[tokio::test]
