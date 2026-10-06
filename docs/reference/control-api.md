@@ -57,6 +57,12 @@ authentication fingerprints are compared even when redacted display summaries
 are identical; neither the fingerprints nor an activation permit are returned
 to clients.
 
+Snapshot loading reads MTProto's cache or bundled DC table without starting a
+background refresh. Initial runtime attachment and successful reload publication
+bind the active routing graph and permit policy-aware refresh. A candidate that
+fails later dependency validation therefore cannot start that download or update
+the DC cache. Prepared editor candidates remain unactivated.
+
 Script runtime attachments hold weak routing/DNS dependencies, avoiding a
 Router-to-script-to-Router ownership cycle. Each invocation pins its dependency
 graph before waiting for session admission and retains it through worker

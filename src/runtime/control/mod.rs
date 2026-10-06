@@ -834,6 +834,16 @@ fn bind_script_runtime(
     );
 }
 
+fn activate_mtproto_runtime(snap: &RuntimeSnapshot) {
+    if let Some(mtproto) = &snap.mtproto {
+        mtproto.activate_policy(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+    }
+}
+
 #[cfg(test)]
 mod control_provider_source_tests {
     use super::{control_provider_from_external, control_provider_source};

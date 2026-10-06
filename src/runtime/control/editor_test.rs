@@ -945,6 +945,90 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "scripting")]
+    async fn mtproto_refresh_waits_for_snapshot_activation() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let source = format!(
+            "[General]\nmixed-port=0\n[MTProto]\ninterface=127.0.0.1\nport={port}\nsecret=000102030405060708090a0b0c0d0e0f\ndc-config-url=http://{address}/dc\n[Script]\nBad = type=generic,script-path=Missing.js\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.active, &source).unwrap();
+        let error = plane.reload().await.unwrap_err();
+        assert!(format!("{error:#}").contains("[Script]"));
+        assert!(Arc::ptr_eq(&current, &plane.state.load_full()));
+        let premature =
+            tokio::time::timeout(std::time::Duration::from_millis(500), server.accept()).await;
+        assert!(premature.is_err(), "failed candidate started a DC refresh");
+        assert!(
+            !fixture
+                .directories
+                .cache_dir
+                .join("mtproto/dc-config.json")
+                .exists()
+        );
+        std::fs::write(fixture.root.join("Missing.js"), "$done({});").unwrap();
+        let result = plane.reload().await.unwrap();
+        assert_eq!(result.revision, current.revision + 1);
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), server.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut request = vec![0; 4096];
+        let count =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            std::str::from_utf8(&request[..count])
+                .unwrap()
+                .starts_with("GET /dc ")
+        );
+        let body = r#"{"version":1,"options":[{"id":1,"ip":"192.0.2.10","port":443,"flags":0}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mtproto = plane.state.load_full().mtproto.clone().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if mtproto
+                    .select_endpoint(1)
+                    .is_some_and(|endpoint| endpoint.addr == "192.0.2.10:443".parse().unwrap())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            fixture
+                .directories
+                .cache_dir
+                .join("mtproto/dc-config.json")
+                .exists()
+        );
+        plane.listeners.lock().await.stop_accepting().await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "scripting")]
     async fn retired_snapshot_releases_script_runtime_dependencies() {
         let fixture = Fixture::new();
         let snapshot = fixture.snapshot(7).await;

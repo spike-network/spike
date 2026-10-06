@@ -1040,7 +1040,7 @@ async fn run_with_shutdown_source(
         } else {
             (None, None)
         };
-    plane.attach_current_scripts();
+    plane.attach_current_runtime();
     events.publish(
         "runtime.started",
         serde_json::json!({

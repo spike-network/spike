@@ -1082,7 +1082,7 @@ impl ControlPlane {
         self.state.load()
     }
 
-    pub(crate) fn attach_current_scripts(self: &Arc<Self>) {
+    pub(crate) fn attach_current_runtime(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         *self
             .script_control_plane
@@ -1090,6 +1090,7 @@ impl ControlPlane {
             .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
         let snap = self.current();
         bind_script_runtime(&snap, &self.events, Some(weak));
+        activate_mtproto_runtime(&snap);
     }
 
     pub(super) fn active_profile_path(&self) -> PathBuf {
@@ -2844,6 +2845,7 @@ impl ControlPlane {
                 warn!(%error, "discarding temporary rules incompatible with reloaded profile");
             }
             let previous = self.state.swap(snap);
+            activate_mtproto_runtime(&self.state.load_full());
             self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));
             // No await separates activation from publishing its selected path.

@@ -733,16 +733,13 @@ async fn load_snapshot_inner(
                 dc_config_url = %cfg.dc_config_url,
                 "[MTProto] configured"
             );
-            // Cache + bundled snapshot always. Live runtime attaches policy so
-            // DC updates follow profile rules (Surge SGHTTPClient path).
-            let policy = options
-                .activate_runtime_state
-                .then(|| (Arc::clone(&router), Arc::clone(&engine), Arc::clone(&geoip)));
+            // Loading may still fail later. Policy-aware refresh starts only
+            // after this snapshot becomes the active data plane.
             Some(
                 crate::runtime::inbound::mtproto::MtprotoRuntime::load(
                     cfg,
                     &directories.cache_dir,
-                    policy,
+                    None,
                 )
                 .await,
             )

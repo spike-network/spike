@@ -39,6 +39,8 @@
 | Linux redirect | **Unsupported** | — | 不提供 NAT REDIRECT 入站；使用 TPROXY 保留原目标 |
 | Gateway forwarding | **Stable** | TUN auto-route 与 TPROXY 共享显式 interface、可选双栈 client CIDR、源 IP/MAC/设备名路由元数据、按地址族的 forwarding startup/reload gate 和有界拒绝日志；没有 interface 时保持 local-only；固定 Ubuntu 24.04 三 namespace endurance 连续三轮覆盖 IPv4/IPv6 转发客户端 TCP/UDP/DNS/ICMP、reload、SIGTERM/SIGKILL recovery、route/nft rollback、第二次启动与残留检查 | Spike 不修改 sysctl，也不替代宿主 FORWARD firewall 或 DHCP；跨 L3 客户端没有 MAC/设备名元数据 |
 
+MTProto 快照构建只读取持久缓存或内置 DC 表，不预先启动后台下载。初始运行时绑定或成功 reload 发布后才挂接正式 policy，并允许按配置规则刷新。动态 loopback HTTP 回归已复现旧代码在后续 Script 依赖失败时仍发起下载；修复后失败候选不请求 / 写缓存，成功激活仍能更新 DC 表。此为本地激活顺序证据，不是新的 reference 互操作或 soak 验收，不改变成熟度。
+
 固定 HTTP 和 SOCKS5 端口不会互相 sniff；只有 `mixed-port` 会做协议识别。监听计划只在进程启动时计算，Profile 热重载不会迁移端口。IPv4/IPv6 非 loopback 或 wildcard 显式 listener 必须配置 `--proxy-auth` 或 `proxy-restricted-to-lan=true`；否则 `run`、`effective` 与 `doctor` 都会拒绝该配置。Wi-Fi listener 仍由独立的 LAN-only 来源检查保护。
 
 `--proxy-auth USERNAME:PASSWORD` 同时覆盖所有数据 listener（含 Wi-Fi/LAN），但认证本身不加密明文 HTTP/SOCKS5 链路，且 CLI 参数可能出现在 shell history / 进程参数中；应配合受控主机、可信网络或外层安全隧道使用。

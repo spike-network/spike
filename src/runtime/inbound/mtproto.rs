@@ -562,6 +562,21 @@ impl MtprotoRuntime {
         live.into_iter().next()
     }
 
+    /// Bind the activated snapshot before allowing policy-aware background refresh.
+    pub(crate) fn activate_policy(
+        self: &Arc<Self>,
+        router: Arc<Router>,
+        engine: Arc<PolicyEngine>,
+        geoip: Arc<GeoDb>,
+    ) {
+        *self.policy.lock().unwrap_or_else(|p| p.into_inner()) = Some(PolicyRouting {
+            router,
+            engine,
+            geoip,
+        });
+        self.maybe_start_refresh();
+    }
+
     /// Kick non-blocking DC map refresh if the cache is missing/stale/URL-changed.
     pub fn kick_refresh_if_needed(self: &Arc<Self>) {
         self.maybe_start_refresh();
