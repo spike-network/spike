@@ -149,6 +149,66 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn prepare_candidate_runtime(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+    ) -> Result<EditorPreparedTailscalePublication> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Candidate receipt ID is invalid"
+        );
+        let (session, cancel, deadline) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            ensure!(
+                !state.closed && state.owners.contains(owner),
+                "Authorization owner is closed"
+            );
+            let entry = state
+                .entries
+                .iter()
+                .find(|entry| entry.owner == owner && entry.task.id == id)
+                .context("Unknown authorization")?;
+            ensure!(
+                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                    && entry.permit.is_some(),
+                "Authorization is not ready for candidate construction"
+            );
+            (
+                Arc::clone(&entry.session),
+                entry.cancel.clone(),
+                entry.deadline,
+            )
+        };
+        let operation = async {
+            let mut session = session.lock().await;
+            session
+                .verify_authorized_until(&control, &cancel, deadline)
+                .await?;
+            session.verify_save_preview(preview).await?;
+            let id = session
+                .prepare_candidate_runtime(&control, preview, publication, token)
+                .await?;
+            session.verify_save_preview(preview).await?;
+            session
+                .verify_authorized_until(&control, &cancel, deadline)
+                .await?;
+            Ok(EditorPreparedTailscalePublication { id })
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate construction cancelled")),
+            _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate construction expired")),
+            result = operation => result,
+        }
+    }
+
     pub(super) async fn publish_registration(
         &self,
         control: Arc<ControlPlane>,
@@ -1069,6 +1129,25 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_candidate_runtime(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        self.editor_authorizations
+            .prepare_candidate_runtime(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn publish_editor_tailscale_registration(
         self: &Arc<Self>,

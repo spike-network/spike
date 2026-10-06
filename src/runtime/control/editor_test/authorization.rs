@@ -16,6 +16,7 @@ const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct EditorTailscaleSavePreview {
     pub id: String,
     plan: Arc<crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan>,
+    namespace: Option<Arc<crate::runtime::provider::remote_include::ProfileWithDocuments>>,
 }
 
 impl EditorTailscaleSavePreview {
@@ -158,6 +159,7 @@ pub struct EditorTailscaleAuthorizationSession {
     prepared_identity: Option<
         crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
     >,
+    candidate_runtime: Option<super::EditorDraftBuildGraph>,
     phase: Phase,
 }
 
@@ -187,6 +189,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_token: None,
             registration: None,
             prepared_identity: None,
+            candidate_runtime: None,
             phase: Phase::Ready,
         })
     }
@@ -242,6 +245,9 @@ impl EditorTailscaleAuthorizationSession {
         }
         if let Some(binding) = &self.prepared_identity {
             binding.verify(&control.directories.state_dir)?;
+        }
+        if self.candidate_runtime.is_some() {
+            self.verify_candidate_runtime(&control.directories.state_dir)?;
         }
         if let Some(receipt) = &self.file_receipt {
             ensure!(
@@ -441,6 +447,127 @@ impl EditorTailscaleAuthorizationSession {
                 )?,
             );
         }
+        Ok(publication_id.into())
+    }
+
+    fn verify_candidate_runtime(&self, state_root: &std::path::Path) -> Result<()> {
+        let candidate = self
+            .candidate_runtime
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate runtime missing"))?;
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
+        let namespace = preview
+            .namespace
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+        let draft = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate authorization missing"))?;
+        self.prepared_identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate identity missing"))?
+            .verify(state_root)?;
+        self.storage.lease()?.verify()?;
+        ensure!(
+            serde_json::to_value(candidate.profile.as_ref())?
+                == serde_json::to_value(&namespace.profile)?
+                && candidate.scripts.source_content_binding() == draft.script_binding
+                && candidate.engine.table().policy_path_content_binding()
+                    == draft.policy_path_binding
+                && candidate.ruleset_content_binding == draft.ruleset_binding
+                && candidate.geoip.editor_source_binding() == Some(draft.geoip_binding)
+                && candidate.http_inspect.map_local.editor_content_binding()?
+                    == draft.map_local_binding,
+            "Candidate runtime namespace or dependencies changed"
+        );
+        self.file_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate file receipt missing"))?
+            .files
+            .published_sources(preview.plan())?;
+        Ok(())
+    }
+
+    pub(super) async fn prepare_candidate_runtime(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Candidate runtime is not authorized"
+        );
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Candidate preview changed"))?;
+        ensure!(
+            self.publication
+                .as_ref()
+                .ok_or_else(|| anyhow!("Candidate journal missing"))?
+                .id()?
+                == publication_id,
+            "Candidate journal changed"
+        );
+        let binding = self
+            .prepared_identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate identity is not published"))?;
+        binding.verify(&control.directories.state_dir)?;
+        self.file_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate file receipt missing"))?
+            .files
+            .published_sources(preview.plan())?;
+        if self.candidate_runtime.is_none() {
+            let namespace = preview
+                .namespace
+                .as_ref()
+                .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+            let draft = self
+                .draft
+                .as_ref()
+                .ok_or_else(|| anyhow!("Candidate authorization missing"))?;
+            let storage = self.storage.lease()?;
+            storage.verify()?;
+            let stores = crate::runtime::snapshot::RuntimeStores::open_for_editor(
+                &preview.plan.profile_path,
+                &storage.directories().state_dir,
+            )
+            .await;
+            let security =
+                crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
+            let metrics = crate::runtime::stats::RuntimeMetrics::new();
+            let snapshot = crate::runtime::snapshot::load_editor_publication_snapshot(
+                &preview.plan.profile_path,
+                draft.inputs.runtime_revision(),
+                &stores,
+                storage.directories(),
+                crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
+                    &control.directories,
+                    &security,
+                    &metrics,
+                ),
+                &draft.physical,
+                namespace,
+                binding,
+            )
+            .await
+            .map_err(|_| anyhow!("Candidate runtime dependencies are unavailable or invalid"))?;
+            let candidate = super::EditorDraftBuildGraph(Some(snapshot));
+            candidate.engine.bind_editor_storage(storage)?;
+            candidate.dns.configure_source_editor_connectors()?;
+            candidate.dns.close_proxy_editor_admission()?;
+            self.candidate_runtime = Some(candidate);
+        }
+        self.verify_candidate_runtime(&control.directories.state_dir)?;
         Ok(publication_id.into())
     }
 
@@ -696,7 +823,7 @@ impl EditorTailscaleAuthorizationSession {
             .expect("authorized login")
             .verify_save_identity(
                 draft.inputs.sources.path(),
-                &candidate,
+                &candidate.profile,
                 section,
                 self.identity.as_ref().expect("authorized identity"),
             )
@@ -704,6 +831,7 @@ impl EditorTailscaleAuthorizationSession {
         let preview = EditorTailscaleSavePreview {
             id: format!("{:032x}", rand::random::<u128>()),
             plan: Arc::new(plan),
+            namespace: Some(Arc::new(candidate)),
         };
         self.save_preview = Some(preview.clone());
         Ok(preview)
@@ -744,6 +872,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_token: None,
             registration: None,
             prepared_identity: None,
+            candidate_runtime: None,
             phase: Phase::Unprepared,
         }
     }
@@ -985,6 +1114,15 @@ impl EditorTailscaleAuthorizationSession {
                 .retire_proxy_editor_context(remaining)
                 .await?;
         }
+        if let Some(candidate) = &self.candidate_runtime {
+            candidate.dns.close_proxy_editor_admission()?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Candidate retirement was not acknowledged"
+            );
+            candidate.dns.retire_proxy_editor_context(remaining).await?;
+        }
         self.phase = Phase::Drained;
         Ok(())
     }
@@ -1027,6 +1165,7 @@ impl EditorTailscaleAuthorizationSession {
         self.file_receipt.take();
         self.restore_receipt.take();
         self.publication_token.take();
+        self.candidate_runtime.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
@@ -1037,6 +1176,15 @@ impl EditorTailscaleAuthorizationSession {
         self.storage.cleanup()?;
         self.phase = Phase::Cleaned;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn candidate_runtime_snapshot(
+        &self,
+    ) -> Option<&Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        self.candidate_runtime
+            .as_ref()
+            .and_then(|candidate| candidate.0.as_ref())
     }
 
     #[cfg(test)]
@@ -1095,6 +1243,7 @@ mod publication_tests {
         let preview = EditorTailscaleSavePreview {
             id: "1".repeat(32),
             plan: Arc::new(plan),
+            namespace: None,
         };
         let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
         session.identity = Some(identity);
@@ -1174,6 +1323,7 @@ mod publication_tests {
         let preview = EditorTailscaleSavePreview {
             id: "1".repeat(32),
             plan: Arc::new(plan),
+            namespace: None,
         };
         let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
         session.identity = Some(identity);
@@ -1264,6 +1414,7 @@ mod publication_tests {
             let preview = EditorTailscaleSavePreview {
                 id: "1".repeat(32),
                 plan: Arc::new(plan),
+                namespace: None,
             };
             let mut journal = PreparedPublication::create(
                 &fixture.active.state_dir,

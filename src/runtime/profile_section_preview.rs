@@ -2090,7 +2090,10 @@ impl EditorTestSources {
         node: EditorProxySaveDraft,
         keystore: Option<&EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
-    ) -> Result<(EditorProxyKeystoreEditPlan, Profile)> {
+    ) -> Result<(
+        EditorProxyKeystoreEditPlan,
+        remote_include::ProfileWithDocuments,
+    )> {
         let EditorProxySaveDraft::NamedTunnel { draft, .. } = &node else {
             return Err(anyhow!("Identity save requires a bound named tunnel"));
         };
@@ -2165,7 +2168,7 @@ impl EditorTestSources {
             "Identity save introduces invalid declarations or references"
         );
         self.verify().await?;
-        Ok((plan, candidate.namespace.profile))
+        Ok((plan, candidate.namespace))
     }
 
     /// Repair UI selections after already validated rename steps. Use the same
@@ -5211,10 +5214,13 @@ mod tests {
                 .plan_tailscale_identity_save(node(), keystore.as_ref(), false)
                 .await
                 .unwrap();
-            super::super::outbound::tailscale::config_from_profile(&candidate, "mock-tunnel")
-                .unwrap();
+            super::super::outbound::tailscale::config_from_profile(
+                &candidate.profile,
+                "mock-tunnel",
+            )
+            .unwrap();
             assert!(
-                serde_json::to_string(&candidate)
+                serde_json::to_string(&candidate.profile)
                     .unwrap()
                     .contains("mock-after")
             );

@@ -18,6 +18,7 @@ use std::{
 
 /// Compile authority only. Runtime state access still requires committed publication.
 /// The weak lifetime fence cannot keep the transaction or its writer lock alive.
+#[derive(Clone)]
 pub(crate) struct PreparedIdentityBinding {
     lifetime: Weak<()>,
     guard: RegistrationGuard,
@@ -444,7 +445,7 @@ mod tests {
     }
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::runtime::outbound::tailscale) struct RegistrationGuard {
     pub(in crate::runtime::outbound::tailscale) transaction: String,

@@ -170,6 +170,8 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         None,
         None,
         None,
+        #[cfg(unix)]
+        None,
     )
     .await?
     .0)
@@ -204,9 +206,45 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         Some(definition),
         Some(physical),
         Some(namespace),
+        None,
     )
     .await?;
     Ok((snapshot, target.context("Editor draft target is missing")?))
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) async fn load_editor_publication_snapshot(
+    profile_path: &Path,
+    revision: u64,
+    stores: &RuntimeStores,
+    directories: &crate::runtime::RuntimeDirectories,
+    options: SnapshotLoadOptions<'_>,
+    physical: &crate::runtime::dns::EditorPhysicalNetwork,
+    namespace: &crate::runtime::provider::remote_include::ProfileWithDocuments,
+    identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+) -> Result<Arc<RuntimeSnapshot>> {
+    anyhow::ensure!(
+        options.editor_source_directories.is_some(),
+        "Publication preview requires isolated construction"
+    );
+    Ok(load_snapshot_inner(
+        profile_path,
+        Vec::new(),
+        revision,
+        &stores.selection,
+        &stores.group_runtime,
+        &stores.fake_ip,
+        &stores.device,
+        directories,
+        options,
+        None,
+        Some(physical),
+        Some(namespace),
+        Some(identity),
+    )
+    .await?
+    .0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -223,10 +261,17 @@ async fn load_snapshot_inner(
     draft: Option<&crate::profile::ProxyDefinition>,
     editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
     editor_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
+    #[cfg(unix)] prepared_identity: Option<
+        &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    >,
 ) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
+    #[cfg(unix)]
+    let publication = prepared_identity.is_some();
+    #[cfg(not(unix))]
+    let publication = false;
     anyhow::ensure!(
         editor_namespace.is_none()
-            || (options.editor_source_directories.is_some() && draft.is_some()),
+            || (options.editor_source_directories.is_some() && (draft.is_some() || publication)),
         "Pinned editor namespace requires private draft construction"
     );
     anyhow::ensure!(
@@ -252,6 +297,16 @@ async fn load_snapshot_inner(
         );
     }
     let source_directories = options.editor_source_directories.unwrap_or(directories);
+    #[cfg(unix)]
+    if let Some(identity) = prepared_identity {
+        anyhow::ensure!(
+            options.editor_source_directories.is_some()
+                && editor_namespace.is_some()
+                && draft.is_none(),
+            "Prepared identity requires a complete isolated candidate namespace"
+        );
+        identity.verify(&source_directories.state_dir)?;
+    }
     let cache_generation = if let Some(generation) = options.cache_generation {
         Some(Arc::clone(generation))
     } else if options.remote_cache_writes {
@@ -414,11 +469,20 @@ async fn load_snapshot_inner(
     }
 
     #[cfg(unix)]
-    if options.editor_source_directories.is_none() {
+    if options.editor_source_directories.is_none() || prepared_identity.is_some() {
         let owner = profile_path.to_path_buf();
-        let state_root = directories.state_dir.clone();
+        let state_root = source_directories.state_dir.clone();
+        let identity = prepared_identity.cloned();
         table = tokio::task::spawn_blocking(move || -> Result<_> {
-            table.bind_registered_tailscale_identities(&owner, &state_root)?;
+            if let Some(identity) = &identity {
+                table.bind_registered_tailscale_identities_for_candidate(
+                    &owner,
+                    &state_root,
+                    Some(identity),
+                )?;
+            } else {
+                table.bind_registered_tailscale_identities(&owner, &state_root)?;
+            }
             Ok(table)
         })
         .await??;
@@ -747,6 +811,10 @@ async fn load_snapshot_inner(
         scripts,
         reload_facts: std::sync::OnceLock::new(),
     });
+    #[cfg(unix)]
+    if let Some(identity) = prepared_identity {
+        identity.verify(&source_directories.state_dir)?;
+    }
     Ok((snapshot, editor_target))
 }
 

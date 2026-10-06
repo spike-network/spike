@@ -191,7 +191,9 @@ Core-only 文件所有权交接在完整检查点后同步 publishing 意图记�
 
 Core-only 暂定 registry 发布要求准确 owner / task / preview / journal / publishing token 及整批已封存候选；复制已验证官方 state，先同步绑定身份摘要、配置计划和存储根的 metadata 意图记录，再独占移动或交换注册记录。协作写入者由文件锁串行化，保留旧记录的 inode / 内容 / 私有权限；新身份保留 pending marker，runtime 拒绝使用。退役须先验证完整配置恢复，再回滚 registry 并仅清理自身文件，外部替换保留所有权，部分清理可重试。重启核验只报告 registration_unconfirmed，不接管或激活；尚未接入 FFI / UI，正式提交、reload / lease 交接和崩溃恢复仍未完成，不提升协议成熟度。
 
-暂定身份可由仍存活的事务签发仅供候选 policy table 编译的私有 binding，固定配置 owner / section / realm、state root、registry / state / pending marker 指纹；弱 lifetime fence 不延长写入锁寿命。事务会持续复核，退役、回滚、文件替换 / 正文 / 权限变化及跨作用域借用均拒绝。候选配置仍不能访问运行时 state 或取得 daemon writer；writer 在创建锁文件前检查 committed gate。新发布器拒绝替换带 pending marker 的旧记录，避免覆盖待恢复事务。本项尚未构建完整候选 snapshot 或实现提交 / reload / 崩溃接管，不增加真实授权或成熟度证据。
+暂定身份可由仍存活的事务签发仅供候选 policy table 编译的私有 binding，固定配置 owner / section / realm、state root、registry / state / pending marker 指纹；弱 lifetime fence 不延长写入锁寿命。事务会持续复核，退役、回滚、文件替换 / 正文 / 权限变化及跨作用域借用均拒绝。候选配置仍不能访问运行时 state 或取得 daemon writer；writer 在创建锁文件前检查 committed gate。新发布器拒绝替换带 pending marker 的旧记录，避免覆盖待恢复事务。本项不实现提交 / reload / 崩溃接管，不增加真实授权或成熟度证据。
+
+Core-only 完整候选预检要求 live owner / task、准确 preview / journal / publishing token、整批封存候选及暂定身份，以不可变最终命名空间构建隔离 snapshot。仅从来源缓存读取依赖，使用私有运行时存储和捕获的物理网络，不下载资源、启动监听或切换活动状态；保留 graph 并关闭 connector admission，重复请求复核同一 snapshot。身份、完整配置、脚本、policy-path、规则集、GeoIP、Map Local 与原时限持续守护；取消 / 网络变化后先退役 editor DNS，再按完整已知恢复执行联合清理。综合 mock 回归覆盖准入拒绝、幂等、最终节点 / Keystore、隔离存储和活动 revision 不变。该预检不能直接提升为活动 runtime，正式提交 / lease / reload 交接、崩溃恢复及 FFI / 原生 UI 仍未完成，不提升成熟度。
 
 ## 上线判断
 

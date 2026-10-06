@@ -1139,6 +1139,8 @@ mod tests {
             ("publish-concurrent", true),
             ("publish-runtime", true),
             ("publish-registration", true),
+            ("publish-candidate", true),
+            ("publish-candidate-network", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
@@ -1674,9 +1676,20 @@ mod tests {
                             .join("tailscale/registry-v1")
                             .exists()
                     );
-                    if mode == "publish-registration" {
+                    if mode == "publish-registration" || mode.starts_with("publish-candidate") {
                         let registration_ids =
                             (preview.id.as_str(), journal.id.as_str(), token.as_str());
+                        assert!(
+                            tasks
+                                .prepare_candidate_runtime(
+                                    Arc::clone(&plane),
+                                    &owner,
+                                    &task.id,
+                                    registration_ids
+                                )
+                                .await
+                                .is_err()
+                        );
                         assert!(
                             tasks
                                 .publish_registration(
@@ -1703,6 +1716,94 @@ mod tests {
                                 journal.id
                             );
                         }
+                        if mode.starts_with("publish-candidate") {
+                            assert!(
+                                tasks
+                                    .prepare_candidate_runtime(
+                                        Arc::clone(&plane),
+                                        &other,
+                                        &task.id,
+                                        registration_ids
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            assert!(
+                                tasks
+                                    .prepare_candidate_runtime(
+                                        Arc::clone(&plane),
+                                        &owner,
+                                        &task.id,
+                                        (&preview.id, &journal.id, &"2".repeat(32))
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            let session = tasks.session_owner(&owner, &task.id);
+                            let mut retained = None;
+                            for _ in 0..2 {
+                                assert_eq!(
+                                    tasks
+                                        .prepare_candidate_runtime(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            registration_ids
+                                        )
+                                        .await
+                                        .unwrap()
+                                        .id,
+                                    journal.id
+                                );
+                                let session = session.lock().await;
+                                let candidate = session.candidate_runtime_snapshot().unwrap();
+                                let text =
+                                    serde_json::to_string(candidate.profile.as_ref()).unwrap();
+                                assert!(
+                                    text.contains("mock-editor-device")
+                                        && text.contains("DraftKey")
+                                );
+                                let crate::runtime::outbound::Outbound::Tailscale(config) =
+                                    &candidate
+                                        .engine
+                                        .table()
+                                        .find_leaf("Draft")
+                                        .unwrap()
+                                        .outbound
+                                else {
+                                    panic!("expected final Tailscale leaf")
+                                };
+                                let unbound =
+                                    crate::runtime::outbound::tailscale::config_from_profile(
+                                        &candidate.profile,
+                                        "mock-tailnet",
+                                    )
+                                    .unwrap();
+                                assert_ne!(
+                                    config.history_fingerprint(),
+                                    unbound.history_fingerprint()
+                                );
+                                candidate
+                                    .engine
+                                    .editor_storage_lease()
+                                    .unwrap()
+                                    .directories()
+                                    .validate_editor_isolation(&fixture.directories)
+                                    .unwrap();
+                                if let Some(previous) = &retained {
+                                    assert!(Arc::ptr_eq(previous, candidate));
+                                }
+                                retained = Some(Arc::clone(candidate));
+                            }
+                            drop(retained);
+                            let registered = fixture
+                                .directories
+                                .state_dir
+                                .join("tailscale/registered-v1");
+                            for entry in registered.read_dir().unwrap() {
+                                assert!(!entry.unwrap().path().join("spike-writer.lock").exists());
+                            }
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                         assert_eq!(
                             tasks.get(&owner, &task.id).unwrap().task.status,
@@ -1724,12 +1825,15 @@ mod tests {
                         );
                     }
                     match mode {
-                        "publish-cancel" | "publish-concurrent" | "publish-registration" => {
+                        "publish-cancel"
+                        | "publish-concurrent"
+                        | "publish-registration"
+                        | "publish-candidate" => {
                             tasks.close_owner(&owner);
                         }
                         "publish-stop" => plane.stop_token.cancel(),
                         "publish-expire" => {}
-                        "publish-network" => {
+                        "publish-network" | "publish-candidate-network" => {
                             drop(plane.editor_network.begin_change());
                         }
                         "publish-runtime" => {
@@ -1857,7 +1961,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!root.exists() && !journal_path.exists() && !stage_path.exists());
-            if retirement == "publish-registration" {
+            if retirement == "publish-registration" || retirement.starts_with("publish-candidate") {
                 assert!(
                     !fixture
                         .directories

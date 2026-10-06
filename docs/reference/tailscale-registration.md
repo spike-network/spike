@@ -612,8 +612,8 @@ Writer admission checks that gate before creating its lock file, so rejected
 candidate startup cannot leave a runtime file that obstructs transaction cleanup.
 A new publisher also rejects a previous registry record whose identity retains a
 pending marker; an orphan transaction must be recovered or explicitly retired
-before a later save can replace it. Native/FFI save wiring and the complete
-candidate-snapshot/commit/reload handoff remain unfinished.
+before a later save can replace it. Native/FFI save wiring and the formal
+commit/reload handoff remain unfinished.
 
 Verification: 45 publication-filtered tests passed, then all four registration
 artifact tests were rerun after adding orphan-pending admission protection.
@@ -623,6 +623,36 @@ rollback and foreign changes. The complete mock authorization-task regression
 continues to exercise provisional publication and background verification.
 All 92 Tailscale-filtered regressions subsequently passed, including committed
 identity daemon startup and writer inheritance/retirement behavior.
+
+## Validating the complete candidate before activation
+
+Core-only `prepare_editor_tailscale_candidate_runtime` requires the live
+authorized owner/task, exact preview/journal/publishing token, the entire sealed
+published file batch and a provisionally registered identity. It constructs a
+complete snapshot from the immutable final namespace, rather than a synthetic
+single-node test draft. Runtime stores are private; source dependencies are
+cache-only and bound to the original captured physical network. Construction
+does not fetch resources, start listeners or publish active runtime state.
+
+The session retains one candidate graph; repeated preparation returns the same
+journal ID and revalidates the retained graph. Identity fingerprints, physical
+sources, scripts, policy-path resources, rulesets, GeoIP and Map Local bindings
+remain guarded. Connector admission is closed, and cancellation, runtime stop,
+network/source invalidation and the original absolute deadline still govern the
+operation. Retirement drains both editor DNS contexts before releasing storage;
+registry cleanup continues to require the complete owned configuration restore.
+
+This is an isolated preflight, not a graph suitable for direct active-runtime
+promotion. It does not remove the pending marker, commit the registry, transfer
+runtime storage ownership or implement reload/restart recovery. The operation
+has no FFI or native UI entry point yet.
+
+The complete mock authorization/publication regression covers missing registry
+publication, wrong owner/token, repeated preparation retaining the same snapshot,
+final node/Keystore fields, isolated storage, blocked writer admission, unchanged
+active revision, cancellation/network invalidation and guarded joint cleanup.
+These fixtures do not prove real-account login, live traffic or power-loss
+recovery.
 
 ## Preparing save through the private embedded channel
 
