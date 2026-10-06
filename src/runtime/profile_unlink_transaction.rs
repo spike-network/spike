@@ -332,7 +332,30 @@ pub async fn prepare_cached_linked_copy(
         .iter()
         .flat_map(|section| &section.entries)
         .any(|entry| matches!(entry, profile::Entry::Include { .. }));
-    let materialized = if detached {
+    let managed_materialized = if detached
+        && profile::ManagedConfig::from_profile(&physical)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        // First make every section independent, then apply the direct-copy
+        // selection against the original filename rather than its upstream URL.
+        let editable = profile::linked_profile_sections(&original).map_err(anyhow::Error::msg)?;
+        Some(
+            Box::pin(plan_cached_managed_linked_copy(
+                path,
+                cache_dir,
+                installed_dir,
+                &[],
+                &editable,
+                expected_binding,
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    let materialized = if detached && managed_materialized.is_none() {
         Some(
             plan_cached_profile_materialization(
                 path,
@@ -345,14 +368,18 @@ pub async fn prepare_cached_linked_copy(
     } else {
         None
     };
-    let source = profile::linked_profile_copy(
+    let independent = if let Some(plan) = &managed_materialized {
+        plan.source()
+    } else {
         materialized
             .as_ref()
-            .map_or(original.as_str(), |plan| plan.source()),
-        reference,
-        sections,
-    )
-    .map_err(anyhow::Error::msg)?;
+            .map_or(original.as_str(), |plan| plan.source())
+    };
+    let source = profile::linked_profile_copy(independent, reference, sections)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(plan) = &managed_materialized {
+        Box::pin(verify_cached_managed_linked_copy(plan)).await?;
+    }
     if let Some(plan) = &materialized {
         verify_cached_profile_materialization(plan).await?;
     }

@@ -5888,6 +5888,15 @@ mod tests {
 
     #[test]
     fn cached_linked_copy_materializes_independent_sections_and_requires_original_binding() {
+        verify_cached_linked_copy(false);
+    }
+
+    #[test]
+    fn cached_managed_direct_copy_materializes_independent_sections_without_upstream_cache() {
+        verify_cached_linked_copy(true);
+    }
+
+    fn verify_cached_linked_copy(managed: bool) {
         let directory = std::env::temp_dir().join(format!(
             "spike-ffi-linked-preparation-{}-{}",
             std::process::id(),
@@ -5907,9 +5916,16 @@ mod tests {
         let path = directory.join("Original.conf");
         let child = directory.join("Child.conf");
         let cache = directory.join("cache");
-        let source = "[Proxy]\r\n#!include Child.conf\r\n[Rule]\r\n#!include Child.conf\r\n";
+        let source = format!(
+            "{}[Proxy]\r\n#!include Child.conf\r\n[Rule]\r\n#!include Child.conf\r\n",
+            if managed {
+                "#!MANAGED-CONFIG https://profiles.example.test/managed\r\n"
+            } else {
+                ""
+            }
+        );
         let child_source = "[Proxy]\r\nOne = direct # retained\r\n[Rule]\r\nFINAL,One\r\n";
-        std::fs::write(&path, source).unwrap();
+        std::fs::write(&path, &source).unwrap();
         std::fs::write(&child, child_source).unwrap();
         let checked = request(
             &json!({"command":"validate_cached_document", "path":path, "cache_dir":cache})
@@ -5925,6 +5941,15 @@ mod tests {
         assert!(text.contains("[Proxy]\r\n#!include Original.conf\r\n"));
         assert!(text.contains("FINAL,One\r\n"));
         assert!(!text.contains("Child.conf"));
+        assert!(!text.contains("#!MANAGED-CONFIG"));
+        assert!(!text.contains("https://profiles.example.test/managed"));
+        let mut independent = input.clone();
+        independent["sections"] = json!([]);
+        let prepared = request(&independent.to_string()).unwrap();
+        let text = prepared["source"].as_str().unwrap();
+        assert!(text.contains("One = direct # retained\r\n"));
+        assert!(text.contains("FINAL,One\r\n"));
+        assert!(!text.contains("#!include"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
         assert!(!cache.exists());
