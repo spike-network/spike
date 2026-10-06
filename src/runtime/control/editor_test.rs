@@ -1107,7 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_activation_rejects_stale_runtime_before_side_effects() {
-        for invalid in 0..3 {
+        for invalid in 0..5 {
             let fixture = Fixture::new();
             let plane = fixture.plane().await;
             let current = plane.state.load_full();
@@ -1118,6 +1118,8 @@ mod tests {
             )
             .unwrap();
             let candidate = fixture.snapshot(if invalid == 2 { 9 } else { 8 }).await;
+            let retained_candidate = (invalid == 3).then(|| Arc::clone(&candidate));
+            let _weak_candidate = (invalid == 4).then(|| Arc::downgrade(&candidate));
             let baseline = if invalid == 0 {
                 // The same revision and path are insufficient to prove graph ownership.
                 fixture.snapshot(7).await
@@ -1157,6 +1159,21 @@ mod tests {
                 *plane.transparent.reload_config.startup.lock().unwrap(),
                 startup
             );
+            if let Some(candidate) = retained_candidate {
+                let reload = plane
+                    .activate_prepared_snapshot_locked(
+                        Arc::clone(&current),
+                        candidate,
+                        Arc::clone(&stores),
+                        true,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reload.revision, 8);
+                assert_eq!(plane.state.load_full().revision, 8);
+                plane.listeners.lock().await.stop_accepting().await;
+            }
         }
     }
 

@@ -2687,6 +2687,27 @@ impl ControlPlane {
             &snap,
             &self.transparent.reload_config,
         )?;
+        // Reject retained candidates before listener/network/cache side effects.
+        let prepared = Arc::get_mut(&mut snap)
+            .context("provider refresh candidate snapshot is unexpectedly shared")?;
+        prepared.provider_refresh = ProviderRefreshPlan::from_resources(
+            &prepared.ruleset_resources,
+            prepared.engine.table(),
+            &self.directories.cache_dir,
+            (
+                prepared.general.geoip_maxmind_url.as_deref(),
+                prepared.geoip.loaded(),
+            ),
+            (
+                prepared.general.asn_maxmind_url.as_deref(),
+                prepared.geoip.asn_database_info().is_some(),
+            ),
+            !prepared.general.disable_geoip_db_auto_update,
+        )
+        .with_remote_includes(
+            &prepared.remote_include_resources,
+            &self.directories.cache_dir,
+        );
         let super::reload::SnapshotActivationPlan {
             reload,
             current_plan,
@@ -2828,24 +2849,6 @@ impl ControlPlane {
                     ));
                 }
             };
-            let provider_refresh = ProviderRefreshPlan::from_resources(
-                &snap.ruleset_resources,
-                snap.engine.table(),
-                &self.directories.cache_dir,
-                (
-                    snap.general.geoip_maxmind_url.as_deref(),
-                    snap.geoip.loaded(),
-                ),
-                (
-                    snap.general.asn_maxmind_url.as_deref(),
-                    snap.geoip.asn_database_info().is_some(),
-                ),
-                !snap.general.disable_geoip_db_auto_update,
-            )
-            .with_remote_includes(&snap.remote_include_resources, &self.directories.cache_dir);
-            Arc::get_mut(&mut snap)
-                .context("provider refresh candidate snapshot is unexpectedly shared")?
-                .provider_refresh = provider_refresh;
             if self.profile_log_reload
                 && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
                     snap.general.loglevel.env_filter(),
