@@ -926,7 +926,7 @@ is added.
 
 ## Committing an inactive profile
 
-Core-only `commit_editor_tailscale_inactive_save` consumes the original live
+`commit_editor_tailscale_inactive_save` consumes the original live
 owner/task, final preview, journal, publishing token and intent. It requires an
 exchanged registration and a verified `SaveOnly` production plan; current-profile
 plans are rejected. The operation holds reload admission, verifies the original
@@ -965,6 +965,14 @@ filesystem regressions cover fresh admission, unchanged active state, joint
 cleanup, foreign replacements and old compiled-binding lifetime; they are not real
 account, actual process-crash, Linux filesystem or GUI acceptance evidence.
 
-This final operation is not exposed through the C ABI or native editor yet.
+The private embedded `editor_tailscale_save` channel exposes this operation as
+`commit_inactive_save`, with the same exact owner/task and stage bindings. Strict
+request and actual C ABI rejection tests cover missing authorization without
+writes; they do not prove a successful authorized save through the C ABI.
+Native preparation plumbing fences restoration and repeat submission before
+dispatch. Lost replies remain uncertain until the original task reports `saved`;
+`saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
+A valid late acknowledgement remains valid after caller cancellation. This
+plumbing is not connected to the node-editor windows yet.
 Current-profile activation, retry/adoption of uncertain decisions, old artifact
 collection and final native save integration remain required work.

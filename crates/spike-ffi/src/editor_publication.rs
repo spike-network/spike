@@ -1,4 +1,4 @@
-//! Private save preparation transport; Core retains all ownership and semantics.
+//! Private save transport; Core retains all ownership and semantics.
 
 use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
@@ -93,6 +93,14 @@ enum Operation {
         token: String,
         intent: String,
     },
+    CommitInactiveSave {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+        intent: String,
+    },
 }
 
 pub(super) struct Request(Operation);
@@ -117,7 +125,7 @@ impl Request {
     pub(super) async fn execute(self, plane: &Arc<ControlPlane>) -> Result<Value> {
         Box::pin(self.execute_inner(plane))
             .await
-            .map_err(|_| anyhow!("Editor save preparation unavailable or changed"))
+            .map_err(|_| anyhow!("Editor save operation unavailable or changed"))
     }
 
     async fn execute_inner(self, plane: &Arc<ControlPlane>) -> Result<Value> {
@@ -312,6 +320,25 @@ impl Request {
                 intent,
             } => {
                 let receipt = Box::pin(plane.exchange_editor_tailscale_registration_selection(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                    &intent,
+                ))
+                .await?;
+                Ok(json!({"id": receipt}))
+            }
+            Operation::CommitInactiveSave {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+                intent,
+            } => {
+                let receipt = Box::pin(plane.commit_editor_tailscale_inactive_save(
                     &owner,
                     &id,
                     &preview_id,

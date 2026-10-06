@@ -1530,6 +1530,7 @@ mod tests {
             "prepare_runtime_commit",
             "prepare_production_runtime",
             "exchange_registration_selection",
+            "commit_inactive_save",
         ] {
             let mut request = json!({"operation":operation,"owner":owner,"id":"1".repeat(32)});
             match operation {
@@ -1560,13 +1561,16 @@ mod tests {
                 | "prepare_candidate_runtime"
                 | "prepare_runtime_commit"
                 | "prepare_production_runtime"
-                | "exchange_registration_selection" => {
+                | "exchange_registration_selection"
+                | "commit_inactive_save" => {
                     request["preview_id"] = json!("2".repeat(32));
                     request["publication_id"] = json!("3".repeat(32));
                     request["token"] = json!("4".repeat(32));
                     if matches!(
                         operation,
-                        "prepare_production_runtime" | "exchange_registration_selection"
+                        "prepare_production_runtime"
+                            | "exchange_registration_selection"
+                            | "commit_inactive_save"
                     ) {
                         request["intent"] = json!("5".repeat(32));
                     }
@@ -1627,7 +1631,7 @@ mod tests {
             assert!(
                 denied
                     .to_string()
-                    .contains("Editor save preparation unavailable or changed")
+                    .contains("Editor save operation unavailable or changed")
             );
             assert!(!denied.to_string().contains("mock-private"));
             assert!(!denied.to_string().contains("mock-secret"));

@@ -462,13 +462,22 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * Query, cancel and cleanup require the task's original owner. Retry only retires
  * resources; it does not restart authorization or publish an identity.
  * Status is starting/waiting_for_user/authorizing/authorized/cancelling/retiring/
- * cancelled/expired/failed/cleanup_required. Two concurrent tasks, 32 records,
- * one writer per configuration/tunnel, no queue, five-minute absolute lifetime
- * including preparation and the authorized-but-unpublished identity. Admission
- * remains held through cleanup. Source/network changes invalidate retained
- * identities; closing owners or runtime shutdown cancels and retires tasks.
- * Authorized does not save or activate a profile. Identity publication and native
- * login UI are not yet implemented; opening an editor must not start login.
+ * cancelled/expired/failed/cleanup_required/saved/saved_cleanup_required.
+ * Two concurrent tasks, 32 records, one writer per configuration/tunnel, no queue,
+ * five-minute absolute lifetime including preparation and unpublished identity.
+ * Admission remains held through cleanup. Source/network changes invalidate
+ * unpublished identities; saved outcomes cannot be cancelled or rolled back.
+ * Private editor_tailscale_save {request:{operation,...}} retains Core ownership.
+ * After the existing preview/sealing/publication/production/exchange stages,
+ * commit_inactive_save requires {owner,id,preview_id,publication_id,token,intent}.
+ * It returns {id:intent} only after Core commits a verified inactive SaveOnly plan.
+ * Active profile/revision/stores are unchanged; current-profile commits reject.
+ * A lost response or error is not proof that no commit occurred. Query the original
+ * task: saved confirms complete retirement, saved_cleanup_required preserves the
+ * save and requires cleanup retry. Never restore files after an uncertain commit.
+ * Authorized alone does not save or activate a profile. Current-profile activation,
+ * crash recovery and native login UI remain unfinished; opening an editor must
+ * not start login. These commands have no public Control API/CLI counterpart.
  */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},

@@ -215,6 +215,8 @@ Core-only 可逆公共记录交换在完整生产候选与准确 live owner / ta
 
 Core-only 非当前配置最终保存现在消费已交换的注册和准确 `SaveOnly` 计划，在 reload 守护下同步候选配置及父目录，写入第七条 `save_only_committed` 决定；绑定原活动 profile / revision 和第六条摘要，不声称虚拟候选已激活。持久决定的 live permit 将旧 pending 记录移到禁止覆盖的 retired 槽，随后移除新身份 marker；仅重新解析的正式绑定开放 state / writer，准备绑定仍不可运行。旧编译对象独立持有精确 retired inode / 摘要，事务或新快照释放及后续公共选择变化不影响它们，不建立引用环；旧记录 / 身份暂不自动回收。成功任务清理私有产物后报告 `saved`，清理失败报告 `saved_cleanup_required` 且重试不回滚已保存结果；不确定 append 或最终交接失败保留 owner / 产物并要求恢复。重启检查识别严格七条记录并只报告 `save_commit_unconfirmed`，允许已准入官方状态正常变更，不自动修复或收养。文件及完整 mock 任务覆盖本地准入、活动状态不变、守护拒绝、清理和旧对象生命周期；最终 C ABI / UI 保存、当前配置 runtime 激活、不确定决定恢复和旧产物回收仍未完成，不增加真实账号、进程崩溃、Linux 文件执行、GUI 或协议成熟度声明。
 
+私有 embedded 通道现已暴露非当前配置最终保存 `commit_inactive_save`，严格绑定原 owner / task 和 preview / publication / token / intent；十三种请求的 C ABI 拒绝测试保持文件与 revision 不变，执行错误与 Debug 不返回材料。原生准备器在发出最终请求前禁止恢复和重复提交，取消后的有效回执仍保留；丢失响应须查询原任务，只有 `saved` 才清理本地暂存，`saved_cleanup_required` 先重试 Core 清理。两项 FFI 与 28 项 Swift 回归通过，但没有已授权 C ABI 成功或真实 GUI 保存验收。前段所列最终 C ABI 待办已由此补齐 transport；节点窗口接线、当前配置激活及不确定决定恢复仍未完成，不提升协议成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。
