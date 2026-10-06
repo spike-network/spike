@@ -9,6 +9,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+#[path = "profile_managed_copy_cache.rs"]
+mod managed_cache;
+pub use managed_cache::{
+    ManagedLinkedCacheReceipt, PreparedManagedLinkedCache, prepare_cached_managed_linked_cache,
+};
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedProfileUnlinkPlan {
@@ -48,6 +54,7 @@ pub struct CachedManagedLinkedCopyPlan {
     selected: Vec<LinkedProfileSection>,
     editable: Vec<LinkedProfileSection>,
     binding: String,
+    cache_generation: PathBuf,
     root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
     dependencies: BTreeMap<PathBuf, Option<String>>,
     source: String,
@@ -192,7 +199,6 @@ pub async fn plan_cached_managed_linked_copy(
     if let Some(directory) = installed_dir {
         paths.insert(directory.join("index.json"));
     }
-    paths.remove(root);
     let dependencies = dependency_fingerprints(&paths)?;
     preview::load_cached_sources(path, cache_dir, installed_dir, Some(expected_binding)).await?;
     ensure!(
@@ -208,6 +214,7 @@ pub async fn plan_cached_managed_linked_copy(
         selected: selected.into(),
         editable: editable.into(),
         binding: expected_binding.into(),
+        cache_generation: cached.lease.root.clone(),
         root_fingerprint,
         dependencies,
         source,
@@ -229,6 +236,7 @@ pub async fn verify_cached_managed_linked_copy(plan: &CachedManagedLinkedCopyPla
     .await?;
     ensure!(
         current.root_fingerprint == plan.root_fingerprint
+            && current.cache_generation == plan.cache_generation
             && current.dependencies == plan.dependencies
             && current.source == plan.source
             && current.upstream_seed == plan.upstream_seed

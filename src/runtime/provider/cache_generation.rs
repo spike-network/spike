@@ -160,6 +160,7 @@ impl CacheRead {
 
 pub(crate) struct CacheGeneration {
     root: PathBuf,
+    source: PathBuf,
     directory: PathBuf,
     // Releasing the exclusive file lock also marks this generation committed.
     lock: Mutex<Option<FileLease>>,
@@ -271,6 +272,7 @@ impl CacheGeneration {
             .context("create remote cache generation")?;
         let candidate = Self {
             root,
+            source: source.clone(),
             directory,
             lock: Mutex::new(Some(lock)),
         };
@@ -324,6 +326,17 @@ impl CacheGeneration {
 
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub(crate) fn source_directory(&self) -> &Path {
+        &self.source
+    }
+
+    pub(crate) fn verify_source(&self) -> Result<()> {
+        if active_root(&self.root)? != self.source {
+            bail!("remote cache source generation changed during preparation");
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare_commit(&self) -> Result<()> {
