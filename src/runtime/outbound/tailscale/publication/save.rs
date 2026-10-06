@@ -3,7 +3,7 @@
 use super::*;
 
 impl SaveOnlyPermit {
-    pub(super) fn verify_journal(&self) -> Result<()> {
+    pub(in crate::runtime::outbound::tailscale) fn verify_journal(&self) -> Result<()> {
         let journal = &self.journal;
         let _owner = journal
             .owner
@@ -18,7 +18,9 @@ impl SaveOnlyPermit {
         )
     }
 
-    pub(super) fn registration(&self) -> &registration::RegistrationGuard {
+    pub(in crate::runtime::outbound::tailscale) fn registration(
+        &self,
+    ) -> &registration::RegistrationGuard {
         &self.journal.registration
     }
 }

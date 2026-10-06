@@ -1,4 +1,4 @@
-//! Reversible registry selection exchange; identity admission remains closed.
+//! Reversible selection exchange and durable saved-identity admission.
 
 use super::*;
 
@@ -81,6 +81,14 @@ impl Registration {
         self.verify_checkpoint(permit.registration())?;
         handoff.verify_owner(&self.lifetime)?;
         self.save_decided = true;
+        if let Some(identity) = self
+            .prepared_identity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            identity.admit_saved(permit)?;
+        }
         let scope = self.record_name.trim_end_matches(".json");
         let pending = format!(".{scope}.pending");
         let retired = format!(".{scope}.{}.retired", self.transaction);

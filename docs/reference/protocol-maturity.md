@@ -217,6 +217,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 私有 embedded 通道现已暴露非当前配置最终保存 `commit_inactive_save`，严格绑定原 owner / task 和 preview / publication / token / intent；十三种请求的 C ABI 拒绝测试保持文件与 revision 不变，执行错误与 Debug 不返回材料。原生准备器在发出最终请求前禁止恢复和重复提交，取消后的有效回执仍保留；丢失响应须查询原任务，只有 `saved` 才清理本地暂存，`saved_cleanup_required` 先重试 Core 清理。两项 FFI 与 28 项 Swift 回归通过，但没有已授权 C ABI 成功或真实 GUI 保存验收。前段所列最终 C ABI 待办已由此补齐 transport；节点窗口接线、当前配置激活及不确定决定恢复仍未完成，不提升协议成熟度。
 
+非当前配置保存的持久 permit 现还在移除 marker 前开放同一份预编译身份绑定：复核 journal、状态根 / 身份目录 inode 和公共记录指纹，加入旧编译绑定目录；同一注册的重复准备共享身份对象。此更新取代上文“准备绑定仍不可运行”的限制，但仅在持久保存完成且 marker 消失后才允许 state / writer，保存仍不激活 graph 或改变活动 revision。文件回归覆盖保存前拒绝、与新解析绑定的 writer 互斥、事务退役后继续访问及下一次替换的原记录守护。当前配置的持久决定、原子 runtime 交接与崩溃恢复仍未完成；该准入不是当前配置激活授权，也不增加协议成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

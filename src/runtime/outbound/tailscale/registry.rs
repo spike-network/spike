@@ -201,9 +201,11 @@ fn valid_hex(value: &str, length: usize) -> bool {
 pub(super) struct RegisteredIdentity {
     anchors: Vec<Anchor>,
     record_name: String,
+    public_record_name: String,
     record: RecordFingerprint,
     binding: [u8; 32],
     candidate_only: bool,
+    candidate_admitted: std::sync::atomic::AtomicBool,
     selection_handoff: std::sync::Mutex<Option<handoff::RelocationBinding>>,
 }
 
@@ -237,8 +239,30 @@ impl IdentityWriter {
 }
 
 impl RegisteredIdentity {
+    fn is_candidate_only(&self) -> bool {
+        self.candidate_only
+            && !self
+                .candidate_admitted
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn selected_record_name(&self) -> &str {
+        if self.is_candidate_only() {
+            &self.record_name
+        } else {
+            &self.public_record_name
+        }
+    }
+
     pub(super) fn track(self: &std::sync::Arc<Self>) -> Result<()> {
         handoff::track(self)
+    }
+
+    pub(super) fn admit_saved(
+        self: &std::sync::Arc<Self>,
+        permit: &super::publication::SaveOnlyPermit,
+    ) -> Result<()> {
+        handoff::admit_saved(self, permit)
     }
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
@@ -332,7 +356,7 @@ impl RegisteredIdentity {
         let identity = &self.anchors[4];
         if !prepared {
             ensure!(
-                !self.candidate_only,
+                !self.is_candidate_only(),
                 "Candidate identity requires a runtime commit handoff"
             );
             match identity.dir.symlink_metadata("spike-pending-publication") {
@@ -543,9 +567,11 @@ fn resolve_binding(
     let result = RegisteredIdentity {
         anchors: vec![root, tail, registry, identities, identity],
         record_name,
+        public_record_name: format!("{scope_name}.json"),
         record: fingerprint,
         binding: digest.finalize().into(),
         candidate_only: candidate.is_some(),
+        candidate_admitted: std::sync::atomic::AtomicBool::new(false),
         selection_handoff: std::sync::Mutex::new(None),
     };
     result.checked_state_directory(state_root, candidate.is_some())?;

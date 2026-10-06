@@ -937,9 +937,14 @@ The seventh journal record, `save_only_committed`, binds the sixth record's dige
 intent, active profile and original revision. It never claims that the virtual
 candidate revision became active. A typed, live-journal permit then moves the
 old pending record to its transaction's no-replace retired slot, synchronizes it,
-and removes the new identity's pending marker. Only fresh ordinary registry
-bindings may use the saved state and acquire a writer; prepared bindings remain
-candidate-only. Saving does not select the target, swap the active graph/stores,
+and removes the new identity's pending marker. Before marker removal, the same
+permit admits the retained precompiled identity after checking the exact journal,
+storage/directory inodes and registry record fingerprint. Repeated preparation
+shares that identity binding. It joins the live compiled-binding catalogue so a
+later replacement can retain its pinned old selection. State access and writer
+acquisition remain blocked before the durable decision and while the marker is
+present; after finalization both precompiled and fresh ordinary bindings share
+the official writer lock. Saving does not select the target, swap the active graph/stores,
 start a daemon or enable candidate scripts/listeners.
 
 Old compiled identities independently retain their exact committed relocation,
@@ -961,7 +966,8 @@ Restart inspection accepts strictly bound seven-record journals and reports
 state may change contents; inspection still checks private storage, public and
 retired record fingerprints, source guards and journal bytes. Unknown fields,
 wrong active profile/revision or exchange digest remain invalid. Local mock and
-filesystem regressions cover fresh admission, unchanged active state, joint
+filesystem regressions cover prepared/fresh admission, writer exclusion, subsequent
+replacement and foreign retired-record rejection, unchanged active state, joint
 cleanup, foreign replacements and old compiled-binding lifetime; they are not real
 account, actual process-crash, Linux filesystem or GUI acceptance evidence.
 

@@ -828,7 +828,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn inactive_save_commit_admits_only_fresh_bindings_and_retains_old_connections() {
+    async fn inactive_save_commit_admits_prepared_bindings_and_retains_old_connections() {
         use super::super::registry;
         use recovery::{EditorTailscaleJournalState, inspect_all};
         use std::sync::Arc;
@@ -900,6 +900,24 @@ pub(crate) mod tests {
             let candidate = prepared
                 .bind(&owner, &config, &fixture.active.state_dir)
                 .unwrap();
+            let repeated = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap()
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                candidate.registered_identity.as_ref().unwrap(),
+                repeated.registered_identity.as_ref().unwrap(),
+            ));
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            assert!(
+                candidate
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .is_err()
+            );
             let handoff = registration.prepare_previous_runtime_handoff().unwrap();
             journal
                 .exchange_registration_selection(
@@ -941,6 +959,7 @@ pub(crate) mod tests {
                     .is_err()
             );
             assert!(journal.save_only.is_none());
+            assert!(candidate.state_directory(&fixture.active).is_err());
             assert_eq!(
                 journal
                     .commit_save_only(
@@ -956,12 +975,30 @@ pub(crate) mod tests {
             );
             assert!(registration.rollback().is_err());
             assert!(registration.discard().is_err());
-            assert!(candidate.state_directory(&fixture.active).is_err());
             let saved = config
                 .with_registered_identity(&owner, &fixture.active.state_dir)
                 .unwrap();
             let saved_directory = saved.state_directory(&fixture.active).unwrap();
             assert_ne!(saved_directory, old_directory);
+            assert_eq!(
+                candidate.state_directory(&fixture.active).unwrap(),
+                saved_directory
+            );
+            let writer = candidate
+                .registered_identity
+                .as_ref()
+                .unwrap()
+                .acquire_writer()
+                .unwrap();
+            assert!(
+                saved
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .is_err()
+            );
+            drop(writer);
             drop(
                 saved
                     .registered_identity
@@ -975,6 +1012,7 @@ pub(crate) mod tests {
                 b"mock-updated-official-state",
             );
             saved.state_directory(&fixture.active).unwrap();
+            candidate.state_directory(&fixture.active).unwrap();
             assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
             drop(registration);
             drop(handoff);
@@ -997,6 +1035,55 @@ pub(crate) mod tests {
             assert!(saved_directory.join("tailscaled.state").exists());
             private_write(&journal_path, &journal_bytes);
             drop(journal);
+            assert_eq!(
+                candidate.state_directory(&fixture.active).unwrap(),
+                saved_directory
+            );
+            drop(
+                candidate
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .unwrap(),
+            );
+            // A later replacement must include the admitted precompiled binding.
+            let next_transaction = "5".repeat(32);
+            let mut next = registration::Registration::create(
+                &fixture.active.state_dir,
+                &scope,
+                &next_transaction,
+            )
+            .unwrap();
+            next.populate(&staged).unwrap();
+            next.publish().unwrap();
+            let next_handoff = next.prepare_previous_runtime_handoff().unwrap();
+            assert_eq!(next_handoff.binding_count(), 2);
+            let registry_root = fixture.active.state_dir.join("tailscale/registry-v1");
+            let public = registry_root.join(format!("{scope}.json"));
+            let pending = registry_root.join(format!(".{scope}.pending"));
+            let retired = registry_root.join(format!(".{scope}.{next_transaction}.retired"));
+            std::fs::rename(&public, &retired).unwrap();
+            std::fs::rename(&pending, &public).unwrap();
+            assert_eq!(
+                candidate.state_directory(&fixture.active).unwrap(),
+                saved_directory
+            );
+            let held = retired.with_extension("held");
+            std::fs::rename(&retired, &held).unwrap();
+            private_write(&retired, &std::fs::read(&held).unwrap());
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            std::fs::remove_file(&retired).unwrap();
+            std::fs::rename(&held, &retired).unwrap();
+            std::fs::rename(&public, &pending).unwrap();
+            std::fs::rename(&retired, &public).unwrap();
+            next.rollback().unwrap();
+            next.discard().unwrap();
+            drop(next_handoff);
+            assert_eq!(
+                candidate.state_directory(&fixture.active).unwrap(),
+                saved_directory
+            );
             let inspections =
                 inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
             assert_eq!(inspections.len(), 1);

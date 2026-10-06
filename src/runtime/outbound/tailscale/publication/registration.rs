@@ -946,6 +946,7 @@ pub(crate) struct Registration {
     directory_removed: bool,
     selection_exchanged: Arc<std::sync::atomic::AtomicBool>,
     save_decided: bool,
+    prepared_identity: std::sync::Mutex<Option<Arc<super::super::registry::RegisteredIdentity>>>,
 }
 
 impl Registration {
@@ -987,15 +988,28 @@ impl Registration {
             hex::encode(scope.0) == guard.scope,
             "Prepared identity scope changed"
         );
-        let identity = super::super::registry::resolve_prepared(owner, config, state_root, &guard)?
-            .ok_or_else(|| anyhow!("Prepared identity registry missing"))?;
+        let mut prepared = self
+            .prepared_identity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let identity = match prepared.as_ref() {
+            Some(identity) => Arc::clone(identity),
+            None => {
+                let identity = Arc::new(
+                    super::super::registry::resolve_prepared(owner, config, state_root, &guard)?
+                        .ok_or_else(|| anyhow!("Prepared identity registry missing"))?,
+                );
+                *prepared = Some(Arc::clone(&identity));
+                identity
+            }
+        };
         identity.verify_prepared(state_root, &guard)?;
         self.verify()?;
         Ok(PreparedIdentityBinding {
             lifetime: Arc::downgrade(&self.lifetime),
             exchanged: Arc::downgrade(&self.selection_exchanged),
             guard,
-            identity: Arc::new(identity),
+            identity,
         })
     }
 
@@ -1090,6 +1104,7 @@ impl Registration {
             directory_removed: false,
             selection_exchanged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             save_decided: false,
+            prepared_identity: std::sync::Mutex::new(None),
         })
     }
 

@@ -35,7 +35,7 @@ pub(in crate::runtime) struct PreviousSelectionHandoff {
 }
 
 pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
-    if identity.candidate_only {
+    if identity.is_candidate_only() {
         return Ok(());
     }
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
@@ -47,7 +47,7 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
             .dir
             .symlink_metadata(format!(
                 ".{}.pending",
-                identity.record_name.trim_end_matches(".json")
+                identity.selected_record_name().trim_end_matches(".json")
             ))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "Identity publication began before compilation completed"
@@ -57,6 +57,47 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
     if !compiled.iter().any(|existing| existing.ptr_eq(&binding)) {
         compiled.push(binding);
     }
+    Ok(())
+}
+
+pub(super) fn admit_saved(
+    identity: &Arc<RegisteredIdentity>,
+    permit: &super::super::publication::SaveOnlyPermit,
+) -> Result<()> {
+    let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
+    permit.verify_journal()?;
+    let guard = permit.registration();
+    let root = identity.anchors[0].dir.dir_metadata()?;
+    let directory = identity.anchors[4].dir.dir_metadata()?;
+    ensure!(
+        identity.candidate_only
+            && identity.record_name == format!(".{}.pending", guard.scope)
+            && identity.public_record_name == format!("{}.json", guard.scope)
+            && [root.dev(), root.ino()] == guard.storage_inode
+            && [directory.dev(), directory.ino()] == guard.directory_inode
+            && [identity.record.inode.0, identity.record.inode.1] == guard.candidate.inode
+            && hex::encode(identity.record.digest) == guard.candidate.sha256,
+        "Committed candidate identity binding changed"
+    );
+    if identity.is_candidate_only() {
+        identity.verify_exchanged_prepared(&identity.anchors[0].path, guard)?;
+    } else {
+        identity.checked_state_directory_at(
+            &identity.anchors[0].path,
+            true,
+            Some(&identity.public_record_name),
+        )?;
+    }
+    permit.verify_journal()?;
+    compiled.retain(|binding| binding.strong_count() > 0);
+    let binding = Arc::downgrade(identity);
+    if !compiled.iter().any(|existing| existing.ptr_eq(&binding)) {
+        compiled.push(binding);
+    }
+    // The pending marker still prevents writers until registration finalization.
+    identity
+        .candidate_admitted
+        .store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -109,7 +150,7 @@ impl PreviousSelectionHandoff {
             for binding in observed {
                 let root = binding.anchors[0].dir.dir_metadata()?;
                 if [root.dev(), root.ino()] == guard.storage_inode
-                    && binding.record_name == format!("{}.json", guard.scope)
+                    && binding.selected_record_name() == format!("{}.json", guard.scope)
                     && binding.record == fingerprint
                 {
                     binding.state_directory(&binding.anchors[0].path)?;
@@ -206,7 +247,7 @@ impl PreviousSelectionHandoff {
 
 impl RegisteredIdentity {
     pub(super) fn verify_record_selection(&self) -> Result<()> {
-        let current = read_record(&self.anchors[2].dir, &self.record_name)?
+        let current = read_record(&self.anchors[2].dir, self.selected_record_name())?
             .map(|(_, fingerprint)| fingerprint);
         if current.as_ref() == Some(&self.record) {
             return Ok(());
@@ -223,7 +264,7 @@ impl RegisteredIdentity {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             ensure!(
-                !self.candidate_only
+                !self.is_candidate_only()
                     && read_record(&self.anchors[2].dir, &relocation.alternatives[1])?
                         .is_some_and(|(_, fingerprint)| fingerprint == self.record),
                 "Committed identity relocation changed"
@@ -235,7 +276,7 @@ impl RegisteredIdentity {
             .upgrade()
             .ok_or_else(|| anyhow!("Identity handoff owner retired"))?;
         ensure!(
-            !self.candidate_only && current.as_ref() == Some(&relocation.replacement),
+            !self.is_candidate_only() && current.as_ref() == Some(&relocation.replacement),
             "Identity handoff replacement changed"
         );
         for name in &relocation.alternatives {
