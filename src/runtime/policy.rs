@@ -713,6 +713,19 @@ impl PolicyTable {
         owner: &std::path::Path,
         state_root: &std::path::Path,
     ) -> Result<()> {
+        self.bind_registered_tailscale_identities_for_candidate(owner, state_root, None)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bind_registered_tailscale_identities_for_candidate(
+        &mut self,
+        owner: &std::path::Path,
+        state_root: &std::path::Path,
+        prepared: Option<&crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding>,
+    ) -> Result<()> {
+        if let Some(prepared) = prepared {
+            prepared.verify(state_root)?;
+        }
         let mut bindings = HashMap::new();
         for leaf in self.leaves.values_mut() {
             if let Outbound::Tailscale(config) = &mut leaf.outbound {
@@ -720,13 +733,22 @@ impl PolicyTable {
                 let bound = match bindings.get(&key) {
                     Some(bound) => Arc::clone(bound),
                     None => {
-                        let bound = config.with_registered_identity(owner, state_root)?;
+                        let bound = if let Some(prepared) = prepared
+                            && prepared.matches_scope(owner, config)?
+                        {
+                            prepared.bind(owner, config, state_root)?
+                        } else {
+                            config.with_registered_identity(owner, state_root)?
+                        };
                         bindings.insert(key, Arc::clone(&bound));
                         bound
                     }
                 };
                 *config = bound;
             }
+        }
+        if let Some(prepared) = prepared {
+            prepared.verify(state_root)?;
         }
         Ok(())
     }

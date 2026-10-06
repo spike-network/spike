@@ -228,6 +228,7 @@ impl RegisteredIdentity {
     }
 
     pub(super) fn acquire_writer(&self) -> Result<IdentityWriter> {
+        self.state_directory(&self.anchors[0].path)?;
         let identity = &self.anchors[4];
         let mut options = cap_std::fs::OpenOptions::new();
         options
@@ -279,6 +280,10 @@ impl RegisteredIdentity {
     }
 
     pub(super) fn state_directory(&self, state_root: &Path) -> Result<PathBuf> {
+        self.checked_state_directory(state_root, false)
+    }
+
+    fn checked_state_directory(&self, state_root: &Path, prepared: bool) -> Result<PathBuf> {
         ensure!(
             state_root
                 .canonicalize()
@@ -296,9 +301,11 @@ impl RegisteredIdentity {
             "Identity registry changed after compilation"
         );
         let identity = &self.anchors[4];
-        match identity.dir.symlink_metadata("spike-pending-publication") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(anyhow!("Registered identity publication is not committed")),
+        if !prepared {
+            match identity.dir.symlink_metadata("spike-pending-publication") {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(anyhow!("Registered identity publication is not committed")),
+            }
         }
         ensure!(
             open_private_file(&identity.dir, "tailscaled.state", MAX_STATE_BYTES)?.is_some(),
@@ -306,12 +313,95 @@ impl RegisteredIdentity {
         );
         Ok(identity.path.clone())
     }
+
+    pub(super) fn verify_prepared(
+        &self,
+        state_root: &Path,
+        guard: &super::publication::registration::RegistrationGuard,
+    ) -> Result<()> {
+        self.checked_state_directory(state_root, true)?;
+        let root = self.anchors[0].dir.dir_metadata()?;
+        let identity = &self.anchors[4];
+        let directory = identity.dir.dir_metadata()?;
+        ensure!(
+            [root.dev(), root.ino()] == guard.storage_inode
+                && [directory.dev(), directory.ino()] == guard.directory_inode
+                && directory.mode() == guard.directory_mode
+                && identity
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name == guard.identity.as_str())
+                && self.record_name == format!("{}.json", guard.scope)
+                && [self.record.inode.0, self.record.inode.1] == guard.candidate.inode
+                && hex::encode(self.record.digest) == guard.candidate.sha256,
+            "Prepared identity binding changed"
+        );
+        for (name, expected, limit) in [
+            ("tailscaled.state", &guard.state, MAX_STATE_BYTES),
+            ("spike-pending-publication", &guard.marker, MAX_RECORD_BYTES),
+        ] {
+            let mut file = open_private_file(&identity.dir, name, limit)?
+                .ok_or_else(|| anyhow!("Prepared identity artifact missing"))?;
+            let before = file.metadata()?;
+            let mut digest = Sha256::new();
+            let mut bytes = 0u64;
+            let mut buffer = [0u8; 8192];
+            let mut reader = (&mut file).take(limit + 1);
+            loop {
+                let count = reader.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                bytes += count as u64;
+                digest.update(&buffer[..count]);
+            }
+            let after = file.metadata()?;
+            let named = identity.dir.symlink_metadata(name)?;
+            ensure!(
+                [before.dev(), before.ino()] == expected.inode
+                    && [after.dev(), after.ino()] == expected.inode
+                    && [named.dev(), named.ino()] == expected.inode
+                    && named.is_file()
+                    && private(&after)
+                    && private(&named)
+                    && after.nlink() == 1
+                    && named.nlink() == 1
+                    && before.mode() == after.mode()
+                    && after.mode() == named.mode()
+                    && before.modified()? == after.modified()?
+                    && bytes == expected.length
+                    && after.len() == bytes
+                    && named.len() == bytes
+                    && hex::encode(digest.finalize()) == expected.sha256,
+                "Prepared identity artifact changed"
+            );
+        }
+        self.checked_state_directory(state_root, true)?;
+        Ok(())
+    }
 }
 
 pub(super) fn resolve(
     owner: &Path,
     config: &TailscaleConfig,
     state_root: &Path,
+) -> Result<Option<RegisteredIdentity>> {
+    resolve_binding(owner, config, state_root, false)
+}
+
+pub(super) fn resolve_prepared(
+    owner: &Path,
+    config: &TailscaleConfig,
+    state_root: &Path,
+) -> Result<Option<RegisteredIdentity>> {
+    resolve_binding(owner, config, state_root, true)
+}
+
+fn resolve_binding(
+    owner: &Path,
+    config: &TailscaleConfig,
+    state_root: &Path,
+    prepared: bool,
 ) -> Result<Option<RegisteredIdentity>> {
     let root = match std::fs::OpenOptions::new()
         .read(true)
@@ -358,7 +448,7 @@ pub(super) fn resolve(
         record: fingerprint,
         binding: digest.finalize().into(),
     };
-    result.state_directory(state_root)?;
+    result.checked_state_directory(state_root, prepared)?;
     Ok(Some(result))
 }
 

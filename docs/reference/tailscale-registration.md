@@ -588,6 +588,42 @@ malformed fourth-record variants. These fixtures use temporary files and mock
 official processes, not real-account authorization, runtime activation or
 power-loss recovery.
 
+## Compiling a provisional identity without activating it
+
+After provisional publication, the live transaction can retain a private
+`PreparedIdentityBinding` for candidate policy compilation. It binds the owner,
+section/realm scope, storage root, registry record, registered directory, official
+state and pending marker to the existing sealed fingerprints. The receipt has no
+Debug/serialized view and uses a weak transaction-lifetime fence; retaining it
+does not keep the publication writer lock alive. Rollback, cleanup, owner drop,
+foreign inode/body/permission changes and scope substitution invalidate it.
+
+The candidate policy-table binder accepts this receipt only for its exact scope;
+other Tailscale sections use ordinary registry resolution. It preserves the
+candidate's configuration fields and registered history identity while leaving
+the pending marker in place. The publication session retains and rechecks this
+binding alongside its existing authorization/source guards. It does not load or
+swap a complete runtime snapshot, issue activation authority or remove the
+marker. Auth-key configurations and already-bound configurations cannot borrow
+the receipt.
+
+Runtime state access and writer admission still require committed publication.
+Writer admission checks that gate before creating its lock file, so rejected
+candidate startup cannot leave a runtime file that obstructs transaction cleanup.
+A new publisher also rejects a previous registry record whose identity retains a
+pending marker; an orphan transaction must be recovered or explicitly retired
+before a later save can replace it. Native/FFI save wiring and the complete
+candidate-snapshot/commit/reload handoff remain unfinished.
+
+Verification: 45 publication-filtered tests passed, then all four registration
+artifact tests were rerun after adding orphan-pending admission protection.
+Candidate tests exercise policy compilation, blocked state/writer access,
+owner/realm/section/root/auth-key substitution, repeated binding, lifetime expiry,
+rollback and foreign changes. The complete mock authorization-task regression
+continues to exercise provisional publication and background verification.
+All 92 Tailscale-filtered regressions subsequently passed, including committed
+identity daemon startup and writer inheritance/retirement behavior.
+
 ## Preparing save through the private embedded channel
 
 The embedded `editor_tailscale_save` command transports seven strictly tagged

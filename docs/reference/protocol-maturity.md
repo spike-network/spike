@@ -191,6 +191,8 @@ Core-only 文件所有权交接在完整检查点后同步 publishing 意图记�
 
 Core-only 暂定 registry 发布要求准确 owner / task / preview / journal / publishing token 及整批已封存候选；复制已验证官方 state，先同步绑定身份摘要、配置计划和存储根的 metadata 意图记录，再独占移动或交换注册记录。协作写入者由文件锁串行化，保留旧记录的 inode / 内容 / 私有权限；新身份保留 pending marker，runtime 拒绝使用。退役须先验证完整配置恢复，再回滚 registry 并仅清理自身文件，外部替换保留所有权，部分清理可重试。重启核验只报告 registration_unconfirmed，不接管或激活；尚未接入 FFI / UI，正式提交、reload / lease 交接和崩溃恢复仍未完成，不提升协议成熟度。
 
+暂定身份可由仍存活的事务签发仅供候选 policy table 编译的私有 binding，固定配置 owner / section / realm、state root、registry / state / pending marker 指纹；弱 lifetime fence 不延长写入锁寿命。事务会持续复核，退役、回滚、文件替换 / 正文 / 权限变化及跨作用域借用均拒绝。候选配置仍不能访问运行时 state 或取得 daemon writer；writer 在创建锁文件前检查 committed gate。新发布器拒绝替换带 pending marker 的旧记录，避免覆盖待恢复事务。本项尚未构建完整候选 snapshot 或实现提交 / reload / 崩溃接管，不增加真实授权或成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

@@ -35,6 +35,15 @@ pub(crate) struct DraftAuthorization {
 }
 
 impl DraftAuthorization {
+    pub(crate) fn prepare_runtime_binding(
+        &self,
+        registration: &super::publication::registration::Registration,
+        owner: &std::path::Path,
+        state_root: &std::path::Path,
+    ) -> Result<super::publication::registration::PreparedIdentityBinding> {
+        registration.prepare_runtime_binding(owner, &self.config, state_root)
+    }
+
     pub(crate) fn verify_save_identity(
         &self,
         owner: &std::path::Path,

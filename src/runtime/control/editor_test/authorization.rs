@@ -155,6 +155,9 @@ pub struct EditorTailscaleAuthorizationSession {
     publication_token: Option<String>,
     registration:
         Option<crate::runtime::outbound::tailscale::publication::registration::Registration>,
+    prepared_identity: Option<
+        crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    >,
     phase: Phase,
 }
 
@@ -183,6 +186,7 @@ impl EditorTailscaleAuthorizationSession {
             restore_receipt: None,
             publication_token: None,
             registration: None,
+            prepared_identity: None,
             phase: Phase::Ready,
         })
     }
@@ -235,6 +239,9 @@ impl EditorTailscaleAuthorizationSession {
         }
         if let Some(registration) = &self.registration {
             registration.verify()?;
+        }
+        if let Some(binding) = &self.prepared_identity {
+            binding.verify(&control.directories.state_dir)?;
         }
         if let Some(receipt) = &self.file_receipt {
             ensure!(
@@ -420,6 +427,20 @@ impl EditorTailscaleAuthorizationSession {
             candidate.preview.plan(),
             &candidate.files,
         )?;
+        if let Some(login) = &self.login {
+            self.prepared_identity = Some(
+                login.prepare_runtime_binding(
+                    self.registration.as_ref().expect("owned registration"),
+                    self.draft
+                        .as_ref()
+                        .expect("authorized draft")
+                        .inputs
+                        .sources
+                        .path(),
+                    state_root,
+                )?,
+            );
+        }
         Ok(publication_id.into())
     }
 
@@ -722,6 +743,7 @@ impl EditorTailscaleAuthorizationSession {
             restore_receipt: None,
             publication_token: None,
             registration: None,
+            prepared_identity: None,
             phase: Phase::Unprepared,
         }
     }
@@ -998,6 +1020,7 @@ impl EditorTailscaleAuthorizationSession {
                 registration.discard()?;
             }
             self.registration.take();
+            self.prepared_identity.take();
             publication.discard()?;
         }
         self.publication.take();

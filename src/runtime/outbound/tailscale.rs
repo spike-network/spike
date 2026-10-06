@@ -239,14 +239,27 @@ impl TailscaleConfig {
             && config.auth_key.is_none()
             && let Some(identity) = registry::resolve(owner, &config, state_root)?
         {
-            let mut digest = Sha256::new();
-            digest.update(b"spike-tailscale-registered-config-v1\0");
-            digest.update(config.config_digest);
-            digest.update(identity.binding());
-            config.config_digest = digest.finalize().into();
-            config.registered_identity = Some(Arc::new(identity));
+            config.attach_registered_identity(Arc::new(identity))?;
         }
         Ok(Arc::new(config))
+    }
+
+    #[cfg(unix)]
+    fn attach_registered_identity(
+        &mut self,
+        identity: Arc<registry::RegisteredIdentity>,
+    ) -> Result<()> {
+        ensure!(
+            self.registered_identity.is_none() && self.interactive_login && self.auth_key.is_none(),
+            "Registered identity configuration is not eligible"
+        );
+        let mut digest = Sha256::new();
+        digest.update(b"spike-tailscale-registered-config-v1\0");
+        digest.update(self.config_digest);
+        digest.update(identity.binding());
+        self.config_digest = digest.finalize().into();
+        self.registered_identity = Some(identity);
+        Ok(())
     }
 
     fn state_directory(&self, directories: &RuntimeDirectories) -> Result<PathBuf> {

@@ -13,14 +13,61 @@ use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _},
     path::Path,
+    sync::{Arc, Weak},
 };
+
+/// Compile authority only. Runtime state access still requires committed publication.
+/// The weak lifetime fence cannot keep the transaction or its writer lock alive.
+pub(crate) struct PreparedIdentityBinding {
+    lifetime: Weak<()>,
+    guard: RegistrationGuard,
+    identity: Arc<super::super::registry::RegisteredIdentity>,
+}
+
+impl PreparedIdentityBinding {
+    pub(crate) fn verify(&self, state_root: &Path) -> Result<()> {
+        let _live = self
+            .lifetime
+            .upgrade()
+            .ok_or_else(|| anyhow!("Prepared identity owner retired"))?;
+        self.identity.verify_prepared(state_root, &self.guard)
+    }
+
+    pub(crate) fn matches_scope(
+        &self,
+        owner: &Path,
+        config: &super::super::TailscaleConfig,
+    ) -> Result<bool> {
+        Ok(
+            hex::encode(super::super::identity::IdentityScope::new(owner, config)?.0)
+                == self.guard.scope,
+        )
+    }
+
+    pub(crate) fn bind(
+        &self,
+        owner: &Path,
+        config: &super::super::TailscaleConfig,
+        state_root: &Path,
+    ) -> Result<Arc<super::super::TailscaleConfig>> {
+        ensure!(
+            self.matches_scope(owner, config)?,
+            "Prepared identity scope changed"
+        );
+        self.verify(state_root)?;
+        let mut candidate = config.clone();
+        candidate.attach_registered_identity(Arc::clone(&self.identity))?;
+        self.verify(state_root)?;
+        Ok(Arc::new(candidate))
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FileGuard {
-    pub(super) inode: [u64; 2],
-    pub(super) length: u64,
-    pub(super) sha256: String,
+pub(in crate::runtime::outbound::tailscale) struct FileGuard {
+    pub(in crate::runtime::outbound::tailscale) inode: [u64; 2],
+    pub(in crate::runtime::outbound::tailscale) length: u64,
+    pub(in crate::runtime::outbound::tailscale) sha256: String,
 }
 
 #[cfg(test)]
@@ -105,6 +152,51 @@ mod tests {
             )
             .unwrap();
             assert!(registry::resolve(&owner, &config, &fixture.active.state_dir).is_err());
+            let prepared = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let candidate = prepared
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            assert_ne!(
+                candidate.history_fingerprint(),
+                config.history_fingerprint()
+            );
+            assert!(candidate.state_directory(&fixture.active).is_err());
+            assert!(
+                candidate
+                    .registered_identity
+                    .as_ref()
+                    .unwrap()
+                    .acquire_writer()
+                    .is_err()
+            );
+            let profile = crate::profile::parse_str(
+                &std::fs::read_to_string(&owner).unwrap(),
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap();
+            let mut table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+            assert!(
+                table
+                    .bind_registered_tailscale_identities(&owner, &fixture.active.state_dir)
+                    .is_err()
+            );
+            let mut table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+            table
+                .bind_registered_tailscale_identities_for_candidate(
+                    &owner,
+                    &fixture.active.state_dir,
+                    Some(&prepared),
+                )
+                .unwrap();
+            let crate::runtime::outbound::Outbound::Tailscale(bound) =
+                &table.find_leaf("Local").unwrap().outbound
+            else {
+                panic!("expected Tailscale candidate")
+            };
+            assert_eq!(bound.history_fingerprint(), candidate.history_fingerprint());
+            assert!(bound.state_directory(&fixture.active).is_err());
             assert!(registration.discard().is_err());
             let new_dir = tail.join("registered-v1").join(&registration.id);
             assert_eq!(
@@ -113,6 +205,11 @@ mod tests {
             );
             registration.rollback().unwrap();
             registration.rollback().unwrap();
+            assert!(
+                prepared
+                    .bind(&owner, &config, &fixture.active.state_dir)
+                    .is_err()
+            );
             if previous {
                 assert_eq!(
                     std::fs::metadata(&record).unwrap().ino(),
@@ -147,16 +244,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_binding_rejects_scope_substitution_and_outliving_publication_owner() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, _, owner, text) =
+            super::super::tests::prepared_fixture(&fixture).await;
+        let config = config_from_profile(
+            &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap(),
+            "mock-tailnet",
+        )
+        .unwrap();
+        let scope = hex::encode(identity.scope_digest());
+        let mut registration =
+            Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+        registration.populate(&staged).unwrap();
+        assert!(
+            registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .is_err()
+        );
+        registration.publish().unwrap();
+        let prepared = registration
+            .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        let other_owner = fixture.parent.join("Other.conf");
+        private_write(&other_owner, text.as_bytes());
+        assert!(
+            prepared
+                .bind(&other_owner, &config, &fixture.active.state_dir)
+                .is_err()
+        );
+        for (changed, section) in [
+            (
+                text.replace("control.example.test", "other-control.example.test"),
+                "mock-tailnet",
+            ),
+            (
+                text.replace("mock-tailnet", "other-tailnet"),
+                "other-tailnet",
+            ),
+            (
+                text.replace("interactive-login=true", "auth-key=mock-key"),
+                "mock-tailnet",
+            ),
+        ] {
+            let profile =
+                crate::profile::parse_str(&changed, &crate::profile::ParseOptions::default())
+                    .unwrap();
+            let changed = config_from_profile(&profile, section).unwrap();
+            assert!(
+                prepared
+                    .bind(&owner, &changed, &fixture.active.state_dir)
+                    .is_err()
+            );
+        }
+        let other_root = fixture.parent.join("other-state");
+        crate::runtime::directories::ensure_private_directory(&other_root).unwrap();
+        assert!(prepared.bind(&owner, &config, &other_root).is_err());
+        let copied = prepared
+            .bind(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        assert!(
+            prepared
+                .bind(&owner, &copied, &fixture.active.state_dir)
+                .is_err()
+        );
+        drop(registration);
+        assert!(
+            prepared
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .is_err()
+        );
+        assert!(prepared.verify(&fixture.active.state_dir).is_err());
+        assert!(copied.state_directory(&fixture.active).is_err());
+        assert!(Registration::create(&fixture.active.state_dir, &scope, &"2".repeat(32)).is_err());
+        // The fixture owns pending artifacts; dropping authority never cleans them.
+        assert!(
+            fixture
+                .active
+                .state_dir
+                .join("tailscale/registry-v1")
+                .join(format!("{scope}.json"))
+                .exists()
+        );
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
     async fn registration_rejects_foreign_record_state_marker_and_directory_changes() {
         for changed in ["record", "state", "marker", "mode", "hardlink", "directory"] {
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, _, _, _) =
+            let (mut storage, identity, mut staged, _, owner, text) =
                 super::super::tests::prepared_fixture(&fixture).await;
             let scope = hex::encode(identity.scope_digest());
             let mut registration =
                 Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
             registration.populate(&staged).unwrap();
             registration.publish().unwrap();
+            let config = config_from_profile(
+                &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default())
+                    .unwrap(),
+                "mock-tailnet",
+            )
+            .unwrap();
+            let prepared = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
             let tail = fixture.active.state_dir.join("tailscale");
             let record = tail.join("registry-v1").join(format!("{scope}.json"));
             let directory = tail.join("registered-v1").join(&registration.id);
@@ -182,6 +376,12 @@ mod tests {
                 }
             }
             assert!(registration.verify().is_err(), "accepted {changed}");
+            assert!(
+                prepared
+                    .bind(&owner, &config, &fixture.active.state_dir)
+                    .is_err(),
+                "compiled {changed}"
+            );
             assert!(registration.rollback().is_err(), "restored over {changed}");
             assert!(registration.discard().is_err(), "discarded {changed}");
             assert_eq!(std::fs::read(&target).unwrap(), bytes);
@@ -199,6 +399,13 @@ mod tests {
                     std::fs::rename(&held, &target).unwrap();
                 }
             }
+            prepared.verify(&fixture.active.state_dir).unwrap();
+            let state = directory.join("tailscaled.state");
+            let state_bytes = std::fs::read(&state).unwrap();
+            std::fs::write(&state, b"mock-altered-state").unwrap();
+            assert!(prepared.verify(&fixture.active.state_dir).is_err());
+            std::fs::write(&state, state_bytes).unwrap();
+            prepared.verify(&fixture.active.state_dir).unwrap();
             registration.rollback().unwrap();
             registration.discard().unwrap();
             drop(registration);
@@ -239,17 +446,17 @@ mod tests {
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RegistrationGuard {
-    pub(super) transaction: String,
-    pub(super) storage_inode: [u64; 2],
-    pub(super) scope: String,
-    pub(super) identity: String,
-    pub(super) directory_inode: [u64; 2],
-    pub(super) directory_mode: u32,
-    pub(super) state: FileGuard,
-    pub(super) marker: FileGuard,
-    pub(super) candidate: FileGuard,
-    pub(super) previous: Option<FileGuard>,
+pub(in crate::runtime::outbound::tailscale) struct RegistrationGuard {
+    pub(in crate::runtime::outbound::tailscale) transaction: String,
+    pub(in crate::runtime::outbound::tailscale) storage_inode: [u64; 2],
+    pub(in crate::runtime::outbound::tailscale) scope: String,
+    pub(in crate::runtime::outbound::tailscale) identity: String,
+    pub(in crate::runtime::outbound::tailscale) directory_inode: [u64; 2],
+    pub(in crate::runtime::outbound::tailscale) directory_mode: u32,
+    pub(in crate::runtime::outbound::tailscale) state: FileGuard,
+    pub(in crate::runtime::outbound::tailscale) marker: FileGuard,
+    pub(in crate::runtime::outbound::tailscale) candidate: FileGuard,
+    pub(in crate::runtime::outbound::tailscale) previous: Option<FileGuard>,
 }
 
 struct File {
@@ -472,6 +679,7 @@ fn move_record(anchor: &Anchor, from: &str, to: &str, exchange: bool) -> Result<
 /// Only a live journal owner may publish. The pending marker blocks activation.
 /// Drop releases locks but never removes unacknowledged artifacts.
 pub(crate) struct Registration {
+    lifetime: Arc<()>,
     anchors: Vec<Anchor>,
     lock: cap_std::fs::File,
     id: String,
@@ -489,6 +697,34 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
+    pub(crate) fn prepare_runtime_binding(
+        &self,
+        owner: &Path,
+        config: &super::super::TailscaleConfig,
+        state_root: &Path,
+    ) -> Result<PreparedIdentityBinding> {
+        ensure!(
+            self.ready && self.published && !self.restored,
+            "Registration is not provisionally published"
+        );
+        self.verify()?;
+        let guard = self.guard()?;
+        let scope = super::super::identity::IdentityScope::new(owner, config)?;
+        ensure!(
+            hex::encode(scope.0) == guard.scope,
+            "Prepared identity scope changed"
+        );
+        let identity = super::super::registry::resolve_prepared(owner, config, state_root)?
+            .ok_or_else(|| anyhow!("Prepared identity registry missing"))?;
+        identity.verify_prepared(state_root, &guard)?;
+        self.verify()?;
+        Ok(PreparedIdentityBinding {
+            lifetime: Arc::downgrade(&self.lifetime),
+            guard,
+            identity: Arc::new(identity),
+        })
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
         self.ready && !self.cleaned
     }
@@ -537,9 +773,26 @@ impl Registration {
         let record_name = format!("{scope}.json");
         let previous = File::previous(&registry, record_name.clone(), scope)?;
         let identities = child(&tail, "registered-v1", false)?;
+        if let Some(previous) = &previous {
+            let record: Record = serde_json::from_slice(&previous.bytes)
+                .map_err(|_| anyhow!("Previous identity registry is invalid"))?;
+            let identity = identities
+                .child(&record.identity)?
+                .ok_or_else(|| anyhow!("Previous registered identity missing"))?;
+            identity.verify()?;
+            ensure!(
+                identity
+                    .dir
+                    .symlink_metadata("spike-pending-publication")
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Previous identity publication needs recovery"
+            );
+            previous.verify(&registry)?;
+        }
         let id = format!("{:032x}", rand::random::<u128>());
         let identity = child(&identities, &id, true)?;
         Ok(Self {
+            lifetime: Arc::new(()),
             anchors: vec![root, tail, registry, identities, identity],
             lock,
             id,
