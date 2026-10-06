@@ -168,12 +168,75 @@ pub struct EditorTailscaleAuthorizationSession {
 
 struct ProductionCandidate {
     graph: super::EditorDraftBuildGraph,
-    activation: super::super::reload::SnapshotActivationPlan,
+    save_plan: ProductionSavePlan,
     stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     original_stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     intent: String,
     previous_selection:
         crate::runtime::outbound::tailscale::publication::registration::PreviousSelectionHandoff,
+}
+
+pub(super) enum ProductionSavePlan {
+    SaveOnly {
+        original_profile: std::path::PathBuf,
+        original_revision: u64,
+        target_profile: std::path::PathBuf,
+    },
+    ReloadCurrent(Box<super::super::reload::SnapshotActivationPlan>),
+}
+
+impl ProductionSavePlan {
+    pub(super) fn new(
+        current: &crate::runtime::snapshot::RuntimeSnapshot,
+        candidate: &crate::runtime::snapshot::RuntimeSnapshot,
+        config: &super::super::ReloadRuntimeConfig,
+    ) -> Result<Self> {
+        ensure!(
+            current.revision.checked_add(1) == Some(candidate.revision),
+            "Editor save revision changed"
+        );
+        if current.profile_path == candidate.profile_path {
+            Ok(Self::ReloadCurrent(Box::new(
+                super::super::reload::SnapshotActivationPlan::new(current, candidate, config)?,
+            )))
+        } else {
+            Ok(Self::SaveOnly {
+                original_profile: current.profile_path.clone(),
+                original_revision: current.revision,
+                target_profile: candidate.profile_path.clone(),
+            })
+        }
+    }
+
+    pub(super) fn verify(
+        &self,
+        current: &crate::runtime::snapshot::RuntimeSnapshot,
+        candidate: &crate::runtime::snapshot::RuntimeSnapshot,
+        config: &super::super::ReloadRuntimeConfig,
+    ) -> Result<()> {
+        match self {
+            Self::SaveOnly {
+                original_profile,
+                original_revision,
+                target_profile,
+            } => ensure!(
+                current.profile_path == *original_profile
+                    && current.revision == *original_revision
+                    && candidate.profile_path == *target_profile
+                    && current.profile_path != candidate.profile_path
+                    && current.revision.checked_add(1) == Some(candidate.revision),
+                "Editor save-only plan changed"
+            ),
+            Self::ReloadCurrent(activation) => {
+                ensure!(
+                    current.profile_path == candidate.profile_path,
+                    "Editor save cannot select another profile"
+                );
+                activation.verify(current, candidate, config)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl EditorTailscaleAuthorizationSession {
@@ -585,7 +648,7 @@ impl EditorTailscaleAuthorizationSession {
         let current = control.read_editor_test_runtime_snapshot(
             &self.draft.as_ref().expect("verified draft").inputs,
         )?;
-        candidate.activation.verify(
+        candidate.save_plan.verify(
             &current,
             &candidate.graph,
             &control.transparent.reload_config,
@@ -765,14 +828,11 @@ impl EditorTailscaleAuthorizationSession {
             )
             .await
             .map_err(|_| anyhow!("Production candidate dependencies are unavailable or invalid"))?;
-            let activation = super::super::reload::SnapshotActivationPlan::new(
-                &current,
-                &graph,
-                &control.transparent.reload_config,
-            )?;
+            let save_plan =
+                ProductionSavePlan::new(&current, &graph, &control.transparent.reload_config)?;
             self.production_candidate = Some(ProductionCandidate {
                 graph: super::EditorDraftBuildGraph(Some(graph)),
-                activation,
+                save_plan,
                 stores,
                 original_stores,
                 intent: intent.into(),
@@ -1497,12 +1557,10 @@ impl EditorTailscaleAuthorizationSession {
     }
 
     #[cfg(test)]
-    pub(super) fn production_activation_plan(
-        &self,
-    ) -> Option<&super::super::reload::SnapshotActivationPlan> {
+    pub(super) fn production_save_plan(&self) -> Option<&ProductionSavePlan> {
         self.production_candidate
             .as_ref()
-            .map(|candidate| &candidate.activation)
+            .map(|candidate| &candidate.save_plan)
     }
 
     #[cfg(test)]

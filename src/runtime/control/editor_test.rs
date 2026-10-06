@@ -944,6 +944,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn production_save_plan_distinguishes_reload_from_inactive_save() {
+        use authorization::ProductionSavePlan;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        let original_stores = plane.current_stores();
+        let config = &plane.transparent.reload_config;
+        let mut candidate = fixture.snapshot(8).await;
+        let active = ProductionSavePlan::new(&current, &candidate, config).unwrap();
+        assert!(matches!(active, ProductionSavePlan::ReloadCurrent(_)));
+        active.verify(&current, &candidate, config).unwrap();
+        Arc::get_mut(&mut candidate).unwrap().profile_path = fixture.edited.clone();
+        assert!(active.verify(&current, &candidate, config).is_err());
+        let inactive = ProductionSavePlan::new(&current, &candidate, config).unwrap();
+        assert!(matches!(inactive, ProductionSavePlan::SaveOnly { .. }));
+        inactive.verify(&current, &candidate, config).unwrap();
+        Arc::get_mut(&mut candidate).unwrap().profile_path = fixture.active.clone();
+        assert!(inactive.verify(&current, &candidate, config).is_err());
+        assert!(Arc::ptr_eq(&current, &plane.state.load_full()));
+        assert!(Arc::ptr_eq(&original_stores, &plane.current_stores()));
+        assert_eq!(plane.active_profile_path(), fixture.active);
+    }
+
+    #[tokio::test]
+    async fn production_save_plan_rejects_changed_baseline_target_and_revision() {
+        use authorization::ProductionSavePlan;
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        let config = &plane.transparent.reload_config;
+        let mut candidate = fixture.snapshot(8).await;
+        Arc::get_mut(&mut candidate).unwrap().profile_path = fixture.edited.clone();
+        let plan = ProductionSavePlan::new(&current, &candidate, config).unwrap();
+        let mut changed_current = fixture.snapshot(7).await;
+        Arc::get_mut(&mut changed_current).unwrap().profile_path = fixture.edited.clone();
+        assert!(plan.verify(&changed_current, &candidate, config).is_err());
+        let changed_current = fixture.snapshot(8).await;
+        assert!(plan.verify(&changed_current, &candidate, config).is_err());
+        Arc::get_mut(&mut candidate).unwrap().profile_path = fixture.root.join("Other.conf");
+        assert!(plan.verify(&current, &candidate, config).is_err());
+        Arc::get_mut(&mut candidate).unwrap().profile_path = fixture.edited.clone();
+        Arc::get_mut(&mut candidate).unwrap().revision = 9;
+        assert!(plan.verify(&current, &candidate, config).is_err());
+        assert!(ProductionSavePlan::new(&current, &candidate, config).is_err());
+        Arc::get_mut(&mut candidate).unwrap().revision = 8;
+        plan.verify(&current, &candidate, config).unwrap();
+    }
+
+    #[tokio::test]
     async fn snapshot_activation_plan_matches_reload_and_retains_inactive_candidates() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
@@ -2459,13 +2508,12 @@ mod tests {
                                         let session = session.lock().await;
                                         let candidate =
                                             session.production_runtime_snapshot().unwrap();
-                                        let activation =
-                                            session.production_activation_plan().unwrap();
-                                        assert_eq!(
-                                            activation.reload.revision,
-                                            original_revision + 1
-                                        );
-                                        activation
+                                        let save_plan = session.production_save_plan().unwrap();
+                                        assert!(matches!(
+                                            save_plan,
+                                            authorization::ProductionSavePlan::SaveOnly { .. }
+                                        ));
+                                        save_plan
                                             .verify(
                                                 &plane.state.load_full(),
                                                 candidate,
