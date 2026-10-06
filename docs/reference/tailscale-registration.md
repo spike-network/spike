@@ -974,9 +974,27 @@ The mock authorized-task regression covers normal completion, caller cancellatio
 and request drop, real loopback listener publication, production stores/scripts,
 joint cleanup, and completion-record field/hash/duplicate-key rejection. It also
 exercises macOS path aliases: decision and completion records use the same
-canonical profile binding as preparation. Post-decision fault injection, actual
-process-crash recovery, authorized FFI success and native current-profile login
-integration remain unverified or unfinished; current-profile login stays hidden.
+canonical profile binding as preparation.
+
+Post-decision filesystem/listener regressions now exercise four failures in the
+complete authorized task: configuration changed before identity admission,
+configuration changed after the runtime swap, journal changed before the
+completion append, and a genuinely occupied candidate listener port. Before-swap
+failures retain the exact original snapshot/stores; shared activation restores
+the previous listener set after the port error. After-swap failures retain the
+new snapshot and its listener/scripts without reporting `saved`. Same-profile
+activation intentionally reuses the formal stores.
+
+All four tasks retain admission and the journal, private identity artifacts and
+original-file backups as `cleanup_required`. Cancellation, cleanup retry and
+shutdown cannot turn an uncertain decision into rollback or falsely successful
+cleanup. After releasing the original in-memory owner, read-only inspection
+reports `source_changed`, `invalid_journal` or
+`runtime_activation_unconfirmed`, without changing or adopting the retained
+artifacts. These are controlled local failures, not abrupt-process-crash,
+power-loss, partial-sync/append or privileged-network rollback acceptance.
+Actual process-crash recovery, authorized FFI success and native current-profile
+login integration remain unfinished; current-profile login stays hidden.
 
 ## Committing an inactive profile
 
@@ -1034,6 +1052,6 @@ dispatch. Lost replies remain uncertain until the original task reports `saved`;
 `saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
 A valid late acknowledgement remains valid after caller cancellation. This
 plumbing is not connected to the node-editor windows yet.
-Current-profile FFI/UI integration, post-decision fault acceptance,
+Current-profile FFI/UI integration, remaining post-decision fault acceptance,
 retry/adoption of uncertain decisions and old artifact collection remain required
 work. Core-only current-profile activation is described above.

@@ -1771,6 +1771,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn current_profile_save_activates_the_owned_graph_after_caller_cancel_or_drop() {
+        for interrupted in ["normal", "cancel", "drop"] {
+            exercise_current_profile_save(interrupted).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn current_profile_save_retains_uncertain_commit_after_external_changes() {
+        for interrupted in [
+            "source-before-swap",
+            "source-after-swap",
+            "journal-after-swap",
+            "listener-before-swap",
+        ] {
+            exercise_current_profile_save(interrupted).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_current_profile_save(interrupted: &str) {
         use crate::runtime::outbound::tailscale::publication::tests::stage_contents;
         use EditorTailscaleAuthorizationTaskStatus as Status;
         struct ReleaseGates(Vec<Arc<tokio::sync::Semaphore>>);
@@ -1781,20 +1801,34 @@ mod tests {
                 }
             }
         }
-        for interrupted in ["normal", "cancel", "drop"] {
+        {
             let mut fixture = Fixture::new();
             let seed = fixture.plane().await;
             let _seed_request =
                 authorization_request(&fixture, &seed, "mock-seed-owner", "touch \"$0.approved\"")
                     .await;
-            let production_source = format!(
+            let occupied = (interrupted == "listener-before-swap")
+                .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            let initial_source = format!(
                 "[General]\nmixed-port=0\ndns-server=127.0.0.1:9\n{}",
                 std::fs::read_to_string(&fixture.edited).unwrap().replace(
                     "exit-node=auto\n",
                     "exit-node=auto\nauto-add-magic-dns-rule=false\n"
                 )
             );
-            std::fs::write(&fixture.active, &production_source).unwrap();
+            let production_source = if let Some(occupied) = &occupied {
+                initial_source.replacen(
+                    "mixed-port=0",
+                    &format!(
+                        "http-listen=127.0.0.1:0\nsocks5-listen=127.0.0.1:{}",
+                        occupied.local_addr().unwrap().port()
+                    ),
+                    1,
+                )
+            } else {
+                initial_source.clone()
+            };
+            std::fs::write(&fixture.active, &initial_source).unwrap();
             let mut plane = fixture.plane().await;
             plane.editor_authorizations =
                 authorization_tasks::EditorTailscaleAuthorizationTasks::new(
@@ -1803,6 +1837,21 @@ mod tests {
                     std::time::Duration::from_secs(30),
                 );
             let plane = Arc::new(plane);
+            if occupied.is_some() {
+                let plan = plane
+                    .transparent
+                    .reload_config
+                    .candidate_listener_security
+                    .plan(&plane.state.load().profile);
+                plane
+                    .listeners
+                    .lock()
+                    .await
+                    .reconcile(plan.data_addrs(), None, Vec::new())
+                    .await
+                    .unwrap();
+                assert_eq!(plane.readiness.snapshot().listeners.active, 1);
+            }
             std::mem::swap(&mut fixture.active, &mut fixture.edited);
             let tasks = &plane.editor_authorizations;
             let owner = tasks.create_owner().unwrap();
@@ -1810,6 +1859,7 @@ mod tests {
                 authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
             std::fs::write(&fixture.edited, &production_source).unwrap();
             let original = plane.state.load_full();
+            let original_stores = plane.current_stores();
             let task = tasks.start(Arc::clone(&plane), request).unwrap();
             wait_authorization_task(tasks, &owner, &task.id, Status::Authorized).await;
             let storage_root = tasks.storage_root(&task.id);
@@ -1846,7 +1896,7 @@ mod tests {
                     &task.id,
                     &preview.id,
                     &journal.id,
-                    restores,
+                    restores.clone(),
                 )
                 .await
                 .unwrap();
@@ -1899,15 +1949,22 @@ mod tests {
             let decision_gate = Arc::new(tokio::sync::Semaphore::new(0));
             let completed = Arc::new(tokio::sync::Notify::new());
             let completion_gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let activated = Arc::new(tokio::sync::Notify::new());
+            let receipt_gate = Arc::new(tokio::sync::Semaphore::new(0));
             let _release = ReleaseGates(vec![
                 Arc::clone(&decision_gate),
                 Arc::clone(&completion_gate),
+                Arc::clone(&receipt_gate),
             ]);
             {
                 let mut session = session.lock().await;
                 session.pause_current_activation(Arc::clone(&decided), Arc::clone(&decision_gate));
                 session
                     .pause_current_completion(Arc::clone(&completed), Arc::clone(&completion_gate));
+                if interrupted.ends_with("after-swap") {
+                    session
+                        .pause_current_receipt(Arc::clone(&activated), Arc::clone(&receipt_gate));
+                }
             }
             let worker_plane = Arc::clone(&plane);
             let worker_owner = owner.clone();
@@ -1948,7 +2005,116 @@ mod tests {
             if interrupted == "drop" {
                 worker.abort();
             }
+            let fault = interrupted.contains("swap");
+            let published = std::fs::read(&fixture.edited).unwrap();
+            let decided_bytes = std::fs::read(&journal_path).unwrap();
+            let foreign_source = [published.as_slice(), b"\n# mock-external-edit\n"].concat();
+            if interrupted == "source-before-swap" {
+                std::fs::write(&fixture.edited, &foreign_source).unwrap();
+            }
             decision_gate.add_permits(1);
+            if interrupted.ends_with("after-swap") {
+                tokio::select! {
+                    _ = activated.notified() => {},
+                    outcome = &mut worker => panic!("current save did not activate: {outcome:?}"),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("current save did not reach activation"),
+                }
+                assert_eq!(plane.state.load().revision, 8);
+                assert_eq!(std::fs::read(&journal_path).unwrap(), decided_bytes);
+                if interrupted == "source-after-swap" {
+                    std::fs::write(&fixture.edited, &foreign_source).unwrap();
+                } else {
+                    let mut altered = decided_bytes.clone();
+                    altered[0] = b'!';
+                    std::fs::write(&journal_path, altered).unwrap();
+                }
+                receipt_gate.add_permits(1);
+            }
+            if fault {
+                let error = worker.await.unwrap().unwrap_err();
+                if occupied.is_some() {
+                    assert!(format!("{error:#}").contains("migrate reusable listeners"));
+                }
+                wait_authorization_task(tasks, &owner, &task.id, Status::CleanupRequired).await;
+                assert_eq!(tasks.available_permits(), 0);
+                assert!(storage_root.exists());
+                assert!(journal_path.exists());
+                let active = plane.state.load_full();
+                if interrupted.ends_with("before-swap") {
+                    assert!(Arc::ptr_eq(&active, &original));
+                    assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+                    assert_eq!(active.revision, 7);
+                    assert_eq!(
+                        plane.readiness.snapshot().listeners.active,
+                        usize::from(occupied.is_some())
+                    );
+                } else {
+                    assert!(!Arc::ptr_eq(&active, &original));
+                    assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+                    assert_eq!(active.revision, 8);
+                    assert!(active.scripts.enabled());
+                    assert_eq!(plane.readiness.snapshot().listeners.active, 1);
+                }
+                assert!(!session.lock().await.is_saved());
+                // Neither cancellation nor cleanup retry grants rollback after a decision.
+                tasks.cancel(&owner, &task.id).unwrap();
+                assert_eq!(
+                    tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                    Status::CleanupRequired
+                );
+                assert_eq!(tasks.available_permits(), 0);
+                assert!(storage_root.exists());
+                for restore in &restores {
+                    assert!(restore.path.exists());
+                }
+                if interrupted.starts_with("source") {
+                    assert_eq!(std::fs::read(&fixture.edited).unwrap(), foreign_source);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), decided_bytes);
+                } else if interrupted == "journal-after-swap" {
+                    assert_eq!(std::fs::read(&fixture.edited).unwrap(), published);
+                    assert_eq!(std::fs::read(&journal_path).unwrap()[0], b'!');
+                } else {
+                    assert_eq!(std::fs::read(&fixture.edited).unwrap(), published);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), decided_bytes);
+                }
+                assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
+                plane.listeners.lock().await.stop_accepting().await;
+                assert!(
+                    tasks
+                        .shutdown(std::time::Duration::from_secs(2))
+                        .await
+                        .is_err()
+                );
+                assert!(storage_root.exists());
+                assert!(journal_path.exists());
+                drop(session);
+                drop(plane);
+                use crate::runtime::outbound::tailscale::publication::recovery::{
+                    EditorTailscaleJournalState, inspect_all,
+                };
+                let inspection = inspect_all(
+                    &fixture.directories.state_dir,
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .unwrap();
+                assert_eq!(inspection.len(), 1);
+                assert_eq!(
+                    inspection[0].state,
+                    if interrupted.starts_with("source") {
+                        EditorTailscaleJournalState::SourceChanged
+                    } else if occupied.is_some() {
+                        EditorTailscaleJournalState::RuntimeActivationUnconfirmed
+                    } else {
+                        EditorTailscaleJournalState::InvalidJournal
+                    }
+                );
+                assert!(storage_root.exists());
+                assert!(journal_path.exists());
+                for restore in &restores {
+                    assert!(restore.path.exists());
+                }
+                return;
+            }
             tokio::time::timeout(std::time::Duration::from_secs(5), completed.notified())
                 .await
                 .unwrap();

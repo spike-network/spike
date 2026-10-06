@@ -169,6 +169,8 @@ pub struct EditorTailscaleAuthorizationSession {
     #[cfg(test)]
     activation_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     #[cfg(test)]
+    activation_receipt_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
+    #[cfg(test)]
     activation_complete_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     phase: Phase,
 }
@@ -280,6 +282,8 @@ impl EditorTailscaleAuthorizationSession {
             #[cfg(test)]
             activation_gate: None,
             #[cfg(test)]
+            activation_receipt_gate: None,
+            #[cfg(test)]
             activation_complete_gate: None,
             phase: Phase::Ready,
         })
@@ -382,6 +386,11 @@ impl EditorTailscaleAuthorizationSession {
         control.provider_refresh_notify.notify_one();
         control.events.publish("runtime.reloaded", &reload);
         control.managed_notify.notify_one();
+        #[cfg(test)]
+        if let Some((started, gate)) = self.activation_receipt_gate.take() {
+            started.notify_one();
+            gate.acquire_owned().await?.forget();
+        }
         files.published_sources(preview.plan())?;
         let saved = publication.record_runtime_activation(&active)?;
         #[cfg(test)]
@@ -1494,6 +1503,8 @@ impl EditorTailscaleAuthorizationSession {
             #[cfg(test)]
             activation_gate: None,
             #[cfg(test)]
+            activation_receipt_gate: None,
+            #[cfg(test)]
             activation_complete_gate: None,
             phase: Phase::Unprepared,
         }
@@ -1860,6 +1871,15 @@ impl EditorTailscaleAuthorizationSession {
         gate: Arc<tokio::sync::Semaphore>,
     ) {
         self.activation_gate = Some((started, gate));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_current_receipt(
+        &mut self,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.activation_receipt_gate = Some((started, gate));
     }
 
     #[cfg(test)]

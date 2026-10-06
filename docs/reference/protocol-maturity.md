@@ -223,6 +223,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 后续 Core-only `commit_editor_tailscale_current_save` 已补齐 mock 授权成功链：持久决定后由原 blocking worker 继续持有 session / reload / device 守护，调用方取消或退出不撤销提交；正式 permit 准入预编译身份并完成 registry 交接，再将唯一生产 snapshot 移交共享 reload 激活，开启脚本并准备 route / hijack。确认实际 snapshot / stores 后追加第八条 `runtime_activated`，绑定决定摘要、规范化 profile、目标 revision 和候选摘要，才报告 saved 并清理。正常 / 取消 / drop 回归验证实际 loopback listener、正式存储、脚本、清理和完成记录字段 / 摘要 / 重复键拒绝；重启只读检查显示 `runtime_activated_unconfirmed`，不收养或修复。此项取代前段的成功链 / 完成记录缺口，但提交后的故障注入、实际进程崩溃恢复、已授权 FFI 成功与当前配置原生入口仍未完成或未验证，不增加真实账号、GUI、Linux 特权网络或协议成熟度声明。
 
+当前配置最终提交新增四种决定后失败回归：身份准入前来源变化、runtime 切换后来源变化、完成记录追加前 journal 变化、实际候选监听端口被占用。切换前保留准确旧 snapshot / stores，监听失败走共享激活的旧监听集合恢复；切换后保留新 snapshot / listener / scripts，同配置正式 stores 复用。均不报告 saved，保留 admission、journal、私有身份和原文备份为 cleanup_required；取消 / 清理重试 / shutdown 不回滚或删除，释放原内存 owner 后只读检查报告来源变化 / journal 无效 / 激活未确认，仍不改变产物。此证据补齐上述本地文件 / listener 故障缺口，不覆盖进程突然崩溃、断电、部分 append / sync 或 Linux 特权网络回滚；恢复收养、已授权 FFI 成功和当前配置原生入口仍未完成，不提升真实账号、GUI 或协议成熟度声明。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。
