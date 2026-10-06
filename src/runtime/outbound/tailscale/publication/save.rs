@@ -27,7 +27,7 @@ impl SaveOnlyPermit {
 
 impl PreparedPublication {
     pub(crate) fn has_save_decision(&self) -> bool {
-        self.save_only.is_some()
+        self.save_only.is_some() || self.runtime_activation.is_some()
     }
     pub(crate) fn finish_saved(&mut self) -> Result<()> {
         ensure!(
@@ -47,6 +47,10 @@ impl PreparedPublication {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
         check()?;
+        ensure!(
+            self.runtime_activation.is_none(),
+            "Runtime activation decision already exists"
+        );
         ensure!(
             self.selection_exchange_ready,
             "Save selection is not exchanged"

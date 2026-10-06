@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
+mod activation;
 pub(crate) mod files;
 pub(crate) mod recovery;
 pub(crate) mod registration;
@@ -64,6 +65,21 @@ struct SaveOnlyRecord {
     selection_exchange_sha256: String,
     active_profile: PathBuf,
     active_revision: u64,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeActivationDecisionRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    intent: String,
+    selection_exchange_sha256: String,
+    runtime_commit_sha256: String,
+    active_profile: PathBuf,
+    active_revision: u64,
+    target_revision: u64,
+    candidate_profile_sha256: String,
 }
 
 pub(super) struct SaveOnlyPermit {
@@ -186,6 +202,7 @@ pub(crate) struct PreparedPublication {
     selection_exchange_ready: bool,
     save_only: Option<Vec<u8>>,
     save_only_complete: bool,
+    runtime_activation: Option<Vec<u8>>,
 }
 
 impl PreparedPublication {
@@ -357,6 +374,7 @@ impl PreparedPublication {
             selection_exchange_ready: false,
             save_only: None,
             save_only_complete: false,
+            runtime_activation: None,
             lifetime: std::sync::Arc::new(()),
         })
     }
@@ -791,6 +809,10 @@ impl PreparedPublication {
     /// Caller must confirm Original sources or its own complete restore first.
     /// A failed sync retains deletion ownership without deleting a replacement.
     pub(crate) fn discard(&mut self) -> Result<()> {
+        ensure!(
+            !self.has_save_decision() || self.save_only_complete,
+            "Durable identity decision requires a completed handoff"
+        );
         if self.cleaned {
             return Ok(());
         }
@@ -825,6 +847,194 @@ pub(crate) mod tests {
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_activation_decision_is_durable_but_keeps_candidate_admission_closed() {
+        use recovery::{EditorTailscaleJournalState, inspect_all};
+        use tokio_util::sync::CancellationToken;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, owner, text) =
+            prepared_fixture(&fixture).await;
+        let profile =
+            crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
+        let config = super::super::config_from_profile(&profile, "mock-tailnet").unwrap();
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"4".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let transaction = journal.id().unwrap().to_owned();
+        let candidates = stage_contents(&plan, false);
+        let restores = stage_contents(&plan, true);
+        let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        journal
+            .checkpoint_files(&"4".repeat(32), &plan, &files, &restore_files)
+            .unwrap();
+        journal.begin_file_publication(&"4".repeat(32)).unwrap();
+        for file in &candidates {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        let scope = hex::encode(identity.scope_digest());
+        let mut registration =
+            registration::Registration::create(&fixture.active.state_dir, &scope, &transaction)
+                .unwrap();
+        registration.populate(&staged).unwrap();
+        journal
+            .publish_registration(&mut registration, &plan, &files)
+            .unwrap();
+        let intent = journal
+            .prepare_runtime_commit(
+                &registration,
+                &plan,
+                &files,
+                7,
+                &hex::encode(Sha256::digest(b"mock-profile")),
+            )
+            .unwrap();
+        let candidate = registration
+            .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+            .unwrap()
+            .bind(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+        journal
+            .exchange_registration_selection(&mut registration, &handoff, &plan, &files, &|| Ok(()))
+            .unwrap();
+        for invalid in [
+            (fixture.parent.join("Other.conf"), 7),
+            (plan.profile_path.clone(), 8),
+        ] {
+            assert!(
+                journal
+                    .decide_runtime_activation(
+                        &mut registration,
+                        &handoff,
+                        &plan,
+                        &files,
+                        (&invalid.0, invalid.1),
+                        &|| Ok(())
+                    )
+                    .is_err()
+            );
+            assert!(!journal.has_save_decision());
+        }
+        assert!(
+            journal
+                .decide_runtime_activation(
+                    &mut registration,
+                    &handoff,
+                    &plan,
+                    &files,
+                    (&plan.profile_path, 7),
+                    &|| Err(anyhow!("mock-expired"))
+                )
+                .is_err()
+        );
+        assert!(!journal.has_save_decision());
+        for _ in 0..2 {
+            assert_eq!(
+                journal
+                    .decide_runtime_activation(
+                        &mut registration,
+                        &handoff,
+                        &plan,
+                        &files,
+                        (&plan.profile_path, 7),
+                        &|| Ok(())
+                    )
+                    .unwrap(),
+                intent
+            );
+        }
+        assert!(journal.has_save_decision());
+        assert!(registration.rollback().is_err());
+        assert!(registration.discard().is_err());
+        assert!(journal.finish_saved().is_err());
+        assert!(journal.discard().is_err());
+        assert!(candidate.state_directory(&fixture.active).is_err());
+        assert!(
+            candidate
+                .registered_identity
+                .as_ref()
+                .unwrap()
+                .acquire_writer()
+                .is_err()
+        );
+        assert!(
+            journal
+                .commit_save_only(
+                    &mut registration,
+                    &handoff,
+                    &plan,
+                    &files,
+                    (&fixture.parent.join("Other.conf"), 7),
+                    &|| Ok(())
+                )
+                .is_err()
+        );
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{transaction}.json"));
+        let bytes = std::fs::read(&path).unwrap();
+        let records = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 7);
+        assert_eq!(records[6]["phase"], "runtime_activation_decided");
+        assert_eq!(records[6]["active_revision"], 7);
+        assert_eq!(records[6]["target_revision"], 8);
+        drop(journal);
+        drop(registration);
+        drop(handoff);
+        let inspect =
+            || inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state;
+        assert_eq!(
+            inspect(),
+            EditorTailscaleJournalState::RuntimeActivationUnconfirmed
+        );
+        for (key, value) in [
+            (
+                "active_profile",
+                serde_json::json!(fixture.parent.join("Other.conf")),
+            ),
+            ("active_revision", serde_json::json!(8)),
+            ("target_revision", serde_json::json!(9)),
+            ("runtime_commit_sha256", serde_json::json!("0".repeat(64))),
+            (
+                "candidate_profile_sha256",
+                serde_json::json!("0".repeat(64)),
+            ),
+            ("unexpected", serde_json::json!(true)),
+        ] {
+            let mut altered = records.clone();
+            altered[6][key] = value;
+            let altered = altered
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            private_write(&path, altered.as_bytes());
+            assert_eq!(inspect(), EditorTailscaleJournalState::InvalidJournal);
+        }
+        private_write(&path, &bytes);
+        assert_eq!(
+            inspect(),
+            EditorTailscaleJournalState::RuntimeActivationUnconfirmed
+        );
+        assert!(candidate.state_directory(&fixture.active).is_err());
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
     }
 
     #[tokio::test]

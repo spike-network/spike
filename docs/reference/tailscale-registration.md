@@ -924,6 +924,32 @@ Linux primitive is implemented but this stage's filesystem execution evidence
 is macOS-local; no real-account, daemon handoff or actual process-crash acceptance
 is added.
 
+## Current-profile Activation Decision
+
+Core-only `decide_editor_tailscale_current_activation` records a decision under
+the original live owner/task and exact preview/journal/token/intent. Reload and
+device locks protect verification of the current-profile production plan, original
+runtime and uniquely owned candidate. Inactive-profile plans are rejected without
+preventing their ordinary SaveOnly commit.
+
+The seventh record, `runtime_activation_decided`, binds the current profile,
+original and target revisions, candidate profile digest and the fifth/sixth record
+digests. Published configuration files and parent directories are synchronized
+before its append. An uncertain append retains the transaction and fences rollback;
+the journal cannot be discarded without a completed handoff. The internal journal
+operation can retry its exact decision but cannot replace it or mix it with SaveOnly.
+
+This decision does **not** remove the pending marker, admit the identity writer,
+activate a snapshot, or report `saved`. The task retains its graph and artifacts
+for activation/recovery, not ordinary cancellation cleanup. Restart inspection
+validates the exact schema and reports `runtime_activation_unconfirmed`, without
+repairing, adopting or enabling anything. Filesystem tests cover durability,
+binding/tamper rejection, closed admission and mutual exclusion with SaveOnly;
+owner rejection and an authorized inactive-plan rejection are separately covered.
+A successful authorized current-profile task, final admission/snapshot/owner
+handoff, completion record, FFI/UI and crash recovery remain unimplemented or
+unverified. These tests are not real-account or operating-system crash acceptance.
+
 ## Committing an inactive profile
 
 `commit_editor_tailscale_inactive_save` consumes the original live

@@ -349,6 +349,50 @@ impl EditorTailscaleAuthorizationTasks {
         .await
     }
 
+    pub(super) async fn decide_current_activation(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+        intent: &str,
+    ) -> Result<String> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token, intent]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Activation receipt ID is invalid"
+        );
+        let owned = [
+            preview.to_owned(),
+            publication.to_owned(),
+            token.to_owned(),
+            intent.to_owned(),
+        ];
+        let worker_control = Arc::clone(&control);
+        self.with_prepared_session_operation(
+            control,
+            owner,
+            id,
+            preview,
+            false,
+            move |session, check| {
+                let _reload_guard = worker_control.reload_lock.blocking_lock();
+                let _device_guard = worker_control.device_lock.blocking_lock();
+                session.decide_current_activation(
+                    &worker_control,
+                    &owned[0],
+                    &owned[1],
+                    &owned[2],
+                    &owned[3],
+                    check,
+                )
+            },
+        )
+        .await
+    }
+
     pub(super) async fn commit_save_only(
         &self,
         control: Arc<ControlPlane>,
@@ -1379,6 +1423,29 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    /// Records a current-profile decision only. Retains candidate admission and
+    /// artifacts for the final activation/recovery handoff; does not report saved.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide_editor_tailscale_current_activation(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+    ) -> Result<String> {
+        self.editor_authorizations
+            .decide_current_activation(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+                intent,
+            )
+            .await
+    }
     /// Commits only an inactive profile's saved identity, never selecting it.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]

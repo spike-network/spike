@@ -286,6 +286,70 @@ impl EditorTailscaleAuthorizationSession {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn decide_current_activation(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+        timed_check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Current activation is not authorized"
+        );
+        self.verify_production_candidate(control)?;
+        let candidate = self
+            .production_candidate
+            .as_ref()
+            .expect("verified candidate");
+        let ProductionSavePlan::ReloadCurrent(_) = &candidate.save_plan else {
+            return Err(anyhow!(
+                "Inactive profile cannot activate the current runtime"
+            ));
+        };
+        let graph = candidate.graph.0.as_ref().expect("prepared graph");
+        ensure!(
+            Arc::strong_count(graph) == 1 && Arc::weak_count(graph) == 0,
+            "Activation candidate is not exclusively owned"
+        );
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Current activation preview changed"))?;
+        let publication = self.publication.as_mut().expect("verified journal");
+        ensure!(
+            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
+            "Current activation intent changed"
+        );
+        let files = &self.file_receipt.as_ref().expect("verified files").files;
+        let inputs = &self.draft.as_ref().expect("verified draft").inputs;
+        let current = control.read_editor_test_runtime_snapshot(inputs)?;
+        let check = || {
+            timed_check()?;
+            control.read_editor_test_runtime_snapshot(inputs)?;
+            files.published_sources(preview.plan())?;
+            Ok(())
+        };
+        check()?;
+        self.phase = Phase::CommitDecided;
+        let result = publication.decide_runtime_activation(
+            self.registration.as_mut().expect("verified registration"),
+            &candidate.previous_selection,
+            preview.plan(),
+            files,
+            (&current.profile_path, current.revision),
+            &check,
+        );
+        if result.is_err() && !publication.has_save_decision() {
+            self.phase = Phase::Publishing;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_save_only(
         &mut self,
         control: &ControlPlane,

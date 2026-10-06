@@ -219,6 +219,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 非当前配置保存的持久 permit 现还在移除 marker 前开放同一份预编译身份绑定：复核 journal、状态根 / 身份目录 inode 和公共记录指纹，加入旧编译绑定目录；同一注册的重复准备共享身份对象。此更新取代上文“准备绑定仍不可运行”的限制，但仅在持久保存完成且 marker 消失后才允许 state / writer，保存仍不激活 graph 或改变活动 revision。文件回归覆盖保存前拒绝、与新解析绑定的 writer 互斥、事务退役后继续访问及下一次替换的原记录守护。当前配置的持久决定、原子 runtime 交接与崩溃恢复仍未完成；该准入不是当前配置激活授权，也不增加协议成熟度证据。
 
+当前配置激活另有 Core-only 持久决定 `runtime_activation_decided`，绑定准确当前 profile、原 / 下一 revision、候选摘要与第五 / 六条 journal 摘要；reload / device 守护下复核唯一生产候选，非当前 SaveOnly 计划拒绝。文件及目录同步后才追加，未知结果保留事务并禁止原文回滚和未完成交接的 journal 删除。此决定不移除 marker、开放 writer、发布 snapshot 或报告 saved；重启检查只报告 `runtime_activation_unconfirmed`，不接管或恢复。文件回归覆盖幂等、混用拒绝、错误 revision / profile / 摘要、未知字段与关闭准入；未知 / 关闭 owner 和已授权非当前计划另有拒绝回归。完整当前授权成功链、正式身份 / snapshot / owner 交接、完成确认记录、FFI / UI 和崩溃恢复仍待完成，不提升协议成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

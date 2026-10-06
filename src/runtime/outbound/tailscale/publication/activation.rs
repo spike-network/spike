@@ -1,0 +1,81 @@
+//! A durable current-profile decision is not a completed runtime activation.
+
+use super::*;
+
+impl PreparedPublication {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decide_runtime_activation(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+        active: (&Path, u64),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
+        ensure!(
+            self.save_only.is_none(),
+            "Inactive save decision already exists"
+        );
+        ensure!(
+            self.selection_exchange_ready,
+            "Activation selection is not exchanged"
+        );
+        candidates.published_sources(plan)?;
+        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("Activation preparation missing"))??;
+        let commit: RuntimeCommitRecord = serde_json::from_slice(
+            self.runtime_commit
+                .as_ref()
+                .ok_or_else(|| anyhow!("Activation intent missing"))?,
+        )?;
+        let exchange: SelectionExchangeRecord =
+            serde_json::from_slice(self.selection_exchange.as_ref().expect("verified exchange"))?;
+        let checkpoint: RegistrationCheckpoint = serde_json::from_slice(
+            self.registration
+                .as_ref()
+                .ok_or_else(|| anyhow!("Activation registration missing"))?,
+        )?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        registration.verify_exchanged()?;
+        handoff.verify()?;
+        let record = RuntimeActivationDecisionRecord {
+            phase: "runtime_activation_decided".into(),
+            id: self.id.clone(),
+            preview: exchange.preview.clone(),
+            intent: exchange.intent.clone(),
+            selection_exchange_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&exchange)?)),
+            runtime_commit_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&commit)?)),
+            active_profile: active.0.to_path_buf(),
+            active_revision: active.1,
+            target_revision: commit.target_revision,
+            candidate_profile_sha256: commit.candidate_profile_sha256.clone(),
+        };
+        recovery::validate_runtime_activation_decision(&prepared, &commit, &exchange, &record)?;
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(&record)?);
+        if let Some(expected) = &self.runtime_activation {
+            ensure!(expected == &bytes, "Activation decision is already bound");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Activation decision exceeds journal limit"
+            );
+            check()?;
+            candidates.sync_published_sources(plan)?;
+            check()?;
+            registration.fence_save_rollback()?;
+            self.bytes.extend_from_slice(&bytes);
+            self.runtime_activation = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        // Retain the marker and candidate-only binding. A separate completed
+        // handoff must prove admission and runtime publication, not this intent.
+        candidates.published_sources(plan)?;
+        registration.verify_exchanged()?;
+        Ok(record.intent)
+    }
+}

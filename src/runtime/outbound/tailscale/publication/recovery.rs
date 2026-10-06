@@ -2,7 +2,7 @@
 
 use super::{
     FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord, RegistrationCheckpoint,
-    RuntimeCommitRecord, SaveOnlyRecord, SelectionExchangeRecord,
+    RuntimeActivationDecisionRecord, RuntimeCommitRecord, SaveOnlyRecord, SelectionExchangeRecord,
 };
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
@@ -31,6 +31,7 @@ pub enum EditorTailscaleJournalState {
     RuntimeCommitUnconfirmed,
     SelectionExchangeUnconfirmed,
     SaveCommitUnconfirmed,
+    RuntimeActivationUnconfirmed,
 }
 
 #[doc(hidden)]
@@ -135,6 +136,7 @@ struct DecodedJournal {
     runtime_commit: Option<RuntimeCommitRecord>,
     selection_exchange: Option<SelectionExchangeRecord>,
     save_only: Option<SaveOnlyRecord>,
+    runtime_activation: Option<RuntimeActivationDecisionRecord>,
 }
 
 fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
@@ -142,6 +144,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     let mut runtime_commit = None;
     let mut selection_exchange = None;
     let mut save_only = None;
+    let mut runtime_activation = None;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
@@ -209,9 +212,23 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                         validate_selection_exchange(&commit, &exchange)?;
                         let remaining = &remaining[exchanges.byte_offset()..];
                         if !remaining.iter().all(u8::is_ascii_whitespace) {
-                            let saved: SaveOnlyRecord = serde_json::from_slice(remaining)?;
-                            validate_save_only(&record, &commit, &exchange, &saved)?;
-                            save_only = Some(saved);
+                            let decision: serde_json::Value = serde_json::from_slice(remaining)?;
+                            if decision.get("phase").and_then(serde_json::Value::as_str)
+                                == Some("runtime_activation_decided")
+                            {
+                                let activation = serde_json::from_slice(remaining)?;
+                                validate_runtime_activation_decision(
+                                    &record,
+                                    &commit,
+                                    &exchange,
+                                    &activation,
+                                )?;
+                                runtime_activation = Some(activation);
+                            } else {
+                                let saved = serde_json::from_slice(remaining)?;
+                                validate_save_only(&record, &commit, &exchange, &saved)?;
+                                save_only = Some(saved);
+                            }
                         }
                         selection_exchange = Some(exchange);
                     }
@@ -228,7 +245,32 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         runtime_commit,
         selection_exchange,
         save_only,
+        runtime_activation,
     })
+}
+
+pub(super) fn validate_runtime_activation_decision(
+    prepared: &PreparedRecord,
+    commit: &RuntimeCommitRecord,
+    exchange: &SelectionExchangeRecord,
+    activation: &RuntimeActivationDecisionRecord,
+) -> Result<()> {
+    ensure!(
+        activation.phase == "runtime_activation_decided"
+            && activation.id == prepared.id
+            && activation.preview == exchange.preview
+            && activation.intent == exchange.intent
+            && activation.selection_exchange_sha256
+                == hex::encode(Sha256::digest(serde_json::to_vec(exchange)?))
+            && activation.runtime_commit_sha256
+                == hex::encode(Sha256::digest(serde_json::to_vec(commit)?))
+            && activation.active_profile == prepared.profile_path
+            && activation.active_revision == commit.runtime_revision
+            && activation.target_revision == commit.target_revision
+            && activation.candidate_profile_sha256 == commit.candidate_profile_sha256,
+        "Invalid current-profile activation decision"
+    );
+    Ok(())
 }
 
 pub(super) fn validate_save_only(
@@ -719,6 +761,7 @@ fn inspect(
         runtime_commit,
         selection_exchange,
         save_only,
+        runtime_activation,
     } = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
@@ -822,6 +865,7 @@ fn inspect(
     Ok(match (original, candidate) {
         (true, true) => MixedSources,
         _ if save_only.is_some() => SaveCommitUnconfirmed,
+        _ if runtime_activation.is_some() => RuntimeActivationUnconfirmed,
         _ if selection_exchange.is_some() => SelectionExchangeUnconfirmed,
         _ if runtime_commit.is_some() => RuntimeCommitUnconfirmed,
         _ if registration.is_some() => RegistrationUnconfirmed,

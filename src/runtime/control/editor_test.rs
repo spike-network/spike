@@ -1616,6 +1616,52 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn current_activation_decision_rejects_unowned_or_closed_requests_without_writes() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        for request_owner in [&owner, "mock-unknown-owner"] {
+            assert!(
+                plane
+                    .decide_editor_tailscale_current_activation(
+                        request_owner,
+                        "mock-unknown-task",
+                        &"1".repeat(32),
+                        &"2".repeat(32),
+                        &"3".repeat(32),
+                        &"4".repeat(32),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        plane.close_editor_tailscale_authorization_owner(&owner);
+        assert!(
+            plane
+                .decide_editor_tailscale_current_activation(
+                    &owner,
+                    "mock-unknown-task",
+                    &"1".repeat(32),
+                    &"2".repeat(32),
+                    &"3".repeat(32),
+                    &"4".repeat(32),
+                )
+                .await
+                .is_err()
+        );
+        for directory in [
+            "tailscale/pending-v1",
+            "tailscale/transactions-v1",
+            "tailscale/registry-v1",
+        ] {
+            assert!(!fixture.directories.state_dir.join(directory).exists());
+        }
+        assert_eq!(plane.state.load().revision, 7);
+        assert_eq!(plane.active_profile_path(), fixture.active);
+    }
+
+    #[cfg(unix)]
     async fn authorization_save_drafts(
         fixture: &Fixture,
         plane: &ControlPlane,
@@ -2836,6 +2882,18 @@ mod tests {
                                         if mode.starts_with(
                                             "publish-candidate-production-exchange-save",
                                         ) {
+                                            assert!(
+                                                tasks
+                                                    .decide_current_activation(
+                                                        Arc::clone(&plane),
+                                                        &owner,
+                                                        &task.id,
+                                                        registration_ids,
+                                                        &intent,
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                            );
                                             for (request_owner, request_intent) in [
                                                 (&other, intent.as_str()),
                                                 (&owner, "22222222222222222222222222222222"),
