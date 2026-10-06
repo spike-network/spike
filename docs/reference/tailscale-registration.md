@@ -1073,8 +1073,14 @@ Native preparation plumbing fences restoration and repeat submission before
 dispatch. Lost replies remain uncertain until the original task reports `saved`;
 `saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
 A valid late acknowledgement remains valid after caller cancellation. This
-current-profile plumbing is not connected to the node-editor windows yet.
-Current-profile native UI integration, real-account authorized acceptance,
+plumbing is connected to both inactive and current node-editor windows. The
+native service captures a fixed save target from its original runtime/revision;
+source, namespace and revision checks precede login and save preparation. Read-only
+sources expose no authorization factory. Native panel regressions cover both
+targets with mock transport and real temporary files, including lost replies
+confirmed only by the original task. Actual embedded native tests cover target
+selection and stale/read-only rejection, not real-account success or GUI acceptance.
+Real-account authorized acceptance, full native GUI/keyboard acceptance,
 remaining post-decision fault acceptance,
 retry/adoption of uncertain decisions and old artifact collection remain required
 work. Core-only current-profile activation is described above.
