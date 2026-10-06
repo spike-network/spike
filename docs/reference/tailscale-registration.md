@@ -825,7 +825,63 @@ candidate verification checks the retained handoff as well as candidate sources.
 
 The filesystem fixture models both record relocation slots, two independent
 older compiled bindings, another storage root, late attachment, replacement
-inodes, handoff release and owner rollback. Record moves remain test-only: there
-is no new production exchange, public publication, daemon handoff or runtime
-swap. The lifetime cannot survive host restart and is not crash-adoption proof.
-Formal publication, post-commit ownership and recovery remain required.
+inodes, handoff release and owner rollback. The reversible exchange stage below
+now uses that handoff in an owning Core transaction; daemon admission and runtime
+swap remain closed. The lifetime cannot survive host restart and is not
+crash-adoption proof. Final publication, post-commit ownership and recovery remain
+required.
+
+## Exchanging the selected registry record
+
+Core-only `exchange_editor_tailscale_registration_selection` requires a live
+authorized owner/task, exact preview/journal/publishing token and synchronized
+intent, plus both retained candidate graphs. It appends a sixth
+`selection_exchange_prepared` record bound to the prior runtime-commit digest.
+This metadata contains no configuration body or official identity state. The
+journal and directories are synchronized and source/registration guards checked
+before issuing an internal, non-serializable exchange permit. The permit pins
+the journal's directory chain, inode and complete expected bytes; a retired
+owner, changed journal or different registration cannot reuse it.
+
+On macOS the anchored directory operation uses `renameatx_np`; on Linux it uses
+`renameat2`. An existing public record is atomically exchanged with the candidate
+pending record, preserving the previous inode, contents and permissions in that
+pending slot. Without a previous record, no-replace rename creates the public
+selection without overwriting a raced-in target. Unsupported platforms fail
+explicitly rather than falling back to overwriting rename. The physical layout
+is retained before any fallible post-operation verification or synchronization.
+Repeated requests verify the same exchanged layout without exchanging it back.
+
+The new identity's pending marker remains present, and its compiled binding is
+still candidate-only: state access and daemon writer admission remain rejected.
+Private verification follows the new public candidate and the exact previous
+pending record when present. Ordinary fresh compilation remains blocked; prior
+compiled registered identities use the retained handoff and legacy identities
+keep their original storage. Active runtime revision, selected profile and
+production stores are not switched.
+
+Original deadline/cancellation, runtime/network revision and complete published
+source checks run before and after the exchange, including after journal sync.
+A request that stops waiting does not abandon the blocking worker's session
+ownership. Retirement first requires complete owned configuration restoration,
+then reverses the record exchange (or no-replace move), synchronizes directories
+and revokes candidate/old-handoff authority. Foreign replacements are not deleted
+or silently adopted; failed verification keeps cleanup ownership and artifacts
+for explicit guarded retry. This is not a multi-file atomic commit.
+
+Restart inspection accepts prior one-to-five-record journals and strictly bound
+six-record journals, rechecking both original and exchanged registry layouts,
+state, marker, sources and journal. It reports `selection_exchange_unconfirmed`,
+never activates, repairs or adopts. Extra records, unknown fields, wrong intent
+or runtime-commit digest are rejected. Local filesystem tests exercise exchange
+with/without prior selection, partial append retry, expired guard rejection,
+changed journal/replacement inode, closed candidate admission, exact rollback
+and strict restart inspection. Complete mock tasks cover preparation order,
+owner/intent rejection, idempotence and owner/network cancellation followed by
+joint restored-source cleanup.
+
+Final identity admission, production snapshot swap, post-commit ownership,
+crash recovery/adoption and FFI/native save integration remain unfinished. The
+Linux primitive is implemented but this stage's filesystem execution evidence
+is macOS-local; no real-account, daemon handoff or actual process-crash acceptance
+is added.

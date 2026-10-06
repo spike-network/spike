@@ -45,6 +45,42 @@ struct RuntimeCommitRecord {
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SelectionExchangeRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    intent: String,
+    runtime_commit_sha256: String,
+}
+
+pub(super) struct SelectionExchangePermit {
+    owner: std::sync::Weak<()>,
+    anchors: Vec<Anchor>,
+    name: String,
+    inode: (u64, u64),
+    bytes: Vec<u8>,
+    registration: registration::RegistrationGuard,
+}
+
+impl SelectionExchangePermit {
+    fn verify(&self, registration: &registration::Registration) -> Result<()> {
+        let _owner = self
+            .owner
+            .upgrade()
+            .ok_or_else(|| anyhow!("Selection journal owner retired"))?;
+        PreparedPublication::verify_snapshot(
+            &self.anchors,
+            &self.name,
+            self.inode,
+            &self.bytes,
+            self.bytes.len(),
+        )?;
+        registration.verify_checkpoint(&self.registration)
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceGuard {
     path: PathBuf,
     target: PathBuf,
@@ -111,6 +147,7 @@ struct PublishingRecord {
 
 /// No Debug, Serialize or exported paths: callers receive only an opaque ID.
 pub(crate) struct PreparedPublication {
+    lifetime: std::sync::Arc<()>,
     anchors: Vec<Anchor>,
     id: String,
     name: String,
@@ -128,6 +165,8 @@ pub(crate) struct PreparedPublication {
     registration: Option<Vec<u8>>,
     runtime_commit: Option<Vec<u8>>,
     runtime_commit_ready: bool,
+    selection_exchange: Option<Vec<u8>>,
+    selection_exchange_ready: bool,
 }
 
 impl PreparedPublication {
@@ -295,6 +334,9 @@ impl PreparedPublication {
             registration: None,
             runtime_commit: None,
             runtime_commit_ready: false,
+            selection_exchange: None,
+            selection_exchange_ready: false,
+            lifetime: std::sync::Arc::new(()),
         })
     }
 
@@ -562,6 +604,79 @@ impl PreparedPublication {
         .intent)
     }
 
+    fn prepare_selection_exchange(
+        &mut self,
+        registration: &registration::Registration,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+    ) -> Result<SelectionExchangePermit> {
+        let intent = self.runtime_commit_intent()?;
+        candidates.published_sources(plan)?;
+        let checkpoint: RegistrationCheckpoint = serde_json::from_slice(
+            self.registration
+                .as_ref()
+                .ok_or_else(|| anyhow!("Selection registration missing"))?,
+        )?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        let commit: RuntimeCommitRecord =
+            serde_json::from_slice(self.runtime_commit.as_ref().expect("verified commit"))?;
+        let record = SelectionExchangeRecord {
+            phase: "selection_exchange_prepared".into(),
+            id: self.id.clone(),
+            preview: checkpoint.preview.clone(),
+            intent,
+            runtime_commit_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&commit)?)),
+        };
+        recovery::validate_selection_exchange(&commit, &record)?;
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(&record)?);
+        if let Some(expected) = &self.selection_exchange {
+            ensure!(expected == &bytes, "Selection exchange is already bound");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Selection exchange exceeds the journal limit"
+            );
+            self.bytes.extend_from_slice(&bytes);
+            self.selection_exchange = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        candidates.published_sources(plan)?;
+        self.selection_exchange_ready = true;
+        Ok(SelectionExchangePermit {
+            owner: std::sync::Arc::downgrade(&self.lifetime),
+            anchors: self
+                .anchors
+                .iter()
+                .map(Anchor::try_clone)
+                .collect::<Result<_>>()?,
+            name: self.name.clone(),
+            inode: self.inode,
+            bytes: self.bytes.clone(),
+            registration: checkpoint.registration,
+        })
+    }
+
+    pub(crate) fn exchange_registration_selection(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
+        let permit = self.prepare_selection_exchange(registration, plan, candidates)?;
+        ensure!(
+            self.selection_exchange_ready,
+            "Selection exchange preparation is not durable"
+        );
+        registration.exchange_selection(&permit, handoff, check)?;
+        candidates.published_sources(plan)?;
+        self.runtime_commit_intent()
+    }
+
     fn write_pending_metadata(&mut self) -> Result<()> {
         self.verify()?;
         while self.written < self.bytes.len() {
@@ -584,16 +699,32 @@ impl PreparedPublication {
             !self.removed && !self.cleaned,
             "Identity publication journal was retired"
         );
-        for anchor in &self.anchors {
+        Self::verify_snapshot(
+            &self.anchors,
+            &self.name,
+            self.inode,
+            &self.bytes,
+            self.written,
+        )
+    }
+
+    fn verify_snapshot(
+        anchors: &[Anchor],
+        name: &str,
+        inode: (u64, u64),
+        expected: &[u8],
+        written: usize,
+    ) -> Result<()> {
+        for anchor in anchors {
             anchor.verify()?;
         }
-        let directory = &self.anchors.last().expect("journal directory").dir;
+        let directory = &anchors.last().expect("journal directory").dir;
         let mut options = cap_std::fs::OpenOptions::new();
         options
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         let mut file = directory
-            .open_with(&self.name, &options)
+            .open_with(name, &options)
             .map_err(|_| anyhow!("Identity publication journal changed"))?;
         let before = file.metadata()?;
         let safe = |metadata: &cap_std::fs::Metadata| {
@@ -601,8 +732,8 @@ impl PreparedPublication {
                 && metadata.uid() == unsafe { libc::geteuid() }
                 && metadata.mode() & 0o077 == 0
                 && metadata.nlink() == 1
-                && metadata.len() as usize == self.written
-                && (metadata.dev(), metadata.ino()) == self.inode
+                && metadata.len() as usize == written
+                && (metadata.dev(), metadata.ino()) == inode
         };
         ensure!(
             safe(&before),
@@ -614,16 +745,16 @@ impl PreparedPublication {
             .read_to_end(&mut bytes)
             .map_err(|_| anyhow!("Read identity publication journal failed"))?;
         let after = file.metadata()?;
-        let named = directory.symlink_metadata(&self.name)?;
+        let named = directory.symlink_metadata(name)?;
         ensure!(
             safe(&after)
                 && safe(&named)
                 && before.modified()? == after.modified()?
                 && before.mode() == after.mode()
-                && bytes == self.bytes[..self.written],
+                && bytes == expected[..written],
             "Identity publication journal changed"
         );
-        for anchor in &self.anchors {
+        for anchor in anchors {
             anchor.verify()?;
         }
         Ok(())
@@ -673,6 +804,251 @@ pub(crate) mod tests {
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn selection_exchange_is_durable_reversible_and_keeps_candidate_admission_closed() {
+        use std::io::{Seek as _, SeekFrom};
+        for previous_mode in [None, Some(0o600), Some(0o400)] {
+            let previous = previous_mode.is_some();
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, plan, owner, text) =
+                prepared_fixture(&fixture).await;
+            let scope = hex::encode(identity.scope_digest());
+            let config = super::super::config_from_profile(
+                &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default())
+                    .unwrap(),
+                "mock-tailnet",
+            )
+            .unwrap();
+            if previous {
+                super::super::registry::tests::install_fixture(
+                    &owner,
+                    &config,
+                    &fixture.active.state_dir,
+                    &"2".repeat(32),
+                );
+                std::fs::set_permissions(
+                    fixture
+                        .active
+                        .state_dir
+                        .join("tailscale/registry-v1")
+                        .join(format!("{scope}.json")),
+                    std::fs::Permissions::from_mode(previous_mode.unwrap()),
+                )
+                .unwrap();
+            }
+            let old = config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .unwrap();
+            let old_directory = old.state_directory(&fixture.active).unwrap();
+            let preview = "4".repeat(32);
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &preview,
+                &plan,
+            )
+            .unwrap();
+            journal.populate().unwrap();
+            let id = journal.id().unwrap().to_owned();
+            let candidates = stage_contents(&plan, false);
+            let restores = stage_contents(&plan, true);
+            let candidate_files = files::SealedFiles::seal(&plan, &candidates).unwrap();
+            let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+            journal
+                .checkpoint_files(&preview, &plan, &candidate_files, &restore_files)
+                .unwrap();
+            journal.begin_file_publication(&preview).unwrap();
+            for file in &candidates {
+                std::fs::rename(&file.path, &file.target).unwrap();
+            }
+            let mut registration =
+                registration::Registration::create(&fixture.active.state_dir, &scope, &id).unwrap();
+            registration.populate(&staged).unwrap();
+            journal
+                .publish_registration(&mut registration, &plan, &candidate_files)
+                .unwrap();
+            assert!(
+                journal
+                    .prepare_selection_exchange(&registration, &plan, &candidate_files)
+                    .is_err()
+            );
+            let profile_digest = hex::encode(Sha256::digest(b"mock-candidate-profile"));
+            journal
+                .prepare_runtime_commit(&registration, &plan, &candidate_files, 1, &profile_digest)
+                .unwrap();
+            let binding = registration
+                .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let candidate = binding
+                .bind(&owner, &config, &fixture.active.state_dir)
+                .unwrap();
+            let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+            let permit = journal
+                .prepare_selection_exchange(&registration, &plan, &candidate_files)
+                .unwrap();
+            let journal_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{id}.json"));
+            let bytes = std::fs::read(&journal_path).unwrap();
+            let records = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 6);
+            assert_eq!(records[5]["phase"], "selection_exchange_prepared");
+            journal.selection_exchange_ready = false;
+            journal.written -= 3;
+            journal.file.set_len(journal.written as u64).unwrap();
+            journal
+                .file
+                .seek(SeekFrom::Start(journal.written as u64))
+                .unwrap();
+            assert!(
+                registration
+                    .exchange_selection(&permit, &handoff, &|| Ok(()))
+                    .is_err()
+            );
+            journal
+                .prepare_selection_exchange(&registration, &plan, &candidate_files)
+                .unwrap();
+            assert_eq!(std::fs::read(&journal_path).unwrap(), bytes);
+            let registry = fixture.active.state_dir.join("tailscale/registry-v1");
+            let public = registry.join(format!("{scope}.json"));
+            let pending = registry.join(format!(".{scope}.pending"));
+            let old_record = previous.then(|| std::fs::read(&public).unwrap());
+            let candidate_record = std::fs::read(&pending).unwrap();
+            let original_inode = if previous {
+                Some(std::os::unix::fs::MetadataExt::ino(
+                    &std::fs::metadata(&public).unwrap(),
+                ))
+            } else {
+                None
+            };
+            assert!(
+                registration
+                    .exchange_selection(&permit, &handoff, &|| Err(anyhow!("mock-expired")))
+                    .is_err()
+            );
+            assert_eq!(public.exists(), previous);
+            assert_eq!(std::fs::read(&pending).unwrap(), candidate_record);
+            std::fs::write(&journal_path, b"mock-foreign-journal").unwrap();
+            assert!(
+                registration
+                    .exchange_selection(&permit, &handoff, &|| Ok(()))
+                    .is_err()
+            );
+            assert_eq!(public.exists(), previous);
+            assert_eq!(std::fs::read(&pending).unwrap(), candidate_record);
+            std::fs::write(&journal_path, &bytes).unwrap();
+            for _ in 0..2 {
+                registration
+                    .exchange_selection(&permit, &handoff, &|| Ok(()))
+                    .unwrap();
+                binding.verify(&fixture.active.state_dir).unwrap();
+                assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+                assert!(candidate.state_directory(&fixture.active).is_err());
+                assert!(
+                    candidate
+                        .registered_identity
+                        .as_ref()
+                        .unwrap()
+                        .acquire_writer()
+                        .is_err()
+                );
+                if let Some(old_identity) = &old.registered_identity {
+                    drop(old_identity.acquire_writer().unwrap());
+                }
+                assert!(
+                    config
+                        .with_registered_identity(&owner, &fixture.active.state_dir)
+                        .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(&public).unwrap(), candidate_record);
+            assert_eq!(pending.exists(), previous);
+            if let Some(old_record) = &old_record {
+                assert_eq!(&std::fs::read(&pending).unwrap(), old_record);
+                assert_eq!(
+                    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&pending).unwrap()),
+                    original_inode.unwrap()
+                );
+                assert_eq!(
+                    std::fs::metadata(&pending).unwrap().permissions().mode() & 0o7777,
+                    previous_mode.unwrap()
+                );
+            }
+            let held = registry.join("mock-held-selection");
+            std::fs::rename(&public, &held).unwrap();
+            private_write(&public, &candidate_record);
+            assert!(registration.rollback().is_err());
+            assert!(binding.verify(&fixture.active.state_dir).is_err());
+            assert_eq!(std::fs::read(&public).unwrap(), candidate_record);
+            std::fs::remove_file(&public).unwrap();
+            std::fs::rename(&held, &public).unwrap();
+            binding.verify(&fixture.active.state_dir).unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            drop(journal);
+            assert!(
+                registration
+                    .exchange_selection(&permit, &handoff, &|| Ok(()))
+                    .is_err()
+            );
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::SelectionExchangeUnconfirmed
+            );
+            for mutation in 0..5 {
+                let mut changed = records.clone();
+                match mutation {
+                    0 => changed[5]["intent"] = serde_json::json!("5".repeat(32)),
+                    1 => changed[5]["runtime_commit_sha256"] = serde_json::json!("6".repeat(64)),
+                    2 => changed[5]["phase"] = serde_json::json!("committed"),
+                    3 => changed[5]["unknown"] = serde_json::json!(true),
+                    4 => changed.push(changed[5].clone()),
+                    _ => unreachable!(),
+                }
+                let mut changed_bytes = Vec::new();
+                for record in changed {
+                    changed_bytes.extend(serde_json::to_vec(&record).unwrap());
+                    changed_bytes.push(b'\n');
+                }
+                std::fs::write(&journal_path, changed_bytes).unwrap();
+                assert_eq!(
+                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    recovery::EditorTailscaleJournalState::InvalidJournal
+                );
+            }
+            std::fs::write(&journal_path, &bytes).unwrap();
+            registration.rollback().unwrap();
+            assert_eq!(public.exists(), previous);
+            if let Some(old_record) = &old_record {
+                assert_eq!(&std::fs::read(&public).unwrap(), old_record);
+                assert_eq!(
+                    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&public).unwrap()),
+                    original_inode.unwrap()
+                );
+                assert_eq!(
+                    std::fs::metadata(&public).unwrap().permissions().mode() & 0o7777,
+                    previous_mode.unwrap()
+                );
+            }
+            assert_eq!(std::fs::read(&pending).unwrap(), candidate_record);
+            assert!(binding.verify(&fixture.active.state_dir).is_err());
+            assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::SelectionExchangeUnconfirmed
+            );
+            registration.discard().unwrap();
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
     }
 
     #[tokio::test]

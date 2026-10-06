@@ -76,6 +76,15 @@ impl Anchor {
         self.verify()
     }
 
+    pub(super) fn try_clone(&self) -> Result<Self> {
+        self.verify()?;
+        Ok(Self {
+            path: self.path.clone(),
+            inode: self.inode,
+            dir: self.dir.try_clone()?,
+        })
+    }
+
     pub(super) fn verify_path(&self, path: &Path) -> Result<()> {
         ensure!(
             path.canonicalize()
@@ -292,6 +301,15 @@ impl RegisteredIdentity {
     }
 
     fn checked_state_directory(&self, state_root: &Path, prepared: bool) -> Result<PathBuf> {
+        self.checked_state_directory_at(state_root, prepared, None)
+    }
+
+    fn checked_state_directory_at(
+        &self,
+        state_root: &Path,
+        prepared: bool,
+        selection: Option<&str>,
+    ) -> Result<PathBuf> {
         ensure!(
             state_root
                 .canonicalize()
@@ -302,7 +320,15 @@ impl RegisteredIdentity {
         for anchor in &self.anchors {
             anchor.verify()?;
         }
-        self.verify_record_selection()?;
+        if let Some(selection) = selection {
+            ensure!(
+                read_record(&self.anchors[2].dir, selection)?
+                    .is_some_and(|(_, record)| record == self.record),
+                "Prepared selection record changed"
+            );
+        } else {
+            self.verify_record_selection()?;
+        }
         let identity = &self.anchors[4];
         if !prepared {
             ensure!(
@@ -326,8 +352,26 @@ impl RegisteredIdentity {
         state_root: &Path,
         guard: &super::publication::registration::RegistrationGuard,
     ) -> Result<()> {
-        self.checked_state_directory(state_root, true)?;
-        self.verify_previous_selection(guard)?;
+        self.verify_prepared_at(state_root, guard, false)
+    }
+
+    pub(super) fn verify_exchanged_prepared(
+        &self,
+        state_root: &Path,
+        guard: &super::publication::registration::RegistrationGuard,
+    ) -> Result<()> {
+        self.verify_prepared_at(state_root, guard, true)
+    }
+
+    fn verify_prepared_at(
+        &self,
+        state_root: &Path,
+        guard: &super::publication::registration::RegistrationGuard,
+        exchanged: bool,
+    ) -> Result<()> {
+        let public = format!("{}.json", guard.scope);
+        self.checked_state_directory_at(state_root, true, exchanged.then_some(public.as_str()))?;
+        self.verify_previous_selection_at(guard, exchanged)?;
         let root = self.anchors[0].dir.dir_metadata()?;
         let identity = &self.anchors[4];
         let directory = identity.dir.dir_metadata()?;
@@ -385,16 +429,22 @@ impl RegisteredIdentity {
                 "Prepared identity artifact changed"
             );
         }
-        self.checked_state_directory(state_root, true)?;
-        self.verify_previous_selection(guard)?;
+        self.checked_state_directory_at(state_root, true, exchanged.then_some(public.as_str()))?;
+        self.verify_previous_selection_at(guard, exchanged)?;
         Ok(())
     }
 
-    fn verify_previous_selection(
+    fn verify_previous_selection_at(
         &self,
         guard: &super::publication::registration::RegistrationGuard,
+        exchanged: bool,
     ) -> Result<()> {
-        let current = read_record(&self.anchors[2].dir, &format!("{}.json", guard.scope))?;
+        let name = if exchanged {
+            format!(".{}.pending", guard.scope)
+        } else {
+            format!("{}.json", guard.scope)
+        };
+        let current = read_record(&self.anchors[2].dir, &name)?;
         ensure!(
             match (current, &guard.previous) {
                 (None, None) => true,

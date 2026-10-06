@@ -1142,6 +1142,8 @@ mod tests {
             ("publish-candidate", true),
             ("publish-candidate-commit", true),
             ("publish-candidate-production", true),
+            ("publish-candidate-production-exchange", true),
+            ("publish-candidate-production-exchange-network", true),
             ("publish-candidate-network", true),
             ("publish-candidate-drop", true),
             ("publish-candidate-inflight-cancel", true),
@@ -1898,10 +1900,9 @@ mod tests {
                                 retained = Some(Arc::clone(candidate));
                             }
                             drop(retained);
-                            if matches!(
-                                mode,
-                                "publish-candidate-commit" | "publish-candidate-production"
-                            ) {
+                            if mode == "publish-candidate-commit"
+                                || mode.starts_with("publish-candidate-production")
+                            {
                                 assert!(
                                     tasks
                                         .prepare_production_runtime(
@@ -1969,7 +1970,19 @@ mod tests {
                                 assert_eq!(records[4]["intent"], intent);
                                 assert_eq!(records[4]["runtime_revision"], original_revision);
                                 assert_eq!(records[4]["target_revision"], original_revision + 1);
-                                if mode == "publish-candidate-production" {
+                                assert!(
+                                    tasks
+                                        .exchange_registration_selection(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            registration_ids,
+                                            &intent
+                                        )
+                                        .await
+                                        .is_err()
+                                );
+                                if mode.starts_with("publish-candidate-production") {
                                     fn persisted_files(
                                         root: &std::path::Path,
                                     ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>
@@ -2125,6 +2138,66 @@ mod tests {
                                         persisted_files(&fixture.directories.state_dir),
                                         persisted_before
                                     );
+                                    if mode.starts_with("publish-candidate-production-exchange") {
+                                        for (request_owner, request_intent) in [
+                                            (&other, intent.as_str()),
+                                            (&owner, "22222222222222222222222222222222"),
+                                        ] {
+                                            assert!(
+                                                tasks
+                                                    .exchange_registration_selection(
+                                                        Arc::clone(&plane),
+                                                        request_owner,
+                                                        &task.id,
+                                                        registration_ids,
+                                                        request_intent
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                            );
+                                        }
+                                        for _ in 0..2 {
+                                            assert_eq!(
+                                                tasks
+                                                    .exchange_registration_selection(
+                                                        Arc::clone(&plane),
+                                                        &owner,
+                                                        &task.id,
+                                                        registration_ids,
+                                                        &intent
+                                                    )
+                                                    .await
+                                                    .unwrap(),
+                                                intent
+                                            );
+                                        }
+                                        let records = serde_json::Deserializer::from_slice(
+                                            &std::fs::read(&journal_path).unwrap(),
+                                        )
+                                        .into_iter::<serde_json::Value>()
+                                        .collect::<Result<Vec<_>, _>>()
+                                        .unwrap();
+                                        assert_eq!(records.len(), 6);
+                                        assert_eq!(
+                                            records[5]["phase"],
+                                            "selection_exchange_prepared"
+                                        );
+                                        assert_eq!(records[5]["intent"], intent);
+                                        assert_eq!(plane.state.load().revision, original_revision);
+                                        assert!(Arc::ptr_eq(
+                                            &original_stores,
+                                            &plane.current_stores()
+                                        ));
+                                        assert!(
+                                            !session
+                                                .lock()
+                                                .await
+                                                .production_runtime_snapshot()
+                                                .unwrap()
+                                                .scripts
+                                                .enabled()
+                                        );
+                                    }
                                 }
                             }
                             let registered = fixture
@@ -2150,11 +2223,12 @@ mod tests {
                                 .join("tailscale/registry-v1")
                                 .read_dir()
                                 .unwrap()
-                                .any(|entry| entry
-                                    .unwrap()
-                                    .path()
-                                    .extension()
-                                    .is_some_and(|extension| extension == "pending"))
+                                .any(|entry| entry.unwrap().path().extension().is_some_and(
+                                    |extension| extension == "pending"
+                                        || (mode
+                                            .starts_with("publish-candidate-production-exchange")
+                                            && extension == "json")
+                                ))
                         );
                     }
                     match mode {
@@ -2164,6 +2238,7 @@ mod tests {
                         | "publish-candidate"
                         | "publish-candidate-commit"
                         | "publish-candidate-production"
+                        | "publish-candidate-production-exchange"
                         | "publish-candidate-drop"
                         | "publish-candidate-inflight-cancel" => {
                             tasks.close_owner(&owner);
@@ -2172,7 +2247,9 @@ mod tests {
                             plane.stop_token.cancel()
                         }
                         "publish-expire" | "publish-candidate-inflight-expire" => {}
-                        "publish-network" | "publish-candidate-network" => {
+                        "publish-network"
+                        | "publish-candidate-network"
+                        | "publish-candidate-production-exchange-network" => {
                             drop(plane.editor_network.begin_change());
                         }
                         "publish-runtime" => {

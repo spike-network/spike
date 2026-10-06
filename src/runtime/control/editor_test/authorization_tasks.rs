@@ -312,6 +312,41 @@ impl EditorTailscaleAuthorizationTasks {
         Ok(EditorPreparedTailscalePublication { id })
     }
 
+    pub(super) async fn exchange_registration_selection(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+        intent: &str,
+    ) -> Result<String> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token, intent]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Selection exchange receipt ID is invalid"
+        );
+        let owned = [
+            preview.to_owned(),
+            publication.to_owned(),
+            token.to_owned(),
+            intent.to_owned(),
+        ];
+        let worker_control = Arc::clone(&control);
+        self.with_prepared_session_checked(control, owner, id, preview, move |session, check| {
+            session.exchange_registration_selection(
+                &worker_control,
+                &owned[0],
+                &owned[1],
+                &owned[2],
+                &owned[3],
+                check,
+            )
+        })
+        .await
+    }
+
     pub(super) async fn prepare_runtime_commit(
         &self,
         control: Arc<ControlPlane>,
@@ -463,6 +498,25 @@ impl EditorTailscaleAuthorizationTasks {
         preview_id: &str,
         operation: impl FnOnce(&mut EditorTailscaleAuthorizationSession) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.with_prepared_session_checked(control, owner, id, preview_id, move |session, _| {
+            operation(session)
+        })
+        .await
+    }
+
+    async fn with_prepared_session_checked<T: Send + 'static>(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        operation: impl FnOnce(
+            &mut EditorTailscaleAuthorizationSession,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let (session, cancel, deadline) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ensure!(
@@ -504,13 +558,17 @@ impl EditorTailscaleAuthorizationTasks {
         let worker_cancel = cancel.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let mut session = worker_session.blocking_lock();
-            ensure!(
-                !worker_cancel.is_cancelled()
-                    && !worker_control.stop_token.is_cancelled()
-                    && tokio::time::Instant::now() < deadline,
-                "File sealing expired or cancelled"
-            );
-            operation(&mut session)
+            let check = || {
+                ensure!(
+                    !worker_cancel.is_cancelled()
+                        && !worker_control.stop_token.is_cancelled()
+                        && tokio::time::Instant::now() < deadline,
+                    "File sealing expired or cancelled"
+                );
+                Ok(())
+            };
+            check()?;
+            operation(&mut session, &check)
         });
         let receipt = tokio::select! {
             biased;
@@ -1231,6 +1289,29 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    /// Reversible record exchange only; the new identity remains non-runnable.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exchange_editor_tailscale_registration_selection(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+    ) -> Result<String> {
+        self.editor_authorizations
+            .exchange_registration_selection(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+                intent,
+            )
+            .await
+    }
+
     /// Constructs a retained production-backed graph without activating it.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]

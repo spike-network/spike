@@ -46,6 +46,16 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
 }
 
 impl PreviousSelectionHandoff {
+    pub(in crate::runtime::outbound::tailscale) fn verify_owner(
+        &self,
+        owner: &Arc<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.relocation.owner.ptr_eq(&Arc::downgrade(owner)),
+            "Identity handoff belongs to another registration"
+        );
+        self.verify()
+    }
     pub(in crate::runtime::outbound::tailscale) fn prepare(
         owner: &Arc<()>,
         guard: &RegistrationGuard,

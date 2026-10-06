@@ -16,11 +16,14 @@ use std::{
     sync::{Arc, Weak},
 };
 
+mod selection;
+
 /// Compile authority only. Runtime state access still requires committed publication.
 /// The weak lifetime fence cannot keep the transaction or its writer lock alive.
 #[derive(Clone)]
 pub(crate) struct PreparedIdentityBinding {
     lifetime: Weak<()>,
+    exchanged: Weak<std::sync::atomic::AtomicBool>,
     guard: RegistrationGuard,
     identity: Arc<super::super::registry::RegisteredIdentity>,
 }
@@ -31,7 +34,16 @@ impl PreparedIdentityBinding {
             .lifetime
             .upgrade()
             .ok_or_else(|| anyhow!("Prepared identity owner retired"))?;
-        self.identity.verify_prepared(state_root, &self.guard)
+        let exchanged = self
+            .exchanged
+            .upgrade()
+            .ok_or_else(|| anyhow!("Prepared selection owner retired"))?;
+        if exchanged.load(std::sync::atomic::Ordering::Acquire) {
+            self.identity
+                .verify_exchanged_prepared(state_root, &self.guard)
+        } else {
+            self.identity.verify_prepared(state_root, &self.guard)
+        }
     }
 
     pub(crate) fn matches_scope(
@@ -932,6 +944,7 @@ pub(crate) struct Registration {
     restored: bool,
     cleaned: bool,
     directory_removed: bool,
+    selection_exchanged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Registration {
@@ -958,7 +971,12 @@ impl Registration {
         state_root: &Path,
     ) -> Result<PreparedIdentityBinding> {
         ensure!(
-            self.ready && self.published && !self.restored,
+            self.ready
+                && self.published
+                && !self.restored
+                && !self
+                    .selection_exchanged
+                    .load(std::sync::atomic::Ordering::Acquire),
             "Registration is not provisionally published"
         );
         self.verify()?;
@@ -974,6 +992,7 @@ impl Registration {
         self.verify()?;
         Ok(PreparedIdentityBinding {
             lifetime: Arc::downgrade(&self.lifetime),
+            exchanged: Arc::downgrade(&self.selection_exchanged),
             guard,
             identity: Arc::new(identity),
         })
@@ -1068,6 +1087,7 @@ impl Registration {
             restored: false,
             cleaned: false,
             directory_removed: false,
+            selection_exchanged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -1132,10 +1152,18 @@ impl Registration {
             file.verify(&self.anchors[2])?;
         }
         if self.previous.is_none() {
+            let absent = if self
+                .selection_exchanged
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                format!(".{}.pending", self.record_name.trim_end_matches(".json"))
+            } else {
+                self.record_name.clone()
+            };
             ensure!(
                 self.anchors[2]
                     .dir
-                    .symlink_metadata(&self.record_name)
+                    .symlink_metadata(&absent)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                 "Registry target appeared"
             );
@@ -1217,6 +1245,12 @@ impl Registration {
             return self.anchors[2].sync();
         }
         self.verify()?;
+        if self
+            .selection_exchanged
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.restore_selection()?;
+        }
         if self.published && !self.restored {
             self.restored = true;
             self.published = false;

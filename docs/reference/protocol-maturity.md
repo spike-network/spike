@@ -201,7 +201,9 @@ Core-only runtime commit 准备要求完整候选预检、live owner / task 和�
 
 Core-only 生产候选准备在同一 intent 下另建完整 graph，读取目标配置的正式状态存储、保持实际目录和 DNS 持久化关联；未激活配置不被选中，私有测试 graph 不被提升。仅使用封存 namespace 与 cache-only 资源，构建前后复核身份 / 内容；脚本禁用、依赖弱绑定，不启动 route warming、listener、hijack 或 daemon writer。候选仅由事务持有，请求中断不放弃 worker / session 所有权，重复请求复用候选；mock 回归检查正式状态文件、活动 revision / stores 不变。公共 registry / runtime 交接、writer 准入、崩溃恢复及 FFI / 原生保存仍未实现，不增加真实账号、GUI 或成熟度证据。
 
-生产候选另持有进程内旧身份绑定交接：弱目录追踪独立编译的历史身份对象，仅捕获准确 storage inode / scope / 原记录 inode / 摘要；只有公共记录为封存的新 inode / 摘要时，才允许旧对象在事务 pending / retired 槽验证原记录。交接释放或 owner 回滚撤销搬移权限，候选仍不允许运行；迟到挂接及重复交接拒绝，另一状态根和同内容换 inode 不获授权。文件 fixture 验证两种槽、多个旧对象、拒绝及撤销；生产中仍未移动公共记录或执行 runtime swap，不能代替真实 daemon、重启接管或成熟度证据。
+生产候选另持有进程内旧身份绑定交接：弱目录追踪独立编译的历史身份对象，仅捕获准确 storage inode / scope / 原记录 inode / 摘要；只有公共记录为封存的新 inode / 摘要时，才允许旧对象在事务 pending / retired 槽验证原记录。交接释放或 owner 回滚撤销搬移权限，候选仍不允许运行；迟到挂接及重复交接拒绝，另一状态根和同内容换 inode 不获授权。文件 fixture 验证两种槽、多个旧对象、拒绝及撤销；该交接本身不移动公共记录，下述可逆交换阶段另行使用它，仍不执行 runtime swap，不能代替真实 daemon、重启接管或成熟度证据。
+
+Core-only 可逆公共记录交换在完整生产候选与准确 live owner / task / preview / journal / token / intent 下，先同步第六条 `selection_exchange_prepared` metadata，绑定第五条摘要；内部 permit 封存 journal 目录链 / inode / 完整字节及注册守护。macOS 使用 anchored 原子交换或禁止覆盖重命名，Linux 实现对应 `renameat2`；物理布局在后续验证 / sync 前保留，重复调用不反向交换。旧记录保留在 pending 槽，旧编译身份可继续验证，新身份 marker 和 candidate-only 准入仍关闭，活动 revision / profile / stores 不切换。原期限 / 取消 / runtime / network / 完整来源在交换前后复核，取消后要求完整配置恢复再逆向交换，外部替换保留而不删除。重启检查兼容严格六条记录与两种布局，仅报告 `selection_exchange_unconfirmed`，不自动修复或收养。文件 fixture 与完整 mock 任务覆盖真实 macOS 交换、部分 append、guard 拒绝、幂等、关闭准入、精确回滚及取消后联合清理；尚未执行 Linux 文件交换或真实账号 / daemon / 进程崩溃验收。正式准入与 runtime swap、post-commit 生命周期、恢复及 FFI / 原生保存仍未完成，不增加成熟度声明。
 
 ## 上线判断
 

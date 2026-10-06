@@ -609,6 +609,68 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
+    pub(super) fn exchange_registration_selection(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+        timed_check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Selection exchange is not authorized"
+        );
+        self.verify_candidate_runtime(&control.directories.state_dir)?;
+        self.verify_production_candidate(control)?;
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Selection preview changed"))?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Selection journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
+            "Selection intent changed"
+        );
+        let inputs = &self.draft.as_ref().expect("verified draft").inputs;
+        let files = &self
+            .file_receipt
+            .as_ref()
+            .expect("verified candidate files")
+            .files;
+        let check = || {
+            timed_check()?;
+            control.read_editor_test_runtime_snapshot(inputs)?;
+            files.published_sources(preview.plan())?;
+            Ok(())
+        };
+        let receipt = publication.exchange_registration_selection(
+            self.registration
+                .as_mut()
+                .ok_or_else(|| anyhow!("Selection registration missing"))?,
+            &self
+                .production_candidate
+                .as_ref()
+                .expect("verified production candidate")
+                .previous_selection,
+            preview.plan(),
+            &self
+                .file_receipt
+                .as_ref()
+                .expect("verified candidate files")
+                .files,
+            &check,
+        )?;
+        self.verify_candidate_runtime(&control.directories.state_dir)?;
+        self.verify_production_candidate(control)?;
+        Ok(receipt)
+    }
+
     pub(super) async fn prepare_production_runtime(
         &mut self,
         control: &ControlPlane,
