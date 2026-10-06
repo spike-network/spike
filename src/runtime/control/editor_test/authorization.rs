@@ -47,7 +47,7 @@ pub struct EditorTailscaleFileReceipt {
     pub id: String,
     publication_id: String,
     preview: EditorTailscaleSavePreview,
-    files: Arc<crate::runtime::outbound::tailscale::publication::files::CandidateFiles>,
+    files: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleFileReceipt {
@@ -72,6 +72,41 @@ impl EditorTailscaleFileReceipt {
             )
             .await?;
         self.files.published_sources(self.preview.plan())?;
+        Ok(())
+    }
+}
+
+/// Process-local proof of caller-owned original-content backup files.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleRestoreReceipt {
+    pub id: String,
+    publication_id: String,
+    preview: EditorTailscaleSavePreview,
+    files: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+}
+
+impl EditorTailscaleRestoreReceipt {
+    pub async fn verify_staged(&self) -> Result<()> {
+        self.files.verify_staged(self.preview.plan())?;
+        self.preview
+            .verify_sources(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                false,
+            )
+            .await?;
+        self.files.verify_staged(self.preview.plan())
+    }
+
+    pub async fn verify_restored(&self, after_runtime_reload: bool) -> Result<()> {
+        let identities = self.files.restored_sources(self.preview.plan())?;
+        self.preview
+            .verify_sources(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Restored(&identities),
+                after_runtime_reload,
+            )
+            .await?;
+        self.files.restored_sources(self.preview.plan())?;
         Ok(())
     }
 }
@@ -115,6 +150,7 @@ pub struct EditorTailscaleAuthorizationSession {
     save_preview: Option<EditorTailscaleSavePreview>,
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
+    restore_receipt: Option<EditorTailscaleRestoreReceipt>,
     phase: Phase,
 }
 
@@ -140,6 +176,7 @@ impl EditorTailscaleAuthorizationSession {
             save_preview: None,
             publication: None,
             file_receipt: None,
+            restore_receipt: None,
             phase: Phase::Ready,
         })
     }
@@ -187,7 +224,58 @@ impl EditorTailscaleAuthorizationSession {
             );
             receipt.files.verify_staged(receipt.preview.plan())?;
         }
+        if let Some(receipt) = &self.restore_receipt {
+            ensure!(
+                self.publication.as_ref().expect("restore journal").id()? == receipt.publication_id,
+                "Restore publication changed"
+            );
+            receipt.files.verify_staged(receipt.preview.plan())?;
+        }
         Ok(())
+    }
+
+    pub(super) fn seal_restore_files(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        files: &[super::EditorTailscaleCandidateFile],
+    ) -> Result<EditorTailscaleRestoreReceipt> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
+        ensure!(
+            self.publication
+                .as_ref()
+                .ok_or_else(|| anyhow!("Identity publication is not prepared"))?
+                .id()?
+                == publication_id,
+            "Restore publication changed"
+        );
+        if let Some(receipt) = &self.restore_receipt {
+            ensure!(
+                receipt.files.matches_inputs(files),
+                "Restore files are already sealed"
+            );
+            receipt.files.verify_staged(preview.plan())?;
+            return Ok(receipt.clone());
+        }
+        let receipt = EditorTailscaleRestoreReceipt {
+            id: format!("{:032x}", rand::random::<u128>()),
+            publication_id: publication_id.into(),
+            preview: preview.clone(),
+            files: Arc::new(
+                crate::runtime::outbound::tailscale::publication::files::SealedFiles::seal_restore(
+                    preview.plan(),
+                    files,
+                )
+                .map_err(|_| anyhow!("Restore files are unavailable, unsafe or changed"))?,
+            ),
+        };
+        self.restore_receipt = Some(receipt.clone());
+        Ok(receipt)
     }
 
     pub(super) fn seal_candidate_files(
@@ -223,7 +311,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_id: publication_id.into(),
             preview: preview.clone(),
             files: Arc::new(
-                crate::runtime::outbound::tailscale::publication::files::CandidateFiles::seal(
+                crate::runtime::outbound::tailscale::publication::files::SealedFiles::seal(
                     preview.plan(),
                     files,
                 )
@@ -371,6 +459,7 @@ impl EditorTailscaleAuthorizationSession {
             save_preview: None,
             publication: None,
             file_receipt: None,
+            restore_receipt: None,
             phase: Phase::Unprepared,
         }
     }
@@ -622,18 +711,31 @@ impl EditorTailscaleAuthorizationSession {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
         if let Some(publication) = self.publication.as_mut() {
-            self.save_preview
+            let original = self
+                .save_preview
                 .as_ref()
                 .expect("owned publication preview")
                 .verify_sources(
                     crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
                     false,
                 )
-                .await?;
+                .await;
+            if original.is_err() {
+                let restore = self
+                    .restore_receipt
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Original sources changed without an owned restore"))?;
+                ensure!(
+                    restore.publication_id == publication.id()?,
+                    "Restore publication changed"
+                );
+                restore.verify_restored(false).await?;
+            }
             publication.discard()?;
         }
         self.publication.take();
         self.file_receipt.take();
+        self.restore_receipt.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
@@ -692,6 +794,96 @@ mod publication_tests {
     use crate::runtime::outbound::tailscale::publication::{
         PreparedPublication, tests::prepared_fixture,
     };
+
+    #[tokio::test]
+    async fn prepared_publication_cleanup_accepts_only_owned_restore_files() {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let fixture = Fixture::new();
+        let (storage, identity, staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let preview = EditorTailscaleSavePreview {
+            id: "1".repeat(32),
+            plan: Arc::new(plan),
+        };
+        let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
+        session.identity = Some(identity);
+        session.staged = Some(staged);
+        session.save_preview = Some(preview.clone());
+        session.phase = Phase::Authorized;
+        let id = session
+            .prepare_publication(&fixture.active.state_dir, &preview.id)
+            .unwrap();
+        let files: Vec<_> = preview
+            .plan()
+            .documents
+            .iter()
+            .filter(|doc| doc.original != doc.source)
+            .map(|doc| {
+                let path = doc.path.with_extension("mock-backup");
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(doc.original.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+                super::super::EditorTailscaleCandidateFile {
+                    target: doc.path.clone(),
+                    path,
+                }
+            })
+            .collect();
+        assert!(
+            session
+                .seal_restore_files(&"2".repeat(32), &id, &files)
+                .is_err()
+        );
+        assert!(
+            session
+                .seal_restore_files(&preview.id, &"2".repeat(32), &files)
+                .is_err()
+        );
+        let receipt = session
+            .seal_restore_files(&preview.id, &id, &files)
+            .unwrap();
+        assert_eq!(
+            receipt.id,
+            session
+                .seal_restore_files(&preview.id, &id, &files)
+                .unwrap()
+                .id
+        );
+        receipt.verify_staged().await.unwrap();
+        for doc in &preview.plan().documents {
+            if doc.original == doc.source {
+                continue;
+            }
+            std::fs::write(&doc.path, &doc.source).unwrap();
+        }
+        assert!(session.discard().await.is_err());
+        for doc in &preview.plan().documents {
+            if doc.original == doc.source {
+                continue;
+            }
+            let foreign = doc.path.with_extension("mock-foreign");
+            std::fs::write(&foreign, &doc.original).unwrap();
+            std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::rename(foreign, &doc.path).unwrap();
+        }
+        assert!(session.discard().await.is_err());
+        assert!(session.publication.is_some() && session.identity.is_some());
+        for file in &files {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        receipt.verify_restored(false).await.unwrap();
+        session.discard().await.unwrap();
+        assert!(session.is_cleaned());
+        assert!(session.publication.is_none() && session.staged.is_none());
+        for doc in &preview.plan().documents {
+            assert_eq!(std::fs::read_to_string(&doc.path).unwrap(), doc.original);
+        }
+    }
 
     #[tokio::test]
     async fn prepared_publication_retirement_preserves_identity_when_sources_or_journal_change() {

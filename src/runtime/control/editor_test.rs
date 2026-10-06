@@ -31,6 +31,8 @@ pub use authorization::EditorTailscaleAuthorizationSession;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleFileReceipt;
 #[cfg(unix)]
+pub use authorization::EditorTailscaleRestoreReceipt;
+#[cfg(unix)]
 pub use authorization::EditorTailscaleSavePreview;
 #[cfg(unix)]
 pub(super) mod authorization_tasks;
@@ -1112,6 +1114,7 @@ mod tests {
             ("expire", true),
             ("stop", true),
             ("candidate", true),
+            ("restore", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
@@ -1326,6 +1329,87 @@ mod tests {
                 .unwrap();
             file_receipt.verify_staged().await.unwrap();
             assert!(file_receipt.verify_published(false).await.is_err());
+            let mut restore_files = Vec::new();
+            let restore_receipt = if retirement == "restore" {
+                use std::io::Write;
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                for doc in preview
+                    .plan()
+                    .documents
+                    .iter()
+                    .filter(|doc| doc.original != doc.source)
+                {
+                    let path = doc.path.with_extension("mock-restore");
+                    let mut file = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .unwrap();
+                    file.write_all(doc.original.as_bytes()).unwrap();
+                    file.sync_all().unwrap();
+                    restore_files.push(EditorTailscaleCandidateFile {
+                        target: doc.path.clone(),
+                        path,
+                    });
+                }
+                for (request_owner, request_preview, request_journal) in [
+                    (other.as_str(), preview.id.as_str(), journal.id.as_str()),
+                    (owner.as_str(), "invalid", journal.id.as_str()),
+                    (owner.as_str(), preview.id.as_str(), "invalid"),
+                ] {
+                    assert!(
+                        tasks
+                            .seal_restore_files(
+                                Arc::clone(&plane),
+                                request_owner,
+                                &task.id,
+                                request_preview,
+                                request_journal,
+                                restore_files.clone()
+                            )
+                            .await
+                            .is_err()
+                    );
+                }
+                let receipt = tasks
+                    .seal_restore_files(
+                        Arc::clone(&plane),
+                        &owner,
+                        &task.id,
+                        &preview.id,
+                        &journal.id,
+                        restore_files.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    receipt.id,
+                    tasks
+                        .seal_restore_files(
+                            Arc::clone(&plane),
+                            &owner,
+                            &task.id,
+                            &preview.id,
+                            &journal.id,
+                            restore_files.clone()
+                        )
+                        .await
+                        .unwrap()
+                        .id
+                );
+                receipt.verify_staged().await.unwrap();
+                // Permissions are set only on synthetic files owned by this fixture.
+                for file in &restore_files {
+                    assert_eq!(
+                        std::fs::metadata(&file.path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+                Some(receipt)
+            } else {
+                None
+            };
             assert_eq!(
                 tasks
                     .seal_candidate_files(
@@ -1382,6 +1466,50 @@ mod tests {
                     .exists()
             );
             match retirement {
+                "restore" => {
+                    for doc in preview
+                        .plan()
+                        .documents
+                        .iter()
+                        .filter(|doc| doc.original != doc.source)
+                    {
+                        std::fs::write(&doc.path, &doc.source).unwrap();
+                    }
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired)
+                        .await;
+                    for doc in preview
+                        .plan()
+                        .documents
+                        .iter()
+                        .filter(|doc| doc.original != doc.source)
+                    {
+                        let path = doc.path.with_extension("mock-foreign-restore");
+                        std::fs::write(&path, &doc.original).unwrap();
+                        std::fs::rename(path, &doc.path).unwrap();
+                    }
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::CleanupRequired
+                    );
+                    std::fs::rename(&restore_files[0].path, &restore_files[0].target).unwrap();
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::CleanupRequired
+                    );
+                    for file in restore_files.iter().skip(1) {
+                        std::fs::rename(&file.path, &file.target).unwrap();
+                    }
+                    restore_receipt
+                        .as_ref()
+                        .unwrap()
+                        .verify_restored(false)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::Failed
+                    );
+                }
                 "cancel" => {
                     tasks.close_owner(&owner);
                     wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
@@ -1440,7 +1568,7 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&keys).unwrap(), key_original);
             }
             assert_eq!(plane.state.load().revision, original_revision);
-            if retirement == "candidate" {
+            if retirement == "candidate" || retirement == "restore" {
                 assert!(file_receipt.verify_staged().await.is_err());
             } else {
                 file_receipt.verify_staged().await.unwrap();

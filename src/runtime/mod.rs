@@ -201,7 +201,8 @@ pub use control::{
     EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
     EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
     EditorTailscaleCandidateFile, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
-    EditorTailscaleJournalState, EditorTailscaleSavePreview, EditorUdpProbeResult,
+    EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
+    EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

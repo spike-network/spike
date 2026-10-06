@@ -416,8 +416,46 @@ idempotence, rejected resealing, cancellation, expiry, stop, candidate damage an
 native-file preservation. These are not real account or native GUI tests.
 
 The receipt is process-local and is not yet recorded in the durable journal.
-There is still no publication-phase handoff, restore receipt, registry/state
+There is still no publication-phase handoff, registry/state
 writer, joint rollback, restart adoption or native publisher/FFI wiring. The
 original-source watchdog remains active: actual source writes before that
 handoff still require cleanup/recovery. Passing `verify_published` alone cannot
 authorize identity publication, including after owner closure or a restart.
+
+## Acknowledging an owned restore
+
+Core-only `seal_editor_tailscale_restore_files` seals caller-created private
+backup files containing each changed document's original text. It uses the
+same live owner, exact preview/journal, input limits, original-source checks,
+deadline and retained-descriptor protections as candidate sealing. It must run
+before any original source changes; backups cannot be adopted after a write.
+The immutable receipt role prevents candidate files from proving restoration
+and original-content files from proving candidate publication.
+
+`verify_restored` checks the complete restored batch using only the sealed
+backup inodes, plus unchanged sources, aliases and the full candidate namespace
+validator's restored phase. Copies with identical original bytes are rejected.
+If ordinary Original verification fails during retirement, the session may
+acknowledge cleanup only through its own matching journal's restore receipt.
+Partial restoration, foreign files or changed dependencies preserve the journal,
+identity and admission instead of deleting them. Core does not move or remove
+the caller's backup files or restored configuration files.
+
+This is process-local cleanup after a known native rollback, not an automatic
+rollback executor, durable restore receipt, publication permission, restart
+adoption or runtime activation. Native prestaging/FFI integration and formal
+publication handoff remain unimplemented.
+
+Two isolated restore-file regressions cover role separation, pre-write sealing,
+foreign identical-byte copies, partial batches, dependencies and permissions.
+A session cleanup regression checks retained identity/journal after foreign
+restoration. The complete mock authorization-task regression additionally
+checks owner/preview/journal gates, idempotence, foreign and partial dual-file
+restoration, acknowledged cleanup and admission release. All eight prepared
+publication regressions pass; these fixtures do not prove real native rollback,
+power-loss recovery or account authorization.
+
+The eight file regressions, eight prepared-publication regressions and eight
+existing authorization-task regressions pass. Formatting, default-workspace
+all-target/all-feature check and zero-warning Clippy, and explicit FFI Clippy
+also pass. Debug test linking retains the existing compact-unwind size warning.

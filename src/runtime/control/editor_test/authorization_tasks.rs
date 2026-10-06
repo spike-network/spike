@@ -15,6 +15,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+type FileSealer<T> = fn(
+    &mut EditorTailscaleAuthorizationSession,
+    &str,
+    &str,
+    &[super::EditorTailscaleCandidateFile],
+) -> Result<T>;
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,9 +158,47 @@ impl EditorTailscaleAuthorizationTasks {
         publication_id: &str,
         files: Vec<super::EditorTailscaleCandidateFile>,
     ) -> Result<super::EditorTailscaleFileReceipt> {
+        self.seal_files(
+            control,
+            owner,
+            id,
+            (preview_id, publication_id, files),
+            EditorTailscaleAuthorizationSession::seal_candidate_files,
+        )
+        .await
+    }
+
+    pub(super) async fn seal_restore_files(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        files: Vec<super::EditorTailscaleCandidateFile>,
+    ) -> Result<super::EditorTailscaleRestoreReceipt> {
+        self.seal_files(
+            control,
+            owner,
+            id,
+            (preview_id, publication_id, files),
+            EditorTailscaleAuthorizationSession::seal_restore_files,
+        )
+        .await
+    }
+
+    async fn seal_files<T: Send + 'static>(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        request: (&str, &str, Vec<super::EditorTailscaleCandidateFile>),
+        seal: FileSealer<T>,
+    ) -> Result<T> {
+        let (preview_id, publication_id, files) = request;
         ensure!(
             preview_id.len() == 32 && publication_id.len() == 32,
-            "Candidate preview or publication ID is invalid"
+            "File preview or publication ID is invalid"
         );
         ensure!(
             files.len() <= 256
@@ -162,7 +207,7 @@ impl EditorTailscaleAuthorizationTasks {
                         && file.target.as_os_str().as_encoded_bytes().len() <= 4096
                 )
                 && serde_json::to_vec(&files)?.len() <= 1024 * 1024,
-            "Candidate file request exceeds the input limit"
+            "File request exceeds the input limit"
         );
         let (session, cancel, deadline) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -178,7 +223,7 @@ impl EditorTailscaleAuthorizationTasks {
             ensure!(
                 entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
                     && entry.permit.is_some(),
-                "Authorization is not ready for candidate files"
+                "Authorization is not ready for file sealing"
             );
             (
                 Arc::clone(&entry.session),
@@ -189,9 +234,9 @@ impl EditorTailscaleAuthorizationTasks {
         let verify = || async {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate sealing cancelled")),
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("File sealing cancelled")),
                 _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate sealing expired")),
+                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("File sealing expired")),
                 result = async {
                     let session = session.lock().await;
                     session.verify_authorized_until(&control, &cancel, deadline).await?;
@@ -211,16 +256,16 @@ impl EditorTailscaleAuthorizationTasks {
                 !worker_cancel.is_cancelled()
                     && !worker_control.stop_token.is_cancelled()
                     && tokio::time::Instant::now() < deadline,
-                "Candidate sealing expired or cancelled"
+                "File sealing expired or cancelled"
             );
-            session.seal_candidate_files(&preview, &publication, &files)
+            seal(&mut session, &preview, &publication, &files)
         });
         let receipt = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Candidate sealing cancelled")),
+            _ = cancel.cancelled() => return Err(anyhow::anyhow!("File sealing cancelled")),
             _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Candidate sealing expired")),
-            result = worker => result.map_err(|_| anyhow::anyhow!("Candidate sealing worker interrupted"))??,
+            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("File sealing expired")),
+            result = worker => result.map_err(|_| anyhow::anyhow!("File sealing worker interrupted"))??,
         };
         verify().await?;
         Ok(receipt)
@@ -933,6 +978,27 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn seal_editor_tailscale_restore_files(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        files: Vec<super::EditorTailscaleCandidateFile>,
+    ) -> Result<super::EditorTailscaleRestoreReceipt> {
+        self.editor_authorizations
+            .seal_restore_files(
+                Arc::clone(self),
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                files,
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn seal_editor_tailscale_candidate_files(
         self: &Arc<Self>,

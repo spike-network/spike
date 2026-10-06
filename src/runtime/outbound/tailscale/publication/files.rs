@@ -1,4 +1,4 @@
-//! Pin native-publisher candidate inodes before any original source changes.
+//! Pin native-publisher candidate and restore inodes before source changes.
 //! Receipts validate files only; they do not authorize identity publication.
 
 use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
@@ -148,18 +148,40 @@ impl Candidate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    Candidate,
+    Original,
+}
+
 /// Retained descriptors prevent inode reuse from impersonating this receipt.
 /// No file is created, moved, removed or automatically adopted by this owner.
-pub(crate) struct CandidateFiles {
+pub(crate) struct SealedFiles {
     files: Vec<Candidate>,
     inputs: BTreeMap<PathBuf, PathBuf>,
     plan_digest: [u8; 32],
+    contents: Contents,
 }
 
-impl CandidateFiles {
+impl SealedFiles {
     pub(crate) fn seal(
         plan: &EditorProxyKeystoreEditPlan,
         inputs: &[EditorTailscaleCandidateFile],
+    ) -> Result<Self> {
+        Self::seal_with(plan, inputs, Contents::Candidate)
+    }
+
+    pub(crate) fn seal_restore(
+        plan: &EditorProxyKeystoreEditPlan,
+        inputs: &[EditorTailscaleCandidateFile],
+    ) -> Result<Self> {
+        Self::seal_with(plan, inputs, Contents::Original)
+    }
+
+    fn seal_with(
+        plan: &EditorProxyKeystoreEditPlan,
+        inputs: &[EditorTailscaleCandidateFile],
+        contents: Contents,
     ) -> Result<Self> {
         ensure!(
             inputs.len() <= 256,
@@ -245,10 +267,17 @@ impl CandidateFiles {
                 directory,
                 file,
                 inode,
-                length: document.source.len() as u64,
+                length: match contents {
+                    Contents::Candidate => document.source.len(),
+                    Contents::Original => document.original.len(),
+                } as u64,
                 modified: metadata.modified()?,
                 mode: metadata.mode(),
-                digest: Sha256::digest(document.source.as_bytes()).into(),
+                digest: Sha256::digest(match contents {
+                    Contents::Candidate => document.source.as_bytes(),
+                    Contents::Original => document.original.as_bytes(),
+                })
+                .into(),
                 original_mode: original.mode(),
             };
             candidate.verify_at(&candidate.name, false)?;
@@ -258,6 +287,7 @@ impl CandidateFiles {
             files,
             inputs: mapping,
             plan_digest: Self::digest(plan)?,
+            contents,
         };
         result.verify_staged(plan)?;
         Ok(result)
@@ -312,6 +342,28 @@ impl CandidateFiles {
         plan: &EditorProxyKeystoreEditPlan,
     ) -> Result<Vec<PublishedProfileSource>> {
         ensure!(
+            self.contents == Contents::Candidate,
+            "Restore files are not candidate publication proof"
+        );
+        self.written_sources(plan)
+    }
+
+    pub(crate) fn restored_sources(
+        &self,
+        plan: &EditorProxyKeystoreEditPlan,
+    ) -> Result<Vec<PublishedProfileSource>> {
+        ensure!(
+            self.contents == Contents::Original,
+            "Candidate files are not restoration proof"
+        );
+        self.written_sources(plan)
+    }
+
+    fn written_sources(
+        &self,
+        plan: &EditorProxyKeystoreEditPlan,
+    ) -> Result<Vec<PublishedProfileSource>> {
+        ensure!(
             Self::digest(plan)? == self.plan_digest,
             "Candidate save plan changed"
         );
@@ -336,7 +388,10 @@ impl CandidateFiles {
                 &plan.documents,
                 &plan.fingerprints,
                 &plan.source_targets,
-                ProfileSourceEditPhase::Published(&identities),
+                match self.contents {
+                    Contents::Candidate => ProfileSourceEditPhase::Published(&identities),
+                    Contents::Original => ProfileSourceEditPhase::Restored(&identities),
+                },
             )
         };
         verify()?;
@@ -365,6 +420,13 @@ mod tests {
     }
 
     fn stage(plan: &EditorProxyKeystoreEditPlan) -> Vec<EditorTailscaleCandidateFile> {
+        stage_contents(plan, false)
+    }
+
+    fn stage_contents(
+        plan: &EditorProxyKeystoreEditPlan,
+        restore: bool,
+    ) -> Vec<EditorTailscaleCandidateFile> {
         plan.documents
             .iter()
             .filter(|document| document.original != document.source)
@@ -378,7 +440,12 @@ mod tests {
                     .mode(0o600)
                     .open(&path)
                     .unwrap();
-                file.write_all(document.source.as_bytes()).unwrap();
+                file.write_all(if restore {
+                    document.original.as_bytes()
+                } else {
+                    document.source.as_bytes()
+                })
+                .unwrap();
                 file.sync_all().unwrap();
                 EditorTailscaleCandidateFile {
                     target: document.path.clone(),
@@ -389,11 +456,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_file_receipt_requires_presealed_original_inodes_and_role() {
+        let fixture = Fixture::new();
+        let plan = plan(&fixture).await;
+        let candidates = stage(&plan);
+        let backups = stage_contents(&plan, true);
+        let candidate = SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore = SealedFiles::seal_restore(&plan, &backups).unwrap();
+        restore.verify_staged(&plan).unwrap();
+        assert!(candidate.restored_sources(&plan).is_err());
+        assert!(restore.published_sources(&plan).is_err());
+        assert!(SealedFiles::seal_restore(&plan, &candidates).is_err());
+        assert!(SealedFiles::seal(&plan, &backups).is_err());
+        std::fs::rename(&candidates[0].path, &candidates[0].target).unwrap();
+        candidate.published_sources(&plan).unwrap();
+        assert!(restore.restored_sources(&plan).is_err());
+        assert!(SealedFiles::seal_restore(&plan, &backups).is_err());
+        let foreign = backups[0].path.with_extension("foreign");
+        std::fs::write(&foreign, &plan.documents[0].original).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&foreign, &backups[0].target).unwrap();
+        assert!(restore.restored_sources(&plan).is_err());
+        std::fs::rename(&backups[0].path, &backups[0].target).unwrap();
+        let identities = restore.restored_sources(&plan).unwrap();
+        assert_eq!(identities.len(), 1);
+        assert!(restore.verify_staged(&plan).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&backups[0].target).unwrap(),
+            plan.documents[0].original
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_file_receipt_requires_the_whole_batch_and_unchanged_dependencies() {
+        let fixture = Fixture::new();
+        let mut plan = plan(&fixture).await;
+        let extra = fixture.parent.join("Extra.conf");
+        let dependency = fixture.parent.join("Dependency.conf");
+        std::fs::write(&extra, "# mock before\n").unwrap();
+        std::fs::write(&dependency, "# mock dependency\n").unwrap();
+        plan.documents.push(crate::profile::PolicyFileEdit {
+            path: extra.clone(),
+            original: "# mock before\n".into(),
+            source: "# mock after\n".into(),
+        });
+        for path in [&extra, &dependency] {
+            plan.fingerprints.push(fingerprint(path, None).unwrap());
+            plan.source_targets.push(ProfileSourceTarget {
+                path: path.clone(),
+                target: path.clone(),
+            });
+        }
+        let inputs = stage_contents(&plan, true);
+        let restore = SealedFiles::seal_restore(&plan, &inputs).unwrap();
+        for doc in &plan.documents {
+            std::fs::write(&doc.path, &doc.source).unwrap();
+        }
+        std::fs::rename(&inputs[0].path, &inputs[0].target).unwrap();
+        assert!(restore.restored_sources(&plan).is_err());
+        std::fs::rename(&inputs[1].path, &inputs[1].target).unwrap();
+        restore.restored_sources(&plan).unwrap();
+        std::fs::write(&dependency, "# mock changed\n").unwrap();
+        assert!(restore.restored_sources(&plan).is_err());
+        std::fs::write(&dependency, "# mock dependency\n").unwrap();
+        restore.restored_sources(&plan).unwrap();
+        std::fs::set_permissions(&inputs[0].target, std::fs::Permissions::from_mode(0o666))
+            .unwrap();
+        assert!(restore.restored_sources(&plan).is_err());
+    }
+
+    #[tokio::test]
     async fn candidate_file_receipt_requires_the_pinned_inode_not_candidate_bytes() {
         let fixture = Fixture::new();
         let plan = plan(&fixture).await;
         let input = stage(&plan);
-        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        let receipt = SealedFiles::seal(&plan, &input).unwrap();
         assert!(receipt.matches_inputs(&input));
         receipt.verify_staged(&plan).unwrap();
         assert!(receipt.published_sources(&plan).is_err());
@@ -444,17 +581,17 @@ mod tests {
                 path: fixture.active.cache_dir.join("not-a-sibling"),
             }],
         ] {
-            assert!(CandidateFiles::seal(&plan, &invalid).is_err());
+            assert!(SealedFiles::seal(&plan, &invalid).is_err());
             assert_eq!(std::fs::read(&input[0].target).unwrap(), original);
             assert!(input[0].path.exists());
         }
-        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        let receipt = SealedFiles::seal(&plan, &input).unwrap();
         plan.acknowledge_shared_references = !plan.acknowledge_shared_references;
         assert!(receipt.verify_staged(&plan).is_err());
         assert!(receipt.published_sources(&plan).is_err());
         plan.acknowledge_shared_references = !plan.acknowledge_shared_references;
         std::fs::write(&input[0].target, b"# mock external source\n").unwrap();
-        assert!(CandidateFiles::seal(&plan, &input).is_err());
+        assert!(SealedFiles::seal(&plan, &input).is_err());
         assert!(receipt.verify_staged(&plan).is_err());
         assert_eq!(
             std::fs::read(&input[0].target).unwrap(),
@@ -475,7 +612,7 @@ mod tests {
             let fixture = Fixture::new();
             let plan = plan(&fixture).await;
             let input = stage(&plan);
-            let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+            let receipt = SealedFiles::seal(&plan, &input).unwrap();
             let path = &input[0].path;
             match alteration {
                 "symlink" => {
@@ -507,7 +644,7 @@ mod tests {
             let metadata = std::fs::symlink_metadata(path).unwrap();
             assert!(receipt.verify_staged(&plan).is_err());
             if alteration != "replacement" {
-                assert!(CandidateFiles::seal(&plan, &input).is_err());
+                assert!(SealedFiles::seal(&plan, &input).is_err());
             }
             let after = std::fs::symlink_metadata(path).unwrap();
             use std::os::unix::fs::MetadataExt as _;
@@ -551,7 +688,7 @@ mod tests {
         });
         let mut input = stage(&plan);
         input.reverse();
-        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        let receipt = SealedFiles::seal(&plan, &input).unwrap();
         receipt.verify_staged(&plan).unwrap();
         std::fs::rename(&input[0].path, &input[0].target).unwrap();
         assert!(receipt.published_sources(&plan).is_err());
@@ -571,10 +708,10 @@ mod tests {
         let fixture = Fixture::new();
         let plan = plan(&fixture).await;
         let input = stage(&plan);
-        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        let receipt = SealedFiles::seal(&plan, &input).unwrap();
         std::fs::set_permissions(&fixture.parent, std::fs::Permissions::from_mode(0o770)).unwrap();
         assert!(receipt.verify_staged(&plan).is_err());
-        assert!(CandidateFiles::seal(&plan, &input).is_err());
+        assert!(SealedFiles::seal(&plan, &input).is_err());
         std::fs::set_permissions(&fixture.parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         for replacement in ["directory", "symlink"] {
             let held = fixture.parent.with_extension("held");
@@ -624,7 +761,7 @@ mod tests {
         let target = &plan.documents[0].path;
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o640)).unwrap();
         let input = stage(&plan);
-        let receipt = CandidateFiles::seal(&plan, &input).unwrap();
+        let receipt = SealedFiles::seal(&plan, &input).unwrap();
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(receipt.verify_staged(&plan).is_err());
         std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o640)).unwrap();
