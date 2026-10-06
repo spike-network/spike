@@ -785,6 +785,10 @@ runtime commit intent. It constructs and retains a separate complete graph at
 the successor revision, using the target profile's production stores and actual
 runtime directories. Editing an inactive profile does not select it or replace
 the active profile's stores. The isolated editor graph is never promoted.
+For an inactive target, MTProto is validated from that profile alone, without
+the running process's MTProto port override. A target without `[MTProto]` remains
+valid even when the active process has a port override; a current-profile
+candidate still inherits that override for reload validation.
 
 Construction uses the sealed namespace and cache-only resource loaders. Source
 content and the prepared identity are checked before and after construction.

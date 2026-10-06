@@ -809,7 +809,13 @@ impl EditorTailscaleAuthorizationSession {
                     .reload_config
                     .candidate_listener_security,
             );
-            options.mtproto_port = control.transparent.reload_config.effective.mtproto_port;
+            // An inactive save validates the target profile, not the running
+            // process's listener overrides. Only reload inherits its port.
+            options.mtproto_port = if current.profile_path == preview.plan.profile_path {
+                control.transparent.reload_config.effective.mtproto_port
+            } else {
+                None
+            };
             options.disable_skip_proxy = control.transparent.reload_config.disable_skip_proxy;
             options.remote_policy = Some(&current);
             let revision = draft

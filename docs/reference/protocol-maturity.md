@@ -211,6 +211,8 @@ Core-only 可逆公共记录交换在完整生产候选与准确 live owner / ta
 
 生产候选现持有类型化保存计划：非当前配置仅绑定原 runtime revision / profile 与目标路径，不携带激活计划或授予配置切换权限；当前配置保留与普通 reload 共用的进程内激活计划，包括原 / 下一 revision、配置路径、listener / MTProto、原始及候选 startup 私有指纹和 hot / restart-required 分类。授权周期复核及交换拒绝变化计划，认证值即使显示摘要相同也按私有哈希校验；普通 reload 在 fake-IP 准备前后复核，失败进入既有 listener / network 回滚。计划测试及实际 loopback 监听回滚 / 重试证明本地前置校验，不启动生产候选监听器、开放 writer 或提交身份。该计划不写 journal 或返回客户端，不是 durable commit / restart 接管权限；最终激活、提交后 owner、恢复和原生保存仍未完成，不增加成熟度或真实账号 / GUI / Linux 特权网络验收声明。
 
+非当前配置的生产预检不继承活动进程的 MTProto 端口覆盖值：无 `[MTProto]` 的目标保持合法，有该节的目标按自己的端口构建；当前配置重载仍继承原启动覆盖值。完整 mock 发布任务覆盖这两种目标及交换 / 取消后的联合清理，活动配置和覆盖值保持不变；该修复不开放身份准入或完成最终保存，不增加协议成熟度声明。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

@@ -1659,7 +1659,18 @@ mod tests {
             ("publish-candidate-inflight-expire", true),
         ] {
             let fixture = Fixture::new();
-            let plane = Arc::new(fixture.plane().await);
+            if retirement.starts_with("publish-candidate-production") {
+                std::fs::write(
+                    &fixture.active,
+                    "[General]\ndns-server=192.0.2.53\n[MTProto]\ninterface=127.0.0.1\nport=43124\nsecret=000102030405060708090a0b0c0d0e0f\n[Rule]\nFINAL,DIRECT\n",
+                )
+                .unwrap();
+            }
+            let mut plane = fixture.plane().await;
+            if retirement.starts_with("publish-candidate-production") {
+                plane.transparent.reload_config.effective.mtproto_port = Some(43125);
+            }
+            let plane = Arc::new(plane);
             let tasks = Arc::new(authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                 1,
                 4,
@@ -1681,6 +1692,15 @@ mod tests {
                 std::fs::write(
                     &fixture.edited,
                     format!("{text}[Keystore]\n#!include DraftKeys.conf\n"),
+                )
+                .unwrap();
+            }
+            let target_mtproto = retirement == "publish-candidate-production-exchange";
+            if target_mtproto {
+                let text = std::fs::read_to_string(&fixture.edited).unwrap();
+                std::fs::write(
+                    &fixture.edited,
+                    format!("{text}[MTProto]\ninterface=127.0.0.1\nport=43126\nsecret=000102030405060708090a0b0c0d0e0f\n"),
                 )
                 .unwrap();
             }
@@ -2645,6 +2665,18 @@ mod tests {
                                         assert!(candidate.engine.editor_storage_lease().is_none());
                                         assert!(!candidate.scripts.enabled());
                                         assert_eq!(plane.state.load().revision, original_revision);
+                                        assert_eq!(
+                                            candidate
+                                                .mtproto
+                                                .as_ref()
+                                                .map(|runtime| runtime.config.port),
+                                            target_mtproto.then_some(43126)
+                                        );
+                                        assert_eq!(
+                                            plane.transparent.reload_config.effective.mtproto_port,
+                                            Some(43125)
+                                        );
+                                        assert!(plane.state.load().mtproto.is_some());
                                         assert!(Arc::ptr_eq(
                                             &original_stores,
                                             &plane.current_stores()
