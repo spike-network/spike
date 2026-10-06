@@ -26,6 +26,174 @@ pub struct CachedProfileUnlinkPlan {
     pub expanded_rule_digest: String,
 }
 
+/// Bound, non-publishing preparation for copying a detached original.
+/// Fields stay private: a candidate string is not a publication receipt.
+pub struct CachedProfileMaterializationPlan {
+    plans: Vec<CachedProfileUnlinkPlan>,
+    source: String,
+}
+
+impl CachedProfileMaterializationPlan {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Materialize every detached section of a local original in one candidate.
+/// Modules remain external; no source, cache or runtime is published here.
+pub async fn plan_cached_profile_materialization(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileMaterializationPlan> {
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    let source = String::from_utf8(super::profile_import::read_file(&cached.root)?)?;
+    let physical = profile::parse_str(
+        &source,
+        &ParseOptions {
+            expand_includes: false,
+            keep_comments: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let sections: BTreeSet<_> = physical
+        .sections
+        .iter()
+        .filter(|section| {
+            section
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, profile::Entry::Include { .. }))
+        })
+        .map(|section| LinkedProfileSection {
+            name: section.name.clone(),
+            arg: section.arg.clone(),
+        })
+        .collect();
+    ensure!(
+        !sections.is_empty() && sections.len() <= 128,
+        "Materialization requires bounded detached sections"
+    );
+    let mut plans = Vec::new();
+    let mut bytes = 0usize;
+    for section in sections {
+        let plan = plan_cached_profile_unlink(
+            path,
+            cache_dir,
+            installed_dir,
+            &section,
+            Some(&cached.binding),
+        )
+        .await?;
+        bytes = bytes
+            .saturating_add(plan.document.source.len())
+            .saturating_add(
+                plan.source_documents
+                    .iter()
+                    .map(|document| document.original.len())
+                    .sum::<usize>(),
+            );
+        ensure!(
+            bytes <= 64 * 1024 * 1024,
+            "Materialization plans exceed the aggregate size limit"
+        );
+        ensure!(
+            plan.document.original == source,
+            "Original configuration changed during materialization"
+        );
+        plans.push(plan);
+    }
+    let first = &plans[0];
+    let original = original_profile(first)?;
+    let mut candidate_source = source;
+    for plan in &plans {
+        ensure!(
+            plan.root_fingerprint == first.root_fingerprint
+                && plan.namespace_binding == first.namespace_binding
+                && plan.cache_generation == first.cache_generation,
+            "Materialization sources changed during preparation"
+        );
+        candidate_source = build_source(
+            &original,
+            &first.source_documents,
+            &plan.section,
+            &first.document.path,
+            &candidate_source,
+        )?;
+    }
+    let plan = CachedProfileMaterializationPlan {
+        plans,
+        source: candidate_source,
+    };
+    verify_cached_profile_materialization(&plan).await?;
+    Ok(plan)
+}
+
+/// Recheck all original inputs and the joint candidate, without publication.
+pub async fn verify_cached_profile_materialization(
+    plan: &CachedProfileMaterializationPlan,
+) -> Result<()> {
+    let first = plan
+        .plans
+        .first()
+        .ok_or_else(|| anyhow!("Materialization plan is empty"))?;
+    let original = original_profile(first)?;
+    let mut source = first.document.original.clone();
+    for section in &plan.plans {
+        verify_cached_profile_unlink(section, None).await?;
+        source = build_source(
+            &original,
+            &first.source_documents,
+            &section.section,
+            &first.document.path,
+            &source,
+        )?;
+    }
+    ensure!(source == plan.source, "Materialization candidate changed");
+    let candidate = candidate_profile(
+        &first.document.path,
+        &first.source_documents,
+        &source,
+        first.installed_dir.as_deref(),
+    )?;
+    let cached = preview::load_cached_sources(
+        &first.requested_path,
+        &first.cache_dir,
+        first.installed_dir.as_deref(),
+        Some(&first.namespace_binding),
+    )
+    .await?;
+    check_document_errors(&cached.loaded.profile, &candidate)?;
+    let mut options =
+        preview::resource_expand_options(&cached, first.installed_dir.as_deref(), &[]).await?;
+    options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    let original_rules = rule_digest(
+        &cached.loaded.profile,
+        &first.document.path,
+        &mut options,
+        &mut resources,
+    )?;
+    options.local_texts_only = true;
+    ensure!(
+        original_rules
+            == rule_digest(
+                &candidate,
+                &first.document.path,
+                &mut options,
+                &mut resources
+            )?,
+        "Materialization would change expanded rule resources"
+    );
+    for section in &plan.plans {
+        verify_cached_profile_unlink(section, None).await?;
+    }
+    Ok(())
+}
+
 /// Prepare a single local-root replacement. Does not fetch, publish or reload.
 pub async fn plan_cached_profile_unlink(
     path: &Path,
@@ -655,6 +823,107 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn materialization_combines_detached_sections_and_guards_deep_sources() {
+        let fixture = Fixture::new();
+        let sub = fixture.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let upstream = sub.join("Original.conf");
+        let leaf = sub.join("Leaf.conf");
+        let resources = sub.join("nested.rules");
+        let root_source = "[General]\r\nloglevel=info # independent\r\n[Proxy]\r\n#!include sub/Original.conf\r\n[Rule]\r\n#!include sub/Original.conf\r\n";
+        let upstream_source = "[Proxy]\r\n#!include Leaf.conf\r\n[Rule]\r\nRULE-SET,nested.rules,DIRECT # resource\r\nFINAL,One\r\n";
+        let leaf_source = "[Proxy]\r\n# retained\r\nOne = direct #!MACOS-ONLY\r\n";
+        std::fs::write(&fixture.path, root_source).unwrap();
+        std::fs::write(&upstream, upstream_source).unwrap();
+        std::fs::write(&leaf, leaf_source).unwrap();
+        std::fs::write(&resources, "DOMAIN,nested.example.test\n").unwrap();
+        let plan = plan_cached_profile_materialization(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        assert!(!plan.source().contains("#!include"));
+        assert!(plan.source().contains("One = direct #!MACOS-ONLY\r\n"));
+        assert!(plan.source().contains("# retained\r\n"));
+        assert!(plan.source().contains("RULE-SET,sub/nested.rules,DIRECT"));
+        assert!(plan.source().contains("loglevel=info # independent\r\n"));
+        verify_cached_profile_materialization(&plan).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), root_source);
+        assert_eq!(std::fs::read_to_string(&upstream).unwrap(), upstream_source);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        std::fs::write(&leaf, format!("{leaf_source}# external edit\r\n")).unwrap();
+        assert!(verify_cached_profile_materialization(&plan).await.is_err());
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let rebound =
+            plan_cached_profile_materialization(&fixture.path, &fixture.cache, None, None)
+                .await
+                .unwrap();
+        let replacement = sub.join("Replacement.conf");
+        std::fs::write(&replacement, leaf_source).unwrap();
+        std::fs::rename(&replacement, &leaf).unwrap();
+        assert!(
+            verify_cached_profile_materialization(&rebound)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), root_source);
+    }
+
+    #[tokio::test]
+    async fn materialization_keeps_installed_module_overrides_external_and_bound() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.path,
+            "[General]\n#!include Original.conf\n[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &fixture.upstream,
+            "[General]\nloglevel = info\n[Proxy]\nOne = direct\n",
+        )
+        .unwrap();
+        let modules = fixture.root.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = debug\n",
+            )
+            .unwrap();
+        let plan = plan_cached_profile_materialization(
+            &fixture.path,
+            &fixture.cache,
+            Some(&modules),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.source().contains("loglevel = info"));
+        assert!(!plan.source().contains("loglevel = debug"));
+        assert!(plan.source().contains("One = direct"));
+        verify_cached_profile_materialization(&plan).await.unwrap();
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = warning\n",
+            )
+            .unwrap();
+        assert!(verify_cached_profile_materialization(&plan).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn materialization_rejects_conditional_include_without_changing_sources() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        let result =
+            plan_cached_profile_materialization(&fixture.path, &fixture.cache, None, None).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
     }
 
     #[tokio::test]
