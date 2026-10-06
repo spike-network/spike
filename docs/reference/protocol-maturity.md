@@ -189,6 +189,8 @@ Core-only 文件所有权交接在完整检查点后同步 publishing 意图记�
 
 私有 embedded `editor_tailscale_save` 已桥接身份暂存、最终预览、journal 准备、候选 / 原文备份封存、检查点及文件交接七个操作，继续由 Core 校验 live owner 和各阶段准确绑定。只在私有文档响应返回不可变计划，其余响应只含不透明 ID / token；Debug、嵌套解析与执行错误不返回材料。两项新 transport 回归与完整 122 项 FFI 回归通过，覆盖请求合同和实际 C ABI 拒绝而不改文件 / revision；尚无已授权成功保存的 native / ABI 集成证据。身份正式发布、联合回滚 / reload、崩溃恢复及原生登录 / 保存 UI 仍待完成，不提升协议成熟度。
 
+Core-only 暂定 registry 发布要求准确 owner / task / preview / journal / publishing token 及整批已封存候选；复制已验证官方 state，先同步绑定身份摘要、配置计划和存储根的 metadata 意图记录，再独占移动或交换注册记录。协作写入者由文件锁串行化，保留旧记录的 inode / 内容 / 私有权限；新身份保留 pending marker，runtime 拒绝使用。退役须先验证完整配置恢复，再回滚 registry 并仅清理自身文件，外部替换保留所有权，部分清理可重试。重启核验只报告 registration_unconfirmed，不接管或激活；尚未接入 FFI / UI，正式提交、reload / lease 交接和崩溃恢复仍未完成，不提升协议成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

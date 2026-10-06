@@ -160,6 +160,35 @@ impl StagedIdentity {
         self.complete && !self.cleaned
     }
 
+    pub(super) fn read_verified_state(&self) -> Result<Vec<u8>> {
+        self.id()?;
+        let file = self
+            .anchors
+            .last()
+            .expect("staging directory")
+            .dir
+            .open_with(
+                &self.name,
+                cap_std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+            )?;
+        let metadata = file.metadata()?;
+        ensure!(
+            (metadata.dev(), metadata.ino()) == self.inode,
+            "Staged identity changed"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == self.length
+                && <[u8; 32]>::from(Sha256::digest(&bytes)) == self.digest,
+            "Staged identity changed during copy"
+        );
+        self.verify_file()?;
+        Ok(bytes)
+    }
+
     pub(crate) fn verify_file(&self) -> Result<()> {
         ensure!(!self.cleaned, "Staged identity has been retired");
         for anchor in &self.anchors {

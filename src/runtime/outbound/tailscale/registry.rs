@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 const MAX_RECORD_BYTES: u64 = 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    version: u32,
-    scope: String,
-    identity: String,
+pub(super) struct Record {
+    pub(super) version: u32,
+    pub(super) scope: String,
+    pub(super) identity: String,
 }
 
 pub(super) struct Anchor {
@@ -296,6 +296,10 @@ impl RegisteredIdentity {
             "Identity registry changed after compilation"
         );
         let identity = &self.anchors[4];
+        match identity.dir.symlink_metadata("spike-pending-publication") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(anyhow!("Registered identity publication is not committed")),
+        }
         ensure!(
             open_private_file(&identity.dir, "tailscaled.state", MAX_STATE_BYTES)?.is_some(),
             "Registered identity state is missing"

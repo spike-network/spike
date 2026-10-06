@@ -1,0 +1,756 @@
+//! Guarded provisional registry publication. No activation or crash adoption.
+
+use super::super::{
+    registry::{Anchor, Record},
+    staging::StagedIdentity,
+};
+use anyhow::{Result, anyhow, ensure};
+use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::CString,
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _},
+    path::Path,
+};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileGuard {
+    pub(super) inode: [u64; 2],
+    pub(super) length: u64,
+    pub(super) sha256: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::{config_from_profile, registry};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+
+    fn private_write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registration_preserves_previous_record_and_blocks_pending_activation() {
+        for previous_mode in [None, Some(0o600), Some(0o400)] {
+            let previous = previous_mode.is_some();
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, _, owner, _) =
+                super::super::tests::prepared_fixture(&fixture).await;
+            let scope = hex::encode(identity.scope_digest());
+            let tail = fixture.active.state_dir.join("tailscale");
+            let record = tail.join("registry-v1").join(format!("{scope}.json"));
+            let old_id = "2".repeat(32);
+            let old_state = tail
+                .join("registered-v1")
+                .join(&old_id)
+                .join("tailscaled.state");
+            let mut old_inode = None;
+            if previous {
+                crate::runtime::directories::ensure_private_directory(record.parent().unwrap())
+                    .unwrap();
+                crate::runtime::directories::ensure_private_directory(old_state.parent().unwrap())
+                    .unwrap();
+                private_write(&old_state, b"mock-old-state");
+                private_write(
+                    &record,
+                    &serde_json::to_vec(&Record {
+                        version: 1,
+                        scope: scope.clone(),
+                        identity: old_id.clone(),
+                    })
+                    .unwrap(),
+                );
+                std::fs::set_permissions(
+                    &record,
+                    std::fs::Permissions::from_mode(previous_mode.unwrap()),
+                )
+                .unwrap();
+                old_inode = Some(std::fs::metadata(&record).unwrap().ino());
+            }
+            let mut registration =
+                Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+            assert!(
+                Registration::create(&fixture.active.state_dir, &scope, &"3".repeat(32)).is_err()
+            );
+            registration.populate(&staged).unwrap();
+            let checkpoint = registration.checkpoint().unwrap();
+            registration.verify_checkpoint(&checkpoint).unwrap();
+            assert_eq!(
+                checkpoint.state.sha256,
+                staged
+                    .publication_guard(&fixture.active.state_dir)
+                    .unwrap()
+                    .sha256
+            );
+            assert_eq!(record.exists(), previous);
+            registration.publish().unwrap();
+            registration.publish().unwrap();
+            registration.verify_checkpoint(&checkpoint).unwrap();
+            let published: Record =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            assert_eq!(published.identity, registration.id);
+            let config = config_from_profile(
+                &crate::profile::parse_str(
+                    &std::fs::read_to_string(&owner).unwrap(),
+                    &crate::profile::ParseOptions::default(),
+                )
+                .unwrap(),
+                "mock-tailnet",
+            )
+            .unwrap();
+            assert!(registry::resolve(&owner, &config, &fixture.active.state_dir).is_err());
+            assert!(registration.discard().is_err());
+            let new_dir = tail.join("registered-v1").join(&registration.id);
+            assert_eq!(
+                std::fs::read(new_dir.join("tailscaled.state")).unwrap(),
+                b"mock-private-state"
+            );
+            registration.rollback().unwrap();
+            registration.rollback().unwrap();
+            if previous {
+                assert_eq!(
+                    std::fs::metadata(&record).unwrap().ino(),
+                    old_inode.unwrap()
+                );
+                assert_eq!(
+                    std::fs::metadata(&record).unwrap().mode() & 0o7777,
+                    previous_mode.unwrap()
+                );
+                assert_eq!(std::fs::read(&old_state).unwrap(), b"mock-old-state");
+                assert!(
+                    registry::resolve(&owner, &config, &fixture.active.state_dir)
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                assert!(!record.exists());
+                assert!(
+                    registry::resolve(&owner, &config, &fixture.active.state_dir)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            registration.discard().unwrap();
+            registration.discard().unwrap();
+            assert!(!new_dir.exists());
+            drop(registration);
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_foreign_record_state_marker_and_directory_changes() {
+        for changed in ["record", "state", "marker", "mode", "hardlink", "directory"] {
+            let fixture = Fixture::new();
+            let (mut storage, identity, mut staged, _, _, _) =
+                super::super::tests::prepared_fixture(&fixture).await;
+            let scope = hex::encode(identity.scope_digest());
+            let mut registration =
+                Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+            registration.populate(&staged).unwrap();
+            registration.publish().unwrap();
+            let tail = fixture.active.state_dir.join("tailscale");
+            let record = tail.join("registry-v1").join(format!("{scope}.json"));
+            let directory = tail.join("registered-v1").join(&registration.id);
+            let target = match changed {
+                "record" => record.clone(),
+                "marker" => directory.join("spike-pending-publication"),
+                _ => directory.join("tailscaled.state"),
+            };
+            let held = target.with_extension("held");
+            let bytes = std::fs::read(&target).unwrap();
+            let directory_mode = std::fs::metadata(&directory).unwrap().mode();
+            match changed {
+                "mode" => std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+                    .unwrap(),
+                "hardlink" => std::fs::hard_link(&target, &held).unwrap(),
+                "directory" => {
+                    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                        .unwrap()
+                }
+                _ => {
+                    std::fs::rename(&target, &held).unwrap();
+                    private_write(&target, &bytes);
+                }
+            }
+            assert!(registration.verify().is_err(), "accepted {changed}");
+            assert!(registration.rollback().is_err(), "restored over {changed}");
+            assert!(registration.discard().is_err(), "discarded {changed}");
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            match changed {
+                "mode" => std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                    .unwrap(),
+                "hardlink" => std::fs::remove_file(&held).unwrap(),
+                "directory" => std::fs::set_permissions(
+                    &directory,
+                    std::fs::Permissions::from_mode(directory_mode),
+                )
+                .unwrap(),
+                _ => {
+                    std::fs::remove_file(&target).unwrap();
+                    std::fs::rename(&held, &target).unwrap();
+                }
+            }
+            registration.rollback().unwrap();
+            registration.discard().unwrap();
+            drop(registration);
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_cleanup_retries_partial_retirement_and_never_removes_foreign_entries() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, _, _, _) =
+            super::super::tests::prepared_fixture(&fixture).await;
+        let scope = hex::encode(identity.scope_digest());
+        let mut registration =
+            Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
+        registration.populate(&staged).unwrap();
+        let directory = fixture
+            .active
+            .state_dir
+            .join("tailscale/registered-v1")
+            .join(&registration.id);
+        let foreign = directory.join("mock-foreign-marker");
+        private_write(&foreign, b"mock-preserve");
+        assert!(registration.discard().is_err());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"mock-preserve");
+        registration.rollback().unwrap();
+        std::fs::remove_file(&foreign).unwrap();
+        registration.discard().unwrap();
+        assert!(!directory.exists());
+        drop(registration);
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegistrationGuard {
+    pub(super) transaction: String,
+    pub(super) storage_inode: [u64; 2],
+    pub(super) scope: String,
+    pub(super) identity: String,
+    pub(super) directory_inode: [u64; 2],
+    pub(super) directory_mode: u32,
+    pub(super) state: FileGuard,
+    pub(super) marker: FileGuard,
+    pub(super) candidate: FileGuard,
+    pub(super) previous: Option<FileGuard>,
+}
+
+struct File {
+    name: String,
+    handle: cap_std::fs::File,
+    inode: [u64; 2],
+    mode: u32,
+    bytes: Vec<u8>,
+    removed: bool,
+}
+
+impl File {
+    fn create(anchor: &Anchor, name: String) -> Result<Self> {
+        anchor.verify()?;
+        let handle = anchor.dir.open_with(
+            &name,
+            cap_std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+        )?;
+        let info = handle.metadata()?;
+        Ok(Self {
+            name,
+            handle,
+            inode: [info.dev(), info.ino()],
+            mode: info.mode() & 0o7777,
+            bytes: Vec::new(),
+            removed: false,
+        })
+    }
+
+    fn previous(anchor: &Anchor, name: String, scope: &str) -> Result<Option<Self>> {
+        anchor.verify()?;
+        let mut handle = match anchor.dir.open_with(
+            &name,
+            cap_std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow!("Previous identity registry unavailable")),
+        };
+        let info = handle.metadata()?;
+        ensure!(
+            info.is_file() && info.mode() & 0o077 == 0 && info.len() > 0 && info.len() <= 1024,
+            "Previous identity registry is invalid"
+        );
+        let mut bytes = Vec::new();
+        (&mut handle).take(1025).read_to_end(&mut bytes)?;
+        let record: Record = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("Previous identity registry is invalid"))?;
+        ensure!(
+            record.version == 1 && record.scope == scope && hex(&record.identity, 32),
+            "Previous identity registry binding is invalid"
+        );
+        let file = Self {
+            name,
+            handle,
+            inode: [info.dev(), info.ino()],
+            mode: info.mode() & 0o7777,
+            bytes,
+            removed: false,
+        };
+        file.verify(anchor)?;
+        Ok(Some(file))
+    }
+
+    fn populate(&mut self, anchor: &Anchor, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.bytes.is_empty() && !bytes.is_empty(),
+            "Registration file already populated"
+        );
+        self.verify(anchor)?;
+        while self.bytes.len() < bytes.len() {
+            let count = self.handle.write(&bytes[self.bytes.len()..])?;
+            ensure!(count > 0, "Registration write made no progress");
+            self.bytes
+                .extend_from_slice(&bytes[self.bytes.len()..self.bytes.len() + count]);
+        }
+        self.handle.sync_all()?;
+        anchor.sync()?;
+        self.verify(anchor)
+    }
+
+    fn guard(&self) -> FileGuard {
+        FileGuard {
+            inode: self.inode,
+            length: self.bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&self.bytes)),
+        }
+    }
+
+    fn verify(&self, anchor: &Anchor) -> Result<()> {
+        ensure!(!self.removed, "Registration file was retired");
+        anchor.verify()?;
+        let safe = |info: &cap_std::fs::Metadata| {
+            info.is_file()
+                && info.uid() == unsafe { libc::geteuid() }
+                && info.mode() & 0o7777 == self.mode
+                && info.mode() & 0o077 == 0
+                && info.nlink() == 1
+                && [info.dev(), info.ino()] == self.inode
+                && info.len() == self.bytes.len() as u64
+        };
+        let mut observed = anchor.dir.open_with(
+            &self.name,
+            cap_std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+        )?;
+        let before = observed.metadata()?;
+        ensure!(
+            safe(&before) && safe(&self.handle.metadata()?),
+            "Registration file changed"
+        );
+        let mut digest = Sha256::new();
+        let mut limit = (&mut observed).take(self.bytes.len() as u64 + 1);
+        let mut length = 0;
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = limit.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            length += count;
+            digest.update(&buffer[..count]);
+        }
+        let after = observed.metadata()?;
+        ensure!(
+            length == self.bytes.len()
+                && <[u8; 32]>::from(digest.finalize())
+                    == <[u8; 32]>::from(Sha256::digest(&self.bytes))
+                && safe(&after)
+                && safe(&self.handle.metadata()?)
+                && safe(&anchor.dir.symlink_metadata(&self.name)?)
+                && before.modified()? == after.modified()?,
+            "Registration contents changed"
+        );
+        anchor.verify()
+    }
+
+    fn discard(&mut self, anchor: &Anchor) -> Result<()> {
+        if !self.removed {
+            self.verify(anchor)?;
+            anchor.dir.remove_file(&self.name)?;
+            self.removed = true;
+        }
+        anchor.sync()
+    }
+}
+
+pub(super) fn hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
+    parent.verify()?;
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    match parent.dir.create_dir_with(name, &builder) {
+        Ok(()) => {}
+        Err(error) if !exclusive && error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(anyhow!("Registration directory unavailable")),
+    }
+    let child = parent
+        .child(name)?
+        .ok_or_else(|| anyhow!("Registration directory disappeared"))?;
+    child.verify()?;
+    parent.sync()?;
+    Ok(child)
+}
+
+fn move_record(anchor: &Anchor, from: &str, to: &str, exchange: bool) -> Result<()> {
+    let from = CString::new(from)?;
+    let to = CString::new(to)?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            anchor.dir.as_raw_fd(),
+            from.as_ptr(),
+            anchor.dir.as_raw_fd(),
+            to.as_ptr(),
+            if exchange {
+                libc::RENAME_SWAP
+            } else {
+                libc::RENAME_EXCL
+            },
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            anchor.dir.as_raw_fd(),
+            from.as_ptr(),
+            anchor.dir.as_raw_fd(),
+            to.as_ptr(),
+            if exchange {
+                libc::RENAME_EXCHANGE
+            } else {
+                libc::RENAME_NOREPLACE
+            },
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let result = {
+        let _ = (anchor, from, to, exchange);
+        -1
+    };
+    ensure!(result == 0, "Guarded registry move failed");
+    Ok(())
+}
+
+/// Only a live journal owner may publish. The pending marker blocks activation.
+/// Drop releases locks but never removes unacknowledged artifacts.
+pub(crate) struct Registration {
+    anchors: Vec<Anchor>,
+    lock: cap_std::fs::File,
+    id: String,
+    transaction: String,
+    record_name: String,
+    state: Option<File>,
+    marker: Option<File>,
+    candidate: Option<File>,
+    previous: Option<File>,
+    ready: bool,
+    published: bool,
+    restored: bool,
+    cleaned: bool,
+    directory_removed: bool,
+}
+
+impl Registration {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready && !self.cleaned
+    }
+    pub(crate) fn create(state_root: &Path, scope: &str, transaction: &str) -> Result<Self> {
+        ensure!(
+            hex(scope, 64) && hex(transaction, 32),
+            "Registration binding is invalid"
+        );
+        let root = Anchor::from_file(
+            state_root.canonicalize()?,
+            cap_std::fs::File::from_std(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(state_root)?,
+            ),
+        )?;
+        root.verify()?;
+        let tail = child(&root, "tailscale", false)?;
+        let registry = child(&tail, "registry-v1", false)?;
+        let lock = registry.dir.open_with(
+            "spike-publication.lock",
+            cap_std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+        )?;
+        let info = lock.metadata()?;
+        let named = registry.dir.symlink_metadata("spike-publication.lock")?;
+        ensure!(
+            info.is_file()
+                && info.uid() == unsafe { libc::geteuid() }
+                && info.mode() & 0o7777 == 0o600
+                && info.nlink() == 1
+                && info.len() == 0
+                && info.dev() == named.dev()
+                && info.ino() == named.ino(),
+            "Registry writer lock is unsafe"
+        );
+        ensure!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "Registry writer is already in use"
+        );
+        let record_name = format!("{scope}.json");
+        let previous = File::previous(&registry, record_name.clone(), scope)?;
+        let identities = child(&tail, "registered-v1", false)?;
+        let id = format!("{:032x}", rand::random::<u128>());
+        let identity = child(&identities, &id, true)?;
+        Ok(Self {
+            anchors: vec![root, tail, registry, identities, identity],
+            lock,
+            id,
+            transaction: transaction.into(),
+            record_name,
+            state: None,
+            marker: None,
+            candidate: None,
+            previous,
+            ready: false,
+            published: false,
+            restored: false,
+            cleaned: false,
+            directory_removed: false,
+        })
+    }
+
+    pub(crate) fn populate(&mut self, staged: &StagedIdentity) -> Result<()> {
+        ensure!(
+            !self.ready && self.state.is_none() && !self.cleaned,
+            "Registration already prepared"
+        );
+        let bytes = staged.read_verified_state()?;
+        let identity = &self.anchors[4];
+        self.marker = Some(File::create(identity, "spike-pending-publication".into())?);
+        self.marker
+            .as_mut()
+            .expect("owned marker")
+            .populate(identity, b"pending-v1\n")?;
+        self.state = Some(File::create(identity, "tailscaled.state".into())?);
+        self.state
+            .as_mut()
+            .expect("owned state")
+            .populate(identity, &bytes)?;
+        let record = Record {
+            version: 1,
+            scope: self.record_name.trim_end_matches(".json").into(),
+            identity: self.id.clone(),
+        };
+        self.candidate = Some(File::create(&self.anchors[2], format!(".{}.new", self.id))?);
+        self.candidate
+            .as_mut()
+            .expect("owned record")
+            .populate(&self.anchors[2], &serde_json::to_vec(&record)?)?;
+        self.verify()?;
+        self.ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        ensure!(!self.cleaned, "Registration was retired");
+        for anchor in &self.anchors {
+            anchor.verify()?;
+        }
+        let held = self.lock.metadata()?;
+        let named = self.anchors[2]
+            .dir
+            .symlink_metadata("spike-publication.lock")?;
+        ensure!(
+            held.is_file()
+                && held.uid() == unsafe { libc::geteuid() }
+                && held.mode() & 0o7777 == 0o600
+                && held.nlink() == 1
+                && held.len() == 0
+                && held.dev() == named.dev()
+                && held.ino() == named.ino(),
+            "Registry writer lock changed"
+        );
+        for file in [&self.state, &self.marker].into_iter().flatten() {
+            file.verify(&self.anchors[4])?;
+        }
+        for file in [&self.candidate, &self.previous].into_iter().flatten() {
+            file.verify(&self.anchors[2])?;
+        }
+        if self.previous.is_none() && !self.published {
+            ensure!(
+                self.anchors[2]
+                    .dir
+                    .symlink_metadata(&self.record_name)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "Registry target appeared"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint(&self) -> Result<RegistrationGuard> {
+        ensure!(
+            self.ready && !self.published && !self.restored,
+            "Registration is not prepared"
+        );
+        self.guard()
+    }
+
+    fn guard(&self) -> Result<RegistrationGuard> {
+        self.verify()?;
+        for anchor in self.anchors.iter().rev() {
+            anchor.sync()?;
+        }
+        let directory = self.anchors[4].dir.dir_metadata()?;
+        let root = self.anchors[0].dir.dir_metadata()?;
+        Ok(RegistrationGuard {
+            transaction: self.transaction.clone(),
+            storage_inode: [root.dev(), root.ino()],
+            scope: self.record_name.trim_end_matches(".json").into(),
+            identity: self.id.clone(),
+            directory_inode: [directory.dev(), directory.ino()],
+            directory_mode: directory.mode(),
+            state: self.state.as_ref().expect("owned state").guard(),
+            marker: self.marker.as_ref().expect("owned marker").guard(),
+            candidate: self.candidate.as_ref().expect("owned record").guard(),
+            previous: self.previous.as_ref().map(File::guard),
+        })
+    }
+
+    pub(super) fn verify_checkpoint(&self, expected: &RegistrationGuard) -> Result<()> {
+        ensure!(
+            self.ready && !self.restored && self.guard()? == *expected,
+            "Registration checkpoint changed"
+        );
+        Ok(())
+    }
+
+    fn verify_previous(&self) -> Result<()> {
+        for anchor in &self.anchors[..4] {
+            anchor.verify()?;
+        }
+        if let Some(previous) = &self.previous {
+            previous.verify(&self.anchors[2])?;
+        } else {
+            ensure!(
+                self.anchors[2]
+                    .dir
+                    .symlink_metadata(&self.record_name)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "Previous registry target changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(&mut self) -> Result<()> {
+        ensure!(
+            self.ready && !self.restored,
+            "Registration cannot be published"
+        );
+        self.verify()?;
+        if !self.published {
+            let candidate = self.candidate.as_mut().expect("owned record");
+            move_record(
+                &self.anchors[2],
+                &candidate.name,
+                &self.record_name,
+                self.previous.is_some(),
+            )?;
+            if let Some(previous) = &mut self.previous {
+                previous.name = candidate.name.clone();
+            }
+            candidate.name = self.record_name.clone();
+            self.published = true;
+        }
+        self.anchors[2].sync()?;
+        self.verify()
+    }
+
+    pub(crate) fn rollback(&mut self) -> Result<()> {
+        if !self.published {
+            self.verify_previous()?;
+            return self.anchors[2].sync();
+        }
+        self.verify()?;
+        if self.published && !self.restored {
+            let candidate = self.candidate.as_mut().expect("owned record");
+            let staging = format!(".{}.new", self.id);
+            if let Some(previous) = &mut self.previous {
+                move_record(&self.anchors[2], &previous.name, &candidate.name, true)?;
+                previous.name = self.record_name.clone();
+            } else {
+                move_record(&self.anchors[2], &candidate.name, &staging, false)?;
+            }
+            candidate.name = staging;
+            self.restored = true;
+            self.published = false;
+        }
+        self.anchors[2].sync()?;
+        self.verify()
+    }
+
+    pub(crate) fn discard(&mut self) -> Result<()> {
+        if self.cleaned {
+            return Ok(());
+        }
+        ensure!(!self.published, "Published registration needs rollback");
+        self.verify_previous()?;
+        for anchor in &self.anchors[..4] {
+            anchor.verify()?;
+        }
+        if !self.directory_removed {
+            // Never delete the previous public record; only this transaction's files.
+            for file in [&mut self.state, &mut self.marker].into_iter().flatten() {
+                file.discard(&self.anchors[4])?;
+            }
+            if let Some(candidate) = &mut self.candidate {
+                candidate.discard(&self.anchors[2])?;
+            }
+            self.anchors[4].verify()?;
+            self.anchors[3].dir.remove_dir(&self.id)?;
+            self.directory_removed = true;
+        }
+        self.anchors[3].sync()?;
+        self.cleaned = true;
+        Ok(())
+    }
+}

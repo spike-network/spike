@@ -1,6 +1,8 @@
 //! Read-only restart inspection. Content matches never grant publication authority.
 
-use super::{FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord};
+use super::{
+    FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord, RegistrationCheckpoint,
+};
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{MetadataExt, OpenOptionsExt};
@@ -23,6 +25,7 @@ pub enum EditorTailscaleJournalState {
     CandidateSourcesUnconfirmed,
     MixedSources,
     SourceChanged,
+    RegistrationUnconfirmed,
 }
 
 #[doc(hidden)]
@@ -121,7 +124,8 @@ fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoint>)> {
+fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoint>, bool)> {
+    let mut has_registration = false;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
@@ -139,7 +143,11 @@ fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoi
         validate_checkpoint(&record, &checkpoint)?;
         let transition = &remaining[checkpoints.byte_offset()..];
         if !transition.iter().all(u8::is_ascii_whitespace) {
-            let publishing: PublishingRecord = serde_json::from_slice(transition)?;
+            let mut transitions =
+                serde_json::Deserializer::from_slice(transition).into_iter::<PublishingRecord>();
+            let publishing = transitions
+                .next()
+                .ok_or_else(|| anyhow!("Publication transition missing"))??;
             ensure!(
                 publishing.phase == "publishing"
                     && publishing.id == record.id
@@ -148,10 +156,69 @@ fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoi
                     && hex(&publishing.token, 32),
                 "Invalid publication transition"
             );
+            let remaining = &transition[transitions.byte_offset()..];
+            if !remaining.iter().all(u8::is_ascii_whitespace) {
+                has_registration = true;
+                let registration: RegistrationCheckpoint = serde_json::from_slice(remaining)?;
+                ensure!(
+                    registration.id == record.id
+                        && registration.preview == record.preview
+                        && registration.token == publishing.token,
+                    "Invalid registration checkpoint binding"
+                );
+                validate_registration(&record.scope, &registration)?;
+                ensure!(
+                    registration.registration.state.length == record.staged.length
+                        && registration.registration.state.sha256 == record.staged.sha256,
+                    "Registration state does not match authorized identity"
+                );
+            }
         }
         Some(checkpoint)
     };
-    Ok((record, checkpoint))
+    Ok((record, checkpoint, has_registration))
+}
+
+pub(super) fn validate_registration(
+    scope: &str,
+    checkpoint: &RegistrationCheckpoint,
+) -> Result<()> {
+    let registration = &checkpoint.registration;
+    ensure!(
+        checkpoint.phase == "identity_prepared"
+            && registration.transaction == checkpoint.id
+            && registration.scope == scope
+            && hex(&registration.identity, 32)
+            && hex(&checkpoint.id, 32)
+            && hex(&checkpoint.preview, 32)
+            && hex(&checkpoint.token, 32),
+        "Invalid registration checkpoint"
+    );
+    ensure!(
+        registration.directory_mode & 0o170000 == 0o040000
+            && registration.directory_mode & 0o077 == 0,
+        "Invalid registered identity directory"
+    );
+    for (file, limit) in [
+        (&registration.state, 16 * 1024 * 1024),
+        (&registration.candidate, 1024),
+        (&registration.marker, 1024),
+    ] {
+        ensure!(
+            file.length > 0 && file.length <= limit && hex(&file.sha256, 64),
+            "Invalid registration artifact guard"
+        );
+    }
+    if let Some(previous) = &registration.previous {
+        ensure!(
+            previous.length > 0
+                && previous.length <= 1024
+                && hex(&previous.sha256, 64)
+                && previous.inode != registration.candidate.inode,
+            "Invalid previous registration guard"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn validate_checkpoint(
@@ -374,7 +441,7 @@ fn inspect(
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(InvalidJournal),
     };
-    let (record, _checkpoint) = match decode(&bytes, id) {
+    let (record, _checkpoint, has_registration) = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
     };
@@ -411,6 +478,11 @@ fn inspect(
             return Err(error);
         }
         return Ok(IdentityChanged);
+    }
+    if has_registration {
+        // The current inspector does not adopt registry artifacts or infer a
+        // commit from matching source bytes. A future recovery owner must do so.
+        return Ok(RegistrationUnconfirmed);
     }
     let observed = match sources(&record, budget) {
         Ok(value) => value,

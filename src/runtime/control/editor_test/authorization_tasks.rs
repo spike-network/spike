@@ -149,6 +149,29 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn publish_registration(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+    ) -> Result<EditorPreparedTailscalePublication> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Registration receipt ID is invalid"
+        );
+        let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
+        let state_root = control.directories.state_dir.clone();
+        let id = self
+            .with_prepared_session(control, owner, id, preview, move |session| {
+                session.publish_registration(&state_root, &owned[0], &owned[1], &owned[2])
+            })
+            .await?;
+        Ok(EditorPreparedTailscalePublication { id })
+    }
     pub(super) async fn begin_file_publication(
         &self,
         control: Arc<ControlPlane>,
@@ -1046,6 +1069,24 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn publish_editor_tailscale_registration(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        self.editor_authorizations
+            .publish_registration(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+            )
+            .await
+    }
     #[doc(hidden)]
     pub async fn begin_editor_tailscale_file_publication(
         self: &Arc<Self>,

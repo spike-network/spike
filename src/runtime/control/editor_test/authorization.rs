@@ -153,6 +153,8 @@ pub struct EditorTailscaleAuthorizationSession {
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
     publication_token: Option<String>,
+    registration:
+        Option<crate::runtime::outbound::tailscale::publication::registration::Registration>,
     phase: Phase,
 }
 
@@ -180,6 +182,7 @@ impl EditorTailscaleAuthorizationSession {
             file_receipt: None,
             restore_receipt: None,
             publication_token: None,
+            registration: None,
             phase: Phase::Ready,
         })
     }
@@ -229,6 +232,9 @@ impl EditorTailscaleAuthorizationSession {
         }
         if let Some(publication) = &self.publication {
             publication.verify()?;
+        }
+        if let Some(registration) = &self.registration {
+            registration.verify()?;
         }
         if let Some(receipt) = &self.file_receipt {
             ensure!(
@@ -353,6 +359,68 @@ impl EditorTailscaleAuthorizationSession {
         self.publication_token = Some(token.clone());
         self.phase = Phase::Publishing;
         Ok(token)
+    }
+
+    pub(super) fn publish_registration(
+        &mut self,
+        state_root: &std::path::Path,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Registration publication is not authorized"
+        );
+        let candidate = self
+            .file_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.preview.id == preview_id && receipt.publication_id == publication_id
+            })
+            .ok_or_else(|| anyhow!("Registration candidate binding changed"))?;
+        candidate
+            .files
+            .published_sources(candidate.preview.plan())?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Registration journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id && publication.file_publication_token()? == token,
+            "Registration journal binding changed"
+        );
+        let staged = self
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("Registration identity missing"))?;
+        staged.id()?;
+        if let Some(registration) = &mut self.registration
+            && !registration.is_ready()
+        {
+            registration.discard()?;
+            self.registration.take();
+        }
+        if self.registration.is_none() {
+            let scope = hex::encode(
+                self.identity
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Authorized identity missing"))?
+                    .scope_digest(),
+            );
+            self.registration = Some(crate::runtime::outbound::tailscale::publication::registration::Registration::create(
+                state_root, &scope, publication_id)?);
+            self.registration
+                .as_mut()
+                .expect("owned registration")
+                .populate(staged)?;
+        }
+        publication.publish_registration(
+            self.registration.as_mut().expect("owned registration"),
+            candidate.preview.plan(),
+            &candidate.files,
+        )?;
+        Ok(publication_id.into())
     }
 
     pub(super) fn seal_restore_files(
@@ -653,6 +721,7 @@ impl EditorTailscaleAuthorizationSession {
             file_receipt: None,
             restore_receipt: None,
             publication_token: None,
+            registration: None,
             phase: Phase::Unprepared,
         }
     }
@@ -924,6 +993,11 @@ impl EditorTailscaleAuthorizationSession {
                 );
                 restore.verify_restored(false).await?;
             }
+            if let Some(registration) = &mut self.registration {
+                registration.rollback()?;
+                registration.discard()?;
+            }
+            self.registration.take();
             publication.discard()?;
         }
         self.publication.take();
@@ -988,6 +1062,85 @@ mod publication_tests {
     use crate::runtime::outbound::tailscale::publication::{
         PreparedPublication, tests::prepared_fixture,
     };
+
+    #[tokio::test]
+    async fn registration_publication_requires_the_complete_candidate_and_joint_restore() {
+        use crate::runtime::outbound::tailscale::publication::tests::stage_contents;
+        let fixture = Fixture::new();
+        let (storage, identity, staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let scope = hex::encode(identity.scope_digest());
+        let preview = EditorTailscaleSavePreview {
+            id: "1".repeat(32),
+            plan: Arc::new(plan),
+        };
+        let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
+        session.identity = Some(identity);
+        session.staged = Some(staged);
+        session.save_preview = Some(preview.clone());
+        session.phase = Phase::Authorized;
+        let id = session
+            .prepare_publication(&fixture.active.state_dir, &preview.id)
+            .unwrap();
+        let candidates = stage_contents(preview.plan(), false);
+        let backups = stage_contents(preview.plan(), true);
+        let candidate = session
+            .seal_candidate_files(&preview.id, &id, &candidates)
+            .unwrap();
+        let restore = session
+            .seal_restore_files(&preview.id, &id, &backups)
+            .unwrap();
+        session
+            .checkpoint_files(&preview.id, &id, &candidate.id, &restore.id)
+            .unwrap();
+        let token = session
+            .begin_file_publication(&preview.id, &id, &candidate.id, &restore.id)
+            .unwrap();
+        assert!(
+            session
+                .publish_registration(&fixture.active.state_dir, &preview.id, &id, &token)
+                .is_err()
+        );
+        assert!(session.registration.is_none());
+        for file in &candidates {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        assert!(
+            session
+                .publish_registration(&fixture.active.state_dir, &preview.id, &id, &"2".repeat(32))
+                .is_err()
+        );
+        assert_eq!(
+            session
+                .publish_registration(&fixture.active.state_dir, &preview.id, &id, &token)
+                .unwrap(),
+            id
+        );
+        assert_eq!(
+            session
+                .publish_registration(&fixture.active.state_dir, &preview.id, &id, &token)
+                .unwrap(),
+            id
+        );
+        let record = fixture
+            .active
+            .state_dir
+            .join("tailscale/registry-v1")
+            .join(format!("{scope}.json"));
+        let registry_before = std::fs::read(&record).unwrap();
+        assert!(session.discard().await.is_err());
+        assert_eq!(std::fs::read(&record).unwrap(), registry_before);
+        assert!(session.registration.is_some());
+        for file in &backups {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        session.discard().await.unwrap();
+        assert!(!record.exists());
+        assert!(session.is_cleaned());
+        assert!(session.registration.is_none());
+        for doc in &preview.plan().documents {
+            assert_eq!(std::fs::read_to_string(&doc.path).unwrap(), doc.original);
+        }
+    }
 
     #[tokio::test]
     async fn prepared_publication_cleanup_accepts_only_owned_restore_files() {

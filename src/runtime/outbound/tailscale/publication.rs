@@ -1,4 +1,4 @@
-//! Prepared metadata journal. This does not publish a registry or configuration.
+//! Owner-bound publication journal. Runtime activation remains a separate handoff.
 
 use super::{registry::Anchor, staging::StagedIdentity};
 use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
@@ -16,6 +16,17 @@ const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
 pub(crate) mod files;
 pub(crate) mod recovery;
+pub(crate) mod registration;
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistrationCheckpoint {
+    phase: String,
+    id: String,
+    preview: String,
+    token: String,
+    registration: registration::RegistrationGuard,
+}
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +110,7 @@ pub(crate) struct PreparedPublication {
     checkpoint_ready: bool,
     publishing: Option<Vec<u8>>,
     publishing_ready: bool,
+    registration: Option<Vec<u8>>,
 }
 
 impl PreparedPublication {
@@ -263,6 +275,7 @@ impl PreparedPublication {
             checkpoint_ready: false,
             publishing: None,
             publishing_ready: false,
+            registration: None,
         })
     }
 
@@ -401,6 +414,57 @@ impl PreparedPublication {
         Ok(record.token)
     }
 
+    pub(crate) fn publish_registration(
+        &mut self,
+        registration: &mut registration::Registration,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+    ) -> Result<()> {
+        let token = self.file_publication_token()?;
+        candidates.published_sources(plan)?;
+        if self.registration.is_none() {
+            let prepared = serde_json::Deserializer::from_slice(&self.bytes)
+                .into_iter::<PreparedRecord>()
+                .next()
+                .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+            let guard = registration.checkpoint()?;
+            let root = self.anchors[0].dir.dir_metadata()?;
+            ensure!(
+                prepared.plan_sha256 == hex::encode(Sha256::digest(serde_json::to_vec(plan)?))
+                    && guard.transaction == self.id
+                    && guard.storage_inode == [root.dev(), root.ino()]
+                    && guard.scope == prepared.scope
+                    && guard.state.length == prepared.staged.length
+                    && guard.state.sha256 == prepared.staged.sha256,
+                "Registration identity binding changed"
+            );
+            let record = RegistrationCheckpoint {
+                phase: "identity_prepared".into(),
+                id: self.id.clone(),
+                preview: prepared.preview,
+                token,
+                registration: guard,
+            };
+            recovery::validate_registration(&prepared.scope, &record)?;
+            let mut bytes = vec![b'\n'];
+            bytes.extend(serde_json::to_vec(&record)?);
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Registration checkpoint exceeds the limit"
+            );
+            self.bytes.extend_from_slice(&bytes);
+            self.registration = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        let checkpoint: RegistrationCheckpoint =
+            serde_json::from_slice(self.registration.as_ref().expect("registration intent"))?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        candidates.published_sources(plan)?;
+        registration.publish()?;
+        candidates.published_sources(plan)?;
+        Ok(())
+    }
+
     fn write_pending_metadata(&mut self) -> Result<()> {
         self.verify()?;
         while self.written < self.bytes.len() {
@@ -500,6 +564,7 @@ impl PreparedPublication {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::identity::AuthorizedIdentity;
+    pub(crate) use super::files::tests::stage_contents;
     use super::*;
     use crate::runtime::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
     use crate::runtime::profile_section_preview::{
@@ -507,6 +572,130 @@ pub(crate) mod tests {
     };
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn registration_intent_is_durable_bound_private_and_unconfirmed_after_owner_drop() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let preview = "1".repeat(32);
+        let scope = hex::encode(identity.scope_digest());
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &preview,
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let id = journal.id().unwrap().to_owned();
+        let candidates = stage_contents(&plan, false);
+        let restores = stage_contents(&plan, true);
+        let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        journal
+            .checkpoint_files(&preview, &plan, &candidate, &restore)
+            .unwrap();
+        journal.begin_file_publication(&preview).unwrap();
+        let mut registration =
+            registration::Registration::create(&fixture.active.state_dir, &scope, &id).unwrap();
+        registration.populate(&staged).unwrap();
+        assert!(
+            journal
+                .publish_registration(&mut registration, &plan, &candidate)
+                .is_err()
+        );
+        assert!(journal.registration.is_none());
+        for file in &candidates {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        journal
+            .publish_registration(&mut registration, &plan, &candidate)
+            .unwrap();
+        let bytes = std::fs::read(
+            fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{id}.json")),
+        )
+        .unwrap();
+        let records = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[3]["phase"], "identity_prepared");
+        for marker in [
+            "mock-private-state",
+            "control.example.test",
+            "bW9jaw==",
+            "mock-before",
+        ] {
+            assert!(!String::from_utf8(bytes.clone()).unwrap().contains(marker));
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+            recovery::EditorTailscaleJournalState::InUse
+        );
+        drop(journal);
+        assert_eq!(
+            recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+            recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+        );
+        let journal_path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{id}.json"));
+        for kind in [
+            "token",
+            "scope",
+            "state",
+            "transaction",
+            "unknown",
+            "trailing",
+        ] {
+            let mut changed = records.clone();
+            match kind {
+                "token" => changed[3]["token"] = serde_json::json!("2".repeat(32)),
+                "scope" => changed[3]["registration"]["scope"] = serde_json::json!("2".repeat(64)),
+                "state" => {
+                    changed[3]["registration"]["state"]["sha256"] =
+                        serde_json::json!("2".repeat(64))
+                }
+                "transaction" => {
+                    changed[3]["registration"]["transaction"] = serde_json::json!("2".repeat(32))
+                }
+                "unknown" => changed[3]["unexpected"] = serde_json::json!(true),
+                "trailing" => changed.push(serde_json::json!({})),
+                _ => unreachable!(),
+            }
+            let mut malformed = Vec::new();
+            for record in changed {
+                malformed.extend(serde_json::to_vec(&record).unwrap());
+                malformed.push(b'\n');
+            }
+            std::fs::write(&journal_path, malformed).unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::InvalidJournal,
+                "accepted {kind}"
+            );
+        }
+        std::fs::write(&journal_path, &bytes).unwrap();
+        // Matching persisted metadata remains diagnostic, never permission to adopt.
+        registration.rollback().unwrap();
+        registration.discard().unwrap();
+        drop(registration);
+        for file in &restores {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
 
     #[tokio::test]
     async fn file_checkpoint_is_metadata_only_idempotent_and_retains_partial_append_ownership() {

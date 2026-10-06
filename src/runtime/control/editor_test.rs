@@ -1138,6 +1138,7 @@ mod tests {
             ("publish-network", true),
             ("publish-concurrent", true),
             ("publish-runtime", true),
+            ("publish-registration", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
@@ -1673,8 +1674,57 @@ mod tests {
                             .join("tailscale/registry-v1")
                             .exists()
                     );
+                    if mode == "publish-registration" {
+                        let registration_ids =
+                            (preview.id.as_str(), journal.id.as_str(), token.as_str());
+                        assert!(
+                            tasks
+                                .publish_registration(
+                                    Arc::clone(&plane),
+                                    &other,
+                                    &task.id,
+                                    registration_ids
+                                )
+                                .await
+                                .is_err()
+                        );
+                        for _ in 0..2 {
+                            assert_eq!(
+                                tasks
+                                    .publish_registration(
+                                        Arc::clone(&plane),
+                                        &owner,
+                                        &task.id,
+                                        registration_ids
+                                    )
+                                    .await
+                                    .unwrap()
+                                    .id,
+                                journal.id
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        assert_eq!(
+                            tasks.get(&owner, &task.id).unwrap().task.status,
+                            Status::Authorized
+                        );
+                        assert_eq!(plane.state.load().revision, original_revision);
+                        assert!(
+                            fixture
+                                .directories
+                                .state_dir
+                                .join("tailscale/registry-v1")
+                                .read_dir()
+                                .unwrap()
+                                .any(|entry| entry
+                                    .unwrap()
+                                    .path()
+                                    .extension()
+                                    .is_some_and(|extension| extension == "json"))
+                        );
+                    }
                     match mode {
-                        "publish-cancel" | "publish-concurrent" => {
+                        "publish-cancel" | "publish-concurrent" | "publish-registration" => {
                             tasks.close_owner(&owner);
                         }
                         "publish-stop" => plane.stop_token.cancel(),
@@ -1807,6 +1857,31 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!root.exists() && !journal_path.exists() && !stage_path.exists());
+            if retirement == "publish-registration" {
+                assert!(
+                    !fixture
+                        .directories
+                        .state_dir
+                        .join("tailscale/registry-v1")
+                        .read_dir()
+                        .unwrap()
+                        .any(|entry| entry
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|extension| extension == "json"))
+                );
+                assert_eq!(
+                    fixture
+                        .directories
+                        .state_dir
+                        .join("tailscale/registered-v1")
+                        .read_dir()
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
             assert_eq!(tasks.available_permits(), 1);
             assert_eq!(std::fs::read(&fixture.edited).unwrap(), original);
             if with_keystore {
