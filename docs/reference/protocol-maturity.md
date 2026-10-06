@@ -8,7 +8,7 @@
 
 ## 成熟度定义
 
-编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::run_protocol` 使用未保存 SSH 端口和密码，与本地 russh 服务执行真实公钥 pin、密码认证及 `direct-tcpip` 中的两轮 HEAD；错误密码拒绝，已保存端口不收到连接，结果不回显认证材料。探测退役后服务端连接退出，私有临时目录删除，原配置、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明未保存 Keystore 私钥认证、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。
+编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::test_protocol_from_source_until` 使用未保存 SSH 端口、密码或 Keystore 私钥，与本地 russh 服务执行真实公钥 pin、认证及 `direct-tcpip` 中的两轮 HEAD；错误密码和已保存旧私钥拒绝，Keystore 草稿替换为新私钥后成功，已保存端口不收到连接，结果不回显认证材料。探测退役后服务端连接退出，私有临时目录删除，原配置、独立 Keystore 来源、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明加密私钥、其他密钥算法、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。
 
 | 等级 | 含义 |
 |------|------|

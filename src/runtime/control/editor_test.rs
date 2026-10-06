@@ -5746,6 +5746,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn editor_protocol_probe_authenticates_unsaved_ssh_and_retires_the_connection() {
+        use base64::Engine;
         use russh::keys::{PrivateKey, PublicKeyBase64};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5754,6 +5755,7 @@ mod tests {
             requests: std::collections::HashMap<russh::ChannelId, Vec<u8>>,
             authentications: Arc<AtomicUsize>,
             heads: Arc<AtomicUsize>,
+            client_key: Option<russh::keys::PublicKey>,
         }
 
         impl russh::server::Handler for Server {
@@ -5766,7 +5768,22 @@ mod tests {
             ) -> std::result::Result<russh::server::Auth, Self::Error> {
                 self.authentications.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(user, "mock-user");
+                assert!(self.client_key.is_none());
                 Ok(if password == "mock-draft-pass" {
+                    russh::server::Auth::Accept
+                } else {
+                    russh::server::Auth::reject()
+                })
+            }
+
+            async fn auth_publickey(
+                &mut self,
+                user: &str,
+                key: &russh::keys::PublicKey,
+            ) -> std::result::Result<russh::server::Auth, Self::Error> {
+                self.authentications.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(user, "mock-user");
+                Ok(if self.client_key.as_ref() == Some(key) {
                     russh::server::Auth::Accept
                 } else {
                     russh::server::Auth::reject()
@@ -5809,7 +5826,8 @@ mod tests {
             }
         }
 
-        for accepted in [true, false] {
+        for (private_key, accepted) in [(false, true), (false, false), (true, false), (true, true)]
+        {
             let fixture = Fixture::new();
             let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let saved_endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5820,24 +5838,91 @@ mod tests {
                 key.algorithm().as_str(),
                 key.public_key().public_key_base64()
             );
+            let saved_key =
+                PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+            let draft_key =
+                PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+            let encode_key = |key: &PrivateKey| {
+                base64::engine::general_purpose::STANDARD.encode(
+                    key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                        .unwrap()
+                        .as_bytes(),
+                )
+            };
+            let key_path = fixture.root.join("Keys.conf");
+            let key_source = format!(
+                "[Keystore]\nMockKey = type=openssh-private-key,base64={}\n",
+                encode_key(&saved_key)
+            );
+            std::fs::write(&key_path, &key_source).unwrap();
+            let saved_auth = if private_key {
+                "private-key=MockKey"
+            } else {
+                "password=mock-saved-pass"
+            };
             let source = format!(
-                "[Proxy]\nDraft = ssh,127.0.0.1,{},username=mock-user,password=mock-saved-pass,server-fingerprint={fingerprint}\n[Rule]\nFINAL,Draft\n",
+                "[Proxy]\nDraft = ssh,127.0.0.1,{},username=mock-user,{saved_auth},server-fingerprint={fingerprint}\n[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,Draft\n",
                 saved_endpoint.local_addr().unwrap().port()
             );
             std::fs::write(&fixture.edited, &source).unwrap();
             let plane = fixture.plane().await;
             let active = plane.state.load_full();
             let active_groups = active.engine.group_runtime_state().await;
-            let password = if accepted {
-                "mock-draft-pass"
+            let auth = if private_key {
+                "private-key=MockKey"
+            } else if accepted {
+                "password=mock-draft-pass"
             } else {
-                "mock-wrong-pass"
+                "password=mock-wrong-pass"
             };
             let definition = format!(
-                "ssh,127.0.0.1,{},username=mock-user,password={password},server-fingerprint={fingerprint},test-url=http://probe.example.test/check",
+                "ssh,127.0.0.1,{},username=mock-user,{auth},server-fingerprint={fingerprint},test-url=http://probe.example.test/check",
                 endpoint.local_addr().unwrap().port()
             );
-            let (mut draft, root) = prepared_protocol_session(&fixture, &plane, &definition).await;
+            let inputs = plane
+                .read_editor_test_inputs(&fixture.edited, None, 7)
+                .await
+                .unwrap();
+            let dependencies = EditorDraftDependencies {
+                named_tunnel: None,
+                keystore: (private_key && accepted).then(|| {
+                    crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                        steps: Vec::new(),
+                        expected_binding: inputs.source_binding().into(),
+                        sources: vec![
+                            crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
+                                path: key_path.clone(),
+                                original: key_source.clone(),
+                                mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                                    line: 2,
+                                    expected_raw_line: key_source
+                                        .split_inclusive('\n')
+                                        .nth(1)
+                                        .unwrap()
+                                        .into(),
+                                    definition: crate::profile::parse_keystore_definition(
+                                        &format!(
+                                            "type=openssh-private-key,base64={}",
+                                            encode_key(&draft_key)
+                                        ),
+                                    )
+                                    .unwrap(),
+                                }],
+                            },
+                        ],
+                    }
+                }),
+            };
+            let storage = draft_storage(&fixture);
+            let root = storage
+                .lease()
+                .unwrap()
+                .directories()
+                .state_dir
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let mut draft = EditorDraftTestSession::unprepared(storage);
             let authentications = Arc::new(AtomicUsize::new(0));
             let heads = Arc::new(AtomicUsize::new(0));
             let handler = Server {
@@ -5845,6 +5930,7 @@ mod tests {
                 requests: Default::default(),
                 authentications: Arc::clone(&authentications),
                 heads: Arc::clone(&heads),
+                client_key: private_key.then(|| draft_key.public_key().clone()),
             };
             let config = Arc::new(russh::server::Config {
                 keys: vec![key],
@@ -5863,8 +5949,20 @@ mod tests {
                     .await
             });
             let cancellation = tokio_util::sync::CancellationToken::new();
+            let definition = crate::profile::parse_proxy_definition(&definition).unwrap();
             let result = tokio::select! {
-                result = draft.run_protocol(&plane, std::time::Duration::from_secs(5), &cancellation) => result.unwrap(),
+                result = draft.test_protocol_from_source_until(
+                    &plane,
+                    EditorDraftTestSource {
+                        path: &fixture.edited,
+                        expected_binding: Some(inputs.source_binding()),
+                        expected_revision: 7,
+                    },
+                    &definition,
+                    dependencies,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    &cancellation,
+                ) => result.unwrap(),
                 connection = saved_endpoint.accept() => panic!("saved SSH endpoint was used: {connection:?}"),
             };
             assert_eq!(
@@ -5882,8 +5980,11 @@ mod tests {
             }
             let summary = serde_json::to_string(&result).unwrap();
             assert!(!summary.contains("mock-") && !summary.contains("probe.example.test"));
+            assert!(!summary.contains(&encode_key(&saved_key)));
+            assert!(!summary.contains(&encode_key(&draft_key)));
             assert!(!root.exists());
             assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_source);
             assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
             assert_eq!(active.engine.group_runtime_state().await, active_groups);
             match tokio::time::timeout(std::time::Duration::from_secs(3), &mut server).await {
