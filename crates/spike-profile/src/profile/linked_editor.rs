@@ -49,12 +49,12 @@ pub fn linked_profile_edit_plan(
             );
         }
     }
-    linked_profile_copy(source, "Original.conf", &[])?;
     let sections = linked_profile_sections(source)?;
     let synchronized_sections = sections
         .iter()
         .filter(|section| {
             section.arg.is_none()
+                && !editable.contains(section)
                 && matches!(section.name.as_str(), "Proxy" | "Rule" | "Proxy Group")
         })
         .cloned()
@@ -463,21 +463,9 @@ mod tests {
         let plan = linked_profile_edit_plan(source, &target).unwrap();
         assert_eq!(
             plan.synchronized_sections,
-            vec![
-                section("Proxy", None),
-                section("Proxy Group", None),
-                section("Rule", None)
-            ]
+            vec![section("Proxy Group", None), section("Rule", None)]
         );
-        assert!(
-            linked_profile_edit_copy(
-                source,
-                "Original.conf",
-                &plan.synchronized_sections,
-                &target
-            )
-            .is_err()
-        );
+        assert!(linked_profile_edit_copy(source, "Original.conf", &target, &target).is_err());
         let selected: Vec<_> = plan
             .synchronized_sections
             .into_iter()
@@ -519,7 +507,10 @@ mod tests {
             linked_profile_edit_plan("#!MANAGED-CONFIG invalid\n[Rule]\nFINAL,DIRECT\n", &target)
                 .is_err()
         );
-        assert!(linked_profile_edit_plan("#!MANAGED-CONFIG https://config.example.test/profile\n[Rule]\n#!include Child.conf\n", &target).is_err());
+        let detached =
+            "#!MANAGED-CONFIG https://config.example.test/profile\n[Rule]\n#!include Child.conf\n";
+        assert!(linked_profile_edit_plan(detached, &target).is_ok());
+        assert!(linked_managed_profile_edit_copy(detached, &[], &target).is_err());
     }
 
     #[test]

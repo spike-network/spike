@@ -659,6 +659,14 @@ enum Request {
         sections: Vec<spike_core::profile::LinkedProfileSection>,
         expected_binding: String,
     },
+    PrepareCachedManagedLinkedCopy {
+        request: spike_core::runtime::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+    },
+    InitializeBoundManagedLinkedDocument {
+        request: spike_core::runtime::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        candidate_path: std::path::PathBuf,
+        candidate_identity: [u64; 2],
+    },
     ValidateCachedDocumentEdit {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -2581,6 +2589,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 installed_dir.as_deref(),
             )
             .await
+        }),
+        Request::PrepareCachedManagedLinkedCopy { request } => cached_editor_request(move || async move {
+            Box::pin(spike_core::runtime::profile_unlink_transaction::prepare_cached_managed_linked_copy(&request)).await
+        }),
+        Request::InitializeBoundManagedLinkedDocument { request, candidate_path, candidate_identity } => cached_editor_request(move || async move {
+            Box::pin(spike_core::runtime::profile_unlink_transaction::initialize_bound_managed_linked_document(
+                &request, &candidate_path, candidate_identity,
+            )).await
         }),
         Request::PrepareCachedLinkedCopy {
             path,
@@ -5482,7 +5498,7 @@ mod tests {
         let plan = request(&json!({"command":"linked_document_edit_plan", "source":source, "editable_sections":editable}).to_string()).unwrap();
         assert_eq!(plan["sections"].as_array().unwrap().len(), 2);
         assert_eq!(plan["editable_sections"], editable);
-        assert!(request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":plan["synchronized_sections"], "editable_sections":editable}).to_string()).is_err());
+        assert!(request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":editable, "editable_sections":editable}).to_string()).is_err());
         let copy = request(&json!({"command":"linked_document_copy", "source":source, "reference":"Original.conf", "sections":[{"name":"Rule","arg":null}], "editable_sections":editable}).to_string()).unwrap();
         assert!(
             copy["source"]
@@ -5788,6 +5804,86 @@ mod tests {
             std::fs::read_to_string(candidate).unwrap(),
             copy["source"].as_str().unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bound_managed_linked_requests_validate_identity_and_return_both_bindings() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-bound-managed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let original = directory.join("Original.conf");
+        let child = directory.join("Child.conf");
+        let candidate = directory.join("Linked.conf");
+        let cache = directory.join("cache");
+        let source = "#!MANAGED-CONFIG https://profiles.example.test/managed\r\n[Proxy]\r\n#!include Child.conf\r\n[Rule]\r\n#!include Child.conf\r\n";
+        let child_source = "[Proxy]\r\nOne = direct # retained\r\n[Rule]\r\nFINAL,One\r\n";
+        std::fs::write(&original, source).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        let checked = request(
+            &json!({"command":"validate_cached_document", "path":original, "cache_dir":cache})
+                .to_string(),
+        )
+        .unwrap();
+        let input = json!({"path":original, "cache_dir":cache, "sections":[{"name":"Rule","arg":null}],
+            "editable_sections":[{"name":"Proxy","arg":null}], "expected_binding":checked["binding"]});
+        let preparation = json!({"command":"prepare_cached_managed_linked_copy","request":input});
+        let prepared = request(&preparation.to_string()).unwrap();
+        assert_eq!(prepared["binding"], checked["binding"]);
+        let copied = prepared["source"].as_str().unwrap();
+        assert!(copied.contains("One = direct # retained\r\n"));
+        assert!(copied.contains("[Rule]\r\n#!include https://profiles.example.test/managed\r\n"));
+        assert!(!cache.exists());
+        let mut invalid = preparation.clone();
+        invalid["request"]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_binding");
+        assert!(request(&invalid.to_string()).is_err());
+        invalid = preparation.clone();
+        invalid["request"]["source"] = json!("client text is not accepted");
+        assert!(request(&invalid.to_string()).is_err());
+        std::fs::write(&candidate, copied).unwrap();
+        let metadata = std::fs::metadata(&candidate).unwrap();
+        let identity = json!([metadata.dev(), metadata.ino()]);
+        let initialize = json!({"command":"initialize_bound_managed_linked_document", "request":input,
+            "candidate_path":candidate, "candidate_identity":identity});
+        invalid = initialize.clone();
+        invalid["candidate_identity"] = json!([0, 0]);
+        assert!(request(&invalid.to_string()).is_err());
+        let result = request(&initialize.to_string()).unwrap();
+        assert_eq!(result["valid"], true);
+        assert_eq!(result["cache_changed"], true);
+        for (path, binding) in [
+            (&original, &result["original_binding"]),
+            (&candidate, &result["candidate_binding"]),
+        ] {
+            let checked = request(
+                &json!({"command":"validate_cached_document", "path":path,
+                "cache_dir":cache, "expected_binding":binding})
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(checked["valid"], true);
+        }
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        assert!(request(&initialize.to_string()).is_err());
+        assert!(request(&preparation.to_string()).is_err());
     }
 
     #[test]

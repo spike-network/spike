@@ -72,6 +72,57 @@ impl CachedManagedLinkedCopyPlan {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedManagedLinkedCopyRequest {
+    pub path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub installed_dir: Option<PathBuf>,
+    pub sections: Vec<LinkedProfileSection>,
+    pub editable_sections: Vec<LinkedProfileSection>,
+    pub expected_binding: String,
+}
+
+impl CachedManagedLinkedCopyRequest {
+    async fn plan(&self) -> Result<CachedManagedLinkedCopyPlan> {
+        Box::pin(plan_cached_managed_linked_copy(
+            &self.path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            &self.sections,
+            &self.editable_sections,
+            &self.expected_binding,
+        ))
+        .await
+    }
+}
+
+/// Return a bound candidate only; no native file or cache is created here.
+pub async fn prepare_cached_managed_linked_copy(
+    request: &CachedManagedLinkedCopyRequest,
+) -> Result<serde_json::Value> {
+    let plan = request.plan().await?;
+    Ok(serde_json::json!({"source": plan.source(), "binding": request.expected_binding}))
+}
+
+/// Initialize cache for an exact native-owned candidate, returning both bindings.
+pub async fn initialize_bound_managed_linked_document(
+    request: &CachedManagedLinkedCopyRequest,
+    candidate: &Path,
+    identity: [u64; 2],
+) -> Result<serde_json::Value> {
+    let plan = request.plan().await?;
+    let prepared = Box::pin(prepare_cached_managed_linked_cache(
+        &plan, candidate, identity,
+    ))
+    .await?;
+    let receipt = Box::pin(prepared.commit()).await?;
+    Ok(
+        serde_json::json!({"valid": true, "original_binding": receipt.original_binding(),
+        "candidate_binding": receipt.candidate_binding(), "cache_changed": receipt.cache_changed()}),
+    )
+}
+
 /// Plan a same-folder local editing layer without fetching or publishing.
 pub async fn plan_cached_managed_linked_copy(
     path: &Path,
