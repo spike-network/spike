@@ -48,6 +48,15 @@ runtime. Expected-profile checks still reject stale callers. This guarantee
 does not establish cancellation-safe rollback of partially reconciled network
 or listener resources later in activation.
 
+Reload retains an internal activation plan covering the original revision and
+startup fingerprint, listener settings, and hot/restart-required classification.
+It rechecks that plan before and after fake-IP activation preparation, before
+publishing resource caches or swapping the snapshot. A changed startup baseline
+rejects activation through the existing listener/network rollback path. Private
+authentication fingerprints are compared even when redacted display summaries
+are identical; neither the fingerprints nor an activation permit are returned
+to clients.
+
 ## Runtime shutdown
 
 `POST /spike/stop` (also exposed as `POST /stop` by the compatibility API)

@@ -207,6 +207,8 @@ Core-only 可逆公共记录交换在完整生产候选与准确 live owner / ta
 
 私有 embedded `editor_tailscale_save` 通道已补齐注册准备、完整候选预检、提交意图、生产候选与可逆交换五个阶段，复用 Core 原任务守护，严格要求 owner / task / preview / journal / token 及适用的 intent，不开放超时、状态根或激活标志。十二种请求经 C ABI 拒绝未授权任务，保持配置与 revision 不变，嵌套错误和 Debug 不返回材料。该证据不是实际授权成功保存、原生 UI 接入或生产 runtime 切换验收，不提升成熟度。
 
+生产候选现保留与普通 reload 共用的进程内激活计划：原 / 下一 revision、配置路径、listener / MTProto、原始及候选 startup 私有指纹和 hot / restart-required 分类。授权周期复核及交换拒绝变化计划，认证值即使显示摘要相同也按私有哈希校验；普通 reload 在 fake-IP 准备前后复核，失败进入既有 listener / network 回滚。三项计划测试及实际 loopback 监听回滚 / 重试证明本地前置校验，不启动生产候选监听器、开放 writer 或提交身份。该计划不写 journal 或返回客户端，不是 durable commit / restart 接管权限；最终激活、提交后 owner、恢复和原生保存仍未完成，不增加成熟度或真实账号 / GUI / Linux 特权网络验收声明。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

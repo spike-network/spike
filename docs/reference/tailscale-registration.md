@@ -802,6 +802,19 @@ checks cover wrong owner/intent, pre-intent rejection, dropped callers, unchange
 production state files, inactive-profile storage, unchanged active revision and
 stores, and cancellation followed by guarded cleanup.
 
+The retained production candidate also carries the same internal activation plan
+used by ordinary reload: successor revision, profile paths, listener/MTProto
+settings, private original/candidate startup fingerprints, and hot/restart-required
+classification. Periodic authorization verification and selection exchange reject
+a changed plan. Private authentication hashes are checked even if the displayed
+before/after summaries both say configured. Plan construction does not enable
+scripts, reconcile listeners or grant candidate identity/writer admission, and
+the plan is not serialized into the private preparation response or journal.
+Local tests cover matching classification, unchanged active state, stale revision
+and startup rejection, redacted-summary collisions, and ordinary loopback reload
+rollback followed by successful retry. This is not Linux privileged-network,
+real-account, restart/adoption or GUI acceptance evidence.
+
 This prepares production dependencies, not a production commit. Public registry
 handoff, pending-gate removal, writer admission, runtime swap, post-swap cleanup,
 crash adoption and FFI/native-save integration remain unfinished. It adds no

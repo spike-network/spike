@@ -2656,54 +2656,21 @@ impl ControlPlane {
         snap.prepare_remote_cache()
             .await
             .context("prepare remote resource caches")?;
-        let changes = reload_changes(&current, &snap, &self.transparent.reload_config)?;
-        let reload = crate::runtime::ControlReload {
-            schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
-            ok: true,
-            message: format!(
-                "reloaded {} groups={} leaves={} rules={}",
-                snap.profile_path.display(),
-                snap.engine.table().groups.len(),
-                snap.engine.table().leaves.len(),
-                snap.router.rule_count(),
-            ),
-            revision: snap.revision,
-            profile: snap.profile_path.display().to_string(),
-            loaded_at_unix: snap.loaded_at_unix,
-            groups: snap.engine.table().groups.len(),
-            leaves: snap.engine.table().leaves.len(),
-            rules: snap.router.rule_count(),
-            classification: changes.classification(),
-            hot_applied: changes.hot_applied,
-            restart_required: changes.restart_required,
-        };
+        let activation_plan = super::reload::SnapshotActivationPlan::new(
+            &current,
+            &snap,
+            &self.transparent.reload_config,
+        )?;
+        let super::reload::SnapshotActivationPlan {
+            reload,
+            current_plan,
+            candidate_plan,
+            current_mtproto_listen,
+            candidate_mtproto_listen,
+            candidate_startup,
+            ..
+        } = &activation_plan;
         let candidate_gateway = snap.gateway.as_ref();
-        let current_plan = self
-            .transparent
-            .reload_config
-            .candidate_listener_security
-            .plan(&current.profile);
-        let candidate_plan = self
-            .transparent
-            .reload_config
-            .candidate_listener_security
-            .plan(&snap.profile);
-        let current_mtproto_listen = current
-            .mtproto
-            .as_ref()
-            .map(|runtime| runtime.config.listen_addr())
-            .transpose()
-            .context("current MTProto listen address")?;
-        let candidate_mtproto_listen = snap
-            .mtproto
-            .as_ref()
-            .map(|runtime| runtime.config.listen_addr())
-            .transpose()
-            .context("candidate MTProto listen address")?;
-        let candidate_startup = self
-            .transparent
-            .reload_config
-            .candidate_startup(&snap.profile)?;
         let mut routes_applied = false;
         if let Some(routes) = &self.transparent.routes {
             let gateway = candidate_gateway
@@ -2744,7 +2711,7 @@ impl ControlPlane {
             let result = listeners
                 .reconcile(
                     candidate_plan.data_addrs(),
-                    candidate_mtproto_listen,
+                    *candidate_mtproto_listen,
                     snap.port_forwarding.iter().cloned().collect(),
                 )
                 .await
@@ -2754,7 +2721,7 @@ impl ControlPlane {
                 if let Err(rollback_error) = listeners
                     .reconcile(
                         current_plan.data_addrs(),
-                        current_mtproto_listen,
+                        *current_mtproto_listen,
                         current.port_forwarding.iter().cloned().collect(),
                     )
                     .await
@@ -2792,10 +2759,14 @@ impl ControlPlane {
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
             let dns = Arc::clone(&snap.dns);
             let fake_activation = match async {
+                activation_plan
+                    .verify(&current, &snap, &self.transparent.reload_config)
+                    .context("verify snapshot activation plan")?;
                 let activation = dns
                     .prepare_fake_ip_activation()
                     .await
                     .context("activate fake-IP state")?;
+                activation_plan.verify(&current, &snap, &self.transparent.reload_config)?;
                 snap.commit_remote_cache()
                     .context("publish remote resource caches")?;
                 Ok::<_, anyhow::Error>(activation)
@@ -2813,7 +2784,7 @@ impl ControlPlane {
                         .await
                         .reconcile(
                             current_plan.data_addrs(),
-                            current_mtproto_listen,
+                            *current_mtproto_listen,
                             current.port_forwarding.iter().cloned().collect(),
                         )
                         .await
@@ -2858,7 +2829,7 @@ impl ControlPlane {
             }
             self.transparent
                 .reload_config
-                .apply_hot_listeners(&candidate_startup);
+                .apply_hot_listeners(candidate_startup);
             if let Some(policy) = fallback_policy {
                 self.events.publish(
                     "outbound.fallback",
@@ -2904,7 +2875,7 @@ impl ControlPlane {
                 "runtime reloaded"
             );
         }
-        Ok(reload)
+        Ok(activation_plan.reload)
     }
 
     pub(super) async fn rollback_reload_network(

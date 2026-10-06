@@ -168,6 +168,7 @@ pub struct EditorTailscaleAuthorizationSession {
 
 struct ProductionCandidate {
     graph: super::EditorDraftBuildGraph,
+    activation: super::super::reload::SnapshotActivationPlan,
     stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     original_stores: Arc<crate::runtime::snapshot::RuntimeStores>,
     intent: String,
@@ -581,6 +582,14 @@ impl EditorTailscaleAuthorizationSession {
             .ok_or_else(|| anyhow!("Production candidate missing"))?;
         self.verify_candidate_snapshot(&control.directories.state_dir, &candidate.graph)?;
         candidate.previous_selection.verify()?;
+        let current = control.read_editor_test_runtime_snapshot(
+            &self.draft.as_ref().expect("verified draft").inputs,
+        )?;
+        candidate.activation.verify(
+            &current,
+            &candidate.graph,
+            &control.transparent.reload_config,
+        )?;
         let preview = self.save_preview.as_ref().expect("verified preview");
         let revision = self
             .draft
@@ -756,8 +765,14 @@ impl EditorTailscaleAuthorizationSession {
             )
             .await
             .map_err(|_| anyhow!("Production candidate dependencies are unavailable or invalid"))?;
+            let activation = super::super::reload::SnapshotActivationPlan::new(
+                &current,
+                &graph,
+                &control.transparent.reload_config,
+            )?;
             self.production_candidate = Some(ProductionCandidate {
                 graph: super::EditorDraftBuildGraph(Some(graph)),
+                activation,
                 stores,
                 original_stores,
                 intent: intent.into(),
@@ -1479,6 +1494,15 @@ impl EditorTailscaleAuthorizationSession {
         self.production_candidate
             .as_ref()
             .and_then(|candidate| candidate.graph.0.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(super) fn production_activation_plan(
+        &self,
+    ) -> Option<&super::super::reload::SnapshotActivationPlan> {
+        self.production_candidate
+            .as_ref()
+            .map(|candidate| &candidate.activation)
     }
 
     #[cfg(test)]

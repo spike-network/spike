@@ -825,6 +825,11 @@ mod tests {
     #[tokio::test]
     async fn cancelled_profile_switch_retains_the_active_selection_and_runtime() {
         let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
         let plane = Arc::new(fixture.plane().await);
         let original = plane.state.load_full();
         let original_stores = plane.current_stores();
@@ -855,6 +860,11 @@ mod tests {
     #[tokio::test]
     async fn profile_switch_publishes_selection_only_after_successful_activation() {
         let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
         let plane = Arc::new(fixture.plane().await);
         let original = plane.state.load_full();
         let original_stores = plane.current_stores();
@@ -867,7 +877,11 @@ mod tests {
         assert_eq!(plane.active_profile_path(), fixture.active);
         assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
         assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
-        std::fs::write(&fixture.edited, "[Rule]\nFINAL,REJECT\n").unwrap();
+        std::fs::write(
+            &fixture.edited,
+            "[General]\nhttp-listen=127.0.0.1:0\n[Rule]\nFINAL,REJECT\n",
+        )
+        .unwrap();
         assert!(
             plane
                 .switch_named_profile_if_matches("Edited", Some(&fixture.edited))
@@ -919,6 +933,7 @@ mod tests {
         assert_eq!(plane.active_profile_path(), fixture.edited);
         assert_eq!(plane.state.load().profile_path, fixture.edited);
         assert!(Arc::ptr_eq(&plane.current_stores(), &switched_stores));
+        plane.listeners.lock().await.stop_accepting().await;
     }
 
     #[cfg(unix)]
@@ -926,6 +941,238 @@ mod tests {
         let parent = fixture.root.join("drafts");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         crate::runtime::ProxyEditorStorage::create(&parent, &fixture.directories).unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_activation_plan_matches_reload_and_retains_inactive_candidates() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        let original_stores = plane.current_stores();
+        let startup = plane
+            .transparent
+            .reload_config
+            .startup
+            .lock()
+            .unwrap()
+            .clone();
+        std::fs::write(
+            &fixture.active,
+            "[General]\ndns-server=192.0.2.54\nhttp-listen=127.0.0.1:0\nhttp-api=mock-secret@127.0.0.1:0\n[Rule]\nFINAL,REJECT\n",
+        )
+        .unwrap();
+        let candidate = fixture.snapshot(8).await;
+        let enabled = candidate.scripts.enabled();
+        let plan = super::super::reload::SnapshotActivationPlan::new(
+            &current,
+            &candidate,
+            &plane.transparent.reload_config,
+        )
+        .unwrap();
+        plan.verify(&current, &candidate, &plane.transparent.reload_config)
+            .unwrap();
+        let expected = super::super::reload::reload_changes(
+            &current,
+            &candidate,
+            &plane.transparent.reload_config,
+        )
+        .unwrap();
+        assert_eq!(plan.reload.classification, expected.classification());
+        assert_eq!(
+            serde_json::to_value(&plan.reload.hot_applied).unwrap(),
+            serde_json::to_value(&expected.hot_applied).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&plan.reload.restart_required).unwrap(),
+            serde_json::to_value(&expected.restart_required).unwrap()
+        );
+        assert!(
+            plan.reload
+                .hot_applied
+                .iter()
+                .any(|change| change.field == "listeners.data")
+        );
+        assert!(
+            plan.reload
+                .restart_required
+                .iter()
+                .any(|change| change.field == "listeners.control_tcp")
+        );
+        assert!(
+            plan.reload
+                .restart_required
+                .iter()
+                .any(|change| change.field == "control.authentication")
+        );
+        assert_eq!(plan.candidate_plan.data_addrs().len(), 1);
+        assert_eq!(
+            plan.candidate_plan.data_addrs()[0].0,
+            "127.0.0.1:0".parse().unwrap()
+        );
+        assert!(
+            !serde_json::to_string(&plan.reload)
+                .unwrap()
+                .contains("mock-secret")
+        );
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &current));
+        assert!(Arc::ptr_eq(&plane.current_stores(), &original_stores));
+        assert_eq!(
+            *plane.transparent.reload_config.startup.lock().unwrap(),
+            startup
+        );
+        assert_eq!(candidate.scripts.enabled(), enabled);
+    }
+
+    #[tokio::test]
+    async fn snapshot_activation_plan_rejects_revision_and_startup_baseline_changes() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        let candidate = fixture.snapshot(8).await;
+        let config = &plane.transparent.reload_config;
+        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
+            .unwrap();
+        let wrong_revision = fixture.snapshot(9).await;
+        assert!(
+            super::super::reload::SnapshotActivationPlan::new(&current, &wrong_revision, config)
+                .is_err()
+        );
+        assert!(plan.verify(&current, &wrong_revision, config).is_err());
+        let startup = config.startup.lock().unwrap().clone();
+        config
+            .startup
+            .lock()
+            .unwrap()
+            .data_listeners
+            .push("http://127.0.0.1:1".into());
+        assert!(plan.verify(&current, &candidate, config).is_err());
+        *config.startup.lock().unwrap() = startup;
+        plan.verify(&current, &candidate, config).unwrap();
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &current));
+    }
+
+    #[tokio::test]
+    async fn snapshot_activation_plan_rejects_changes_hidden_by_redacted_summaries() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nhttp-api=mock-original@127.0.0.1:0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nhttp-api=mock-candidate@127.0.0.1:0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let candidate = fixture.snapshot(8).await;
+        let config = &plane.transparent.reload_config;
+        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
+            .unwrap();
+        let startup = config.startup.lock().unwrap().clone();
+        assert!(startup.control_auth.is_some());
+        config.startup.lock().unwrap().control_auth = Some(blake3::hash(b"mock-other"));
+        let observed =
+            super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.reload.restart_required).unwrap(),
+            serde_json::to_value(&observed.reload.restart_required).unwrap(),
+            "display summaries alone cannot prove an unchanged authentication baseline"
+        );
+        assert!(plan.verify(&current, &candidate, config).is_err());
+        *config.startup.lock().unwrap() = startup;
+        plan.verify(&current, &candidate, config).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_changed_activation_plan_and_restores_candidate_listeners() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = Arc::new(fixture.plane().await);
+        let current = plane.state.load_full();
+        let stores = plane.current_stores();
+        let startup = plane
+            .transparent
+            .reload_config
+            .startup
+            .lock()
+            .unwrap()
+            .clone();
+        let original_plan = plane
+            .transparent
+            .reload_config
+            .candidate_listener_security
+            .plan(&current.profile);
+        plane
+            .listeners
+            .lock()
+            .await
+            .reconcile(original_plan.data_addrs(), None, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(plane.readiness.snapshot().listeners.active, 1);
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let candidate_port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        std::fs::write(&fixture.active, format!(
+            "[General]\nhttp-listen=127.0.0.1:0\nsocks5-listen=127.0.0.1:{candidate_port}\n[Rule]\nFINAL,DIRECT\n"
+        )).unwrap();
+        let selection = plane.selection_lock.lock().await;
+        let worker = Arc::clone(&plane);
+        let reload = tokio::spawn(async move { worker.reload().await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while plane.readiness.snapshot().listeners.active != 2 {
+                assert!(
+                    !reload.is_finished(),
+                    "candidate listener was never prepared"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        plane
+            .transparent
+            .reload_config
+            .startup
+            .lock()
+            .unwrap()
+            .control_auth = Some(blake3::hash(b"mock-concurrent"));
+        drop(selection);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), reload)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Snapshot activation plan changed"));
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &current));
+        assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+        assert_eq!(plane.active_profile_path(), fixture.active);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while plane.readiness.snapshot().listeners.active != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(plane.readiness.snapshot().listeners.expected, 1);
+        *plane.transparent.reload_config.startup.lock().unwrap() = startup;
+        assert_eq!(plane.reload().await.unwrap().revision, 8);
+        assert_eq!(plane.readiness.snapshot().listeners.active, 2);
+        plane.listeners.lock().await.stop_accepting().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while plane.readiness.snapshot().listeners.active != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -2212,6 +2459,19 @@ mod tests {
                                         let session = session.lock().await;
                                         let candidate =
                                             session.production_runtime_snapshot().unwrap();
+                                        let activation =
+                                            session.production_activation_plan().unwrap();
+                                        assert_eq!(
+                                            activation.reload.revision,
+                                            original_revision + 1
+                                        );
+                                        activation
+                                            .verify(
+                                                &plane.state.load_full(),
+                                                candidate,
+                                                &plane.transparent.reload_config,
+                                            )
+                                            .unwrap();
                                         assert_eq!(candidate.revision, original_revision + 1);
                                         assert_eq!(
                                             candidate.profile_path,
