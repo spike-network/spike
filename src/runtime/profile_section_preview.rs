@@ -1971,6 +1971,36 @@ pub struct EditorProxyKeystoreEditPlan {
     pub acknowledge_shared_references: bool,
 }
 
+/// Guard immutable dependencies while an owned batch is only partly written.
+/// Expected temporary reference gaps do not authorize activation: the complete
+/// published candidate must still pass verify_editor_proxy_keystore_edit.
+#[cfg(unix)]
+pub(crate) async fn verify_editor_proxy_keystore_publication_dependencies(
+    plan: &EditorProxyKeystoreEditPlan,
+) -> Result<()> {
+    let edited: Vec<_> = plan
+        .documents
+        .iter()
+        .filter(|doc| doc.original != doc.source)
+        .map(|doc| doc.path.clone())
+        .collect();
+    let validation = validate_cached_document_edit_with_guard(
+        &plan.profile_path,
+        &plan.cache_dir,
+        plan.installed_dir.as_deref(),
+        &edited,
+        None,
+        None,
+        CachedEditGuardKind::Generation,
+    )
+    .await?;
+    ensure!(
+        validation["guard_binding"].as_str() == Some(plan.validation.guard_binding.as_str()),
+        "Publication dependencies changed"
+    );
+    Ok(())
+}
+
 /// Verify Core-planned physical writes and the complete cached namespace. A
 /// preview with unacknowledged shared consumers cannot approve publication.
 pub async fn verify_editor_proxy_keystore_edit(

@@ -149,6 +149,32 @@ impl Default for EditorTailscaleAuthorizationTasks {
 }
 
 impl EditorTailscaleAuthorizationTasks {
+    pub(super) async fn begin_file_publication(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str, &str),
+    ) -> Result<String> {
+        let (preview, publication, candidate, restore) = ids;
+        ensure!(
+            [preview, publication, candidate, restore]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Publication receipt ID is invalid"
+        );
+        let owned = [
+            preview.to_owned(),
+            publication.to_owned(),
+            candidate.to_owned(),
+            restore.to_owned(),
+        ];
+        self.with_prepared_session(control, owner, id, preview, move |session| {
+            session.begin_file_publication(&owned[0], &owned[1], &owned[2], &owned[3])
+        })
+        .await
+    }
+
     pub(super) async fn seal_candidate_files(
         &self,
         control: Arc<ControlPlane>,
@@ -1020,6 +1046,26 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn begin_editor_tailscale_file_publication(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        candidate_id: &str,
+        restore_id: &str,
+    ) -> Result<String> {
+        self.editor_authorizations
+            .begin_file_publication(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, candidate_id, restore_id),
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn checkpoint_editor_tailscale_publication_files(
         self: &Arc<Self>,

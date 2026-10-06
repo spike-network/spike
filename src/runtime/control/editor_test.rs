@@ -520,8 +520,24 @@ impl ControlPlane {
         &self,
         draft: &EditorDraftConfiguration,
     ) -> Result<()> {
+        self.verify_editor_draft_configuration_with_source_guard(draft, || async {
+            self.verify_editor_test_inputs(&draft.inputs).await
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn verify_editor_draft_configuration_with_source_guard<F, Fut>(
+        &self,
+        draft: &EditorDraftConfiguration,
+        verify_sources: F,
+    ) -> Result<()>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
         draft.storage.verify()?;
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         let runtime = self.read_editor_test_runtime_snapshot(&draft.inputs)?;
         draft
             .physical
@@ -541,7 +557,7 @@ impl ControlPlane {
                 == draft.script_binding,
             "Editor script sources changed; reload the sources"
         );
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         draft.storage.verify()?;
         ensure!(
             crate::runtime::provider::policy_path::read_editor_policy_path_binding(
@@ -557,7 +573,7 @@ impl ControlPlane {
                 == draft.policy_path_binding,
             "Editor policy sources changed; reload the sources"
         );
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         ensure!(
             crate::runtime::router::read_editor_ruleset_binding(
                 draft.inputs.profile(),
@@ -572,13 +588,13 @@ impl ControlPlane {
                 == draft.ruleset_binding,
             "Editor rule sources changed; reload the sources"
         );
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         ensure!(
             crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
                 == draft.geoip_binding,
             "Editor geodata sources changed; reload the sources"
         );
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         ensure!(
             crate::runtime::http_inspect::read_editor_map_local_binding(
                 draft.inputs.profile(),
@@ -593,7 +609,7 @@ impl ControlPlane {
                 == draft.map_local_binding,
             "Editor mapping sources changed; reload the sources"
         );
-        self.verify_editor_test_inputs(&draft.inputs).await?;
+        verify_sources().await?;
         draft.storage.verify()?;
         let runtime = self.read_editor_test_runtime_snapshot(&draft.inputs)?;
         draft
@@ -1115,13 +1131,24 @@ mod tests {
             ("stop", true),
             ("candidate", true),
             ("restore", true),
+            ("publish-cancel", true),
+            ("publish-stop", true),
+            ("publish-expire", true),
+            ("publish-foreign", true),
+            ("publish-network", true),
+            ("publish-concurrent", true),
+            ("publish-runtime", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
             let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                 1,
                 4,
-                std::time::Duration::from_secs(if retirement == "expire" { 3 } else { 10 }),
+                std::time::Duration::from_secs(if retirement.ends_with("expire") {
+                    3
+                } else {
+                    10
+                }),
             );
             let owner = tasks.create_owner().unwrap();
             let other = tasks.create_owner().unwrap();
@@ -1330,10 +1357,11 @@ mod tests {
             file_receipt.verify_staged().await.unwrap();
             assert!(file_receipt.verify_published(false).await.is_err());
             let mut restore_files = Vec::new();
-            let restore_receipt = if matches!(
-                retirement,
-                "restore" | "cancel" | "expire" | "stop" | "candidate"
-            ) {
+            let restore_receipt = if retirement.starts_with("publish-")
+                || matches!(
+                    retirement,
+                    "restore" | "cancel" | "expire" | "stop" | "candidate"
+                ) {
                 use std::io::Write;
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 for doc in preview
@@ -1422,6 +1450,12 @@ mod tests {
                 );
                 assert!(
                     tasks
+                        .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    tasks
                         .checkpoint_files(Arc::clone(&plane), &other, &task.id, ids)
                         .await
                         .is_err()
@@ -1452,6 +1486,17 @@ mod tests {
                         "2".repeat(32),
                     ),
                 ] {
+                    assert!(
+                        tasks
+                            .begin_file_publication(
+                                Arc::clone(&plane),
+                                &owner,
+                                &task.id,
+                                (&invalid.0, &invalid.1, &invalid.2, &invalid.3)
+                            )
+                            .await
+                            .is_err()
+                    );
                     assert!(
                         tasks
                             .checkpoint_files(
@@ -1537,6 +1582,135 @@ mod tests {
                     .exists()
             );
             match retirement {
+                mode if mode.starts_with("publish-") => {
+                    let restore = restore_receipt.as_ref().unwrap();
+                    let ids = (
+                        preview.id.as_str(),
+                        journal.id.as_str(),
+                        file_receipt.id.as_str(),
+                        restore.id.as_str(),
+                    );
+                    assert!(
+                        tasks
+                            .begin_file_publication(Arc::clone(&plane), &other, &task.id, ids)
+                            .await
+                            .is_err()
+                    );
+                    let token = tasks
+                        .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                        .await
+                        .unwrap();
+                    assert_eq!(token.len(), 32);
+                    assert_eq!(
+                        tasks
+                            .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                            .await
+                            .unwrap(),
+                        token
+                    );
+                    assert!(
+                        tasks
+                            .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                            .await
+                            .is_err()
+                    );
+                    if mode == "publish-concurrent" {
+                        let writer = async {
+                            for file in &candidate_files {
+                                std::fs::rename(&file.path, &file.target).unwrap();
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                        };
+                        let verifier = async {
+                            for _ in 0..4 {
+                                assert_eq!(
+                                    tasks
+                                        .begin_file_publication(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            ids
+                                        )
+                                        .await
+                                        .unwrap(),
+                                    token
+                                );
+                            }
+                        };
+                        tokio::join!(writer, verifier);
+                    } else {
+                        std::fs::rename(&candidate_files[0].path, &candidate_files[0].target)
+                            .unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        assert_eq!(
+                            tasks.get(&owner, &task.id).unwrap().task.status,
+                            Status::Authorized
+                        );
+                        assert_eq!(
+                            tasks
+                                .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                                .await
+                                .unwrap(),
+                            token
+                        );
+                        for file in candidate_files.iter().skip(1) {
+                            std::fs::rename(&file.path, &file.target).unwrap();
+                        }
+                    }
+                    file_receipt.verify_published(false).await.unwrap();
+                    assert_eq!(
+                        tasks
+                            .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                            .await
+                            .unwrap(),
+                        token
+                    );
+                    assert_eq!(plane.state.load().revision, original_revision);
+                    assert!(
+                        !fixture
+                            .directories
+                            .state_dir
+                            .join("tailscale/registry-v1")
+                            .exists()
+                    );
+                    match mode {
+                        "publish-cancel" | "publish-concurrent" => {
+                            tasks.close_owner(&owner);
+                        }
+                        "publish-stop" => plane.stop_token.cancel(),
+                        "publish-expire" => {}
+                        "publish-network" => {
+                            drop(plane.editor_network.begin_change());
+                        }
+                        "publish-runtime" => {
+                            plane.state.store(fixture.snapshot(original_revision).await);
+                        }
+                        "publish-foreign" => {
+                            let doc = preview
+                                .plan()
+                                .documents
+                                .iter()
+                                .find(|doc| doc.path == candidate_files[0].target)
+                                .unwrap();
+                            let path = doc.path.with_extension("mock-foreign");
+                            std::fs::write(&path, &doc.source).unwrap();
+                            std::fs::rename(path, &doc.path).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired)
+                        .await;
+                    assert_eq!(tasks.available_permits(), 0);
+                    assert!(journal_path.exists() && stage_path.exists());
+                    for file in &restore_files {
+                        std::fs::rename(&file.path, &file.target).unwrap();
+                    }
+                    restore.verify_restored(false).await.unwrap();
+                    assert_eq!(
+                        tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                        Status::Failed
+                    );
+                }
                 "restore" => {
                     for doc in preview
                         .plan()
@@ -1639,7 +1813,10 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&keys).unwrap(), key_original);
             }
             assert_eq!(plane.state.load().revision, original_revision);
-            if retirement == "candidate" || retirement == "restore" {
+            if retirement == "candidate"
+                || retirement == "restore"
+                || retirement.starts_with("publish-")
+            {
                 assert!(file_receipt.verify_staged().await.is_err());
             } else {
                 file_receipt.verify_staged().await.unwrap();
@@ -1683,6 +1860,10 @@ mod tests {
                     .is_err()
             );
             for candidate in &candidate_files {
+                if retirement.starts_with("publish-") {
+                    assert!(!candidate.path.exists());
+                    continue;
+                }
                 let document = preview
                     .plan()
                     .documents

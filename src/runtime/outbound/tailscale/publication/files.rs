@@ -164,6 +164,121 @@ pub(crate) struct SealedFiles {
 }
 
 impl SealedFiles {
+    pub(crate) fn verify_staging_only(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+        ensure!(
+            Self::digest(plan)? == self.plan_digest,
+            "Sealed save plan changed"
+        );
+        for file in &self.files {
+            file.verify_at(&file.name, false)?;
+        }
+        Ok(())
+    }
+
+    /// Observe an entire batch containing only original sources or pinned
+    /// candidates. Incomplete batches are not valid activation candidates.
+    pub(crate) fn verify_progress(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<bool> {
+        for _ in 0..=self.files.len() {
+            let before = self.progress_count(plan)?;
+            match self.verify_progress_snapshot(plan) {
+                Ok(complete) => return Ok(complete),
+                Err(error) => {
+                    if self.progress_count(plan)? <= before {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(anyhow!("File publication did not settle"))
+    }
+
+    /// Detect only forward moves among already-owned inodes. This does not
+    /// verify bodies and cannot by itself authorize publication or activation.
+    pub(crate) fn progress_count(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<usize> {
+        ensure!(
+            self.contents == Contents::Candidate,
+            "Invalid publication role"
+        );
+        let mut count = 0;
+        for file in &self.files {
+            file.directory.verify()?;
+            let metadata = file
+                .directory
+                .dir
+                .symlink_metadata(file.target.file_name().expect("physical target"))?;
+            let inode = [metadata.dev(), metadata.ino()];
+            if inode == file.inode {
+                ensure!(file.safe(&metadata, true), "Published metadata changed");
+                count += 1;
+            } else {
+                ensure!(
+                    metadata.is_file()
+                        && metadata.mode() == file.original_mode
+                        && plan
+                            .fingerprints
+                            .iter()
+                            .find(|source| source.path == file.target)
+                            .and_then(|source| source.identity)
+                            == Some(inode),
+                    "Publication target has an unowned identity"
+                );
+            }
+        }
+        Ok(count)
+    }
+
+    fn verify_progress_snapshot(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<bool> {
+        ensure!(
+            self.contents == Contents::Candidate && Self::digest(plan)? == self.plan_digest,
+            "Publication progress plan changed"
+        );
+        let mut documents = plan.documents.clone();
+        let mut published = Vec::new();
+        for file in &self.files {
+            let name = file
+                .target
+                .file_name()
+                .ok_or_else(|| anyhow!("Publication target is invalid"))?;
+            let observed = file.directory.dir.symlink_metadata(name)?;
+            if [observed.dev(), observed.ino()] == file.inode {
+                file.verify_at(name, true)?;
+                published.push(PublishedProfileSource {
+                    path: file.target.clone(),
+                    identity: file.inode,
+                });
+            } else {
+                file.verify_original_mode()?;
+                file.verify_at(&file.name, false)?;
+                let document = documents
+                    .iter_mut()
+                    .find(|doc| doc.path == file.target)
+                    .ok_or_else(|| anyhow!("Publication document is unavailable"))?;
+                document.source = document.original.clone();
+            }
+        }
+        verify_profile_source_edit(
+            &documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            ProfileSourceEditPhase::Published(&published),
+        )?;
+        for file in &self.files {
+            if published.iter().any(|source| source.path == file.target) {
+                file.verify_at(file.target.file_name().expect("physical target"), true)?;
+            } else {
+                file.verify_original_mode()?;
+                file.verify_at(&file.name, false)?;
+            }
+        }
+        verify_profile_source_edit(
+            &documents,
+            &plan.fingerprints,
+            &plan.source_targets,
+            ProfileSourceEditPhase::Published(&published),
+        )?;
+        Ok(published.len() == self.files.len())
+    }
+
     pub(super) fn checkpoint_guards(
         &self,
         plan: &EditorProxyKeystoreEditPlan,
@@ -583,6 +698,7 @@ pub(super) mod tests {
         // In-place writes keep the old source inode, not the sealed candidate.
         std::fs::write(&input[0].target, &plan.documents[0].source).unwrap();
         assert!(receipt.published_sources(&plan).is_err());
+        assert!(receipt.verify_progress(&plan).is_err());
         std::fs::rename(&input[0].path, &input[0].target).unwrap();
         assert!(receipt.verify_staged(&plan).is_err());
         let sources = receipt.published_sources(&plan).unwrap();
@@ -599,6 +715,7 @@ pub(super) mod tests {
         std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::rename(&foreign, &input[0].target).unwrap();
         assert!(receipt.published_sources(&plan).is_err());
+        assert!(receipt.verify_progress(&plan).is_err());
         assert_eq!(
             std::fs::read_to_string(&input[0].target).unwrap(),
             plan.documents[0].source
@@ -736,12 +853,16 @@ pub(super) mod tests {
         input.reverse();
         let receipt = SealedFiles::seal(&plan, &input).unwrap();
         receipt.verify_staged(&plan).unwrap();
+        assert!(!receipt.verify_progress(&plan).unwrap());
         std::fs::rename(&input[0].path, &input[0].target).unwrap();
         assert!(receipt.published_sources(&plan).is_err());
+        assert!(!receipt.verify_progress(&plan).unwrap());
         std::fs::rename(&input[1].path, &input[1].target).unwrap();
         assert_eq!(receipt.published_sources(&plan).unwrap().len(), 2);
+        assert!(receipt.verify_progress(&plan).unwrap());
         std::fs::write(&dependency, "# mock external dependency\n").unwrap();
         assert!(receipt.published_sources(&plan).is_err());
+        assert!(receipt.verify_progress(&plan).is_err());
         std::fs::write(&dependency, "# mock dependency\n").unwrap();
         receipt.published_sources(&plan).unwrap();
         std::fs::remove_file(&alias).unwrap();

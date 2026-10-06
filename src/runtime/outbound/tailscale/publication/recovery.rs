@@ -1,6 +1,6 @@
 //! Read-only restart inspection. Content matches never grant publication authority.
 
-use super::{FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord};
+use super::{FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord};
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{MetadataExt, OpenOptionsExt};
@@ -131,8 +131,24 @@ fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoi
     let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
-        let checkpoint: FileCheckpoint = serde_json::from_slice(remaining)?;
+        let mut checkpoints =
+            serde_json::Deserializer::from_slice(remaining).into_iter::<FileCheckpoint>();
+        let checkpoint = checkpoints
+            .next()
+            .ok_or_else(|| anyhow!("Missing file checkpoint"))??;
         validate_checkpoint(&record, &checkpoint)?;
+        let transition = &remaining[checkpoints.byte_offset()..];
+        if !transition.iter().all(u8::is_ascii_whitespace) {
+            let publishing: PublishingRecord = serde_json::from_slice(transition)?;
+            ensure!(
+                publishing.phase == "publishing"
+                    && publishing.id == record.id
+                    && publishing.preview == record.preview
+                    && publishing.plan_sha256 == record.plan_sha256
+                    && hex(&publishing.token, 32),
+                "Invalid publication transition"
+            );
+        }
         Some(checkpoint)
     };
     Ok((record, checkpoint))
@@ -538,6 +554,8 @@ mod tests {
             .join("tailscale/transactions-v1")
             .join(format!("{id}.json"));
         let full = std::fs::read(&path).unwrap();
+        let token = journal.begin_file_publication(&preview).unwrap();
+        let transitioned = std::fs::read(&path).unwrap();
         drop(journal);
         assert_eq!(state(&fixture), OriginalSources);
         let checkpoint: serde_json::Value = serde_json::from_slice(&full[base_length..]).unwrap();
@@ -598,6 +616,49 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
         std::fs::write(&path, &full).unwrap();
+        let transition: serde_json::Value =
+            serde_json::from_slice(&transitioned[full.len()..]).unwrap();
+        assert_eq!(transition["token"].as_str(), Some(token.as_str()));
+        for mutation in [
+            "phase",
+            "id",
+            "preview",
+            "plan",
+            "token",
+            "extra",
+            "truncated",
+            "trailing",
+        ] {
+            let mut value = transition.clone();
+            match mutation {
+                "phase" => value["phase"] = "committed".into(),
+                "id" => value["id"] = "2".repeat(32).into(),
+                "preview" => value["preview"] = "2".repeat(32).into(),
+                "plan" => value["plan_sha256"] = "2".repeat(64).into(),
+                "token" => value["token"] = "not-a-token".into(),
+                "extra" => value["extra"] = true.into(),
+                "truncated" | "trailing" => {}
+                _ => unreachable!(),
+            }
+            let mut bytes = full.clone();
+            bytes.push(b'\n');
+            bytes.extend(serde_json::to_vec(&value).unwrap());
+            if mutation == "truncated" {
+                bytes.pop();
+            }
+            if mutation == "trailing" {
+                bytes.extend(b"\n{}");
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                state(&fixture),
+                InvalidJournal,
+                "accepted publication {mutation}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::write(&path, &transitioned).unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
         std::fs::write(&owner, &plan.documents[0].source).unwrap();
         assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
         // Persisted metadata is not a retained descriptor or publication permission.

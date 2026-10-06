@@ -418,7 +418,7 @@ native-file preservation. These are not real account or native GUI tests.
 Retained descriptors and live receipts remain process-local. A separate guarded
 checkpoint can now record their metadata in the durable journal, as described
 below; persisted metadata does not carry those descriptors or live ownership.
-There is still no publication-phase handoff, registry/state
+There is still no complete identity publication/activation handoff or registry/state
 writer, joint rollback, restart adoption or native publisher/FFI wiring. The
 original-source watchdog remains active: actual source writes before that
 handoff still require cleanup/recovery. Passing `verify_published` alone cannot
@@ -445,8 +445,8 @@ the caller's backup files or restored configuration files.
 
 This is process-local cleanup after a known native rollback, not an automatic
 rollback executor, durable restore receipt, publication permission, restart
-adoption or runtime activation. Native prestaging/FFI integration and formal
-publication handoff remain unimplemented.
+adoption or runtime activation. Native prestaging/FFI integration and identity /
+runtime publication handoff remain unimplemented.
 
 Two isolated restore-file regressions cover role separation, pre-write sealing,
 foreign identical-byte copies, partial batches, dependencies and permissions.
@@ -489,7 +489,7 @@ modes and conflicting file paths/directory guards. This validates recorded
 metadata only, not the current staged files, full current namespace, ownership
 adoption or activation. Candidate bytes still report
 `candidate_sources_unconfirmed`, including when a checkpoint exists. Native
-publication handoff, registry/state writes, recovery execution and FFI/UI
+publisher integration, registry/state writes, recovery execution and FFI/UI
 integration remain incomplete.
 
 Two new regressions cover metadata-only/idempotent writes, retained partial
@@ -500,3 +500,48 @@ foreign owners or any changed receipt binding. All 39 publication-related and
 eight existing authorization-task regressions pass. These are filesystem/mock
 tests, not native publisher, real account, power-loss or recovery-execution
 acceptance.
+
+## Handing off configuration file ownership
+
+Core-only `begin_editor_tailscale_file_publication` requires the live authorized
+owner, original deadline, exact preview/journal and both retained receipt IDs,
+plus a fully synchronized file checkpoint. Core appends and synchronizes one
+`publishing` intent record before moving the in-memory session to its guarded
+publishing phase. The opaque token is bound to that session and journal;
+repeating the same request reuses it. A short intent append retains its expected
+prefix and can be retried or guardedly retired. Restart inspection validates the
+third record, but a persisted token never grants live ownership or adoption.
+
+Before this handoff, original-source verification stays unchanged. After it,
+every changed target must still be the original inode/body or its exact pinned
+candidate, with every remaining candidate and original-content backup intact.
+Unchanged documents, source aliases, directories and recorded permissions remain
+guarded. Only forward moves among already-owned inodes can retry raced boundary
+observations; unknown identities or stable body/dependency failures retire the
+task. Multi-file intermediate reference gaps are not activation candidates.
+
+The source guard excludes only the planned changed documents when checking the
+cached namespace's generation/environment/dependency binding. Resource bindings,
+physical network, network epoch, original runtime snapshot/revision, private
+identity, journal, cancellation and deadline continue to be checked. Once all
+candidates are present, the entire published namespace and target section must
+pass the existing declaration/reference validation. Runtime reload is not yet
+handed off and will invalidate the original runtime binding.
+
+Cancellation, expiry, stop, network changes or foreign replacement while files
+are published retain journal/identity/admission until Original sources or the
+complete owned restore are verified. Changing previews, resealing files or
+checkpointing after handoff is rejected. Core still does not move native files,
+publish registered identity state or activate a runtime. Registry/state writes,
+joint rollback execution, reload handoff, crash adoption and native FFI/UI wiring
+remain required to complete save.
+
+Verification for this file-ownership handoff: 65 editor-task regressions and 20
+publication regressions passed. The mock authorization/save lifecycle exercises
+partial and complete two-file publication, concurrent forward moves,
+cancellation, stop, expiry, foreign replacement, network changes and replacement
+of the original runtime snapshot. Cleanup requires the complete sealed restore;
+the tests do not publish a registry record or activate the candidate runtime.
+Journal tests cover idempotent intent, partial-append retry and strict restart
+schema rejection. These temporary-file/mock-daemon results are not native Mac
+publication, power-loss recovery or real-account authorization evidence.

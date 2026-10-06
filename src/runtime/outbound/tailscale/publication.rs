@@ -73,6 +73,16 @@ struct FileCheckpoint {
     restores: Vec<SealedFileGuard>,
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishingRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    plan_sha256: String,
+    token: String,
+}
+
 /// No Debug, Serialize or exported paths: callers receive only an opaque ID.
 pub(crate) struct PreparedPublication {
     anchors: Vec<Anchor>,
@@ -87,6 +97,8 @@ pub(crate) struct PreparedPublication {
     cleaned: bool,
     checkpoint: Option<Vec<u8>>,
     checkpoint_ready: bool,
+    publishing: Option<Vec<u8>>,
+    publishing_ready: bool,
 }
 
 impl PreparedPublication {
@@ -249,6 +261,8 @@ impl PreparedPublication {
             cleaned: false,
             checkpoint: None,
             checkpoint_ready: false,
+            publishing: None,
+            publishing_ready: false,
         })
     }
 
@@ -295,6 +309,10 @@ impl PreparedPublication {
         candidates: &files::SealedFiles,
         restores: &files::SealedFiles,
     ) -> Result<&str> {
+        ensure!(
+            self.publishing.is_none(),
+            "File publication has already begun"
+        );
         self.id()?;
         let record: PreparedRecord = serde_json::Deserializer::from_slice(&self.bytes)
             .into_iter::<PreparedRecord>()
@@ -328,20 +346,7 @@ impl PreparedPublication {
             self.bytes.extend_from_slice(&bytes);
             self.checkpoint = Some(bytes);
         }
-        self.verify()?;
-        while self.written < self.bytes.len() {
-            let count = self
-                .file
-                .write(&self.bytes[self.written..])
-                .map_err(|_| anyhow!("Write file checkpoint failed"))?;
-            ensure!(count > 0, "File checkpoint made no progress");
-            self.written += count;
-        }
-        self.file
-            .sync_all()
-            .map_err(|_| anyhow!("Sync file checkpoint failed"))?;
-        self.sync_directories()?;
-        self.verify()?;
+        self.write_pending_metadata()?;
         candidates.verify_staged(plan)?;
         restores.verify_staged(plan)?;
         self.checkpoint_ready = true;
@@ -351,6 +356,66 @@ impl PreparedPublication {
     pub(crate) fn checkpoint_id(&self) -> Result<&str> {
         ensure!(self.checkpoint_ready, "File checkpoint is not durable");
         self.id()
+    }
+
+    pub(crate) fn begin_file_publication(&mut self, preview: &str) -> Result<String> {
+        self.checkpoint_id()?;
+        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+        ensure!(prepared.preview == preview, "Publication preview changed");
+        if self.publishing.is_none() {
+            let record = PublishingRecord {
+                phase: "publishing".into(),
+                id: self.id.clone(),
+                preview: preview.into(),
+                plan_sha256: prepared.plan_sha256,
+                token: format!("{:032x}", rand::random::<u128>()),
+            };
+            let mut bytes = vec![b'\n'];
+            bytes.extend(serde_json::to_vec(&record)?);
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Publication transition exceeds the journal limit"
+            );
+            self.bytes.extend_from_slice(&bytes);
+            self.publishing = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        self.publishing_ready = true;
+        self.file_publication_token()
+    }
+
+    pub(crate) fn file_publication_token(&self) -> Result<String> {
+        ensure!(
+            self.publishing_ready,
+            "Publication transition is not durable"
+        );
+        self.verify()?;
+        let record: PublishingRecord = serde_json::from_slice(
+            self.publishing
+                .as_ref()
+                .ok_or_else(|| anyhow!("Publication transition missing"))?,
+        )?;
+        Ok(record.token)
+    }
+
+    fn write_pending_metadata(&mut self) -> Result<()> {
+        self.verify()?;
+        while self.written < self.bytes.len() {
+            let count = self
+                .file
+                .write(&self.bytes[self.written..])
+                .map_err(|_| anyhow!("Write publication metadata failed"))?;
+            ensure!(count > 0, "Publication metadata made no progress");
+            self.written += count;
+        }
+        self.file
+            .sync_all()
+            .map_err(|_| anyhow!("Sync publication metadata failed"))?;
+        self.sync_directories()?;
+        self.verify()
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
@@ -524,6 +589,23 @@ pub(crate) mod tests {
                 .state,
             recovery::EditorTailscaleJournalState::InUse
         );
+        let token = journal.begin_file_publication(&preview).unwrap();
+        assert_eq!(token.len(), 32);
+        assert_eq!(journal.begin_file_publication(&preview).unwrap(), token);
+        assert!(journal.begin_file_publication(&"2".repeat(32)).is_err());
+        assert!(
+            journal
+                .checkpoint_files(&preview, &plan, &candidate, &restore)
+                .is_err()
+        );
+        let full_transition = journal.bytes.clone();
+        journal.publishing_ready = false;
+        journal.written = full.len() + 5;
+        journal.file.set_len(journal.written as u64).unwrap();
+        journal.file.seek(SeekFrom::End(0)).unwrap();
+        assert!(journal.file_publication_token().is_err());
+        assert_eq!(journal.begin_file_publication(&preview).unwrap(), token);
+        assert_eq!(journal.bytes, full_transition);
         // Caller-owned files survive guarded journal retirement.
         journal.discard().unwrap();
         assert!(

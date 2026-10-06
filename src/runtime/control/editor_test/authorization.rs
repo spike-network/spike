@@ -135,6 +135,7 @@ enum Phase {
     Retiring,
     Drained,
     Authorized,
+    Publishing,
     Cleaned,
 }
 
@@ -151,6 +152,7 @@ pub struct EditorTailscaleAuthorizationSession {
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
+    publication_token: Option<String>,
     phase: Phase,
 }
 
@@ -177,12 +179,13 @@ impl EditorTailscaleAuthorizationSession {
             publication: None,
             file_receipt: None,
             restore_receipt: None,
+            publication_token: None,
             phase: Phase::Ready,
         })
     }
 
     pub fn is_authorized(&self) -> bool {
-        self.phase == Phase::Authorized
+        matches!(self.phase, Phase::Authorized | Phase::Publishing)
     }
 
     pub(super) async fn verify_authorized_until(
@@ -192,13 +195,23 @@ impl EditorTailscaleAuthorizationSession {
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         ensure!(self.is_authorized(), "Draft identity is not authorized");
-        verify_until(
-            control,
-            self.draft.as_ref().expect("authorized draft"),
-            cancellation,
-            deadline,
-        )
-        .await?;
+        let draft = self.draft.as_ref().expect("authorized draft");
+        if self.phase == Phase::Publishing {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(anyhow!("File publication cancelled")),
+                _ = control.stop_token.cancelled() => return Err(anyhow!("Publication runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => return Err(anyhow!("File publication expired")),
+                result = control.verify_editor_draft_configuration_with_source_guard(draft, || async {
+                    control.read_editor_test_runtime_snapshot(&draft.inputs)?;
+                    self.verify_publishing_sources().await?;
+                    control.read_editor_test_runtime_snapshot(&draft.inputs)?;
+                    Ok(())
+                }) => result.map_err(|_| anyhow!("File publication sources, resources or network changed"))?,
+            }
+        } else {
+            verify_until(control, draft, cancellation, deadline).await?;
+        }
         self.login
             .as_ref()
             .expect("authorized login")
@@ -222,16 +235,124 @@ impl EditorTailscaleAuthorizationSession {
                 self.publication.as_ref().expect("receipt journal").id()? == receipt.publication_id,
                 "Candidate publication changed"
             );
-            receipt.files.verify_staged(receipt.preview.plan())?;
+            if self.phase == Phase::Authorized {
+                receipt.files.verify_staged(receipt.preview.plan())?;
+            }
         }
         if let Some(receipt) = &self.restore_receipt {
             ensure!(
                 self.publication.as_ref().expect("restore journal").id()? == receipt.publication_id,
                 "Restore publication changed"
             );
-            receipt.files.verify_staged(receipt.preview.plan())?;
+            if self.phase == Phase::Authorized {
+                receipt.files.verify_staged(receipt.preview.plan())?;
+            }
         }
         Ok(())
+    }
+
+    async fn verify_publishing_sources(&self) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Publishing,
+            "File publication is not active"
+        );
+        let publication = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| anyhow!("Publication journal missing"))?;
+        ensure!(
+            self.publication_token.as_ref() == Some(&publication.file_publication_token()?),
+            "File publication token changed"
+        );
+        let candidate = self
+            .file_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate receipt missing"))?;
+        let restore = self
+            .restore_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("Restore receipt missing"))?;
+        ensure!(
+            candidate.publication_id == publication.id()?
+                && restore.publication_id == candidate.publication_id
+                && candidate.preview.id == restore.preview.id,
+            "File publication receipts changed"
+        );
+        for _ in 0..=candidate.preview.plan().documents.len() {
+            let before = candidate.files.progress_count(candidate.preview.plan())?;
+            let verified = async {
+                restore.files.verify_staging_only(candidate.preview.plan())?;
+                let complete = candidate.files.verify_progress(candidate.preview.plan())?;
+                crate::runtime::profile_section_preview::verify_editor_proxy_keystore_publication_dependencies(
+                    candidate.preview.plan(),
+                ).await.map_err(|_| anyhow!("File publication dependencies are unavailable or changed"))?;
+                if complete { candidate.verify_published(false).await.map_err(|_| anyhow!("Published candidate is unavailable or invalid"))?; }
+                restore.files.verify_staging_only(candidate.preview.plan())?;
+                ensure!(candidate.files.verify_progress(candidate.preview.plan())? == complete,
+                    "File publication changed during verification");
+                Ok(())
+            }.await;
+            let after = candidate.files.progress_count(candidate.preview.plan())?;
+            ensure!(after >= before, "File publication moved backwards");
+            if after == before {
+                return verified;
+            }
+            // Only forward moves to pinned candidates may retry a raced
+            // boundary observation; deadline/cancel still govern this future.
+            tokio::task::yield_now().await;
+        }
+        Err(anyhow!("File publication did not settle"))
+    }
+
+    pub(super) fn begin_file_publication(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        candidate_id: &str,
+        restore_id: &str,
+    ) -> Result<String> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let candidate = self
+            .file_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.id == candidate_id
+                    && receipt.preview.id == preview_id
+                    && receipt.publication_id == publication_id
+            })
+            .ok_or_else(|| anyhow!("Candidate receipt changed"))?;
+        let restore = self
+            .restore_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.id == restore_id
+                    && receipt.preview.id == preview_id
+                    && receipt.publication_id == publication_id
+            })
+            .ok_or_else(|| anyhow!("Restore receipt changed"))?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Publication journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id,
+            "File publication changed"
+        );
+        if let Some(token) = &self.publication_token {
+            ensure!(
+                publication.file_publication_token()? == *token,
+                "File publication token changed"
+            );
+            return Ok(token.clone());
+        }
+        candidate.files.verify_staged(candidate.preview.plan())?;
+        restore.files.verify_staged(candidate.preview.plan())?;
+        let token = publication.begin_file_publication(preview_id)?;
+        candidate.files.verify_staged(candidate.preview.plan())?;
+        restore.files.verify_staged(candidate.preview.plan())?;
+        self.publication_token = Some(token.clone());
+        self.phase = Phase::Publishing;
+        Ok(token)
     }
 
     pub(super) fn seal_restore_files(
@@ -240,7 +361,10 @@ impl EditorTailscaleAuthorizationSession {
         publication_id: &str,
         files: &[super::EditorTailscaleCandidateFile],
     ) -> Result<EditorTailscaleRestoreReceipt> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         let preview = self
             .save_preview
             .as_ref()
@@ -285,7 +409,10 @@ impl EditorTailscaleAuthorizationSession {
         candidate_id: &str,
         restore_id: &str,
     ) -> Result<String> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         let preview = self
             .save_preview
             .as_ref()
@@ -328,7 +455,10 @@ impl EditorTailscaleAuthorizationSession {
         publication_id: &str,
         files: &[super::EditorTailscaleCandidateFile],
     ) -> Result<EditorTailscaleFileReceipt> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         let preview = self
             .save_preview
             .as_ref()
@@ -371,7 +501,10 @@ impl EditorTailscaleAuthorizationSession {
         state_root: &std::path::Path,
         preview_id: &str,
     ) -> Result<String> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         let preview = self
             .save_preview
             .as_ref()
@@ -406,7 +539,10 @@ impl EditorTailscaleAuthorizationSession {
     }
 
     pub(super) fn stage_identity(&mut self, state_root: &std::path::Path) -> Result<String> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         if self
             .staged
             .as_ref()
@@ -441,7 +577,10 @@ impl EditorTailscaleAuthorizationSession {
         keystore: Option<&crate::runtime::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleSavePreview> {
-        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
         ensure!(
             self.publication.is_none(),
             "Identity publication is already prepared"
@@ -482,6 +621,15 @@ impl EditorTailscaleAuthorizationSession {
     }
 
     pub(super) async fn verify_save_preview(&self, preview_id: &str) -> Result<()> {
+        if self.phase == Phase::Publishing {
+            ensure!(
+                self.save_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.id == preview_id),
+                "Identity save preview changed"
+            );
+            return self.verify_publishing_sources().await;
+        }
         self.save_preview
             .as_ref()
             .filter(|preview| preview.id == preview_id)
@@ -504,6 +652,7 @@ impl EditorTailscaleAuthorizationSession {
             publication: None,
             file_receipt: None,
             restore_receipt: None,
+            publication_token: None,
             phase: Phase::Unprepared,
         }
     }
@@ -780,6 +929,7 @@ impl EditorTailscaleAuthorizationSession {
         self.publication.take();
         self.file_receipt.take();
         self.restore_receipt.take();
+        self.publication_token.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
