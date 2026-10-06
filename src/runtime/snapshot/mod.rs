@@ -4,6 +4,8 @@ mod builder;
 mod facts;
 
 #[cfg(unix)]
+pub(super) use builder::load_publication_runtime_snapshot;
+#[cfg(unix)]
 pub(super) use builder::{load_editor_publication_snapshot, load_editor_snapshot_with_draft};
 
 pub(super) use builder::{

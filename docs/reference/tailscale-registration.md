@@ -768,3 +768,33 @@ rejection, idempotent intent, revision/digest substitution, partial append retry
 strict restart decoding and cancellation after preparation followed by owned
 configuration restoration. Real-account, native-save and actual crash recovery
 acceptance remain required.
+
+## Preparing a deferred production graph
+
+Core-only `prepare_editor_tailscale_production_runtime` requires that same live
+owner/task and exact preview/journal/publishing token plus the synchronized
+runtime commit intent. It constructs and retains a separate complete graph at
+the successor revision, using the target profile's production stores and actual
+runtime directories. Editing an inactive profile does not select it or replace
+the active profile's stores. The isolated editor graph is never promoted.
+
+Construction uses the sealed namespace and cache-only resource loaders. Source
+content and the prepared identity are checked before and after construction.
+Persisted selections and decision health are read into the candidate, and DNS
+has its production persistence linkage, but scripts remain disabled, dependencies
+use weak attachment, and no route warming, listener, hijack or daemon writer is
+started. The graph remains private to the owning transaction; the returned
+receipt contains only the existing intent ID, not network-queryable objects.
+
+The owned construction worker retains the session lock even if its caller stops
+waiting. Private and production builds share one in-flight admission guard;
+retirement waits for construction and rechecks the original deadline, sources,
+network and runtime. Repeated requests reuse the retained graph. Mock regression
+checks cover wrong owner/intent, pre-intent rejection, dropped callers, unchanged
+production state files, inactive-profile storage, unchanged active revision and
+stores, and cancellation followed by guarded cleanup.
+
+This prepares production dependencies, not a production commit. Public registry
+handoff, pending-gate removal, writer admission, runtime swap, post-swap cleanup,
+crash adoption and FFI/native-save integration remain unfinished. It adds no
+real-account, GUI or actual crash-recovery acceptance evidence.

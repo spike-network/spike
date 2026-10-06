@@ -199,6 +199,8 @@ Core-only 完整候选预检要求 live owner / task、准确 preview / journal 
 
 Core-only runtime commit 准备要求完整候选预检、live owner / task 和准确 preview / journal / publishing token，追加第五条仅含不透明 intent、候选 / namespace / registration 摘要及原 / 下一 runtime revision 的记录。先同步文件及目录，再复核来源和注册材料才返回；重复请求不换绑，部分写入保留原前缀与 session 清理所有权。原期限 / 取消 / runtime / 网络守护继续有效。重启检查兼容旧记录并严格核验第五条，仅报告 runtime_commit_unconfirmed，不接管或激活。尚不移动公共记录、不解除 pending、不提升私有 snapshot 或切换生产状态；正式交接、崩溃恢复及 FFI / 原生保存仍未完成，不增加真实授权或成熟度证据。
 
+Core-only 生产候选准备在同一 intent 下另建完整 graph，读取目标配置的正式状态存储、保持实际目录和 DNS 持久化关联；未激活配置不被选中，私有测试 graph 不被提升。仅使用封存 namespace 与 cache-only 资源，构建前后复核身份 / 内容；脚本禁用、依赖弱绑定，不启动 route warming、listener、hijack 或 daemon writer。候选仅由事务持有，请求中断不放弃 worker / session 所有权，重复请求复用候选；mock 回归检查正式状态文件、活动 revision / stores 不变。公共 registry / runtime 交接、writer 准入、崩溃恢复及 FFI / 原生保存仍未实现，不增加真实账号、GUI 或成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

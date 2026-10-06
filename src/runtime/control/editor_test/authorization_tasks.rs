@@ -178,6 +178,31 @@ impl EditorTailscaleAuthorizationTasks {
         id: &str,
         ids: (&str, &str, &str),
     ) -> Result<EditorPreparedTailscalePublication> {
+        self.prepare_runtime_candidate(control, owner, id, ids, None)
+            .await
+    }
+
+    pub(super) async fn prepare_production_runtime(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+        intent: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        ensure!(intent.len() == 32, "Runtime intent ID is invalid");
+        self.prepare_runtime_candidate(control, owner, id, ids, Some(intent.to_owned()))
+            .await
+    }
+
+    async fn prepare_runtime_candidate(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+        intent: Option<String>,
+    ) -> Result<EditorPreparedTailscalePublication> {
         let (preview, publication, token) = ids;
         ensure!(
             [preview, publication, token]
@@ -239,9 +264,11 @@ impl EditorTailscaleAuthorizationTasks {
                     .verify_authorized_until(&worker_control, &worker_cancel, deadline)
                     .await?;
                 session.verify_save_preview(&ids.0).await?;
-                let id = session
-                    .prepare_candidate_runtime(&worker_control, &ids.0, &ids.1, &ids.2)
-                    .await?;
+                let id = if let Some(intent) = intent {
+                    session.prepare_production_runtime(&worker_control, &ids.0, &ids.1, &ids.2, &intent).await?
+                } else {
+                    session.prepare_candidate_runtime(&worker_control, &ids.0, &ids.1, &ids.2).await?
+                };
                 session.verify_save_preview(&ids.0).await?;
                 session
                     .verify_authorized_until(&worker_control, &worker_cancel, deadline)
@@ -1204,6 +1231,29 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    /// Constructs a retained production-backed graph without activating it.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_editor_tailscale_production_runtime(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        self.editor_authorizations
+            .prepare_production_runtime(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+                intent,
+            )
+            .await
+    }
+
     /// Durable preparation only, not permission to switch registry or runtime.
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_runtime_commit(

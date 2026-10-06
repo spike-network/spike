@@ -1141,6 +1141,7 @@ mod tests {
             ("publish-registration", true),
             ("publish-candidate", true),
             ("publish-candidate-commit", true),
+            ("publish-candidate-production", true),
             ("publish-candidate-network", true),
             ("publish-candidate-drop", true),
             ("publish-candidate-inflight-cancel", true),
@@ -1897,7 +1898,22 @@ mod tests {
                                 retained = Some(Arc::clone(candidate));
                             }
                             drop(retained);
-                            if mode == "publish-candidate-commit" {
+                            if matches!(
+                                mode,
+                                "publish-candidate-commit" | "publish-candidate-production"
+                            ) {
+                                assert!(
+                                    tasks
+                                        .prepare_production_runtime(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            registration_ids,
+                                            &"1".repeat(32),
+                                        )
+                                        .await
+                                        .is_err()
+                                );
                                 assert!(
                                     tasks
                                         .prepare_runtime_commit(
@@ -1953,6 +1969,163 @@ mod tests {
                                 assert_eq!(records[4]["intent"], intent);
                                 assert_eq!(records[4]["runtime_revision"], original_revision);
                                 assert_eq!(records[4]["target_revision"], original_revision + 1);
+                                if mode == "publish-candidate-production" {
+                                    fn persisted_files(
+                                        root: &std::path::Path,
+                                    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>
+                                    {
+                                        fn collect(
+                                            root: &std::path::Path,
+                                            files: &mut std::collections::BTreeMap<
+                                                std::path::PathBuf,
+                                                Vec<u8>,
+                                            >,
+                                        ) {
+                                            for entry in std::fs::read_dir(root).unwrap() {
+                                                let entry = entry.unwrap();
+                                                if entry.file_type().unwrap().is_dir() {
+                                                    collect(&entry.path(), files);
+                                                } else {
+                                                    files.insert(
+                                                        entry.path(),
+                                                        std::fs::read(entry.path()).unwrap(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let mut files = Default::default();
+                                        collect(root, &mut files);
+                                        files
+                                    }
+                                    let persisted_before =
+                                        persisted_files(&fixture.directories.state_dir);
+                                    assert!(
+                                        tasks
+                                            .prepare_production_runtime(
+                                                Arc::clone(&plane),
+                                                &other,
+                                                &task.id,
+                                                registration_ids,
+                                                &intent,
+                                            )
+                                            .await
+                                            .is_err()
+                                    );
+                                    assert!(
+                                        tasks
+                                            .prepare_production_runtime(
+                                                Arc::clone(&plane),
+                                                &owner,
+                                                &task.id,
+                                                registration_ids,
+                                                &"2".repeat(32),
+                                            )
+                                            .await
+                                            .is_err()
+                                    );
+                                    let original_stores = plane.current_stores();
+                                    let started = Arc::new(tokio::sync::Notify::new());
+                                    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                                    session.lock().await.pause_candidate_build(
+                                        Arc::clone(&started),
+                                        Arc::clone(&gate),
+                                    );
+                                    let worker_tasks = Arc::clone(&tasks);
+                                    let worker_plane = Arc::clone(&plane);
+                                    let worker_owner = owner.clone();
+                                    let worker_task = task.id.clone();
+                                    let ids = (
+                                        preview.id.clone(),
+                                        journal.id.clone(),
+                                        token.clone(),
+                                        intent.clone(),
+                                    );
+                                    let caller = tokio::spawn(async move {
+                                        worker_tasks
+                                            .prepare_production_runtime(
+                                                worker_plane,
+                                                &worker_owner,
+                                                &worker_task,
+                                                (&ids.0, &ids.1, &ids.2),
+                                                &ids.3,
+                                            )
+                                            .await
+                                    });
+                                    tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        started.notified(),
+                                    )
+                                    .await
+                                    .unwrap();
+                                    assert!(
+                                        tasks
+                                            .prepare_candidate_runtime(
+                                                Arc::clone(&plane),
+                                                &owner,
+                                                &task.id,
+                                                registration_ids
+                                            )
+                                            .await
+                                            .is_err()
+                                    );
+                                    caller.abort();
+                                    assert!(caller.await.err().unwrap().is_cancelled());
+                                    assert!(session.try_lock().is_err());
+                                    assert_eq!(tasks.available_permits(), 0);
+                                    gate.add_permits(1);
+                                    let completed = tokio::time::timeout(
+                                        std::time::Duration::from_secs(2),
+                                        session.lock(),
+                                    )
+                                    .await
+                                    .unwrap();
+                                    assert!(completed.production_runtime_snapshot().is_some());
+                                    drop(completed);
+                                    let mut retained = None;
+                                    for _ in 0..2 {
+                                        assert_eq!(
+                                            tasks
+                                                .prepare_production_runtime(
+                                                    Arc::clone(&plane),
+                                                    &owner,
+                                                    &task.id,
+                                                    registration_ids,
+                                                    &intent,
+                                                )
+                                                .await
+                                                .unwrap()
+                                                .id,
+                                            intent
+                                        );
+                                        let session = session.lock().await;
+                                        let candidate =
+                                            session.production_runtime_snapshot().unwrap();
+                                        assert_eq!(candidate.revision, original_revision + 1);
+                                        assert_eq!(
+                                            candidate.profile_path,
+                                            preview.plan().profile_path
+                                        );
+                                        assert_eq!(
+                                            candidate.engine.runtime_directories(),
+                                            &fixture.directories
+                                        );
+                                        assert!(candidate.engine.editor_storage_lease().is_none());
+                                        assert!(!candidate.scripts.enabled());
+                                        assert_eq!(plane.state.load().revision, original_revision);
+                                        assert!(Arc::ptr_eq(
+                                            &original_stores,
+                                            &plane.current_stores()
+                                        ));
+                                        if let Some(previous) = &retained {
+                                            assert!(Arc::ptr_eq(previous, candidate));
+                                        }
+                                        retained = Some(Arc::clone(candidate));
+                                    }
+                                    assert_eq!(
+                                        persisted_files(&fixture.directories.state_dir),
+                                        persisted_before
+                                    );
+                                }
                             }
                             let registered = fixture
                                 .directories
@@ -1990,6 +2163,7 @@ mod tests {
                         | "publish-registration"
                         | "publish-candidate"
                         | "publish-candidate-commit"
+                        | "publish-candidate-production"
                         | "publish-candidate-drop"
                         | "publish-candidate-inflight-cancel" => {
                             tasks.close_owner(&owner);

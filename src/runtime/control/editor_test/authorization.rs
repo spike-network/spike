@@ -160,9 +160,17 @@ pub struct EditorTailscaleAuthorizationSession {
         crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
     >,
     candidate_runtime: Option<super::EditorDraftBuildGraph>,
+    production_candidate: Option<ProductionCandidate>,
     #[cfg(test)]
     candidate_build_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     phase: Phase,
+}
+
+struct ProductionCandidate {
+    graph: super::EditorDraftBuildGraph,
+    stores: Arc<crate::runtime::snapshot::RuntimeStores>,
+    original_stores: Arc<crate::runtime::snapshot::RuntimeStores>,
+    intent: String,
 }
 
 impl EditorTailscaleAuthorizationSession {
@@ -192,6 +200,7 @@ impl EditorTailscaleAuthorizationSession {
             registration: None,
             prepared_identity: None,
             candidate_runtime: None,
+            production_candidate: None,
             #[cfg(test)]
             candidate_build_gate: None,
             phase: Phase::Ready,
@@ -252,6 +261,9 @@ impl EditorTailscaleAuthorizationSession {
         }
         if self.candidate_runtime.is_some() {
             self.verify_candidate_runtime(&control.directories.state_dir)?;
+        }
+        if self.production_candidate.is_some() {
+            self.verify_production_candidate(control)?;
         }
         if let Some(receipt) = &self.file_receipt {
             ensure!(
@@ -459,6 +471,15 @@ impl EditorTailscaleAuthorizationSession {
             .candidate_runtime
             .as_ref()
             .ok_or_else(|| anyhow!("Candidate runtime missing"))?;
+        self.storage.lease()?.verify()?;
+        self.verify_candidate_snapshot(state_root, candidate)
+    }
+
+    fn verify_candidate_snapshot(
+        &self,
+        state_root: &std::path::Path,
+        candidate: &crate::runtime::snapshot::RuntimeSnapshot,
+    ) -> Result<()> {
         let preview = self
             .save_preview
             .as_ref()
@@ -475,7 +496,6 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Candidate identity missing"))?
             .verify(state_root)?;
-        self.storage.lease()?.verify()?;
         ensure!(
             serde_json::to_value(candidate.profile.as_ref())?
                 == serde_json::to_value(&namespace.profile)?
@@ -550,6 +570,131 @@ impl EditorTailscaleAuthorizationSession {
         )?;
         self.verify_candidate_runtime(state_root)?;
         Ok(intent)
+    }
+
+    fn verify_production_candidate(&self, control: &ControlPlane) -> Result<()> {
+        let candidate = self
+            .production_candidate
+            .as_ref()
+            .ok_or_else(|| anyhow!("Production candidate missing"))?;
+        self.verify_candidate_snapshot(&control.directories.state_dir, &candidate.graph)?;
+        let preview = self.save_preview.as_ref().expect("verified preview");
+        let revision = self
+            .draft
+            .as_ref()
+            .expect("verified draft")
+            .inputs
+            .runtime_revision()
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Runtime revision exhausted"))?;
+        ensure!(
+            candidate.graph.revision == revision
+                && candidate.graph.profile_path == preview.plan.profile_path
+                && candidate.stores.profile == std::fs::canonicalize(&preview.plan.profile_path)?
+                && candidate.graph.engine.runtime_directories() == &control.directories
+                && candidate.graph.engine.editor_storage_lease().is_none()
+                && !candidate.graph.scripts.enabled()
+                && Arc::ptr_eq(&candidate.original_stores, &control.current_stores())
+                && self
+                    .publication
+                    .as_ref()
+                    .expect("verified journal")
+                    .runtime_commit_intent()?
+                    == candidate.intent,
+            "Production candidate runtime or storage changed"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn prepare_production_runtime(
+        &mut self,
+        control: &ControlPlane,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+        intent: &str,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Production candidate is not authorized"
+        );
+        self.verify_candidate_runtime(&control.directories.state_dir)?;
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Production candidate preview changed"))?;
+        let publication = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| anyhow!("Production candidate journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
+            "Production candidate intent changed"
+        );
+        if self.production_candidate.is_none() {
+            #[cfg(test)]
+            if let Some((started, gate)) = self.candidate_build_gate.take() {
+                started.notify_one();
+                gate.acquire_owned().await?.forget();
+            }
+            let draft = self.draft.as_ref().expect("verified draft");
+            let current = control.read_editor_test_runtime_snapshot(&draft.inputs)?;
+            let original_stores = control.current_stores();
+            let stores = if original_stores.is_profile(&preview.plan.profile_path).await {
+                Arc::clone(&original_stores)
+            } else {
+                Arc::new(
+                    crate::runtime::snapshot::RuntimeStores::open_for_reload(
+                        &preview.plan.profile_path,
+                        &control.directories.state_dir,
+                    )
+                    .await,
+                )
+            };
+            let gateway = control.transparent.gateway_config();
+            let metrics = control.conn_log.runtime_metrics();
+            let mut options = crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
+                &control.directories,
+                &control.transparent.reload_config.active_listener_security,
+                &metrics,
+            );
+            options.editor_source_directories = None;
+            options.gateway_config = gateway.as_deref();
+            options.candidate_listener_security = Some(
+                &control
+                    .transparent
+                    .reload_config
+                    .candidate_listener_security,
+            );
+            options.mtproto_port = control.transparent.reload_config.effective.mtproto_port;
+            options.disable_skip_proxy = control.transparent.reload_config.disable_skip_proxy;
+            options.remote_policy = Some(&current);
+            let revision = draft
+                .inputs
+                .runtime_revision()
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Runtime revision exhausted"))?;
+            let graph = crate::runtime::snapshot::load_publication_runtime_snapshot(
+                &preview.plan.profile_path,
+                revision,
+                &stores,
+                &control.directories,
+                options,
+                preview.namespace.as_ref().expect("verified namespace"),
+                self.prepared_identity.as_ref().expect("verified identity"),
+            )
+            .await
+            .map_err(|_| anyhow!("Production candidate dependencies are unavailable or invalid"))?;
+            self.production_candidate = Some(ProductionCandidate {
+                graph: super::EditorDraftBuildGraph(Some(graph)),
+                stores,
+                original_stores,
+                intent: intent.into(),
+            });
+        }
+        self.verify_production_candidate(control)?;
+        Ok(intent.into())
     }
 
     pub(super) async fn prepare_candidate_runtime(
@@ -938,6 +1083,7 @@ impl EditorTailscaleAuthorizationSession {
             registration: None,
             prepared_identity: None,
             candidate_runtime: None,
+            production_candidate: None,
             #[cfg(test)]
             candidate_build_gate: None,
             phase: Phase::Unprepared,
@@ -1233,6 +1379,7 @@ impl EditorTailscaleAuthorizationSession {
         self.restore_receipt.take();
         self.publication_token.take();
         self.candidate_runtime.take();
+        self.production_candidate.take();
         if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
@@ -1252,6 +1399,15 @@ impl EditorTailscaleAuthorizationSession {
         gate: Arc<tokio::sync::Semaphore>,
     ) {
         self.candidate_build_gate = Some((started, gate));
+    }
+
+    #[cfg(test)]
+    pub(super) fn production_runtime_snapshot(
+        &self,
+    ) -> Option<&Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        self.production_candidate
+            .as_ref()
+            .and_then(|candidate| candidate.graph.0.as_ref())
     }
 
     #[cfg(test)]

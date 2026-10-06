@@ -167,6 +167,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         device_store,
         directories,
         options,
+        false,
         None,
         None,
         None,
@@ -203,6 +204,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         &stores.device,
         directories,
         options,
+        false,
         Some(definition),
         Some(physical),
         Some(namespace),
@@ -238,8 +240,44 @@ pub(in crate::runtime) async fn load_editor_publication_snapshot(
         &stores.device,
         directories,
         options,
+        false,
         None,
         Some(physical),
+        Some(namespace),
+        Some(identity),
+    )
+    .await?
+    .0)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) async fn load_publication_runtime_snapshot(
+    profile_path: &Path,
+    revision: u64,
+    stores: &RuntimeStores,
+    directories: &crate::runtime::RuntimeDirectories,
+    options: SnapshotLoadOptions<'_>,
+    namespace: &crate::runtime::provider::remote_include::ProfileWithDocuments,
+    identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+) -> Result<Arc<RuntimeSnapshot>> {
+    anyhow::ensure!(
+        stores.is_profile(profile_path).await,
+        "Production candidate stores belong to another profile"
+    );
+    Ok(load_snapshot_inner(
+        profile_path,
+        Vec::new(),
+        revision,
+        &stores.selection,
+        &stores.group_runtime,
+        &stores.fake_ip,
+        &stores.device,
+        directories,
+        options,
+        true,
+        None,
+        None,
         Some(namespace),
         Some(identity),
     )
@@ -258,6 +296,7 @@ async fn load_snapshot_inner(
     device_store: &DeviceStore,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
+    runtime_publication: bool,
     draft: Option<&crate::profile::ProxyDefinition>,
     editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
     editor_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
@@ -269,9 +308,28 @@ async fn load_snapshot_inner(
     let publication = prepared_identity.is_some();
     #[cfg(not(unix))]
     let publication = false;
+    let sealed_sources = options.editor_source_directories.is_some() || runtime_publication;
     anyhow::ensure!(
-        editor_namespace.is_none()
-            || (options.editor_source_directories.is_some() && (draft.is_some() || publication)),
+        !runtime_publication
+            || (publication
+                && options.editor_source_directories.is_none()
+                && draft.is_none()
+                && editor_physical.is_none()
+                && editor_namespace.is_some()
+                && options.remote_cache_only
+                && options.policy_path_cache_only
+                && options.require_complete_policy_paths
+                && !options.remote_cache_writes
+                && options.cache_generation.is_none()
+                && !options.force_provider_refresh
+                && !options.refresh_geoip
+                && !options.activate_runtime_state
+                && !options.activate_selection_state
+                && options.reuse_geoip.is_none()),
+        "Runtime publication requires sealed non-activating cache-only construction"
+    );
+    anyhow::ensure!(
+        editor_namespace.is_none() || (sealed_sources && (draft.is_some() || publication)),
         "Pinned editor namespace requires private draft construction"
     );
     anyhow::ensure!(
@@ -300,9 +358,7 @@ async fn load_snapshot_inner(
     #[cfg(unix)]
     if let Some(identity) = prepared_identity {
         anyhow::ensure!(
-            options.editor_source_directories.is_some()
-                && editor_namespace.is_some()
-                && draft.is_none(),
+            sealed_sources && editor_namespace.is_some() && draft.is_none(),
             "Prepared identity requires a complete isolated candidate namespace"
         );
         identity.verify(&source_directories.state_dir)?;
@@ -440,7 +496,7 @@ async fn load_snapshot_inner(
         cache_only: options.policy_path_cache_only,
         ..Default::default()
     };
-    let report = if options.editor_source_directories.is_some() {
+    let report = if sealed_sources {
         table
             .load_editor_policy_paths(load_opts, &fetch_policy)
             .await
@@ -513,7 +569,7 @@ async fn load_snapshot_inner(
         Arc::clone(options.runtime_metrics),
         directories.clone(),
     );
-    if options.activate_runtime_state {
+    if options.activate_runtime_state || runtime_publication {
         // Prime only this candidate's in-memory choices before interpreting
         // automatic history. Persistence and warnings remain at activation.
         for (group, member) in selection_store
@@ -524,7 +580,9 @@ async fn load_snapshot_inner(
         {
             let _ = engine.select_member(group, member).await;
         }
-        if let Some(error) = group_runtime_store.take_load_warning() {
+        if options.activate_runtime_state
+            && let Some(error) = group_runtime_store.take_load_warning()
+        {
             warn!(%error, "group runtime state ignored; starting with empty automatic history");
         }
         let persisted = group_runtime_store.snapshot().await;
@@ -548,8 +606,7 @@ async fn load_snapshot_inner(
             && !options.remote_cache_only,
         ..remote_opts.clone()
     };
-    let (router, ruleset_sources, rulesets_loaded) = if options.editor_source_directories.is_some()
-    {
+    let (router, ruleset_sources, rulesets_loaded) = if sealed_sources {
         Router::from_profile_async_for_editor(
             &profile,
             base_dir.clone(),
@@ -581,9 +638,7 @@ async fn load_snapshot_inner(
 
     let geoip = match options.reuse_geoip {
         Some(geoip) => Arc::clone(geoip),
-        None if options.editor_source_directories.is_some() => {
-            geoip::load_editor_geoip(&source_directories.cache_dir).await?
-        }
+        None if sealed_sources => geoip::load_editor_geoip(&source_directories.cache_dir).await?,
         None => {
             geoip::load_geoip(
                 general.geoip_maxmind_url.as_deref(),
@@ -612,7 +667,7 @@ async fn load_snapshot_inner(
     engine.attach_runtime_router(&router, &geoip);
 
     let dns_cfg = DnsConfig::from_general(&profile, &general);
-    let mut dns_cfg = if options.editor_source_directories.is_some() {
+    let mut dns_cfg = if sealed_sources {
         dns_cfg.with_loaded_host_set_mappings(
             &profile,
             base_dir,
@@ -636,7 +691,7 @@ async fn load_snapshot_inner(
         );
         plan.configure_dns(&mut dns_cfg, &general)?;
     }
-    let dns = if options.activate_runtime_state {
+    let dns = if options.activate_runtime_state || runtime_publication {
         DnsResolver::new_persistent_with_outbound(
             dns_cfg,
             Arc::clone(&router),
@@ -698,7 +753,7 @@ async fn load_snapshot_inner(
         }
     };
     let port_forwarding: Arc<[_]> = crate::profile::parse_port_forwarding(&profile)?.into();
-    let http_inspect = if options.editor_source_directories.is_some() {
+    let http_inspect = if sealed_sources {
         crate::runtime::http_inspect::HttpInspectConfig::from_profile_for_editor(
             &profile,
             profile_path.parent().unwrap_or_else(|| Path::new(".")),
@@ -717,7 +772,7 @@ async fn load_snapshot_inner(
     }
     .context("load [Map Local]")?;
     let script_store = crate::runtime::script::ScriptStore::open(&directories.state_dir)?;
-    let scripts = if options.editor_source_directories.is_some() {
+    let scripts = if sealed_sources {
         crate::runtime::script::ScriptRuntime::load_for_editor(
             &profile,
             profile_path.parent().unwrap_or_else(|| Path::new(".")),
@@ -745,7 +800,7 @@ async fn load_snapshot_inner(
         scripts
     };
     router.attach_scripts(Arc::clone(&scripts));
-    if options.editor_source_directories.is_some() {
+    if sealed_sources {
         scripts.attach_for_editor(&router, &engine, &dns, Arc::clone(&geoip));
     } else {
         scripts.attach(
@@ -756,6 +811,9 @@ async fn load_snapshot_inner(
             crate::runtime::control::events::RuntimeEventLog::new(256),
             None,
         );
+    }
+    if runtime_publication {
+        scripts.set_enabled(false);
     }
 
     let loaded_at_unix = std::time::SystemTime::now()
