@@ -968,6 +968,15 @@ the decision retain the transaction instead of restoring configuration over a
 potentially active runtime. The task reports `saved` only after this receipt;
 cleanup failure retains the existing `saved_cleanup_required` behavior.
 
+The private embedded `editor_tailscale_save` channel exposes this final operation
+as `commit_current_save`, with the same owner/task/preview/journal/token/intent
+fields as the inactive commit. It delegates directly to the owned Core task; it
+does not accept a timeout, state root, activation flag or alternate authority.
+The fourteen-operation contract and actual C ABI rejection tests cover unknown
+tasks, unknown and closed owners, missing fields, unknown fields and private error/Debug
+output without writes or runtime revision changes. These transport tests do not
+prove a successful authorized current-profile save through the C ABI.
+
 Restart inspection recognizes the strictly validated eighth record as
 `runtime_activated_unconfirmed`, not authority to adopt or repair a transaction.
 The mock authorized-task regression covers normal completion, caller cancellation
@@ -1052,6 +1061,7 @@ dispatch. Lost replies remain uncertain until the original task reports `saved`;
 `saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
 A valid late acknowledgement remains valid after caller cancellation. This
 plumbing is not connected to the node-editor windows yet.
-Current-profile FFI/UI integration, remaining post-decision fault acceptance,
+Current-profile native UI integration, authorized C ABI success,
+remaining post-decision fault acceptance,
 retry/adoption of uncertain decisions and old artifact collection remain required
 work. Core-only current-profile activation is described above.

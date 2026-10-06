@@ -1531,6 +1531,7 @@ mod tests {
             "prepare_production_runtime",
             "exchange_registration_selection",
             "commit_inactive_save",
+            "commit_current_save",
         ] {
             let mut request = json!({"operation":operation,"owner":owner,"id":"1".repeat(32)});
             match operation {
@@ -1562,7 +1563,8 @@ mod tests {
                 | "prepare_runtime_commit"
                 | "prepare_production_runtime"
                 | "exchange_registration_selection"
-                | "commit_inactive_save" => {
+                | "commit_inactive_save"
+                | "commit_current_save" => {
                     request["preview_id"] = json!("2".repeat(32));
                     request["publication_id"] = json!("3".repeat(32));
                     request["token"] = json!("4".repeat(32));
@@ -1571,6 +1573,7 @@ mod tests {
                         "prepare_production_runtime"
                             | "exchange_registration_selection"
                             | "commit_inactive_save"
+                            | "commit_current_save"
                     ) {
                         request["intent"] = json!("5".repeat(32));
                     }
@@ -1625,7 +1628,20 @@ mod tests {
             json!({"command":"create_editor_authorization_owner"}),
         );
         let owner = owner["result"]["owner"].as_str().unwrap();
-        for request in editor_save_requests(owner) {
+        let closed = abi_request(
+            &mut runtime,
+            json!({"command":"create_editor_authorization_owner"}),
+        );
+        let closed = closed["result"]["owner"].as_str().unwrap();
+        let retired = abi_request(
+            &mut runtime,
+            json!({"command":"close_editor_authorization_owner","owner":closed}),
+        );
+        assert_eq!(retired["ok"], true);
+        for request in [owner, closed, "mock-private-unknown-owner"]
+            .into_iter()
+            .flat_map(editor_save_requests)
+        {
             let denied = abi_request(&mut runtime, request.clone());
             assert_eq!(denied["ok"], false);
             assert!(

@@ -101,6 +101,14 @@ enum Operation {
         token: String,
         intent: String,
     },
+    CommitCurrentSave {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        token: String,
+        intent: String,
+    },
 }
 
 pub(super) struct Request(Operation);
@@ -339,6 +347,25 @@ impl Request {
                 intent,
             } => {
                 let receipt = Box::pin(plane.commit_editor_tailscale_inactive_save(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &token,
+                    &intent,
+                ))
+                .await?;
+                Ok(json!({"id": receipt}))
+            }
+            Operation::CommitCurrentSave {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                token,
+                intent,
+            } => {
+                let receipt = Box::pin(plane.commit_editor_tailscale_current_save(
                     &owner,
                     &id,
                     &preview_id,

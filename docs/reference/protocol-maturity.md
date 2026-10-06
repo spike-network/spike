@@ -225,6 +225,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 当前配置最终提交新增四种决定后失败回归：身份准入前来源变化、runtime 切换后来源变化、完成记录追加前 journal 变化、实际候选监听端口被占用。切换前保留准确旧 snapshot / stores，监听失败走共享激活的旧监听集合恢复；切换后保留新 snapshot / listener / scripts，同配置正式 stores 复用。均不报告 saved，保留 admission、journal、私有身份和原文备份为 cleanup_required；取消 / 清理重试 / shutdown 不回滚或删除，释放原内存 owner 后只读检查报告来源变化 / journal 无效 / 激活未确认，仍不改变产物。此证据补齐上述本地文件 / listener 故障缺口，不覆盖进程突然崩溃、断电、部分 append / sync 或 Linux 特权网络回滚；恢复收养、已授权 FFI 成功和当前配置原生入口仍未完成，不提升真实账号、GUI 或协议成熟度声明。
 
+私有 embedded 通道新增当前配置最终提交 `commit_current_save`，与非当前提交采用相同 owner / task / preview / journal / token / intent 字段，直接委托 Core 原任务，不开放状态根、超时或 activation 标志。十四种请求的契约及实际 C ABI 拒绝回归覆盖未知任务、未知 / 已关闭 owner、必需字段、未知字段及材料隐藏，保持配置和 revision 不变。此项补齐当前提交的 transport，不代表已授权 C ABI 成功、原生入口、真实账号或崩溃恢复验收，协议成熟度不变。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。
