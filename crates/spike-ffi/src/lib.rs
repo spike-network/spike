@@ -1503,6 +1503,9 @@ pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[path = "editor_save_tests.rs"]
+    mod editor_save_acceptance;
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};

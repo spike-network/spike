@@ -975,7 +975,7 @@ does not accept a timeout, state root, activation flag or alternate authority.
 The fourteen-operation contract and actual C ABI rejection tests cover unknown
 tasks, unknown and closed owners, missing fields, unknown fields and private error/Debug
 output without writes or runtime revision changes. These transport tests do not
-prove a successful authorized current-profile save through the C ABI.
+prove successful authorization; separate mock success coverage is described below.
 
 Restart inspection recognizes the strictly validated eighth record as
 `runtime_activated_unconfirmed`, not authority to adopt or repair a transaction.
@@ -1055,13 +1055,26 @@ account, actual process-crash, Linux filesystem or GUI acceptance evidence.
 The private embedded `editor_tailscale_save` channel exposes this operation as
 `commit_inactive_save`, with the same exact owner/task and stage bindings. Strict
 request and actual C ABI rejection tests cover missing authorization without
-writes; they do not prove a successful authorized save through the C ABI.
+writes. A separate Unix regression now runs both inactive and current saves
+through the actual C ABI in isolated child processes. Child-local
+`SPIKE_TAILSCALED` / `SPIKE_TAILSCALE` overrides point to synthetic executables;
+no global environment mutation, real account or external service is used.
+The test reads the bound source view through the profile-editor C ABI, authorizes
+the complete named-tunnel draft, stages and publishes actual private files, and
+consumes every save-stage receipt through the runtime C ABI. Wrong owners and
+the opposite final-save target are rejected without changing revision; the valid
+request still succeeds. It waits for the original task to report `saved`, checks
+that inactive saves preserve the active source/revision and current saves advance
+revision once, closes the owner, stops the isolated runtime and removes its files.
+This proves mock authorized C ABI success, not real-account interoperability,
+traffic through the mock daemon, abrupt process-crash recovery or native GUI
+acceptance.
 Native preparation plumbing fences restoration and repeat submission before
 dispatch. Lost replies remain uncertain until the original task reports `saved`;
 `saved_cleanup_required` requires Core cleanup retry, not configuration rollback.
 A valid late acknowledgement remains valid after caller cancellation. This
-plumbing is not connected to the node-editor windows yet.
-Current-profile native UI integration, authorized C ABI success,
+current-profile plumbing is not connected to the node-editor windows yet.
+Current-profile native UI integration, real-account authorized acceptance,
 remaining post-decision fault acceptance,
 retry/adoption of uncertain decisions and old artifact collection remain required
 work. Core-only current-profile activation is described above.

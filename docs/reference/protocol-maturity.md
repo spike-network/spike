@@ -227,6 +227,8 @@ Core-only 非当前配置最终保存现在消费已交换的注册和准确 `Sa
 
 私有 embedded 通道新增当前配置最终提交 `commit_current_save`，与非当前提交采用相同 owner / task / preview / journal / token / intent 字段，直接委托 Core 原任务，不开放状态根、超时或 activation 标志。十四种请求的契约及实际 C ABI 拒绝回归覆盖未知任务、未知 / 已关闭 owner、必需字段、未知字段及材料隐藏，保持配置和 revision 不变。此项补齐当前提交的 transport，不代表已授权 C ABI 成功、原生入口、真实账号或崩溃恢复验收，协议成熟度不变。
 
+私有保存增加 Unix 隔离子进程的已授权 C ABI 成功回归：通过正式工具路径覆盖使用合成 daemon / CLI，不修改全局环境、不使用真实账号或外部服务；完整命名隧道草稿从来源视图读取、授权、暂存、全部保存阶段到原任务 saved 确认均跨实际 C ABI。错 owner 和相反保存目标被拒绝且 revision 不变，随后原正确请求仍可成功；非当前保存保持活动原文与 revision，当前保存仅推进一代 revision。关闭 owner、停止独立 runtime 和正常 fixture 删除也校验完成。此项补齐前述 mock 已授权 ABI 成功缺口，但不证明模拟 daemon 的数据流量、真实账号、原生 GUI、实际进程崩溃恢复或 Linux 特权网络行为，协议成熟度不变。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。
