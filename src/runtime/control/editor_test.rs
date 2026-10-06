@@ -5080,6 +5080,113 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_named_tunnel_dependency_task_returns_unsaved_wireguard_handshake_rtt() {
+        use base64::Engine;
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519;
+
+        let fixture = Fixture::new();
+        let saved = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let edited = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_private = x25519::StaticSecret::from([3_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([2_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let encoded_client =
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes());
+        let encoded_server =
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes());
+        let saved_key = base64::engine::general_purpose::STANDARD.encode([1_u8; 32]);
+        let peer = |address| {
+            format!("(public-key={encoded_server},allowed-ips=192.0.2.0/24,endpoint={address})")
+        };
+        let saved_peer = peer(saved.local_addr().unwrap());
+        let tunnel_path = fixture.root.join("Tunnel.conf");
+        let tunnel_source = format!(
+            "[WireGuard mock-tunnel]\nprivate-key={saved_key}\nself-ip=192.0.2.2\npeer={saved_peer}\n"
+        );
+        let original = format!(
+            "[General]\nproxy-test-url=http://{}/check\n[Proxy]\nDraft = wireguard,section-name=mock-tunnel\n[WireGuard mock-tunnel]\n#!include Tunnel.conf\n[Rule]\nFINAL,DIRECT\n",
+            http.local_addr().unwrap()
+        );
+        std::fs::write(&fixture.edited, &original).unwrap();
+        std::fs::write(&tunnel_path, &tunnel_source).unwrap();
+        let plane = Arc::new(fixture.plane().await);
+        let active = plane.state.load_full();
+        let active_groups = active.engine.group_runtime_state().await;
+        let request = named_tunnel_request(
+            &fixture,
+            "wireguard,section-name=mock-tunnel",
+            vec![
+                crate::profile::ProfileValueChange {
+                    key: "private-key".into(),
+                    expected_value: saved_key.clone(),
+                    value: Some(encoded_client.clone()),
+                },
+                crate::profile::ProfileValueChange {
+                    key: "peer".into(),
+                    expected_value: saved_peer,
+                    value: Some(peer(edited.local_addr().unwrap())),
+                },
+            ],
+        )
+        .await;
+        let task = plane
+            .start_editor_protocol_test_in_temporary_storage(request)
+            .unwrap();
+        let root = plane.editor_tests.temporary_storage_root().unwrap();
+        let respond = async {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 77, None);
+            let mut received = [0; 2048];
+            let (length, address) = edited.recv_from(&mut received).await.unwrap();
+            assert_eq!(&received[..4], &[1, 0, 0, 0]);
+            let mut output = [0; 2048];
+            let TunnResult::WriteToNetwork(response) =
+                tunnel.decapsulate(Some(address.ip()), &received[..length], &mut output)
+            else {
+                panic!("draft WireGuard key did not produce a handshake response");
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            edited.send_to(response, address).await.unwrap();
+        };
+        let mut saved_packet = [0; 2048];
+        let (completed, ()) = tokio::select! {
+            completed = async {
+                tokio::join!(
+                    wait_editor_task(&plane.editor_tests, &task.id, EditorDraftTestTaskStatus::Succeeded),
+                    respond,
+                )
+            } => completed,
+            received = saved.recv_from(&mut saved_packet) => panic!("saved peer received a probe: {received:?}"),
+            accepted = http.accept() => panic!("WireGuard probe used HTTP: {accepted:?}"),
+        };
+        let summary = serde_json::to_string(&completed).unwrap();
+        for secret in [&saved_key, &encoded_client, &encoded_server] {
+            assert!(!summary.contains(secret));
+        }
+        let result = completed.result.unwrap();
+        assert!(result.ok, "{result:?}");
+        assert!(result.latency_ms.unwrap() >= 50);
+        assert!(result.error.is_none() && result.udp.is_none());
+        assert_eq!(std::fs::read_dir(root.join("runtime")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&tunnel_path).unwrap(),
+            tunnel_source
+        );
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
+        assert_eq!(active.engine.group_runtime_state().await, active_groups);
+        plane
+            .shutdown_editor_tests(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(!root.exists());
+    }
+
+    #[cfg(unix)]
     async fn wait_editor_task(
         manager: &tasks::EditorDraftTestTasks,
         id: &str,
