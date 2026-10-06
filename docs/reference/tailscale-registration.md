@@ -734,3 +734,37 @@ compiler layout-query depth; debug check/test alone did not expose that limit.
 The release `spike-ffi` static library builds without raising the crate recursion
 limit. This allocation boundary does not change task ownership or data-plane
 execution.
+
+## Preparing the runtime commit intent
+
+Core-only `prepare_editor_tailscale_runtime_commit` requires the live authorized
+owner/task, exact preview/journal/publishing token and the retained complete
+candidate snapshot. It rechecks candidate identity, physical sources, private
+storage and resource bindings before appending a fifth
+`runtime_commit_prepared` record. The record contains only an opaque intent ID,
+namespace/profile/registration digests and original/next runtime revisions; it
+does not persist configuration or official identity state.
+
+The original revision must be nonzero and have a representable successor.
+Repeated requests reuse the same intent; a different revision or candidate
+digest cannot rebind it. Exact expected bytes and partial-write ownership are
+retained before writing. File and directory synchronization plus post-write
+artifact/source verification precede returning the intent. A request that stops
+waiting does not transfer the blocking worker's session ownership, and the
+original cancellation/deadline and runtime/source guards remain active.
+
+Restart inspection accepts prior one-to-four-record journals and strict bound
+five-record journals. It still verifies physical registered artifacts and
+sources, returning `runtime_commit_unconfirmed` for intact prepared commits.
+Malformed bindings, revision progression, unknown fields and extra records are
+rejected. Matching metadata does not grant authority to activate or adopt.
+
+This is durable preparation, not a production snapshot commit: it does not move
+the public registry record, remove pending gates, start the daemon, activate the
+private candidate graph or swap runtime state. Formal registry/runtime handoff,
+post-swap cleanup, joint rollback/crash recovery and FFI/native save wiring remain
+unfinished. Mock regressions cover admission before preflight, owner/token
+rejection, idempotent intent, revision/digest substitution, partial append retry,
+strict restart decoding and cancellation after preparation followed by owned
+configuration restoration. Real-account, native-save and actual crash recovery
+acceptance remain required.

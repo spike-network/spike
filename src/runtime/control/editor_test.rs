@@ -1140,6 +1140,7 @@ mod tests {
             ("publish-runtime", true),
             ("publish-registration", true),
             ("publish-candidate", true),
+            ("publish-candidate-commit", true),
             ("publish-candidate-network", true),
             ("publish-candidate-drop", true),
             ("publish-candidate-inflight-cancel", true),
@@ -1723,6 +1724,17 @@ mod tests {
                         if mode.starts_with("publish-candidate") {
                             assert!(
                                 tasks
+                                    .prepare_runtime_commit(
+                                        Arc::clone(&plane),
+                                        &owner,
+                                        &task.id,
+                                        registration_ids
+                                    )
+                                    .await
+                                    .is_err()
+                            );
+                            assert!(
+                                tasks
                                     .prepare_candidate_runtime(
                                         Arc::clone(&plane),
                                         &other,
@@ -1885,6 +1897,63 @@ mod tests {
                                 retained = Some(Arc::clone(candidate));
                             }
                             drop(retained);
+                            if mode == "publish-candidate-commit" {
+                                assert!(
+                                    tasks
+                                        .prepare_runtime_commit(
+                                            Arc::clone(&plane),
+                                            &other,
+                                            &task.id,
+                                            registration_ids
+                                        )
+                                        .await
+                                        .is_err()
+                                );
+                                assert!(
+                                    tasks
+                                        .prepare_runtime_commit(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            (&preview.id, &journal.id, &"2".repeat(32))
+                                        )
+                                        .await
+                                        .is_err()
+                                );
+                                let intent = tasks
+                                    .prepare_runtime_commit(
+                                        Arc::clone(&plane),
+                                        &owner,
+                                        &task.id,
+                                        registration_ids,
+                                    )
+                                    .await
+                                    .unwrap();
+                                assert_eq!(intent.len(), 32);
+                                assert_eq!(
+                                    tasks
+                                        .prepare_runtime_commit(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            registration_ids
+                                        )
+                                        .await
+                                        .unwrap(),
+                                    intent
+                                );
+                                let records = serde_json::Deserializer::from_slice(
+                                    &std::fs::read(&journal_path).unwrap(),
+                                )
+                                .into_iter::<serde_json::Value>()
+                                .collect::<Result<Vec<_>, _>>()
+                                .unwrap();
+                                assert_eq!(records.len(), 5);
+                                assert_eq!(records[4]["phase"], "runtime_commit_prepared");
+                                assert_eq!(records[4]["intent"], intent);
+                                assert_eq!(records[4]["runtime_revision"], original_revision);
+                                assert_eq!(records[4]["target_revision"], original_revision + 1);
+                            }
                             let registered = fixture
                                 .directories
                                 .state_dir
@@ -1920,6 +1989,7 @@ mod tests {
                         | "publish-concurrent"
                         | "publish-registration"
                         | "publish-candidate"
+                        | "publish-candidate-commit"
                         | "publish-candidate-drop"
                         | "publish-candidate-inflight-cancel" => {
                             tasks.close_owner(&owner);

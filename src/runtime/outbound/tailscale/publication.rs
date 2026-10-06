@@ -30,6 +30,21 @@ struct RegistrationCheckpoint {
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RuntimeCommitRecord {
+    phase: String,
+    id: String,
+    preview: String,
+    token: String,
+    intent: String,
+    registration_sha256: String,
+    namespace_binding: String,
+    candidate_profile_sha256: String,
+    runtime_revision: u64,
+    target_revision: u64,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceGuard {
     path: PathBuf,
     target: PathBuf,
@@ -111,6 +126,8 @@ pub(crate) struct PreparedPublication {
     publishing: Option<Vec<u8>>,
     publishing_ready: bool,
     registration: Option<Vec<u8>>,
+    runtime_commit: Option<Vec<u8>>,
+    runtime_commit_ready: bool,
 }
 
 impl PreparedPublication {
@@ -276,6 +293,8 @@ impl PreparedPublication {
             publishing: None,
             publishing_ready: false,
             registration: None,
+            runtime_commit: None,
+            runtime_commit_ready: false,
         })
     }
 
@@ -465,6 +484,84 @@ impl PreparedPublication {
         Ok(())
     }
 
+    pub(crate) fn prepare_runtime_commit(
+        &mut self,
+        registration: &registration::Registration,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+        runtime_revision: u64,
+        candidate_profile_sha256: &str,
+    ) -> Result<String> {
+        self.file_publication_token()?;
+        candidates.published_sources(plan)?;
+        registration.verify()?;
+        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+        let checkpoint: RegistrationCheckpoint = serde_json::from_slice(
+            self.registration
+                .as_ref()
+                .ok_or_else(|| anyhow!("Prepared registration missing"))?,
+        )?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        ensure!(
+            prepared.plan_sha256 == hex::encode(Sha256::digest(serde_json::to_vec(plan)?)),
+            "Runtime commit plan changed"
+        );
+        let intent = if let Some(bytes) = &self.runtime_commit {
+            serde_json::from_slice::<RuntimeCommitRecord>(bytes)?.intent
+        } else {
+            format!("{:032x}", rand::random::<u128>())
+        };
+        let record = RuntimeCommitRecord {
+            phase: "runtime_commit_prepared".into(),
+            id: self.id.clone(),
+            preview: checkpoint.preview.clone(),
+            token: checkpoint.token.clone(),
+            intent: intent.clone(),
+            registration_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&checkpoint)?)),
+            namespace_binding: prepared.namespace_binding.clone(),
+            candidate_profile_sha256: candidate_profile_sha256.into(),
+            runtime_revision,
+            target_revision: runtime_revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Runtime revision exhausted"))?,
+        };
+        recovery::validate_runtime_commit(&prepared, &checkpoint, &record)?;
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(&record)?);
+        if let Some(expected) = &self.runtime_commit {
+            ensure!(expected == &bytes, "Runtime commit is already bound");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "Runtime commit exceeds the journal limit"
+            );
+            self.bytes.extend_from_slice(&bytes);
+            self.runtime_commit = Some(bytes);
+        }
+        self.write_pending_metadata()?;
+        registration.verify_checkpoint(&checkpoint.registration)?;
+        candidates.published_sources(plan)?;
+        self.runtime_commit_ready = true;
+        self.runtime_commit_intent()
+    }
+
+    pub(crate) fn runtime_commit_intent(&self) -> Result<String> {
+        ensure!(
+            self.runtime_commit_ready,
+            "Runtime commit preparation is not durable"
+        );
+        self.verify()?;
+        Ok(serde_json::from_slice::<RuntimeCommitRecord>(
+            self.runtime_commit
+                .as_ref()
+                .ok_or_else(|| anyhow!("Runtime commit preparation missing"))?,
+        )?
+        .intent)
+    }
+
     fn write_pending_metadata(&mut self) -> Result<()> {
         self.verify()?;
         while self.written < self.bytes.len() {
@@ -580,6 +677,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn registration_intent_is_durable_bound_private_and_unconfirmed_after_owner_drop() {
+        use std::io::{Seek, SeekFrom};
         for previous in [false, true] {
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, plan, owner, text) =
@@ -631,6 +729,49 @@ pub(crate) mod tests {
             journal
                 .publish_registration(&mut registration, &plan, &candidate)
                 .unwrap();
+            let profile_digest = hex::encode(Sha256::digest(b"mock-candidate-profile"));
+            for revision in [0, u64::MAX] {
+                assert!(
+                    journal
+                        .prepare_runtime_commit(
+                            &registration,
+                            &plan,
+                            &candidate,
+                            revision,
+                            &profile_digest
+                        )
+                        .is_err()
+                );
+            }
+            let intent = journal
+                .prepare_runtime_commit(&registration, &plan, &candidate, 1, &profile_digest)
+                .unwrap();
+            // Model a failed append with only this owner's exact prefix retained.
+            journal.runtime_commit_ready = false;
+            journal.written -= 3;
+            journal.file.set_len(journal.written as u64).unwrap();
+            journal
+                .file
+                .seek(SeekFrom::Start(journal.written as u64))
+                .unwrap();
+            journal.verify().unwrap();
+            assert!(journal.runtime_commit_intent().is_err());
+            assert_eq!(
+                journal
+                    .prepare_runtime_commit(&registration, &plan, &candidate, 1, &profile_digest)
+                    .unwrap(),
+                intent
+            );
+            assert!(
+                journal
+                    .prepare_runtime_commit(&registration, &plan, &candidate, 2, &profile_digest)
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .prepare_runtime_commit(&registration, &plan, &candidate, 1, &"2".repeat(64))
+                    .is_err()
+            );
             let bytes = std::fs::read(
                 fixture
                     .active
@@ -643,8 +784,10 @@ pub(crate) mod tests {
                 .into_iter::<serde_json::Value>()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(records.len(), 4);
+            assert_eq!(records.len(), 5);
             assert_eq!(records[3]["phase"], "identity_prepared");
+            assert_eq!(records[4]["phase"], "runtime_commit_prepared");
+            assert_eq!(records[4]["intent"], intent);
             for marker in [
                 "mock-private-state",
                 "control.example.test",
@@ -661,9 +804,25 @@ pub(crate) mod tests {
             drop(journal);
             assert_eq!(
                 recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+                recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             let registered = records[3]["registration"]["identity"].as_str().unwrap();
+            let journal_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{id}.json"));
+            let mut legacy_bytes = Vec::new();
+            for record in &records[..4] {
+                legacy_bytes.extend(serde_json::to_vec(record).unwrap());
+                legacy_bytes.push(b'\n');
+            }
+            std::fs::write(&journal_path, legacy_bytes).unwrap();
+            assert_eq!(
+                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+            );
+            std::fs::write(&journal_path, &bytes).unwrap();
             let tail = fixture.active.state_dir.join("tailscale");
             let directory = tail.join("registered-v1").join(registered);
             let registry = tail.join("registry-v1");
@@ -749,7 +908,7 @@ pub(crate) mod tests {
             std::fs::write(&source.path, &source.source).unwrap();
             assert_eq!(
                 recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+                recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             // Older version-1 transactions prepared directly in the public slot.
             let pending = registry.join(format!(".{scope}.pending"));
@@ -760,7 +919,7 @@ pub(crate) mod tests {
             std::fs::rename(&pending, &public).unwrap();
             assert_eq!(
                 recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
-                recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
+                recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             std::fs::rename(&public, pending).unwrap();
             if previous {
@@ -778,6 +937,11 @@ pub(crate) mod tests {
                 "transaction",
                 "unknown",
                 "trailing",
+                "commit-intent",
+                "commit-revision",
+                "commit-profile",
+                "commit-registration",
+                "commit-unknown",
             ] {
                 let mut changed = records.clone();
                 match kind {
@@ -795,6 +959,15 @@ pub(crate) mod tests {
                     }
                     "unknown" => changed[3]["unexpected"] = serde_json::json!(true),
                     "trailing" => changed.push(serde_json::json!({})),
+                    "commit-intent" => changed[4]["intent"] = serde_json::json!("mock-invalid"),
+                    "commit-revision" => changed[4]["target_revision"] = serde_json::json!(3),
+                    "commit-profile" => {
+                        changed[4]["candidate_profile_sha256"] = serde_json::json!("mock-invalid")
+                    }
+                    "commit-registration" => {
+                        changed[4]["registration_sha256"] = serde_json::json!("2".repeat(64))
+                    }
+                    "commit-unknown" => changed[4]["unexpected"] = serde_json::json!(true),
                     _ => unreachable!(),
                 }
                 let mut malformed = Vec::new();

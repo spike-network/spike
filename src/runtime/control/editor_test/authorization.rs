@@ -496,6 +496,62 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
+    pub(super) fn prepare_runtime_commit(
+        &mut self,
+        state_root: &std::path::Path,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<String> {
+        use sha2::Digest as _;
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "Runtime commit preparation is not authorized"
+        );
+        self.verify_candidate_runtime(state_root)?;
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Runtime commit preview changed"))?;
+        let revision = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| anyhow!("Runtime commit authorization missing"))?
+            .inputs
+            .runtime_revision();
+        let digest = hex::encode(sha2::Sha256::digest(serde_json::to_vec(
+            self.candidate_runtime
+                .as_ref()
+                .expect("verified candidate")
+                .profile
+                .as_ref(),
+        )?));
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Runtime commit journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id,
+            "Runtime commit journal changed"
+        );
+        let intent = publication.prepare_runtime_commit(
+            self.registration
+                .as_ref()
+                .ok_or_else(|| anyhow!("Runtime commit registration missing"))?,
+            preview.plan(),
+            &self
+                .file_receipt
+                .as_ref()
+                .ok_or_else(|| anyhow!("Runtime commit files missing"))?
+                .files,
+            revision,
+            &digest,
+        )?;
+        self.verify_candidate_runtime(state_root)?;
+        Ok(intent)
+    }
+
     pub(super) async fn prepare_candidate_runtime(
         &mut self,
         control: &ControlPlane,

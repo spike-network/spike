@@ -197,6 +197,8 @@ Core-only 完整候选预检要求 live owner / task、准确 preview / journal 
 
 候选预检的构建 worker 由任务持有，同一任务最多一个；丢弃请求不释放正在构建的 session，取消 / stop / 原 deadline 只终止调用方等待，退役必须等待该 worker 退出再清理。迟到完成仍须通过原有效期和来源复核，不延长授权；异常中断取消任务并保留清理所有权。暂停构建的 mock 回归覆盖重复准入、请求丢弃、窗口关闭、runtime stop 和到期时存储 / journal / admission 保留，以及整批配置恢复后的清理。本项不增加正式提交、真实授权或成熟度证据。
 
+Core-only runtime commit 准备要求完整候选预检、live owner / task 和准确 preview / journal / publishing token，追加第五条仅含不透明 intent、候选 / namespace / registration 摘要及原 / 下一 runtime revision 的记录。先同步文件及目录，再复核来源和注册材料才返回；重复请求不换绑，部分写入保留原前缀与 session 清理所有权。原期限 / 取消 / runtime / 网络守护继续有效。重启检查兼容旧记录并严格核验第五条，仅报告 runtime_commit_unconfirmed，不接管或激活。尚不移动公共记录、不解除 pending、不提升私有 snapshot 或切换生产状态；正式交接、崩溃恢复及 FFI / 原生保存仍未完成，不增加真实授权或成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

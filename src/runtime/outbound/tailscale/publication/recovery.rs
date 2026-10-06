@@ -2,6 +2,7 @@
 
 use super::{
     FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord, PublishingRecord, RegistrationCheckpoint,
+    RuntimeCommitRecord,
 };
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
@@ -27,6 +28,7 @@ pub enum EditorTailscaleJournalState {
     SourceChanged,
     RegistrationChanged,
     RegistrationUnconfirmed,
+    RuntimeCommitUnconfirmed,
 }
 
 #[doc(hidden)]
@@ -125,22 +127,22 @@ fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode(
-    bytes: &[u8],
-    id: &str,
-) -> Result<(
-    PreparedRecord,
-    Option<FileCheckpoint>,
-    Option<RegistrationCheckpoint>,
-)> {
+struct DecodedJournal {
+    record: PreparedRecord,
+    registration: Option<RegistrationCheckpoint>,
+    runtime_commit: Option<RuntimeCommitRecord>,
+}
+
+fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     let mut registration_checkpoint = None;
+    let mut runtime_commit = None;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
         .ok_or_else(|| anyhow!("Empty publication journal"))??;
     validate(&record, id)?;
     let remaining = &bytes[records.byte_offset()..];
-    let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
+    let _checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
         let mut checkpoints =
@@ -166,7 +168,11 @@ fn decode(
             );
             let remaining = &transition[transitions.byte_offset()..];
             if !remaining.iter().all(u8::is_ascii_whitespace) {
-                let registration: RegistrationCheckpoint = serde_json::from_slice(remaining)?;
+                let mut registrations = serde_json::Deserializer::from_slice(remaining)
+                    .into_iter::<RegistrationCheckpoint>();
+                let registration = registrations
+                    .next()
+                    .ok_or_else(|| anyhow!("Registration checkpoint missing"))??;
                 ensure!(
                     registration.id == record.id
                         && registration.preview == record.preview
@@ -179,12 +185,44 @@ fn decode(
                         && registration.registration.state.sha256 == record.staged.sha256,
                     "Registration state does not match authorized identity"
                 );
+                let remaining = &remaining[registrations.byte_offset()..];
+                if !remaining.iter().all(u8::is_ascii_whitespace) {
+                    let commit: RuntimeCommitRecord = serde_json::from_slice(remaining)?;
+                    validate_runtime_commit(&record, &registration, &commit)?;
+                    runtime_commit = Some(commit);
+                }
                 registration_checkpoint = Some(registration);
             }
         }
         Some(checkpoint)
     };
-    Ok((record, checkpoint, registration_checkpoint))
+    Ok(DecodedJournal {
+        record,
+        registration: registration_checkpoint,
+        runtime_commit,
+    })
+}
+
+pub(super) fn validate_runtime_commit(
+    prepared: &PreparedRecord,
+    registration: &RegistrationCheckpoint,
+    commit: &RuntimeCommitRecord,
+) -> Result<()> {
+    ensure!(
+        commit.phase == "runtime_commit_prepared"
+            && commit.id == prepared.id
+            && commit.preview == prepared.preview
+            && commit.token == registration.token
+            && hex(&commit.intent, 32)
+            && commit.registration_sha256
+                == hex::encode(Sha256::digest(serde_json::to_vec(registration)?))
+            && commit.namespace_binding == prepared.namespace_binding
+            && hex(&commit.candidate_profile_sha256, 64)
+            && commit.runtime_revision > 0
+            && commit.runtime_revision.checked_add(1) == Some(commit.target_revision),
+        "Invalid runtime commit preparation"
+    );
+    Ok(())
 }
 
 pub(super) fn validate_registration(
@@ -561,7 +599,11 @@ fn inspect(
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(InvalidJournal),
     };
-    let (record, _checkpoint, registration) = match decode(&bytes, id) {
+    let DecodedJournal {
+        record,
+        registration,
+        runtime_commit,
+    } = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
     };
@@ -651,6 +693,7 @@ fn inspect(
     }
     Ok(match (original, candidate) {
         (true, true) => MixedSources,
+        _ if runtime_commit.is_some() => RuntimeCommitUnconfirmed,
         _ if registration.is_some() => RegistrationUnconfirmed,
         (_, false) => OriginalSources,
         (false, true) => CandidateSourcesUnconfirmed,

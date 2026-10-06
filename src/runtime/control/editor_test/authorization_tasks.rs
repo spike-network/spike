@@ -284,6 +284,28 @@ impl EditorTailscaleAuthorizationTasks {
             .await?;
         Ok(EditorPreparedTailscalePublication { id })
     }
+
+    pub(super) async fn prepare_runtime_commit(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str),
+    ) -> Result<String> {
+        let (preview, publication, token) = ids;
+        ensure!(
+            [preview, publication, token]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Runtime commit receipt ID is invalid"
+        );
+        let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
+        let state_root = control.directories.state_dir.clone();
+        self.with_prepared_session(control, owner, id, preview, move |session| {
+            session.prepare_runtime_commit(&state_root, &owned[0], &owned[1], &owned[2])
+        })
+        .await
+    }
     pub(super) async fn begin_file_publication(
         &self,
         control: Arc<ControlPlane>,
@@ -1182,6 +1204,26 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    /// Durable preparation only, not permission to switch registry or runtime.
+    #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_runtime_commit(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        token: &str,
+    ) -> Result<String> {
+        self.editor_authorizations
+            .prepare_runtime_commit(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, token),
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_candidate_runtime(
         self: &Arc<Self>,
