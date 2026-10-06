@@ -642,6 +642,15 @@ network/source invalidation and the original absolute deadline still govern the
 operation. Retirement drains both editor DNS contexts before releasing storage;
 registry cleanup continues to require the complete owned configuration restore.
 
+Each task admits at most one construction worker. The worker, rather than the
+request future, owns the session lock throughout construction and postchecks.
+Dropping the request does not abandon that ownership. Cancellation, stop or the
+original deadline end the caller's wait, but retirement must wait for the same
+worker to release the session before draining or cleaning storage. A late result
+cannot regain authorization; final source/lifetime checks still fail. Unexpected
+worker interruption cancels the task and retains its cleanup owner. This is an
+exit-acknowledgement boundary, not a deadline extension.
+
 This is an isolated preflight, not a graph suitable for direct active-runtime
 promotion. It does not remove the pending marker, commit the registry, transfer
 runtime storage ownership or implement reload/restart recovery. The operation
@@ -651,6 +660,11 @@ The complete mock authorization/publication regression covers missing registry
 publication, wrong owner/token, repeated preparation retaining the same snapshot,
 final node/Keystore fields, isolated storage, blocked writer admission, unchanged
 active revision, cancellation/network invalidation and guarded joint cleanup.
+Paused-construction fixtures additionally cover duplicate worker admission,
+dropped callers, owner closure, runtime stop and the original deadline expiring
+while construction still owns the session. They check that private storage,
+journal and admission remain held until construction exits, and that cleanup
+still requires the complete sealed configuration restore.
 These fixtures do not prove real-account login, live traffic or power-loss
 recovery.
 

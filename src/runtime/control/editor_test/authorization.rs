@@ -160,6 +160,8 @@ pub struct EditorTailscaleAuthorizationSession {
         crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
     >,
     candidate_runtime: Option<super::EditorDraftBuildGraph>,
+    #[cfg(test)]
+    candidate_build_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
     phase: Phase,
 }
 
@@ -190,6 +192,8 @@ impl EditorTailscaleAuthorizationSession {
             registration: None,
             prepared_identity: None,
             candidate_runtime: None,
+            #[cfg(test)]
+            candidate_build_gate: None,
             phase: Phase::Ready,
         })
     }
@@ -527,6 +531,11 @@ impl EditorTailscaleAuthorizationSession {
             .files
             .published_sources(preview.plan())?;
         if self.candidate_runtime.is_none() {
+            #[cfg(test)]
+            if let Some((started, gate)) = self.candidate_build_gate.take() {
+                started.notify_one();
+                gate.acquire_owned().await?.forget();
+            }
             let namespace = preview
                 .namespace
                 .as_ref()
@@ -873,6 +882,8 @@ impl EditorTailscaleAuthorizationSession {
             registration: None,
             prepared_identity: None,
             candidate_runtime: None,
+            #[cfg(test)]
+            candidate_build_gate: None,
             phase: Phase::Unprepared,
         }
     }
@@ -1176,6 +1187,15 @@ impl EditorTailscaleAuthorizationSession {
         self.storage.cleanup()?;
         self.phase = Phase::Cleaned;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_candidate_build(
+        &mut self,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.candidate_build_gate = Some((started, gate));
     }
 
     #[cfg(test)]

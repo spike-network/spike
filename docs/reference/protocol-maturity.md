@@ -195,6 +195,8 @@ Core-only 暂定 registry 发布要求准确 owner / task / preview / journal / 
 
 Core-only 完整候选预检要求 live owner / task、准确 preview / journal / publishing token、整批封存候选及暂定身份，以不可变最终命名空间构建隔离 snapshot。仅从来源缓存读取依赖，使用私有运行时存储和捕获的物理网络，不下载资源、启动监听或切换活动状态；保留 graph 并关闭 connector admission，重复请求复核同一 snapshot。身份、完整配置、脚本、policy-path、规则集、GeoIP、Map Local 与原时限持续守护；取消 / 网络变化后先退役 editor DNS，再按完整已知恢复执行联合清理。综合 mock 回归覆盖准入拒绝、幂等、最终节点 / Keystore、隔离存储和活动 revision 不变。该预检不能直接提升为活动 runtime，正式提交 / lease / reload 交接、崩溃恢复及 FFI / 原生 UI 仍未完成，不提升成熟度。
 
+候选预检的构建 worker 由任务持有，同一任务最多一个；丢弃请求不释放正在构建的 session，取消 / stop / 原 deadline 只终止调用方等待，退役必须等待该 worker 退出再清理。迟到完成仍须通过原有效期和来源复核，不延长授权；异常中断取消任务并保留清理所有权。暂停构建的 mock 回归覆盖重复准入、请求丢弃、窗口关闭、runtime stop 和到期时存储 / journal / admission 保留，以及整批配置恢复后的清理。本项不增加正式提交、真实授权或成熟度证据。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

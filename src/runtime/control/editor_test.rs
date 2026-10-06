@@ -1141,10 +1141,14 @@ mod tests {
             ("publish-registration", true),
             ("publish-candidate", true),
             ("publish-candidate-network", true),
+            ("publish-candidate-drop", true),
+            ("publish-candidate-inflight-cancel", true),
+            ("publish-candidate-inflight-stop", true),
+            ("publish-candidate-inflight-expire", true),
         ] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
-            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+            let tasks = Arc::new(authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                 1,
                 4,
                 std::time::Duration::from_secs(if retirement.ends_with("expire") {
@@ -1152,7 +1156,7 @@ mod tests {
                 } else {
                     10
                 }),
-            );
+            ));
             let owner = tasks.create_owner().unwrap();
             let other = tasks.create_owner().unwrap();
             let request =
@@ -1740,8 +1744,93 @@ mod tests {
                                     .is_err()
                             );
                             let session = tasks.session_owner(&owner, &task.id);
+                            if mode == "publish-candidate-drop"
+                                || mode.starts_with("publish-candidate-inflight-")
+                            {
+                                let started = Arc::new(tokio::sync::Notify::new());
+                                let gate = Arc::new(tokio::sync::Semaphore::new(0));
+                                session
+                                    .lock()
+                                    .await
+                                    .pause_candidate_build(Arc::clone(&started), Arc::clone(&gate));
+                                let worker_tasks = Arc::clone(&tasks);
+                                let worker_plane = Arc::clone(&plane);
+                                let worker_owner = owner.clone();
+                                let worker_task = task.id.clone();
+                                let ids = (preview.id.clone(), journal.id.clone(), token.clone());
+                                let caller = tokio::spawn(async move {
+                                    worker_tasks
+                                        .prepare_candidate_runtime(
+                                            worker_plane,
+                                            &worker_owner,
+                                            &worker_task,
+                                            (&ids.0, &ids.1, &ids.2),
+                                        )
+                                        .await
+                                });
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    started.notified(),
+                                )
+                                .await
+                                .unwrap();
+                                assert!(
+                                    tasks
+                                        .prepare_candidate_runtime(
+                                            Arc::clone(&plane),
+                                            &owner,
+                                            &task.id,
+                                            registration_ids,
+                                        )
+                                        .await
+                                        .is_err()
+                                );
+                                if mode.starts_with("publish-candidate-inflight-") {
+                                    match mode {
+                                        "publish-candidate-inflight-cancel" => {
+                                            tasks.close_owner(&owner);
+                                        }
+                                        "publish-candidate-inflight-stop" => {
+                                            plane.stop_token.cancel()
+                                        }
+                                        "publish-candidate-inflight-expire" => {}
+                                        _ => unreachable!(),
+                                    }
+                                    assert!(
+                                        tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            caller,
+                                        )
+                                        .await
+                                        .unwrap()
+                                        .unwrap()
+                                        .is_err()
+                                    );
+                                } else {
+                                    caller.abort();
+                                    assert!(caller.await.err().unwrap().is_cancelled());
+                                }
+                                assert!(session.try_lock().is_err());
+                                assert_eq!(tasks.available_permits(), 0);
+                                assert!(
+                                    root.exists() && journal_path.exists() && stage_path.exists()
+                                );
+                                assert_eq!(plane.state.load().revision, original_revision);
+                                gate.add_permits(1);
+                                let session = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    session.lock(),
+                                )
+                                .await
+                                .unwrap();
+                                assert!(session.candidate_runtime_snapshot().is_some());
+                            }
                             let mut retained = None;
-                            for _ in 0..2 {
+                            for _ in 0..if mode.starts_with("publish-candidate-inflight-") {
+                                0
+                            } else {
+                                2
+                            } {
                                 assert_eq!(
                                     tasks
                                         .prepare_candidate_runtime(
@@ -1805,10 +1894,12 @@ mod tests {
                             }
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        assert_eq!(
-                            tasks.get(&owner, &task.id).unwrap().task.status,
-                            Status::Authorized
-                        );
+                        if !mode.starts_with("publish-candidate-inflight-") {
+                            assert_eq!(
+                                tasks.get(&owner, &task.id).unwrap().task.status,
+                                Status::Authorized
+                            );
+                        }
                         assert_eq!(plane.state.load().revision, original_revision);
                         assert!(
                             fixture
@@ -1828,11 +1919,15 @@ mod tests {
                         "publish-cancel"
                         | "publish-concurrent"
                         | "publish-registration"
-                        | "publish-candidate" => {
+                        | "publish-candidate"
+                        | "publish-candidate-drop"
+                        | "publish-candidate-inflight-cancel" => {
                             tasks.close_owner(&owner);
                         }
-                        "publish-stop" => plane.stop_token.cancel(),
-                        "publish-expire" => {}
+                        "publish-stop" | "publish-candidate-inflight-stop" => {
+                            plane.stop_token.cancel()
+                        }
+                        "publish-expire" | "publish-candidate-inflight-expire" => {}
                         "publish-network" | "publish-candidate-network" => {
                             drop(plane.editor_network.begin_change());
                         }

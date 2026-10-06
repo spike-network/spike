@@ -73,6 +73,7 @@ struct Entry {
     cancel: CancellationToken,
     session: Arc<tokio::sync::Mutex<EditorTailscaleAuthorizationSession>>,
     worker: Option<JoinHandle<()>>,
+    preparing_candidate: bool,
     joining: bool,
     permit: Option<OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
@@ -128,6 +129,27 @@ struct JoinGuard {
     id: String,
     worker: Option<JoinHandle<()>>,
 }
+
+struct CandidatePreparationGuard {
+    completion: CompletionGuard,
+}
+
+impl Drop for CandidatePreparationGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.task.id == self.completion.id)
+        {
+            entry.preparing_candidate = false;
+        }
+    }
+}
 impl Drop for JoinGuard {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -164,14 +186,14 @@ impl EditorTailscaleAuthorizationTasks {
             "Candidate receipt ID is invalid"
         );
         let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ensure!(
                 !state.closed && state.owners.contains(owner),
                 "Authorization owner is closed"
             );
             let entry = state
                 .entries
-                .iter()
+                .iter_mut()
                 .find(|entry| entry.owner == owner && entry.task.id == id)
                 .context("Unknown authorization")?;
             ensure!(
@@ -179,33 +201,63 @@ impl EditorTailscaleAuthorizationTasks {
                     && entry.permit.is_some(),
                 "Authorization is not ready for candidate construction"
             );
+            ensure!(
+                !entry.preparing_candidate,
+                "Candidate construction is already in progress"
+            );
+            entry.preparing_candidate = true;
             (
                 Arc::clone(&entry.session),
                 entry.cancel.clone(),
                 entry.deadline,
             )
         };
-        let operation = async {
-            let mut session = session.lock().await;
-            session
-                .verify_authorized_until(&control, &cancel, deadline)
-                .await?;
-            session.verify_save_preview(preview).await?;
-            let id = session
-                .prepare_candidate_runtime(&control, preview, publication, token)
-                .await?;
-            session.verify_save_preview(preview).await?;
-            session
-                .verify_authorized_until(&control, &cancel, deadline)
-                .await?;
-            Ok(EditorPreparedTailscalePublication { id })
+        let guard = CandidatePreparationGuard {
+            completion: CompletionGuard {
+                state: Arc::clone(&self.state),
+                session: Arc::clone(&session),
+                id: id.into(),
+                completed: false,
+            },
         };
+        let ids = (preview.to_owned(), publication.to_owned(), token.to_owned());
+        let worker_control = Arc::clone(&control);
+        let worker_cancel = cancel.clone();
+        // A dropped request stops waiting, not construction ownership. Retirement
+        // must acquire this same session lock after the worker has acknowledged exit.
+        let worker = tokio::spawn(async move {
+            let mut guard = guard;
+            let result = async {
+                let mut session = tokio::select! {
+                    biased;
+                    _ = worker_cancel.cancelled() => return Err(anyhow::anyhow!("Candidate construction cancelled")),
+                    _ = worker_control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                    _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Candidate construction expired")),
+                    session = session.lock() => session,
+                };
+                session
+                    .verify_authorized_until(&worker_control, &worker_cancel, deadline)
+                    .await?;
+                session.verify_save_preview(&ids.0).await?;
+                let id = session
+                    .prepare_candidate_runtime(&worker_control, &ids.0, &ids.1, &ids.2)
+                    .await?;
+                session.verify_save_preview(&ids.0).await?;
+                session
+                    .verify_authorized_until(&worker_control, &worker_cancel, deadline)
+                    .await?;
+                Ok(EditorPreparedTailscalePublication { id })
+            }
+            .await;
+            guard.completion.completed = true;
+            result
+        });
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate construction cancelled")),
             _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate construction expired")),
-            result = operation => result,
+            result = worker => result.map_err(|_| anyhow::anyhow!("Candidate construction worker interrupted"))?,
         }
     }
 
@@ -707,6 +759,7 @@ impl EditorTailscaleAuthorizationTasks {
             cancel: cancel.clone(),
             session: Arc::clone(&session),
             worker: None,
+            preparing_candidate: false,
             joining: false,
             permit: Some(permit),
             deadline,
